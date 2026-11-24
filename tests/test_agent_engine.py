@@ -1,0 +1,695 @@
+"""Pure orchestration contracts for :mod:`openai4s.agent.engine`."""
+
+from __future__ import annotations
+
+import ast
+import copy
+from pathlib import Path
+
+import pytest
+
+import openai4s.agent.engine as engine_module
+from openai4s.agent.actions import CodeCell, FinalizeAction, NativeToolBatch
+from openai4s.agent.engine import AgentEngine
+from openai4s.agent.events import (
+    ActionRouted,
+    OutcomeProduced,
+    ReplyReceived,
+    RunFinished,
+    RunStarted,
+    TextDelta,
+    TurnStarted,
+)
+from openai4s.agent.finalize import execute_finalize_action
+from openai4s.agent.models import ExecutionOutcome, ModelReply
+
+
+def _call(call_id="call_1", name="request_network_access", arguments=None):
+    arguments = {"domain": "example.org"} if arguments is None else arguments
+    return {
+        "id": call_id,
+        "wire_id": call_id,
+        "name": name,
+        "ordinal": 0,
+        "raw_arguments": '{"domain":"example.org"}',
+        "arguments": arguments,
+        "parse_error": None,
+        "provider_meta": {"provider": "test"},
+    }
+
+
+def _reply(content="", *, tool_calls=(), assistant_message=None):
+    message = assistant_message or {"role": "assistant", "content": content}
+    return {
+        "content": content,
+        "reasoning": None,
+        "usage": {},
+        "finish_reason": "stop",
+        "raw": {"test": True},
+        "tool_calls": list(tool_calls),
+        "assistant_message": message,
+    }
+
+
+class FakeModel:
+    def __init__(self, replies, delta_batches=()):
+        self.replies = list(replies)
+        self.delta_batches = list(delta_batches)
+        self.calls = []
+
+    def complete(self, messages, on_delta):
+        self.calls.append(copy.deepcopy(list(messages)))
+        index = len(self.calls) - 1
+        deltas = self.delta_batches[index] if index < len(self.delta_batches) else ()
+        for delta in deltas:
+            on_delta(delta)
+        return self.replies.pop(0)
+
+
+class FakeContext:
+    def __init__(self, prefix=()):
+        self.prefix = list(prefix)
+        self.calls = []
+
+    def prepare(self, state):
+        self.calls.append(copy.deepcopy(state.messages))
+        return [*self.prefix, *state.messages]
+
+
+class FakeExecutor:
+    def __init__(self, outcomes=(), handler=None):
+        self.outcomes = list(outcomes)
+        self.handler = handler
+        self.calls = []
+
+    def execute(self, action, reply, state):
+        self.calls.append(
+            {
+                "action": action,
+                "reply": reply,
+                "messages": copy.deepcopy(state.messages),
+            }
+        )
+        if self.handler is not None:
+            return self.handler(action, reply, state)
+        return self.outcomes.pop(0) if self.outcomes else ExecutionOutcome()
+
+
+class FakeEvents:
+    def __init__(self):
+        self.events = []
+
+    def emit(self, event):
+        self.events.append(event)
+
+
+class FakeCancellation:
+    def __init__(self, answers=()):
+        self.answers = list(answers)
+        self.calls = 0
+
+    def cancelled(self):
+        self.calls += 1
+        return self.answers.pop(0) if self.answers else False
+
+
+class FakeCompletion:
+    def __init__(self, answers=()):
+        self.answers = list(answers)
+        self.calls = 0
+
+    def completion(self):
+        self.calls += 1
+        return self.answers.pop(0) if self.answers else None
+
+
+class FakeInterceptor:
+    def __init__(self, replacement=None):
+        self.replacement = replacement
+        self.calls = []
+
+    def intercept(self, reply, state):
+        self.calls.append((reply, state.turn))
+        if callable(self.replacement):
+            return self.replacement(reply, state)
+        return self.replacement
+
+
+def _engine(replies, outcomes=(), *, max_turns=4, **overrides):
+    model = FakeModel(replies, overrides.pop("delta_batches", ()))
+    context = overrides.pop("context", FakeContext())
+    executor = overrides.pop("executor", FakeExecutor(outcomes))
+    events = overrides.pop("events", FakeEvents())
+    cancellation = overrides.pop("cancellation", FakeCancellation())
+    interceptor = overrides.pop("interceptor", FakeInterceptor())
+    assert not overrides
+    engine = AgentEngine(
+        model,
+        executor,
+        context_policy=context,
+        event_sink=events,
+        cancellation=cancellation,
+        reply_interceptor=interceptor,
+        max_turns=max_turns,
+    )
+    return engine, model, context, executor, events, cancellation, interceptor
+
+
+def test_code_action_is_routed_to_the_executor_through_fake_ports():
+    context = FakeContext([{"role": "system", "content": "prepared"}])
+    outcome = ExecutionOutcome(
+        history_messages=({"role": "user", "content": "[Observation]\n42"},)
+    )
+    engine, model, context, executor, events, _, _ = _engine(
+        [_reply("working\n```python\nprint(6 * 7)\n```")],
+        [outcome],
+        max_turns=1,
+        context=context,
+    )
+
+    result = engine.run([{"role": "user", "content": "compute"}])
+
+    assert executor.calls[0]["action"] == CodeCell("python", "print(6 * 7)\n")
+    assert model.calls[0][0] == {"role": "system", "content": "prepared"}
+    assert len(context.calls) == 1
+    assert result.messages[-1] == {"role": "user", "content": "[Observation]\n42"}
+    assert isinstance(events.events[3], ActionRouted)
+
+
+def test_native_calls_take_priority_over_fenced_code():
+    call = _call()
+    outcome = ExecutionOutcome(completion={"allowed": True})
+    engine, _, _, executor, _, _, _ = _engine(
+        [_reply("```python\nraise AssertionError\n```", tool_calls=[call])],
+        [outcome],
+    )
+
+    result = engine.run([{"role": "user", "content": "continue"}])
+
+    action = executor.calls[0]["action"]
+    assert isinstance(action, NativeToolBatch)
+    assert [item.id for item in action.calls] == ["call_1"]
+    assert result.stop_reason == "submitted"
+
+
+def test_replay_ready_assistant_message_and_tool_results_stay_grouped():
+    calls = [_call("call_1"), _call("call_2", "delegate", {"task": "check"})]
+    assistant = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": calls,
+        "wire_state": {"openai_message": {"opaque": True}},
+    }
+    tool_results = (
+        {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": "allowed",
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_2",
+            "content": "delegated",
+        },
+    )
+    engine, _, _, executor, _, _, _ = _engine(
+        [_reply(tool_calls=calls, assistant_message=assistant)],
+        [ExecutionOutcome(history_messages=tool_results, completion={"done": True})],
+    )
+    user = {"role": "user", "content": "use both"}
+
+    result = engine.run([user])
+
+    assert list(result.messages) == [user, assistant, *tool_results]
+    assert executor.calls[0]["messages"][-1] == assistant
+
+
+def test_plain_reply_is_a_no_action_turn_and_not_success():
+    engine, _, _, executor, _, _, _ = _engine(
+        [_reply("A prose-only answer is not completion.")], max_turns=1
+    )
+
+    result = engine.run([{"role": "user", "content": "answer"}])
+
+    assert executor.calls[0]["action"] is None
+    assert result.stop_reason == "max_turns"
+    assert result.completion is None
+
+
+def test_direct_model_reply_gets_a_replay_safe_assistant_message():
+    model = FakeModel([ModelReply(content="still working")])
+    executor = FakeExecutor([ExecutionOutcome(completion={"done": True})])
+    engine = AgentEngine(model, executor)
+
+    result = engine.run([{"role": "user", "content": "continue"}])
+
+    assert result.messages[-1] == {
+        "role": "assistant",
+        "content": "still working",
+    }
+
+
+def test_completion_without_a_custom_reason_is_the_submitted_success_path():
+    engine, _, _, _, _, _, _ = _engine(
+        [_reply("```python\nhost.submit_output(...)\n```")],
+        [ExecutionOutcome(completion={"answer": 42})],
+    )
+
+    result = engine.run([{"role": "user", "content": "finish"}])
+
+    assert result.stop_reason == "submitted"
+    assert result.completion == {"answer": 42}
+    assert result.turns == 1
+
+
+def test_max_turns_is_a_hard_bound():
+    engine, model, _, executor, events, cancellation, _ = _engine(
+        [_reply("still working"), _reply("still working")], max_turns=2
+    )
+
+    result = engine.run([{"role": "user", "content": "loop"}])
+
+    assert result.stop_reason == "max_turns"
+    assert result.turns == 2
+    assert len(model.calls) == len(executor.calls) == 2
+    # Check once before the model and again before accepting an outcome.
+    assert cancellation.calls == 4
+    assert isinstance(events.events[-1], RunFinished)
+
+
+def test_cancellation_stops_before_context_model_or_executor_work():
+    cancellation = FakeCancellation([True])
+    engine, model, context, executor, events, _, interceptor = _engine(
+        [_reply("must not run")], cancellation=cancellation
+    )
+
+    result = engine.run([{"role": "user", "content": "cancel"}])
+
+    assert result.stop_reason == "cancelled"
+    assert result.turns == 0
+    assert not model.calls and not context.calls and not executor.calls
+    assert not interceptor.calls
+    assert [type(event) for event in events.events] == [RunStarted, RunFinished]
+
+
+def test_external_completion_stops_before_another_model_call():
+    model = FakeModel([_reply("must not run")])
+    executor = FakeExecutor()
+    completion = FakeCompletion([{"background": "done"}])
+    engine = AgentEngine(model, executor, completion=completion)
+
+    result = engine.run([{"role": "user", "content": "wait"}])
+
+    assert result.stop_reason == "submitted"
+    assert result.completion == {"background": "done"}
+    assert result.turns == 0
+    assert not model.calls and not executor.calls
+
+
+def test_cancellation_after_execution_wins_over_simultaneous_submit():
+    model = FakeModel([_reply("```python\nhost.submit_output(...)\n```")])
+    executor = FakeExecutor([ExecutionOutcome(completion={"done": True})])
+    cancellation = FakeCancellation([False, True])
+    engine = AgentEngine(model, executor, cancellation=cancellation)
+
+    result = engine.run([{"role": "user", "content": "finish"}])
+
+    assert result.stop_reason == "cancelled"
+    assert result.completion is None
+    assert result.turns == 1
+
+
+def test_interceptor_can_replace_the_reply_before_a_custom_plan_stop():
+    replacement = _reply("```r\nplan <- 'pause'\n```")
+
+    def stop_plan(action, reply, state):
+        assert action == CodeCell("r", "plan <- 'pause'\n")
+        assert reply.content == replacement["content"]
+        assert state.messages[-1] == replacement["assistant_message"]
+        return ExecutionOutcome(
+            completion={"plan": "pause"}, stop_reason="planned_stop"
+        )
+
+    interceptor = FakeInterceptor(replacement)
+    executor = FakeExecutor(handler=stop_plan)
+    engine, _, _, _, _, _, _ = _engine(
+        [_reply("unintercepted")],
+        executor=executor,
+        interceptor=interceptor,
+    )
+
+    result = engine.run([{"role": "user", "content": "make a plan"}])
+
+    assert len(interceptor.calls) == 1
+    assert result.stop_reason == "planned_stop"
+    assert result.completion == {"plan": "pause"}
+    assert result.last_reply == ModelReply.from_mapping(replacement)
+
+
+def test_stream_text_deltas_are_typed_events_in_turn_order():
+    engine, _, _, _, events, _, _ = _engine(
+        [_reply("hello")],
+        [ExecutionOutcome(completion="done")],
+        delta_batches=[("hel", "lo")],
+    )
+
+    engine.run([{"role": "user", "content": "stream"}])
+
+    deltas = [event for event in events.events if isinstance(event, TextDelta)]
+    assert deltas == [TextDelta("hel", 0), TextDelta("lo", 0)]
+    assert [type(event) for event in events.events] == [
+        RunStarted,
+        TurnStarted,
+        TextDelta,
+        TextDelta,
+        ReplyReceived,
+        ActionRouted,
+        OutcomeProduced,
+        RunFinished,
+    ]
+
+
+def test_engine_has_no_direct_runtime_infrastructure_imports():
+    source = Path(engine_module.__file__).read_text(encoding="utf-8")
+    imports = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            imports.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            imports.append(module)
+            if module == "openai4s":
+                imports.extend(f"openai4s.{alias.name}" for alias in node.names)
+
+    forbidden = (
+        "openai4s.kernel",
+        "openai4s.host_dispatch",
+        "openai4s.store",
+        "openai4s.server",
+    )
+    assert not [
+        name
+        for name in imports
+        if any(name == root or name.startswith(root + ".") for root in forbidden)
+    ]
+
+
+def test_cancelled_model_reply_is_not_recorded_as_history():
+    """A mid-call cancellation must not leave an empty assistant turn behind.
+
+    ``ChatModel`` answers a call cancelled while the request was on the wire
+    with the canonical no-op reply (``finish_reason == "cancelled"``). The Web
+    session list and the Action Ledger both alias ``state.messages``, so
+    appending that reply's empty assistant message poisoned every later turn
+    of the session on the Anthropic and Gemini wires, which reject a non-final
+    empty assistant message. The engine finishes before the reply is recorded,
+    routed or executed -- exactly as a cancellation seen between turns does.
+    """
+    cancelled_reply = {
+        "content": "",
+        "tool_calls": [],
+        "assistant_message": {"role": "assistant", "content": ""},
+        "finish_reason": "cancelled",
+    }
+    engine, model, _context, executor, events, _, interceptor = _engine(
+        [cancelled_reply], cancellation=FakeCancellation([False, True])
+    )
+    history = [{"role": "user", "content": "first request"}]
+
+    result = engine.run(history)
+
+    assert result.stop_reason == "cancelled"
+    assert result.turns == 0
+    assert len(model.calls) == 1
+    assert not executor.calls and not interceptor.calls
+    assert [type(event) for event in events.events] == [
+        RunStarted,
+        TurnStarted,
+        RunFinished,
+    ]
+    assert result.messages[-1] == {"role": "user", "content": "first request"}
+
+
+_WRITE = {"path": "cell1_setup_probe.py", "content": "import sys\nprint(sys.version)\n"}
+_WRITTEN = '{"path": "cell1_setup_probe.py", "bytes": 32}'
+
+
+@pytest.mark.parametrize("name", ["write_file", "finalize_response"])
+def test_native_call_that_displaces_a_cell_says_the_cell_did_not_run(name):
+    # The Web session that prompted this: the model wrote a probe script with
+    # write_file and ran it in a ```python cell of the SAME reply. Only the
+    # native call runs, the model saw nothing but a byte count, sent the same
+    # pair again, and the circuit stopped the turn on the third write.
+    call = _call(name=name, arguments=dict(_WRITE))
+    result_message = {"role": "tool", "tool_call_id": "call_1", "content": _WRITTEN}
+    engine, model, _, _, events, _, _ = _engine(
+        [
+            _reply(
+                "```python\nexec(open('cell1_setup_probe.py').read())\n```",
+                tool_calls=[call],
+            ),
+            _reply("Done."),
+        ],
+        [
+            ExecutionOutcome(
+                history_messages=(result_message,), observation="[Tool Results]"
+            )
+        ],
+        max_turns=2,
+    )
+
+    engine.run([{"role": "user", "content": "probe the environment"}])
+
+    seen = model.calls[1][-1]
+    note = seen["content"][len(_WRITTEN) :]
+    assert seen["role"] == "tool" and seen["content"].startswith(_WRITTEN)
+    assert "```python code cell. It was NOT executed" in note
+    assert "ONLY action of your next reply" in note
+    # The Action Ledger records OutcomeProduced, so a restored history reads
+    # the same words the live model did.
+    produced = [e.outcome for e in events.events if isinstance(e, OutcomeProduced)]
+    assert produced[0].history_messages[-1] == seen
+    assert produced[0].observation == "[Tool Results]" + note
+    assert result_message["content"] == _WRITTEN
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "Writing the probe script now.",
+        '```json\n{"path": "cell1_setup_probe.py"}\n```',
+        "```python\nprint('never closed')\n",
+    ],
+)
+def test_native_call_without_a_displaced_cell_is_left_alone(content):
+    call = _call(name="write_file", arguments=dict(_WRITE))
+    result_message = {"role": "tool", "tool_call_id": "call_1", "content": _WRITTEN}
+    engine, model, _, _, _, _, _ = _engine(
+        [_reply(content, tool_calls=[call]), _reply("Done.")],
+        [ExecutionOutcome(history_messages=(result_message,))],
+        max_turns=2,
+    )
+
+    engine.run([{"role": "user", "content": "probe the environment"}])
+
+    assert model.calls[1][-1] == result_message
+
+
+_SEARCHED = "[Tool: web_search]\nresults (1)"
+
+
+def _run_native_reply(content, *, name="web_search", arguments=None):
+    """One native call whose reply says ``content``; returns what the model read."""
+    call = _call(name=name, arguments=arguments or {"query": "artemisinin"})
+    result_message = {"role": "tool", "tool_call_id": "call_1", "content": _SEARCHED}
+    engine, model, _, _, _, _, _ = _engine(
+        [_reply(content, tool_calls=[call]), _reply("Done.")],
+        [ExecutionOutcome(history_messages=(result_message,))],
+        max_turns=2,
+    )
+    engine.run([{"role": "user", "content": "find the data"}])
+    return model.calls[1][-1]["content"]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "Now I'll download the PDF in the kernel and extract its table.",
+        "I'll run this directly as a code cell.",
+        "Let me do it in a Python cell next.",
+        "Running it as a normal foreground cell instead.",
+        "我会在内核里下载并解析这个 PDF。",
+        "接下来用代码单元提取表格。",
+        # The wordings of the same promise that the first pattern missed.
+        "Now entering the Python kernel directly.",
+        "Now I'll execute Python: create scratch space, check PDF tooling.",
+        "Now I'll move into the Python runtime to download and parse the papers.",
+        "ACS blocks direct fetch. I'll switch to the Python runtime and retry.",
+        "Enough searching - entering the runtime now.",
+    ],
+)
+def test_native_call_that_promises_a_cell_says_no_code_ran(content):
+    # Doubao Seed 2.1 Pro said this in 30 of 48 consecutive replies and sent a
+    # web search each time; the results never told it that no code had run.
+    seen = _run_native_reply(content)
+
+    assert seen.startswith(_SEARCHED)
+    note = seen[len(_SEARCHED) :]
+    assert "carried no ```python cell, so no code ran" in note
+    assert "native tool calls cannot run Python" in note
+    assert "ONLY action of your next reply" in note
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "Searching the literature for solubility tables.",
+        "Single-cell data and T cell markers are out of scope here.",
+        "The Linux kernel is not involved.",
+        "Let me read the 2024 paper and search for paclitaxel tables.",
+        "Checking what the search results say about solvent polarity.",
+        "",
+    ],
+)
+def test_native_call_that_does_not_promise_a_cell_is_left_alone(content):
+    assert _run_native_reply(content) == _SEARCHED
+
+
+def test_a_promise_next_to_a_tool_that_runs_code_is_not_a_broken_promise():
+    seen = _run_native_reply(
+        "I'll run this in the kernel as a background job.",
+        name="exec_background",
+        arguments={"code": "print(1)"},
+    )
+
+    assert seen == _SEARCHED
+
+
+def test_a_displaced_cell_gets_only_its_own_note():
+    seen = _run_native_reply(
+        "Running it in the kernel.\n```python\nprint(1)\n```",
+        name="write_file",
+        arguments=dict(_WRITE),
+    )
+
+    assert "It was NOT executed" in seen
+    assert "carried no ```python cell" not in seen
+
+
+def test_a_model_that_ignores_the_note_is_still_stopped_by_the_circuit():
+    call = _call(name="write_file", arguments=dict(_WRITE))
+    reply = _reply("```python\nprint(1)\n```", tool_calls=[call])
+
+    def written(action, reply, state):
+        return ExecutionOutcome(
+            history_messages=(
+                {"role": "tool", "tool_call_id": "call_1", "content": _WRITTEN},
+            )
+        )
+
+    engine, model, _, _, _, _, _ = _engine(
+        [copy.deepcopy(reply) for _ in range(4)],
+        executor=FakeExecutor(handler=written),
+        max_turns=4,
+    )
+
+    result = engine.run([{"role": "user", "content": "probe the environment"}])
+
+    assert (result.stop_reason, result.progress_reason) == (
+        "no_progress",
+        "same_action",
+    )
+    assert len(model.calls) == 3
+
+
+# The 2026-09-24 Web repro: `output` where the schema wants `summary`.
+_UNFINISHED = {"output": {"answer": 42}, "completion_bullets": ["Answered it"]}
+_FINISHED = {"summary": "The answer is 42.", "completion_bullets": ["Answered it"]}
+
+
+def _finalize(call_id, arguments):
+    return _reply(tool_calls=[_call(call_id, "finalize_response", dict(arguments))])
+
+
+def _host_finalize(action, reply, state):
+    # The real Host contract, not a fake result: the circuit reads the exact
+    # tool result the CLI and Web executors produce.
+    assert isinstance(action, FinalizeAction)
+    return execute_finalize_action(action)
+
+
+def test_a_repeated_invalid_finalize_stops_with_no_progress_not_max_turns():
+    # A mock provider answered every turn of a real Web session with the same
+    # schema-invalid finalize_response. The circuit only ever observed native
+    # batches, so the engine called the model 64 times -- the whole
+    # OPENAI4S_MAX_TURNS budget -- and ended max_turns.
+    engine, model, _, executor, _, _, _ = _engine(
+        [_finalize(f"call_{index}", _UNFINISHED) for index in range(64)],
+        executor=FakeExecutor(handler=_host_finalize),
+        max_turns=64,
+    )
+
+    result = engine.run([{"role": "user", "content": "What is 6 * 7?"}])
+
+    assert (result.stop_reason, result.progress_reason) == (
+        "no_progress",
+        "similar_tool_error",
+    )
+    assert result.completion is None
+    assert len(model.calls) == len(executor.calls) == 2
+    refusal = model.calls[1][-1]
+    assert refusal["role"] == "tool" and refusal["is_error"] is True
+    assert refusal["content"] == (
+        "[Tool error] finalize_response: invalid arguments: "
+        "$.summary: required property is missing; "
+        "$.output: unknown property is not allowed"
+    )
+    # The continuation note names the call the model has to stop repeating.
+    assert "Recent tool identifiers: finalize_response." in (
+        result.messages[-1]["content"]
+    )
+
+
+def test_a_repeated_malformed_finalize_stops_as_consecutive_malformed():
+    call = {
+        **_call("call_0", "finalize_response", None),
+        "raw_arguments": '{"summary": ',
+        "arguments": None,
+        "parse_error": "invalid JSON",
+    }
+    engine, model, _, _, _, _, _ = _engine(
+        [_reply(tool_calls=[dict(call, id=f"call_{i}")]) for i in range(8)],
+        executor=FakeExecutor(handler=_host_finalize),
+        max_turns=8,
+    )
+
+    result = engine.run([{"role": "user", "content": "What is 6 * 7?"}])
+
+    assert (result.stop_reason, result.progress_reason) == (
+        "no_progress",
+        "consecutive_malformed",
+    )
+    assert len(model.calls) == 2
+
+
+def test_a_finalize_the_model_repairs_is_submitted_not_stopped():
+    # One refusal, then a different mistake, then the fix: a model that
+    # changes its call is trying, and a valid finalize is the completion.
+    engine, model, _, _, _, _, _ = _engine(
+        [
+            _finalize("call_0", _UNFINISHED),
+            _finalize("call_1", {**_FINISHED, "completion_bullets": []}),
+            _finalize("call_2", _FINISHED),
+        ],
+        executor=FakeExecutor(handler=_host_finalize),
+        max_turns=8,
+    )
+
+    result = engine.run([{"role": "user", "content": "What is 6 * 7?"}])
+
+    assert (result.stop_reason, result.progress_reason) == ("submitted", None)
+    assert result.completion == {
+        "output": {"summary": "The answer is 42."},
+        "completion_bullets": ["Answered it"],
+    }
+    assert len(model.calls) == 3

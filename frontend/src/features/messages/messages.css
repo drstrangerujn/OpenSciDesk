@@ -1,0 +1,235 @@
+/* F-10 local. Dual-node wrappers must not become layout boxes — the .md
+   rules still apply to the sealed prefix and the live tail as if they were
+   direct children of the message. */
+
+.md-sealed,
+.md-tail {
+  display: contents;
+}
+
+/* Restrained streaming cursor and stable streaming tables/code blocks. */
+.md.cursor::after {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  border-radius: 1px;
+  vertical-align: -0.15em;
+  margin-inline-start: 2px;
+  background: var(--osd-cobalt, var(--accent));
+  animation: osd-caret-pulse 1.1s ease-in-out infinite;
+}
+.md.cursor:not(:empty)::after {
+  content: none;
+  display: none;
+}
+.md.cursor .md-tail > :is(p, h1, h2, h3, h4, h5, h6, li, blockquote, .md-stream-pending):last-child::after {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  border-radius: 1px;
+  vertical-align: -0.15em;
+  margin-inline-start: 2px;
+  background: var(--osd-cobalt, var(--accent));
+  animation: osd-caret-pulse 1.1s ease-in-out infinite;
+}
+@keyframes osd-caret-pulse {
+  0%, 100% { opacity: 0.85; }
+  50% { opacity: 0.22; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .md.cursor::after,
+  .md.cursor .md-tail > :is(p, h1, h2, h3, h4, h5, h6, li, blockquote, .md-stream-pending):last-child::after {
+    animation: none;
+    opacity: 0.55;
+  }
+}
+
+.md-stream-pending {
+  margin-top: -6px;
+  margin-bottom: 12px;
+  padding: 4px 8px;
+  color: var(--text-400);
+  font-family: var(--mono);
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.md.is-streaming .md-table-wrap,
+.md.is-streaming .codeblock pre {
+  overflow-anchor: none;
+}
+
+.history-load-status {
+  padding: 12px 16px;
+  overflow-wrap: anywhere;
+  flex-shrink: 0;
+}
+
+.history-load-status p {
+  margin: 6px 0;
+}
+
+/*
+ * The marker that ends a stopped turn, live and on reopen (messages/stopped.ts),
+ * and a reopened plan execution seed (messages/planPrompt.ts).
+ */
+.msg-stopped,
+.msg-plan-seed {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  max-width: var(--col);
+  margin: 8px auto 2px;
+  color: var(--text-400);
+  font-size: 13px;
+}
+
+.msg-stopped .ic {
+  display: inline-flex;
+  flex: none;
+}
+
+.activity.stopped .a-head .ic {
+  color: var(--text-400);
+}
+
+
+/*
+ * A running cell has not succeeded yet, and a card whose outcome never arrived
+ * claims none: neutral glyph and bar instead of style.css's success green
+ * (messages/cardState.ts). A cell that raised says so.
+ */
+.activity.running .a-head .ic,
+.activity.ended .a-head .ic {
+  color: var(--text-400);
+}
+
+
+.activity.failed .a-head .ic {
+  color: var(--danger);
+}
+
+
+@media (prefers-reduced-motion: no-preference) {
+  .activity.running .a-head .ic svg {
+    animation: spin 1s linear infinite;
+  }
+}
+.msg-failure-meta .turn-continue {
+  margin-inline-start: 0.75rem;
+  vertical-align: middle;
+}
+/* style.css dims the whole meta row; a dimmed button reads as disabled. */
+.msg-failure-meta:has(.turn-continue) {
+  opacity: 1;
+  color: var(--text-400);
+}
+/* Only the newest row may continue its turn. */
+.msg:has(~ .msg) .turn-continue {
+  display: none;
+}
+
+/* A stored user question can fork. Wrap only while the control is shown,
+   so a checkpointed row does not grow an empty line when the capability is off. */
+:root[data-fork-from-message="on"] .msg.user:has(.msg-fork) {
+  flex-wrap: wrap;
+}
+.msg-fork {
+  flex: 0 0 100%;
+  display: none;
+  justify-content: flex-end;
+  margin-top: 4px;
+}
+:root[data-fork-from-message="on"] .msg-fork {
+  display: flex;
+}
+/* Author `display` beats the user-agent `[hidden]` rule. The row and the
+   button are separate cases, so one selector list does not hide both. */
+:root[data-fork-from-message="on"] .msg-fork[hidden] {
+  display: none;
+}
+:root[data-fork-from-message="on"] .msg-fork:has(.msg-fork-btn[hidden]) {
+  display: none;
+}
+.msg-fork-btn {
+  margin: 0;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-400);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.msg-fork-btn:hover {
+  color: var(--text-000);
+  background: var(--bg-200);
+}
+.msg-fork-btn:disabled,
+.msg-fork-btn[aria-disabled="true"] {
+  cursor: default;
+  opacity: 0.7;
+}
+.msg-fork-btn[aria-disabled="true"]:hover {
+  color: var(--text-400);
+  background: transparent;
+}
+@media (max-width: 900px) {
+  .msg-fork-btn {
+    min-width: 40px;
+    min-height: 40px;
+  }
+}
+
+/* Execution details stay quieter than the scientific response and its files. */
+#messages .step {
+  background: var(--bg-100);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: none;
+  margin-block: 6px;
+}
+#messages .step .s-head { border-radius: 6px; }
+#messages .step .s-head::before { display: none; }
+#messages .step .s-ic { color: var(--text-400); }
+#messages .step.err .s-ic { color: var(--danger); }
+#messages .step .s-pre, #messages .step .s-json { border-radius: 4px; line-height: 1.55; }
+#messages .step .s-fig { box-shadow: none; border: 1px solid var(--border); }
+#messages .step .s-fig:hover { border-color: var(--text-400); box-shadow: none; }
+
+/* Lightweight placeholder while the first newest page arrives. */
+.osd-history-skeleton {
+  width: 100%;
+  max-width: var(--col);
+  margin: 18px auto 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 4px 0;
+}
+.osd-history-skeleton-bar {
+  height: 14px;
+  border-radius: 7px;
+  background: linear-gradient(90deg, var(--bg-100) 0%, var(--bg-200) 50%, var(--bg-100) 100%);
+  background-size: 200% 100%;
+  animation: osd-skel-shimmer 1.3s ease-in-out infinite;
+}
+.osd-history-skeleton-bar.is-short { width: 42%; height: 12px; }
+.osd-history-skeleton-bar.is-wide { width: 88%; height: 42px; border-radius: 10px; }
+.osd-history-skeleton-bar.is-mid { width: 66%; }
+@keyframes osd-skel-shimmer {
+  0% { background-position: 100% 0; }
+  100% { background-position: -100% 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .osd-history-skeleton-bar { animation: none; background: var(--bg-100); }
+}

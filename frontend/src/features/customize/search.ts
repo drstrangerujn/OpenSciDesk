@@ -1,0 +1,166 @@
+/**
+ * Backup web-search engines (`GET/PUT /search/config`): parsing the
+ * projection, and the two rules the list enforces before the server does —
+ * the order is a permutation, and at least one engine stays usable.
+ */
+
+import { copyLookup, type CopyTable } from "../../i18n/copy";
+
+/** Feature-local copy: `i18n/en.ts` / `zh.ts` are generated extracts of app.js. */
+const COPY: CopyTable = {
+  zh: {
+    "search.title": "搜索引擎顺序",
+    "search.desc":
+      "已开启的搜索引擎按以下顺序使用。",
+    "search.engine.tavily": "Tavily",
+    "search.engine.you": "You.com",
+    "search.engine.parallel": "Parallel",
+    "search.engine.builtin": "内置免 key 引擎",
+    "search.desc.tavily.set": "已保存 API Key。",
+    "search.desc.tavily.unset": "保存 API Key 后才会使用。",
+    "search.desc.you":
+      "免费额度每个 IP 每天 100 次；保存 API Key 后改用付费接口。查询会发送给 You.com，请求会表明来自 OpenSciDesk。",
+    "search.desc.you.keyed": "已保存 API Key，使用付费接口。查询会发送给 You.com，请求会表明来自 OpenSciDesk。",
+    "search.desc.parallel": "无需 key。查询会发送给 Parallel，请求会表明来自 OpenSciDesk。匿名搜索默认使用 Fast 模式。",
+    "search.desc.builtin": "DuckDuckGo / Bing / Mojeek，无需 key，可能被限流。",
+    "search.keyPh.tavily": "输入 Tavily API Key",
+    "search.keyPh.you": "输入 You.com API Key（可选）",
+    "search.saveKey": "保存",
+    "search.keySaved": "API Key 已保存",
+    "search.up": "上移",
+    "search.down": "下移",
+    "search.drag": "拖动调整顺序",
+    "search.lastUsable": "至少要保留一个可用的搜索引擎",
+    "search.saved": "搜索引擎顺序已保存",
+    "search.setup.title": "网页搜索",
+    "search.setup.desc": "在这里选择搜索方式，可在「设置 → 网络」里调整。可跳过。",
+    "search.setup.tavily": "Tavily（需要 API Key）",
+    "search.setup.you": "You.com（免费，API Key 可选）",
+    "search.setup.builtin": "只用内置免 key 引擎",
+    "search.setup.parallel": "Parallel（免 key，查询会发送给 Parallel）",
+    "search.setup.current": "当前顺序：{0}",
+    "search.setup.apply": "应用",
+    "search.setup.applied": "搜索方式已更新",
+    "search.setup.needKey": "这个选项需要填写 key",
+  },
+  en: {
+    "search.title": "Search engine order",
+    "search.desc":
+      "Enabled search engines are tried in the order below.",
+    "search.engine.tavily": "Tavily",
+    "search.engine.you": "You.com",
+    "search.engine.parallel": "Parallel",
+    "search.engine.builtin": "Built-in keyless engines",
+    "search.desc.tavily.set": "API key saved.",
+    "search.desc.tavily.unset": "Used only once an API key is saved.",
+    "search.desc.you":
+      "Free tier: 100 searches a day per IP; save an API key for the paid endpoint. Queries go to You.com, and requests identify OpenSciDesk.",
+    "search.desc.you.keyed":
+      "API key saved; uses the paid endpoint. Queries go to You.com, and requests identify OpenSciDesk.",
+    "search.desc.parallel": "No key needed. Queries go to Parallel, and requests identify OpenSciDesk. Anonymous searches default to Fast mode.",
+    "search.desc.builtin": "DuckDuckGo / Bing / Mojeek. No key needed; may be rate-limited.",
+    "search.keyPh.tavily": "Enter Tavily API key",
+    "search.keyPh.you": "Enter You.com API key (optional)",
+    "search.saveKey": "Save",
+    "search.keySaved": "API key saved",
+    "search.up": "Move up",
+    "search.down": "Move down",
+    "search.drag": "Drag to reorder",
+    "search.lastUsable": "At least one usable search engine must stay on",
+    "search.saved": "Search engine order saved",
+    "search.setup.title": "Web search",
+    "search.setup.desc":
+      "Choose your search engine here or later in Settings → Network. Optional.",
+    "search.setup.tavily": "Tavily (API key required)",
+    "search.setup.you": "You.com (free; API key optional)",
+    "search.setup.builtin": "Built-in keyless engines only",
+    "search.setup.parallel": "Parallel (keyless; queries go to Parallel)",
+    "search.setup.current": "Current order: {0}",
+    "search.setup.apply": "Apply",
+    "search.setup.applied": "Search option updated",
+    "search.setup.needKey": "This option needs a key",
+  },
+};
+
+export const searchT = copyLookup(COPY);
+
+export const SEARCH_ENGINE_IDS = ["tavily", "you", "builtin", "parallel"] as const;
+export type SearchEngineId = (typeof SEARCH_ENGINE_IDS)[number];
+
+export type SearchEngine = {
+  id: SearchEngineId;
+  enabled: boolean;
+  needsKey: boolean;
+  acceptsKey: boolean;
+  keyConfigured: boolean;
+  usable: boolean;
+};
+
+export type SearchConfig = {
+  engines: SearchEngine[];
+};
+
+function isEngineId(value: unknown): value is SearchEngineId {
+  return (SEARCH_ENGINE_IDS as readonly unknown[]).includes(value);
+}
+
+/** Parse the route's projection; unknown or repeated engines are dropped. */
+export function readSearchConfig(raw: unknown): SearchConfig {
+  const row = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const seen = new Set<string>();
+  const engines: SearchEngine[] = [];
+  for (const item of Array.isArray(row.engines) ? row.engines : []) {
+    const e = item && typeof item === "object" ? (item as Record<string, unknown>) : {};
+    if (!isEngineId(e.id) || seen.has(e.id)) continue;
+    seen.add(e.id);
+    engines.push({
+      id: e.id,
+      enabled: e.enabled === true,
+      needsKey: e.needs_key === true,
+      acceptsKey: e.accepts_key === true,
+      keyConfigured: e.api_key_configured === true,
+      usable: e.usable === true,
+    });
+  }
+  return { engines };
+}
+
+/** Whether ``id`` may be switched off: not if it is the last usable engine. */
+export function canSwitchOff(config: SearchConfig, id: SearchEngineId): boolean {
+  return config.engines.some((e) => e.id !== id && e.usable);
+}
+
+/** The order with ``id`` moved by ``delta`` places (clamped to the ends). */
+export function moved(order: readonly SearchEngineId[], id: SearchEngineId, delta: number): SearchEngineId[] {
+  const next = [...order];
+  const from = next.indexOf(id);
+  if (from < 0) return next;
+  const to = Math.max(0, Math.min(next.length - 1, from + delta));
+  next.splice(from, 1);
+  next.splice(to, 0, id);
+  return next;
+}
+
+/** The PUT body for a new order and/or switch, from the current projection. */
+export function engineConfigBody(
+  config: SearchConfig,
+  change: { order?: SearchEngineId[]; toggle?: SearchEngineId },
+): { order: SearchEngineId[]; enabled: Record<SearchEngineId, boolean> } {
+  const order = change.order || config.engines.map((e) => e.id);
+  const enabled = {} as Record<SearchEngineId, boolean>;
+  for (const e of config.engines) enabled[e.id] = e.id === change.toggle ? !e.enabled : e.enabled;
+  return { order, enabled };
+}
+
+export function engineLabel(id: SearchEngineId): string {
+  return searchT("search.engine." + id);
+}
+
+export function engineDescription(e: SearchEngine): string {
+  if (e.id === "tavily") {
+    return searchT(e.keyConfigured ? "search.desc.tavily.set" : "search.desc.tavily.unset");
+  }
+  if (e.id === "parallel") return searchT("search.desc.parallel");
+  if (e.id === "you") return searchT(e.keyConfigured ? "search.desc.you.keyed" : "search.desc.you");
+  return searchT("search.desc.builtin");
+}

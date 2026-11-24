@@ -1,0 +1,225 @@
+"""Public progress and completion projections never depend on hidden reasoning."""
+
+import re
+
+from openai4s.agent.actions import CodeCell, NativeToolBatch, NativeToolCall
+from openai4s.agent.loop import SYSTEM_PROMPT
+from openai4s.agent.models import ExecutionOutcome
+from openai4s.server.completions import (
+    action_narration,
+    completion_message,
+    outcome_narration,
+    response_language,
+)
+from openai4s.server.contract import API_ROOT
+from openai4s.server.gateway import _GATEWAY_PROMPT_EXTRA
+
+
+def _call(name: str) -> NativeToolCall:
+    return NativeToolCall(
+        id="call-1",
+        wire_id="call-1",
+        name=name,
+        ordinal=0,
+        raw_arguments='{"secret":"must-not-leak"}',
+        arguments={"secret": "must-not-leak"},
+    )
+
+
+def test_action_narration_is_safe_localized_and_hides_raw_arguments():
+    text = action_narration(NativeToolBatch((_call("web_search"),)), "zh")
+
+    assert "检索" in text
+    assert "must-not-leak" not in text
+    assert "secret" not in text
+    assert response_language("分析这个结果") == "zh"
+    assert response_language("Analyze this result") == "en"
+
+
+def test_completion_message_projects_summary_bullets_and_real_artifacts():
+    text = completion_message(
+        {
+            "output": {"summary": "已完成真实数据分析。"},
+            "completion_bullets": ["生成了结果表", "撰写了分析报告"],
+        },
+        [
+            {"artifact_id": "a-1", "filename": "results.csv"},
+            {"artifact_id": "a-2", "filename": "报告.md"},
+        ],
+        language="zh",
+    )
+
+    assert text.startswith("已完成真实数据分析。")
+    assert "- 生成了结果表" in text
+    assert f"[results.csv]({API_ROOT}/artifacts/a-1)" in text
+    assert "%E6%8A%A5%E5%91%8A.md" not in text
+    assert f"]({API_ROOT}/artifacts/a-2)" in text
+    # Every link the projection emits lives under the versioned root: the
+    # gateway answers any other `/api/...` path with a 404.
+    targets = re.findall(r"\]\(([^)\s]+)\)", text)
+    assert len(targets) == 2
+    assert all(target.startswith(API_ROOT + "/") for target in targets), targets
+
+
+def test_trusted_completion_links_exact_encoded_versions_and_skips_mutable_heads():
+    text = completion_message(
+        {"output": {"summary": "Delivered verified bytes."}},
+        [
+            {
+                "artifact_id": "mutable-head",
+                "latest_version_id": "version/报告 1?#",
+                "filename": "报告 [final].csv",
+            },
+            {"artifact_id": "head-without-version", "filename": "unstable.csv"},
+        ],
+        trusted_delivery=True,
+    )
+
+    assert "/api/v1/artifacts/versions/version%2F%E6%8A%A5%E5%91%8A%201%3F%23" in text
+    assert "mutable-head" not in text
+    assert "unstable.csv" not in text
+    assert "报告 \\[final\\].csv" in text
+
+
+def test_completion_message_deduplicates_existing_closing_prose():
+    text = completion_message(
+        {
+            "output": {"answer": "The answer is 42."},
+            "completion_bullets": ["Computed the answer"],
+        },
+        previous_text="The answer is 42.\n\nComputed the answer",
+        require_fallback=False,
+    )
+
+    assert text == ""
+
+
+def test_completion_message_has_bounded_json_fallback_and_completion_fallback():
+    rendered = completion_message(
+        {"output": {"metrics": {"accuracy": 0.93}}}, language="en"
+    )
+    assert "Metrics:\n- accuracy: 0.93" in rendered
+
+    assert (
+        completion_message(None, language="zh", require_fallback=True) == "任务已完成。"
+    )
+    assert completion_message(None, require_fallback=False) == ""
+
+
+def test_completion_message_renders_scientific_public_fields_as_sections():
+    rendered = completion_message(
+        {
+            "output": {
+                "summary": "Compared the measured variants.",
+                "findings": ["Variant A scored highest", "Variant C was unstable"],
+                "metrics": {"accuracy": 0.93, "n": 120},
+                "limitations": ["Single assay batch"],
+            },
+            "completion_bullets": ["Compared all measured variants"],
+        }
+    )
+
+    assert rendered.startswith("Compared the measured variants.")
+    assert "Key findings:\n- Variant A scored highest" in rendered
+    assert "Metrics:\n- accuracy: 0.93" in rendered
+    assert "Limitations:\n- Single assay batch" in rendered
+    assert '"findings"' not in rendered
+
+
+def test_code_outcome_narration_uses_real_error_and_redacts_secrets():
+    action = CodeCell("python", "raise RuntimeError('hidden source')")
+    failed = ExecutionOutcome(
+        observation=(
+            "[Observation]\nERROR (cell line 1):\nTraceback...\n"
+            "RuntimeError: api_key=very-secret-value"
+        )
+    )
+
+    text = outcome_narration(action, failed, "en", had_public_prose=True)
+
+    assert "This cell failed" in text
+    assert "RuntimeError" in text
+    assert "very-secret-value" not in text
+    assert "hidden source" not in text
+
+
+def test_code_only_success_has_honest_running_and_actual_output_status():
+    action = CodeCell("python", "print('a')\nprint('b')")
+    outcome = ExecutionOutcome(
+        observation="[Observation]\nstdout:\na\nb\n[usage wall=0.1s cpu=0.1s rss=1kb]"
+    )
+
+    running = action_narration(action)
+    assert "running it now" in running
+    assert "actual output" in running
+    assert "print('a')" not in running
+    text = outcome_narration(action, outcome, "en", had_public_prose=False)
+    assert "2 stdout line(s)" in text
+    assert "running this analysis stage" not in text
+    # Pre-action prose describes intent, not the execution result, so it must
+    # not suppress the short post-Cell status.
+    assert "2 stdout line(s)" in outcome_narration(
+        action, outcome, had_public_prose=True
+    )
+
+
+def test_agent_prompt_documents_the_delegation_task_status_contract():
+    """D5 parent-side guidance: the prompt tells the parent to read the
+    machine-readable task_status instead of parsing child prose — additive
+    fragment, the pinned literals around it survive verbatim."""
+    assert "`task_status` (completed | partial | blocked | failed)" in SYSTEM_PROMPT
+    assert "parse the child's prose" in SYSTEM_PROMPT
+    assert "anything other than `completed`" in SYSTEM_PROMPT
+    assert 'task_status="partial"' in SYSTEM_PROMPT
+
+
+def test_agent_prompt_never_claims_post_fence_prose_runs_after_submit():
+    assert "After it succeeds you may add" not in SYSTEM_PROMPT
+    assert "Only prose BEFORE the action fence is user-visible" in SYSTEM_PROMPT
+    assert "NEVER `import host`" in SYSTEM_PROMPT
+    assert "A foreground Cell is not a native tool call" in SYSTEM_PROMPT
+    assert "`run_python_cell`" in SYSTEM_PROMPT
+    assert "exact name present in the current tool declarations" in SYSTEM_PROMPT
+    assert "must never replace an ordinary foreground Cell" in SYSTEM_PROMPT
+    assert "exact native `list_skills`" in SYSTEM_PROMPT
+    assert "zero-argument overview returns the exact total count" in SYSTEM_PROMPT
+    assert "`collection` id and `offset=0`" in SYSTEM_PROMPT
+    assert "returned `next_offset`" in SYSTEM_PROMPT
+    assert "`list_dir` lists workspace files only" in SYSTEM_PROMPT
+    assert "`host.skills.list()` only inside" in SYSTEM_PROMPT
+    assert "1-4 completed" in SYSTEM_PROMPT
+    assert "complete repair cell" in SYSTEM_PROMPT
+    assert "only the tail" in SYSTEM_PROMPT
+    assert "probes local hardware first" in SYSTEM_PROMPT
+    assert "ask whether they already have it locally" in SYSTEM_PROMPT
+    assert "download weights while that question is unanswered" in SYSTEM_PROMPT
+    assert "A staged model asset is not admitted" in SYSTEM_PROMPT
+    assert "terminal record succeeds" in SYSTEM_PROMPT
+    assert "Missing code or weights is a bring-up condition" in SYSTEM_PROMPT
+    assert all(
+        key in SYSTEM_PROMPT
+        for key in ("summary", "findings", "metrics", "limitations")
+    )
+
+
+def test_gateway_prompt_keeps_native_cells_and_host_rpcs_distinct():
+    assert "exact declared native JSON tool" in _GATEWAY_PROMPT_EXTRA
+    assert "`host.*` syntax is Python source" in _GATEWAY_PROMPT_EXTRA
+    assert "a foreground Cell has no runner function" in _GATEWAY_PROMPT_EXTRA
+    assert "exact native `list_skills`" in _GATEWAY_PROMPT_EXTRA
+    assert "overview gives the exact total, curated names" in _GATEWAY_PROMPT_EXTRA
+    assert "returned `next_offset`" in _GATEWAY_PROMPT_EXTRA
+    assert "Only inside a fenced Python Cell use `host.skills.list()`" in (
+        _GATEWAY_PROMPT_EXTRA
+    )
+    assert "do not use `list_dir` or `write_file`" in _GATEWAY_PROMPT_EXTRA
+    assert "fall back to `exec_background`" in _GATEWAY_PROMPT_EXTRA
+
+
+def test_completion_action_narration_does_not_expose_submit_source():
+    text = action_narration(
+        CodeCell("python", "host.submit_output({'ok': True}, ['Completed it'])")
+    )
+
+    assert text == ""
+    assert "submit_output" not in text

@@ -1,0 +1,912 @@
+/**
+ * Notebook dock: kernel chips / REPL header rendered apart from the cell list.
+ * CellList is keyed by producing_cell_id; live chunks append a text node;
+ * completed cells are memoized. Replaces app.js:10333-10630 `innerHTML=""` rebuild.
+ */
+
+import { render } from "preact";
+import type { ComponentChildren } from "preact";
+import { memo } from "preact/compat";
+import { useLayoutEffect, useRef, useState } from "preact/hooks";
+import { isReady } from "../../compat/stub";
+import { t } from "../../i18n/runtime";
+import {
+  _kc,
+  _replDrafts,
+  _replLanguage,
+  execSources,
+  kernelFilter,
+} from "../../stores/notebook";
+import { currentId } from "../../stores/session";
+import { executionQueue } from "../../stores/timeline";
+import { activeTab, dock } from "../../stores/ui";
+import { openAside } from "../aside/state";
+import { insertContextReference } from "../send/composer-context";
+import type { AsideAnchor } from "../aside/api";
+import { publicText } from "../scrub/scrub";
+import { cellOutput, nbCellKey, notebookViewEntries, paintStreamedText } from "./cells";
+import {
+  notebookArtifactState,
+  el,
+  highlightCellSource,
+  highlightTraceback,
+  looksBinary,
+  notebookExportLink,
+  renderTableInto,
+  stripAnsi,
+} from "./chrome";
+import {
+  canForkFromCell,
+  canPromote,
+  canRerun,
+  copyNotebookCell,
+  currentKernelEnvs,
+  currentKernelStatus,
+  envChoice,
+  executeNotebookCode,
+  forkBusy,
+  forkNotebookCell,
+  identityForOwner,
+  interruptRepl,
+  kernelCtl,
+  kernelIdFromEnv,
+  kernelLabel,
+  nbSwitchEnv,
+  promoteNotebookCell,
+  replBusy,
+  replEnabled,
+  runtimeBadge,
+  shortRuntime,
+  syncKernel,
+} from "./kernel";
+import {
+  bindNotebookScroll,
+  followLiveOutput,
+  measureNotebookFollow,
+  nbRender,
+  setNotebookRenderImpl,
+} from "./scroll";
+import { bytes } from "../artifacts/api";
+import { filesT } from "../artifacts/copy";
+import { GridRevealImage } from "../artifacts/image-reveal";
+import { applyArtifactDeepLink } from "../artifacts/ui";
+import { iconSvg } from "../icons/paths";
+import type { KernelEnvRow, KernelStatus, NotebookCell, NotebookOutputArtifact, ScrollBox } from "./types";
+
+function notebookCellState(cell: NotebookCell): {
+  key: string;
+  cls: string;
+  reasons?: unknown[];
+} {
+  if (cell.draft) return { key: "drafting", cls: "drafting" };
+  if (String(cell.replay_policy || "").toLowerCase() === "never") {
+    return { key: "nonReplayable", cls: "non-replayable" };
+  }
+  if (cell._historicalRevision) return { key: "historical", cls: "historical" };
+  if (cell.stale === true) {
+    return {
+      key: "stale",
+      cls: "stale",
+      reasons: Array.isArray(cell.stale_reasons) ? cell.stale_reasons : [],
+    };
+  }
+  return { key: "current", cls: "current" };
+}
+
+/**
+ * The notice an output judged binary shows instead (send/step.ts `binElide`).
+ * It used to be an empty `<div class="bin-elide">`, so the whole output --
+ * and the ordinary log lines before the binary part -- vanished without a word.
+ */
+function BinaryElided({ length }: { length: number }) {
+  return (
+    <div class="bin-elide">
+      <span class="ic" dangerouslySetInnerHTML={{ __html: iconSvg("file", 13) }} />
+      <span>{t("output.binaryElided", bytes(length))}</span>
+    </div>
+  );
+}
+
+/**
+ * One output block for a running and a finished cell. It used to be two
+ * components, and the switch at completion remounted the block, so an output
+ * the reader had opened snapped shut. A running cell appends its chunks; a
+ * finished one shows its final record exactly.
+ */
+export function CellOutput({ text, isError, live }: { text: string; isError: boolean; live: boolean }) {
+  const preRef = useRef<HTMLPreElement>(null);
+  const seen = useRef(0);
+  useLayoutEffect(() => {
+    seen.current = paintStreamedText(preRef.current, seen.current, text, !live);
+  }, [text, live]);
+  if (!text) return null;
+  if (looksBinary(text)) return <BinaryElided length={text.length} />;
+  return (
+    <details class={"nbc-disclosure" + (isError ? " error" : "")}>
+      <summary>output</summary>
+      <pre ref={preRef} class={isError ? "nbc-err" : "nbc-out"} />
+    </details>
+  );
+}
+
+/** A running cell reads its output signal; a finished one its record. */
+function CellStream({ cell, stream, live }: { cell: NotebookCell; stream: "stdout" | "stderr"; live: boolean }) {
+  const text = live ? cellOutput(nbCellKey(cell))[stream].value : String(cell[stream] || "");
+  return <CellOutput text={text} isError={stream === "stderr"} live={live} />;
+}
+
+function CodeBlock(opts: {
+  cacheKey: string;
+  source: string;
+  lang: string;
+  langLabel: string;
+  status: string;
+  env?: string;
+}) {
+  const html = highlightCellSource(opts.cacheKey, opts.source || "", opts.lang);
+  return (
+    <div class="os-code">
+      <div class="oc-head">
+        <span class="oc-lang">
+          <span>{opts.langLabel}</span>
+        </span>
+        <div class="oc-right">
+          {opts.status ? <span class={"nbc-status " + opts.status}>{opts.status}</span> : null}
+          {opts.env ? (
+            <span class="oc-env">
+              <span class="oc-env-k">env</span>
+              <span class="oc-env-v">{opts.env}</span>
+            </span>
+          ) : null}
+        </div>
+      </div>
+      <pre class="oc-src">
+        <code dangerouslySetInnerHTML={{ __html: html }} />
+      </pre>
+    </div>
+  );
+}
+
+function ErrorBlock({ raw }: { raw: string }) {
+  const txt = stripAnsi(raw).replace(/\s+$/, "");
+  const nonEmpty = txt.split("\n").filter((l) => l.trim());
+  const summary = nonEmpty.length
+    ? (nonEmpty[nonEmpty.length - 1] as string).trim()
+    : t("nb.error.default");
+  const m = summary.match(
+    /^([A-Za-z_][\w.]*(?:Error|Exception|Warning|Interrupt|Exit|Fault))\b:?\s*([\s\S]*)$/,
+  );
+  return (
+    <div class="nbc-error open">
+      <div class={"nbc-error-head" + (nonEmpty.length > 1 ? " clickable" : "")}>
+        {m ? (
+          <>
+            <span class="nbc-err-type">{m[1]}</span>
+            {m[2] ? <span class="nbc-err-text">{m[2]}</span> : null}
+          </>
+        ) : (
+          <span class="nbc-err-text">{summary}</span>
+        )}
+      </div>
+      {nonEmpty.length > 1 ? (
+        <pre class="nbc-error-tb" dangerouslySetInnerHTML={{ __html: highlightTraceback(txt) }} />
+      ) : null}
+    </div>
+  );
+}
+
+function OutputLinks({ artifact }: { artifact: NotebookOutputArtifact }) {
+  return <div class="nbc-actions">
+    <a href={artifact.url} download={artifact.filename}>{filesT("nb.artifact.download")}</a>
+    <button class="nbc-action" onClick={() => void applyArtifactDeepLink({ artifactId: artifact.artifact_id, versionId: artifact.version_id })}>
+      {filesT("nb.artifact.open")}
+    </button>
+    <button class="nbc-action" onClick={() => void applyArtifactDeepLink({ artifactId: artifact.artifact_id, versionId: null })}>
+      {filesT("nb.artifact.latest")}
+    </button>
+  </div>;
+}
+
+function ConfirmedFigure({ artifact }: { artifact: NotebookOutputArtifact }) {
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  return <figure>
+    {failed ? <div class="nbc-artifact-error" role="status">
+      {filesT("nb.artifact.failed")}
+      <button class="nbc-action" onClick={() => { setFailed(false); setAttempt(attempt + 1); }}>{filesT("nb.artifact.retry")}</button>
+    </div> : <GridRevealImage
+      key={attempt}
+      className="nbc-fig-reveal"
+      imgClassName="nbc-fig"
+      src={artifact.url}
+      alt={artifact.filename}
+      aspectRatio="4 / 3"
+      onError={() => setFailed(true)}
+    />}
+    <OutputLinks artifact={artifact} />
+  </figure>;
+}
+
+function CellFigures({ cell, names }: { cell: NotebookCell; names: string[] }) {
+  return <>{names.map((filename) => {
+    const result = notebookArtifactState(cell, filename);
+    return result.artifact
+      ? <ConfirmedFigure key={filename + ":" + result.artifact.version_id} artifact={result.artifact} />
+      : <div key={filename} class="nbc-artifact-status" role="status">{filename + " · " + filesT("nb.artifact." + result.state)}</div>;
+  })}</>;
+}
+
+function asFileNames(raw: unknown): string[] {
+  let list: unknown = raw;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    try {
+      list = JSON.parse(trimmed);
+    } catch {
+      return [trimmed.split("/").pop() || trimmed];
+    }
+  }
+  if (list && typeof list === "object" && !Array.isArray(list)) {
+    const obj = list as Record<string, unknown>;
+    list = obj.files ?? obj.paths ?? [];
+  }
+  if (!Array.isArray(list)) return [];
+  const out: string[] = [];
+  for (const entry of list) {
+    let rawName = "";
+    if (typeof entry === "string") {
+      rawName = entry.trim();
+    } else if (entry && typeof entry === "object") {
+      const rec = entry as Record<string, unknown>;
+      rawName = String(rec.filename || rec.name || rec.path || "").trim();
+    }
+    if (!rawName) continue;
+    const base = rawName.split("/").pop() || rawName;
+    if (base && !out.includes(base)) out.push(base);
+  }
+  return out;
+}
+
+function CellIo({ cell }: { cell: NotebookCell }) {
+  const written = asFileNames(cell.files_written);
+  const read = asFileNames(cell.files_read);
+  if (!written.length && !read.length) return null;
+  return (
+    <div class="nbc-io">
+      {written.map((f) => {
+        const result = notebookArtifactState(cell, f);
+        return <span key={"w:" + f} class="io-w">
+          {result.artifact ? <a href={result.artifact.url} download={f}>{f}</a> : <span>{f + " · " + filesT("nb.artifact." + result.state)}</span>}
+        </span>;
+      })}
+      {read.map((f) => (
+        <span key={"r:" + f} class="io-r">
+          <span>{f}</span>
+        </span>
+      ))}
+    </div>
+  );
+}
+
+export function CellActions({ cell }: { cell: NotebookCell }) {
+  const appendable =
+    canRerun.value && !replBusy.value && !cell.live && !!String(cell.source || "").trim();
+  const canFork =
+    !cell.live && canForkFromCell.value && !!publicText(cell.fork_checkpoint_id, 96);
+  return (
+    <div class="nbc-actions">
+      <button class="nbc-action" onClick={() => void copyNotebookCell(cell.source || "")}>
+        {t("nb.action.copy")}
+      </button>
+      <button
+        class="nbc-action"
+        disabled={!appendable}
+        title={appendable ? t("nb.action.rerun") : t("nb.action.unavailable")}
+        onClick={() => {
+          if (appendable) void executeNotebookCode(cell.source || "", cell.language || "python");
+        }}
+      >
+        {t("nb.action.rerun")}
+      </button>
+      {canFork ? (
+        <button class="nbc-action" disabled={forkBusy.value} onClick={() => void forkNotebookCell(cell)}>
+          {t("nb.action.fork")}
+        </button>
+      ) : null}
+      <button
+        class="nbc-action"
+        disabled={!canPromote.value}
+        onClick={() => void promoteNotebookCell(cell)}
+      >
+        {t("nb.action.promote")}
+      </button>
+    </div>
+  );
+}
+
+function CellShell({
+  cell,
+  children,
+}: {
+  cell: NotebookCell;
+  children: ComponentChildren;
+}) {
+  const k = cell.kernel_id || "python";
+  const cellState = notebookCellState(cell);
+  return (
+    <div
+      class={"notebook-cell" + (cell.live ? " live" : "") + (cell.draft ? " draft" : "")}
+      data-cell={cell.cell_index != null ? String(cell.cell_index) : ""}
+      data-kernel={k}
+      data-producing-cell={cell.producing_cell_id || ""}
+    >
+      {(cell._revisions || []).length ? (
+        <details class="nbc-revisions">
+          <summary>
+            {t("nb.revisions.summary", (cell._revisions || []).length + 1, (cell._revisions || []).length)}
+          </summary>
+          <div class="nbc-revision-list">
+            {(cell._revisions || []).map((rev) => (
+              <MemoCellView
+                key={nbCellKey(rev)}
+                cell={{ ...rev, _revisions: [], _historicalRevision: true }}
+              />
+            ))}
+          </div>
+        </details>
+      ) : null}
+      <div class="nbc-cell-meta">
+        <span
+          class={"nbc-state " + cellState.cls}
+          title={(cellState.reasons || []).map((r) => publicText(r, 240)).filter(Boolean).join("\n")}
+        >
+          {t("nb.cell." + cellState.key)}
+        </span>
+        {cell.state_revision != null ? <span class="nbc-revision">{"S" + cell.state_revision}</span> : null}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+/** Source and status: a running cell's signals, a finished cell's record. */
+function CellCode({ cell, live }: { cell: NotebookCell; live: boolean }) {
+  const rec = live ? cellOutput(nbCellKey(cell)) : null;
+  const k = cell.kernel_id || "python";
+  const idx = cell.cell_index != null ? cell.cell_index : "…";
+  return (
+    <CodeBlock
+      cacheKey={nbCellKey(cell)}
+      source={rec ? rec.source.value : cell.source || ""}
+      lang={cell.language || k}
+      langLabel={(cell.language || k) + " [" + idx + "]"}
+      status={rec ? rec.status.value || "running" : cell.status || "ok"}
+      env={cell.environment || cell.env}
+    />
+  );
+}
+
+function CellFiguresSlot({ cell, live }: { cell: NotebookCell; live: boolean }) {
+  const names = live ? asFileNames(cellOutput(nbCellKey(cell)).figures.value) : asFileNames(cell.figures);
+  return <CellFigures cell={cell} names={names} />;
+}
+
+/**
+ * One component for a cell from its first chunk to its final record. A live
+ * cell and a finished one used to be different components under the same
+ * key, so completion unmounted the card: open outputs and revisions
+ * collapsed and the page jumped.
+ */
+function cellContext(cell: NotebookCell): AsideAnchor | undefined {
+  const session_id = currentId.value ?? undefined;
+  const status = String(cell.status ?? "");
+  if (!session_id || !(cell.live || cell.error || /^(running|error|failed)$/.test(status))) return;
+  const id = cell.producing_cell_id || cell.cell_id || cell.cell_index;
+  if (id == null) return;
+  const excerpt = [cell.error ? stripAnsi(cell.error) : "", cell.source ?? ""].filter(Boolean).join("\n\n");
+  return {
+    session_id, kind: "cell", index: cell.cell_index != null ? Number(cell.cell_index) : undefined,
+    anchor_key: JSON.stringify(["cell", cell.kernel_id ?? "python", id]),
+    title: "Notebook · " + (cell.language ?? cell.kernel_id ?? "Python") + " · Cell " + (cell.cell_index ?? id),
+    excerpt: publicText(excerpt, 2400),
+  };
+}
+
+function CellContextActions({ cell }: { cell: NotebookCell }) {
+  const anchor = cellContext(cell);
+  if (!anchor) return null;
+  return <div class="nbc-actions osd-context-actions">
+    <button type="button" class="nbc-action" onClick={() => openAside(anchor)}>追问此处</button>
+    <button type="button" class="nbc-action" onClick={() => insertContextReference(anchor.title, anchor.excerpt, anchor.anchor_key)}>引用到对话</button>
+  </div>;
+}
+
+function CellView({ cell }: { cell: NotebookCell }) {
+  const live = !!(cell.live || cell.draft);
+  const csvs = live ? [] : asFileNames(cell.files_written).filter((f) => /\.(csv|tsv)$/i.test(f)).slice(0, 4);
+  return (
+    <CellShell cell={cell}>
+      <CellCode cell={cell} live={live} />
+      <CellStream cell={cell} stream="stdout" live={live} />
+      <CellStream cell={cell} stream="stderr" live={live} />
+      {cell.error ? <ErrorBlock raw={cell.error} /> : null}
+      <CellFiguresSlot cell={cell} live={live} />
+      {csvs.map((f) => (
+        <TableMount key={f} fname={f} cell={cell} />
+      ))}
+      <CellContextActions cell={cell} />
+      {live ? null : <CellIo cell={cell} />}
+      {live || cell.draft ? null : <CellActions cell={cell} />}
+    </CellShell>
+  );
+}
+
+function TableMount({ fname, cell }: { fname: string; cell: NotebookCell }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const result = notebookArtifactState(cell, fname);
+  const artifact = result.artifact;
+  useLayoutEffect(() => {
+    const host = ref.current;
+    if (!host) return;
+    host.replaceChildren();
+    if (artifact) return renderTableInto(host, fname, artifact.url);
+  }, [fname, artifact?.url]);
+  return <div class="nbc-table-wrap">
+    <div class="nbc-table-name">{fname}</div>
+    <div ref={ref} />
+    {artifact ? <OutputLinks artifact={artifact} /> : <div role="status">{filesT("nb.artifact." + result.state)}</div>}
+  </div>;
+}
+
+const MemoCellView = memo(CellView);
+
+/** Paints the entries it is handed (the reading gate's list), never the cell stores. */
+export function CellList({ entries }: { entries: NotebookCell[] }) {
+  const filter = kernelFilter.value;
+  const shown = filter
+    ? entries.filter((e) => (e.kernel_id || "python") === filter)
+    : entries;
+  if (!shown.length) return <div class="dock-empty">{t("nb.empty")}</div>;
+  return (
+    <>
+      {shown.map((cell) => (
+        <MemoCellView key={nbCellKey(cell)} cell={cell} />
+      ))}
+    </>
+  );
+}
+
+function toggleExecutedCodeLocal(): void {
+  const fn = (globalThis as unknown as { toggleExecutedCode?: unknown }).toggleExecutedCode;
+  if (isReady(fn)) {
+    (fn as () => void)();
+    return;
+  }
+  type ExecSt = {
+    open: boolean;
+    data: unknown;
+    selected: unknown;
+    cells: unknown;
+    loading: boolean;
+    error: string;
+    request: number;
+  };
+  let st = execSources.value as ExecSt | null;
+  if (!st) {
+    st = {
+      open: false,
+      data: null,
+      selected: null,
+      cells: {},
+      loading: false,
+      error: "",
+      request: 0,
+    };
+    execSources.value = st;
+  }
+  st.open = !st.open;
+  execSources.value = st;
+  nbRender();
+}
+
+export function KernelChips({ entries }: { entries: NotebookCell[] }) {
+  const kernels: string[] = [];
+  entries.forEach((e) => {
+    const k = e.kernel_id || "python";
+    if (!kernels.includes(k)) kernels.push(k);
+  });
+  const filter = kernelFilter.value;
+  const badgeMode = runtimeBadge.value;
+  const execOpen = !!(execSources.value && (execSources.value as { open?: boolean }).open);
+  return (
+    <div class="kernel-chips">
+      <button
+        class={"kchip" + (filter == null ? " on" : "")}
+        onClick={() => {
+          kernelFilter.value = null;
+          nbRender();
+        }}
+      >
+        {t("nb.chips.all")}
+      </button>
+      {kernels.map((k) => (
+        <button
+          key={k}
+          class={"kchip" + (filter === k ? " on" : "")}
+          onClick={() => {
+            kernelFilter.value = k;
+            nbRender();
+          }}
+        >
+          {kernelLabel(k)}
+        </button>
+      ))}
+      <div class={"nb-live-badge " + badgeMode}>
+        <span class="ld" />
+        <span>{t("runtime.status." + badgeMode)}</span>
+      </div>
+      {currentId.value ? <ExportMount frameId={currentId.value} /> : null}
+      {currentId.value ? (
+        <button class={"kchip nb-exec-toggle" + (execOpen ? " on" : "")} onClick={toggleExecutedCodeLocal}>
+          {t("nb.exec.toggle")}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+function ExportMount({ frameId }: { frameId: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const host = ref.current;
+    if (!host) return;
+    host.replaceChildren();
+    host.appendChild(notebookExportLink(frameId));
+  }, [frameId]);
+  return <span ref={ref} />;
+}
+
+function OwnerChips() {
+  const kinds = ["agent", "user_repl", "repair", "review_scratch"];
+  return (
+    <div class="nb-owners">
+      {kinds.map((kind) => {
+        const active = identityForOwner(executionQueue.value, kind);
+        return (
+          <span
+            key={kind}
+            class={"nb-owner-chip" + (active ? " active" : "")}
+            title={active && active.execution_id ? active.execution_id : kind}
+          >
+            {t("nb.owner." + kind)}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
+/** The kstate chip: paintKernel()'s text and class, rendered. */
+function kernelStateLabel(st: KernelStatus): { text: string; cls: string } {
+  const names: Record<string, string> = {
+    running: t("nb.kernel.stateActive"),
+    stopped: t("nb.kernel.stateStopped"),
+    none: t("nb.kernel.stateNone"),
+  };
+  const label = st.turn_running ? t("dash.badge.running") : names[st.state || ""] || st.state;
+  return {
+    text: String(label || "") + (st.generation ? t("nb.kernel.generation", st.generation) : ""),
+    cls: "kstate " + (st.turn_running ? "run" : st.state || ""),
+  };
+}
+
+function kernelTitle(st: KernelStatus): string {
+  const env = st.env || {};
+  return (
+    kernelLabel(kernelIdFromEnv(env)) +
+    " kernel · " +
+    t("nb.kernel.shared") +
+    (st.generation_id ? " · " + t("nb.owner.generation", shortRuntime(st.generation_id)) : "") +
+    (env.pending ? t("nb.kernel.pendingSwitch", env.pending) : "")
+  );
+}
+
+function kernelStatusLine(st: KernelStatus): { text: string; cls: string } {
+  const env = st.env || {};
+  const rt = kernelLabel(kernelIdFromEnv(env)) + (env.python_version ? " " + env.python_version : "");
+  const live = !!st.turn_running;
+  const ready = !live && !!st.alive;
+  return {
+    text: live ? t("nb.status.live", rt) : ready ? t("nb.status.ready", rt) : t("nb.status.ended", rt),
+    cls: live ? "live" : ready ? "ready" : "ended",
+  };
+}
+
+/** The read-only status line; its text is the session's last kernel read. */
+export function StatusStrip() {
+  const st = currentKernelStatus();
+  const line = st ? kernelStatusLine(st) : null;
+  return (
+    <div class="nb-status">
+      <div class={"nb-status-line" + (line ? " " + line.cls : "")}>{line ? line.text : "…"}</div>
+      <div class="nb-status-hint">{t("nb.status.hint")}</div>
+    </div>
+  );
+}
+
+function envOptionLabel(e: KernelEnvRow): string {
+  const notable = e.notable && e.notable.length ? " — " + e.notable.slice(0, 4).join("/") : "";
+  return e.name + (e.runnable ? "" : " · R") + notable;
+}
+
+/** Options from the session's last environment read; a pick shows until the next read answers. */
+function EnvSelect() {
+  const sid = currentId.value;
+  const { envs, cur } = currentKernelEnvs();
+  const choice = envChoice.value;
+  const picked = choice && choice.sid === sid ? choice : null;
+  return (
+    <select
+      class="nb-env-select"
+      title={t("nb.env.selectTitle")}
+      disabled={!sid || !!(picked && picked.posting)}
+      value={picked ? picked.name : cur || undefined}
+      onChange={(ev) => void nbSwitchEnv((ev.currentTarget as HTMLSelectElement).value)}
+    >
+      {envs ? (
+        envs.map((e) => (
+          <option key={e.name} value={e.name} disabled={!e.runnable} title={e.description || ""}>
+            {envOptionLabel(e)}
+          </option>
+        ))
+      ) : (
+        <option>{t("nb.env.placeholder")}</option>
+      )}
+    </select>
+  );
+}
+
+function ReplPanel() {
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const sid = currentId.value;
+  const st = currentKernelStatus();
+  const state = !sid
+    ? { text: t("nb.kernel.noSession"), cls: "kstate" }
+    : st
+      ? kernelStateLabel(st)
+      : { text: "…", cls: "kstate" };
+  const quarantined = !!(st && st.view_only === true && st.trust_state === "quarantined");
+  const reviveHidden = !st || !!(st.alive || st.turn_running || quarantined);
+  const busy = replBusy.value;
+  const lang = _replLanguage.value === "r" ? "r" : "python";
+  const drafts = _replDrafts.value || { python: "", r: "" };
+  return (
+    <div class="nb-repl">
+      <div class="nb-repl-head">
+        <span class="nb-kernel-title">{st ? kernelTitle(st) : "kernel"}</span>
+        <div class="nb-repl-actions">
+          <EnvSelect />
+          <span class={state.cls}>{state.text}</span>
+          <button class="kchip" disabled={!sid} onClick={() => void kernelCtl("stop")}>
+            {t("nb.kernel.stopLabel")}
+          </button>
+          <button class="kchip" disabled={!sid} onClick={() => void kernelCtl("start")}>
+            {t("nb.kernel.startLabel")}
+          </button>
+          <button class="kchip" disabled={!sid} onClick={() => void kernelCtl("restart")}>
+            {t("nb.kernel.restartLabel")}
+          </button>
+        </div>
+      </div>
+      <div
+        class={"nb-revive" + (reviveHidden ? " hidden" : "")}
+        title={quarantined ? t("runtime.quarantineHint") : ""}
+      >
+        <span>{t("nb.revive.text")}</span>
+        <button class="solid-btn small" onClick={() => void kernelCtl("start")}>
+          {t("nb.revive.startBtn")}
+        </button>
+      </div>
+      <div class="nb-repl-body">{t("nb.repl.multilineHint")}</div>
+      <div class="nb-live-input">
+        <div class="nb-live-input-bar">
+          <label class="nb-language-label">
+            {t("nb.repl.language")}
+            <select
+              class="nb-language-select"
+              disabled={busy}
+              value={lang}
+              onChange={(ev) => {
+                const next = (ev.currentTarget as HTMLSelectElement).value === "r" ? "r" : "python";
+                const box = inputRef.current;
+                drafts[lang] = box ? box.value : drafts[lang] || "";
+                _replLanguage.value = next;
+                if (box) {
+                  box.value = drafts[next] || "";
+                  box.placeholder = next === "r" ? "# R" : t("nb.repl.inputPlaceholder");
+                  box.focus();
+                }
+              }}
+            >
+              <option value="python">Python</option>
+              <option value="r">R</option>
+            </select>
+          </label>
+          <div class="nb-live-input-actions">
+            <button
+              class="solid-btn small"
+              disabled={busy || !sid}
+              onClick={() => void runDraft()}
+            >
+              {t("nb.repl.run")}
+            </button>
+            <button
+              class={"repl-stop" + (busy ? "" : " hidden")}
+              title={t("nb.repl.interruptTitle")}
+              onClick={() => void interruptRepl()}
+            />
+          </div>
+        </div>
+        <textarea
+          class="nb-repl-input"
+          ref={inputRef}
+          rows={7}
+          spellcheck={false}
+          placeholder={t("nb.repl.inputPlaceholder")}
+          disabled={!sid || busy}
+          defaultValue={drafts[lang] || ""}
+          onInput={(ev) => {
+            drafts[_replLanguage.value] = (ev.currentTarget as HTMLTextAreaElement).value;
+          }}
+          onKeyDown={(event) => {
+            if (event.isComposing || event.keyCode === 229) return;
+            if (event.key === "Enter" && event.shiftKey) {
+              event.preventDefault();
+              void runDraft();
+            }
+          }}
+        />
+      </div>
+    </div>
+  );
+
+  async function runDraft(): Promise<void> {
+    const box = inputRef.current;
+    const currentLanguage = _replLanguage.value === "r" ? "r" : "python";
+    const code = box ? box.value : drafts[currentLanguage] || "";
+    const ok = await executeNotebookCode(code, currentLanguage);
+    if (ok) {
+      drafts[currentLanguage] = "";
+      if (box) box.value = "";
+    }
+    requestAnimationFrame(() => box && box.focus());
+  }
+}
+
+function ExecutedCodeSlot() {
+  const st = execSources.value;
+  const hostRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    host.replaceChildren();
+    const fn = (globalThis as unknown as { buildExecutedCodeView?: unknown }).buildExecutedCodeView;
+    if (isReady(fn) && st) {
+      host.appendChild((fn as (s: unknown) => HTMLElement)(st));
+    }
+  }, [st]);
+  return <div ref={hostRef} />;
+}
+
+/**
+ * Runs the kernel reads after a dock render (kernel.ts `syncKernel`). It
+ * reads the cache, the session and the tab so an invalidation, a session
+ * switch or the Notebook coming into view re-runs them.
+ */
+function KernelSync({ envs }: { envs: boolean }) {
+  _kc.value;
+  currentId.value;
+  activeTab.value;
+  dock.value;
+  useLayoutEffect(() => {
+    syncKernel(envs);
+  });
+  return null;
+}
+
+export function NotebookDock({ entries }: { entries: NotebookCell[] }) {
+  const execOpen = !!(execSources.value && (execSources.value as { open?: boolean }).open);
+  const repl = replEnabled.value;
+  return (
+    <>
+      <KernelSync envs={repl && !execOpen} />
+      <KernelChips entries={entries} />
+      {execOpen ? (
+        <ExecutedCodeSlot />
+      ) : (
+        <>
+          <CellList entries={entries} />
+          <OwnerChips />
+          {repl ? <ReplPanel /> : <StatusStrip />}
+        </>
+      )}
+    </>
+  );
+}
+
+/**
+ * app.js:10333-10479 without `innerHTML=""` of the cell list. Every caller
+ * (nbRender, the Timeline's refreshes, a tab switch) paints the list the
+ * reading gate allows, computed once for the whole dock.
+ */
+export function renderNotebook(): void {
+  if (typeof document === "undefined") return;
+  const nb = document.getElementById("dock-notebook");
+  if (!nb) return;
+  const body = nb.parentElement as unknown as ScrollBox | null;
+  const follow = measureNotebookFollow(body);
+  bindNotebookScroll(body);
+  render(<NotebookDock entries={notebookViewEntries()} />, nb);
+  followLiveOutput(body, follow);
+}
+
+setNotebookRenderImpl(renderNotebook);
+
+/** app.js:10567-10621 — imperative cell for F-16 executed-code view. */
+export function cellNode(e: NotebookCell): HTMLElement {
+  const k = e.kernel_id || "python";
+  const c = el("div", "notebook-cell" + (e.live ? " live" : "") + (e.draft ? " draft" : ""));
+  c.setAttribute("data-cell", e.cell_index != null ? String(e.cell_index) : "");
+  c.setAttribute("data-kernel", k);
+  c.setAttribute("data-producing-cell", e.producing_cell_id || "");
+  const st = e.status || (e.live ? "running" : "ok");
+  const idx = e.cell_index != null ? e.cell_index : "…";
+  const cellState = notebookCellState(e);
+  const cellMeta = el("div", "nbc-cell-meta");
+  cellMeta.appendChild(el("span", "nbc-state " + cellState.cls, t("nb.cell." + cellState.key)));
+  c.appendChild(cellMeta);
+  const wrap = el("div", "os-code");
+  const head = el("div", "oc-head");
+  const lg = el("span", "oc-lang");
+  lg.appendChild(el("span", null, (e.language || k) + " [" + idx + "]"));
+  head.appendChild(lg);
+  const right = el("div", "oc-right");
+  right.appendChild(el("span", "nbc-status " + st, String(st)));
+  head.appendChild(right);
+  wrap.appendChild(head);
+  const pre = el("pre", "oc-src");
+  const code = el("code");
+  code.innerHTML = highlightCellSource(nbCellKey(e), e.source || "", e.language || k);
+  pre.appendChild(code);
+  wrap.appendChild(pre);
+  c.appendChild(wrap);
+  if (e.stdout) {
+    const details = el("details", "nbc-disclosure");
+    details.appendChild(el("summary", null, "output"));
+    const out = el("pre", "nbc-out");
+    out.textContent = e.stdout;
+    details.appendChild(out);
+    c.appendChild(details);
+  }
+  if (e.stderr) {
+    const details = el("details", "nbc-disclosure error");
+    details.appendChild(el("summary", null, "output"));
+    const out = el("pre", "nbc-err");
+    out.textContent = e.stderr;
+    details.appendChild(out);
+    c.appendChild(details);
+  }
+  if (e.error) {
+    const txt = stripAnsi(e.error).replace(/\s+$/, "");
+    const box = el("div", "nbc-error open");
+    const headEl = el("div", "nbc-error-head");
+    headEl.appendChild(el("span", "nbc-err-text", txt.split("\n").filter((l) => l.trim()).pop() || t("nb.error.default")));
+    box.appendChild(headEl);
+    const tb = el("pre", "nbc-error-tb");
+    tb.innerHTML = highlightTraceback(txt);
+    box.appendChild(tb);
+    c.appendChild(box);
+  }
+  return c;
+}

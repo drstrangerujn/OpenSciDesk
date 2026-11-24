@@ -1,0 +1,20 @@
+# Run cloudflared on the same host as OpenSciDesk. Replace the tunnel ID
+# and hostname. Keep the tunnel credentials file outside the checkout.
+# Set OPENAI4S_TRUSTED_PROXY_ORIGINS to the exact public HTTPS origin in
+# the daemon environment so its HTTP writes and WebSockets accept that Origin.
+tunnel: <tunnel-id>
+credentials-file: /etc/cloudflared/<tunnel-id>.json
+
+ingress:
+  # Create a Cloudflare Access self-hosted app for this HTTPS hostname.
+  # Enable email one-time PIN and allow only the intended email addresses.
+  - hostname: science.example.com
+    # Use IPv4 explicitly. localhost may resolve to [::1] and fail to connect.
+    service: http://127.0.0.1:8760
+    originRequest:
+      httpHostHeader: "127.0.0.1:8760"
+  - service: http_status:404
+
+# Sign in to Access first. Open the workbench bootstrap link on the public
+# HTTPS hostname to receive the workbench's own 30-day cookie there.
+# Access has its own session duration and may ask for a new PIN sooner.

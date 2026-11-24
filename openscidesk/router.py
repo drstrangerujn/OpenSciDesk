@@ -1,0 +1,109 @@
+"""Lazy routing for the OpenSciDesk API namespace."""
+
+from __future__ import annotations
+
+import importlib
+from typing import Any
+
+from openai4s.server.contract import RouteSpec
+from openscidesk import PRODUCT_NAME, __version__
+
+HEALTH_ROUTE = RouteSpec("osd.health", "GET", "/osd/health", mutates=False)
+UPDATE_STATUS_ROUTE = RouteSpec("osd.updates.status", "GET", "/osd/updates/status", mutates=False)
+UPDATE_APPLY_ROUTE = RouteSpec("osd.updates.apply", "POST", "/osd/updates/apply", mutates=True)
+
+_PACKAGES = {
+    "models": "dual_slot",
+    "connectors": "connectors",
+    "mcp": "mcp_registry",
+    "review": "review",
+    "compute": "compute",
+    "docs": "documents",
+    "migration": "migration",
+    "packs": "domain_packs",
+    "preview": "preview",
+    "aside": "aside",
+    "skills": "skills_hub",
+}
+
+
+def handle(
+    handler: Any,
+    method: str,
+    sub: str,
+    query: dict,
+    cfg: Any,
+    store: Any,
+    runner: Any,
+) -> bool:
+    if not (sub == "/osd" or sub.startswith("/osd/")):
+        return False
+    if HEALTH_ROUTE.match(method, sub) is not None:
+        handler._json(
+            {
+                "ok": True,
+                "product": PRODUCT_NAME,
+                "version": __version__,
+                "telemetry_disabled": True,
+                "cookie_max_age_days": 30,
+                "pubmed_enabled": True,
+            },
+            200,
+        )
+        return True
+    if sub.startswith("/osd/updates/"):
+        from openscidesk import product_updates
+
+        return product_updates.handle(
+            handler, method, sub.removeprefix("/osd/updates"), query, cfg, store, runner
+        )
+    if sub.startswith("/osd/specialists/"):
+        from openscidesk import specialists_routes
+
+        return specialists_routes.handle(
+            handler,
+            method,
+            sub.removeprefix("/osd/specialists"),
+            query,
+            cfg,
+            store,
+            runner,
+        )
+    if sub.startswith("/osd/artifacts/"):
+        from openscidesk import artifacts_routes
+
+        return artifacts_routes.handle(
+            handler,
+            method,
+            sub.removeprefix("/osd/artifacts"),
+            query,
+            cfg,
+            store,
+            runner,
+        )
+    if sub.startswith("/osd/activity/"):
+        from openscidesk import activity_routes
+
+        return activity_routes.handle(
+            handler,
+            method,
+            sub.removeprefix("/osd/activity"),
+            query,
+            cfg,
+            store,
+            runner,
+        )
+
+    prefix, slash, rest = sub.removeprefix("/osd/").partition("/")
+    pkg = _PACKAGES.get(prefix)
+    if pkg is None:
+        return False
+    module_name = f"openscidesk.{pkg}.routes"
+    try:
+        routes = importlib.import_module(module_name)
+    except ModuleNotFoundError as exc:
+        if exc.name != module_name:
+            raise
+        handler._json({"error": f"module {pkg} not loaded"}, 501)
+        return True
+    return routes.handle(handler, method, slash + rest, query, cfg, store, runner)

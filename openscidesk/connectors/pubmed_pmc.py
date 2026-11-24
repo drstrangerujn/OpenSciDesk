@@ -1,0 +1,301 @@
+"""Keyless PubMed, PubMed Central, and full-text section connectors."""
+
+from __future__ import annotations
+
+import os
+import re
+import urllib.parse
+import xml.etree.ElementTree as ET
+from typing import Any, Iterable, Mapping
+
+from . import ConnectorError, Transport, request, request_json
+
+__all__ = ["fetch_pmc_fulltext_sections", "search_pubmed"]
+
+_EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
+_BIOC = "https://www.ncbi.nlm.nih.gov/research/bionlp/RESTful/pmcoa.cgi/BioC_json"
+_DEFAULT_TIMEOUT = 30.0
+_RETRACTION_TYPES = ("retracted publication", "retraction of publication")
+
+
+def _api_key() -> str | None:
+    value = str(os.environ.get("NCBI_API_KEY") or "").strip()
+    return value or None
+
+
+def _with_key(params: dict[str, Any]) -> str:
+    key = _api_key()
+    if key:
+        params["api_key"] = key
+    return urllib.parse.urlencode(params)
+
+
+def _text(element: ET.Element | None, path: str = "", limit: int = 0) -> str:
+    if element is None:
+        return ""
+    node = element.find(path) if path else element
+    if node is None:
+        return ""
+    value = " ".join("".join(node.itertext()).split())
+    return value[:limit] if limit else value
+
+
+def _year(raw: str) -> str:
+    match = re.search(r"(1[6-9]\d{2}|20\d{2}|21\d{2})", raw or "")
+    return match.group(1) if match else ""
+
+
+def _term(query: str, year_from: int | None, year_to: int | None) -> str:
+    expression = " ".join(str(query or "").split())
+    if year_from or year_to:
+        start = year_from or 1000
+        end = year_to or 3000
+        expression += f' AND ("{start}"[PDAT] : "{end}"[PDAT])'
+    return expression
+
+
+def _article_ids(article: ET.Element) -> tuple[str, str]:
+    doi = ""
+    pmcid = ""
+    for node in article.findall(".//PubmedData/ArticleIdList/ArticleId"):
+        kind = (node.attrib.get("IdType") or "").lower()
+        value = (node.text or "").strip()
+        if kind == "doi" and not doi:
+            doi = value
+        elif kind == "pmc" and not pmcid:
+            pmcid = value
+    return doi, pmcid
+
+
+def _authors(article: ET.Element) -> list[str]:
+    names: list[str] = []
+    for author in article.findall(".//AuthorList/Author"):
+        collective = _text(author, "CollectiveName")
+        if collective:
+            names.append(collective)
+            continue
+        last = _text(author, "LastName")
+        initials = _text(author, "Initials")
+        fore = _text(author, "ForeName")
+        suffix = _text(author, "Suffix")
+        if last:
+            given = initials or fore
+            name = f"{last} {given}".strip()
+            if suffix:
+                name = f"{name} {suffix}".strip()
+            names.append(name)
+        elif fore:
+            names.append(fore)
+    return names[:100]
+
+
+def _abstract(article: ET.Element) -> str:
+    parts: list[str] = []
+    for node in article.findall(".//Abstract/AbstractText"):
+        text = " ".join("".join(node.itertext()).split())
+        if not text:
+            continue
+        label = (node.attrib.get("Label") or "").strip()
+        parts.append(f"{label}: {text}" if label else text)
+    return "\n".join(parts)
+
+
+def _mesh(article: ET.Element) -> list[str]:
+    terms: list[str] = []
+    for node in article.findall(".//MeshHeadingList/MeshHeading/DescriptorName"):
+        value = " ".join("".join(node.itertext()).split())
+        if value:
+            terms.append(value)
+    return terms[:200]
+
+
+def _pub_types(article: ET.Element) -> list[str]:
+    values = [
+        " ".join("".join(node.itertext()).split())
+        for node in article.findall(".//PublicationTypeList/PublicationType")
+    ]
+    return [value for value in values if value]
+
+
+def _retraction(article: ET.Element, pub_types: Iterable[str]) -> tuple[bool, str]:
+    lowered = [str(item).strip().lower() for item in pub_types]
+    for kind in lowered:
+        if kind in _RETRACTION_TYPES:
+            return True, kind
+    for node in article.findall(".//CommentsCorrectionsList/CommentsCorrections"):
+        ref_type = (node.attrib.get("RefType") or "").strip()
+        if ref_type.lower().startswith("retraction"):
+            detail = ref_type or "retraction"
+            pmid = _text(node, "PMID")
+            return True, f"{detail} ({pmid})" if pmid else detail
+    return False, ""
+
+
+def _normalize(article: ET.Element) -> dict[str, Any] | None:
+    citation = article.find("MedlineCitation")
+    if citation is None:
+        return None
+    pmid = _text(citation, "PMID")
+    if not pmid:
+        return None
+    body = citation.find("Article")
+    if body is None:
+        return None
+    title = _text(body, "ArticleTitle", 2000) or pmid
+    journal = _text(body, "Journal/Title") or _text(body, "Journal/ISOAbbreviation")
+    year = _year(_text(body, "Journal/JournalIssue/PubDate/Year"))
+    if not year:
+        year = _year(_text(body, "Journal/JournalIssue/PubDate/MedlineDate"))
+    doi, pmcid = _article_ids(article)
+    if not doi:
+        doi = _text(body, ".//ELocationID[ @EIdType='doi' ]")
+    pub_types = _pub_types(article)
+    is_retracted, detail = _retraction(article, pub_types)
+    return {
+        "id": pmid,
+        "pmid": pmid,
+        "pmcid": pmcid,
+        "doi": doi.lower(),
+        "title": title,
+        "authors": _authors(body),
+        "journal": journal,
+        "year": year,
+        "abstract": _abstract(body),
+        "mesh_terms": _mesh(citation),
+        "pub_types": pub_types,
+        "is_retracted": is_retracted,
+        "retraction_detail": detail,
+        "type": "article",
+        "source": "pubmed",
+        "url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
+    }
+
+
+def search_pubmed(
+    query: str,
+    limit: int = 10,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    transport: Transport | None = None,
+    *,
+    timeout: float = _DEFAULT_TIMEOUT,
+) -> list[dict[str, Any]]:
+    """Search PubMed through E-utilities and return normalized records."""
+
+    expression = _term(query, year_from, year_to)
+    if not expression:
+        raise ConnectorError("PubMed query must not be empty")
+    if not 1 <= int(limit) <= 100:
+        raise ConnectorError("PubMed limit must be between 1 and 100")
+    requested = int(limit)
+
+    search_url = f"{_EUTILS}/esearch.fcgi?" + _with_key(
+        {
+            "db": "pubmed",
+            "term": expression,
+            "retmax": requested,
+            "retmode": "json",
+            "sort": "relevance",
+        }
+    )
+    payload = request_json(search_url, transport=transport, timeout=timeout)
+    result = payload.get("esearchresult") if isinstance(payload, Mapping) else None
+    ids = result.get("idlist") if isinstance(result, Mapping) else None
+    if not isinstance(ids, list):
+        raise ConnectorError("PubMed returned an unexpected search schema")
+    pmids = [str(value) for value in ids[:requested] if str(value).strip()]
+    if not pmids:
+        return []
+
+    fetch_url = f"{_EUTILS}/efetch.fcgi?" + _with_key(
+        {"db": "pubmed", "id": ",".join(pmids), "retmode": "xml", "rettype": "abstract"}
+    )
+    response = request(fetch_url, transport=transport, timeout=timeout)
+    try:
+        root = ET.fromstring(response.text)
+    except ET.ParseError as exc:
+        raise ConnectorError("PubMed returned invalid XML") from exc
+
+    records: list[dict[str, Any]] = []
+    for article in root.findall(".//PubmedArticle"):
+        record = _normalize(article)
+        if record is not None:
+            records.append(record)
+    return records[:requested]
+
+
+def _resolve_pmcid(identifier: str, transport: Transport | None, timeout: float) -> str:
+    value = str(identifier or "").strip()
+    if value.upper().startswith("PMC"):
+        return value.upper()
+    if not value.isdigit():
+        return value
+    fetch_url = f"{_EUTILS}/efetch.fcgi?" + _with_key(
+        {"db": "pubmed", "id": value, "retmode": "xml", "rettype": "abstract"}
+    )
+    try:
+        response = request(fetch_url, transport=transport, timeout=timeout)
+        root = ET.fromstring(response.text)
+    except (ConnectorError, ET.ParseError):
+        return value
+    pmcid = _text(root, ".//ArticleId[@IdType='pmc']")
+    return pmcid or value
+
+
+def fetch_pmc_fulltext_sections(
+    pmcid_or_pmid: str,
+    transport: Transport | None = None,
+    *,
+    timeout: float = _DEFAULT_TIMEOUT,
+) -> dict[str, Any]:
+    """Fetch open-access BioC full text and group it into named sections."""
+
+    identifier = _resolve_pmcid(pmcid_or_pmid, transport, timeout)
+    if not identifier:
+        raise ConnectorError("a PMCID or PMID is required")
+    url = f"{_BIOC}/{urllib.parse.quote(identifier, safe='')}/unicode"
+    payload = request_json(url, transport=transport, timeout=timeout)
+
+    documents = payload if isinstance(payload, list) else [payload]
+    sections: dict[str, list[str]] = {}
+    title = ""
+    document_pmid = ""
+    document_pmcid = identifier
+    for document in documents:
+        if not isinstance(document, Mapping):
+            continue
+        document_pmid = str(document.get("pmid") or document_pmid or "")
+        document_pmcid = str(document.get("pmcid") or document_pmcid or "")
+        passages = document.get("passages")
+        if not isinstance(passages, list):
+            continue
+        for passage in passages:
+            if not isinstance(passage, Mapping):
+                continue
+            text = " ".join(str(passage.get("text") or "").split())
+            if not text:
+                continue
+            infons = passage.get("infons") or {}
+            section = str(
+                infons.get("section_type")
+                or infons.get("section")
+                or passage.get("section_type")
+                or "other"
+            ).strip().lower()
+            if not title and section in {"title", "article title"}:
+                title = text
+            sections.setdefault(section, []).append(text)
+
+    joined = {name: "\n\n".join(parts) for name, parts in sections.items()}
+    wanted = ("methods", "results", "discussion")
+    selected = {name: joined.get(name, "") for name in wanted if joined.get(name)}
+    return {
+        "id": identifier,
+        "pmcid": document_pmcid,
+        "pmid": document_pmid,
+        "title": title,
+        "sections": selected or joined,
+        "section_count": len(joined),
+        "source": "pmc",
+        "url": f"https://www.ncbi.nlm.nih.gov/pmc/articles/{document_pmcid}/",
+    }

@@ -1,0 +1,33 @@
+# Install the project in /opt/openscidesk/.venv and create an openscidesk
+# system user and group before enabling this unit.
+[Unit]
+Description=OpenSciDesk workbench
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=openscidesk
+Group=openscidesk
+WorkingDirectory=/var/lib/openscidesk
+StateDirectory=openscidesk
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/openscidesk
+Environment=OPENAI4S_DATA_DIR=/var/lib/openscidesk
+Environment=OPENAI4S_SECRET_STORE=plaintext
+EnvironmentFile=-/etc/openscidesk/openscidesk.env
+# Match cloudflared's IPv4 origin. localhost can resolve to [::1].
+ExecStart=/opt/openscidesk/.venv/bin/openscidesk serve --host 127.0.0.1 --port 8760 --no-browser
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,23 @@
+# From the repository root, build from tracked source and prepare deploy/data:
+# git archive HEAD | docker build -t openscidesk:local -
+# sudo install -d -m 0700 -o 1000 -g 1000 deploy/data
+# docker compose -f deploy/docker-compose.yml up -d
+services:
+  openscidesk:
+    image: openscidesk:local
+    pull_policy: never
+    command: ["openscidesk", "serve", "--no-browser"]
+    restart: on-failure
+    ports:
+      - "127.0.0.1:8760:8760"
+    volumes:
+      - ./data:/data
+    environment:
+      OPENAI4S_DATA_DIR: /data
+      OPENAI4S_SECRET_STORE: plaintext
+      OPENAI4S_LLM_PROVIDER: "${OPENAI4S_LLM_PROVIDER:-}"
+      OPENAI4S_LLM_BASE_URL: "${OPENAI4S_LLM_BASE_URL:-}"
+      OPENAI4S_LLM_MODEL: "${OPENAI4S_LLM_MODEL:-}"
+      OPENAI4S_SECRET_LLM_LLM_API_KEY: "${OPENAI4S_LLM_API_KEY:-}"
+      OPENAI4S_TRUSTED_PROXY_ORIGINS: "${OPENAI4S_TRUSTED_PROXY_ORIGINS:-}"
+      OPENSCIDESK_PASSWORD: "${OPENSCIDESK_PASSWORD:-}"

@@ -1,0 +1,802 @@
+"""Object-level data provenance.
+
+Runs INSIDE the kernel worker. The design goal: observe data flow at the OBJECT
+level — attach the source `version_id` of each
+artifact to the objects read from it, then when an object is written back out,
+collect every input version_id it carries and report the lineage edges to the
+host.
+
+Mechanism:
+ _PROV_ATTR = "_openai4s_src"..... a frozenset[version_id] attached to objects.
+ OPENAI4S_PROVENANCE_OFF=1......... global escape hatch.
+ _prov_wrap_reader............... tags a reader's return value with the source
+ version resolved from its path argument.
+ _prov_wrap_method_writer........ on save, gathers __openai4s_runtime_inputs__
+ off the object and reports edges to the host.
+ scalar/container propagation.... __getitem__ / slices / json.loads etc. carry
+ the tag forward; scalar binops merge tags.
+ _PROV_JSON_LEAF_CAP = 10_000.... beyond this, side-table-only (no per-leaf
+ wrapper) to avoid O(n) blowup.
+
+We can't set attributes on builtin scalars (int/bytes), so like openai4s we keep a
+side WeakValueDictionary-ish id->tags table for those and only set _openai4s_src
+on rich objects (DataFrame/ndarray/dict/list) that accept attributes. A str is
+never tagged in place: a read that yields one hands back a _TaggedStr copy.
+"""
+
+from __future__ import annotations
+
+import builtins
+import functools
+import json as _json
+import os
+import sys
+from typing import Any, Callable
+
+_PROV_ATTR = "_openai4s_src"
+_PROV_JSON_LEAF_CAP = 10_000
+PROVENANCE_VERSION = "1"
+
+_installed = False
+_host_call: Callable[[str, list], Any] | None = None
+_current_cell_id: list[str | None] = [None]
+# Stable filesystem root captured when the worker installs provenance. User
+# code may chdir later; absolute identity follows that live cwd, while logical
+# artifact names stay relative to the kernel's original execution root.
+_execution_root: list[str | None] = [None]
+# Side table for objects that cannot hold attributes. EVERY builtin container
+# lands here -- list and dict included, so this is the primary path for
+# `json.loads` results, not a fallback for exotic scalars.
+#
+# It used to be `id(obj) -> frozenset`, and an id is not an identity: CPython
+# reuses the address of a freed object immediately. Tag a tuple, let it go, and
+# the very next allocation of the same shape inherits its lineage -- reproduced
+# on the *first* allocation, not after a long run. The result was a fabricated
+# provenance edge: an object that had never touched an artifact reporting that
+# artifact as its source. For a system whose claim is that a result is
+# reconstructible, provenance that is wrong is worse than provenance that is
+# absent, because it is the kind that gets believed.
+#
+# So the entry holds the object itself. While an entry lives its id cannot be
+# reused, and the identity check on read states the invariant rather than
+# relying on it. The strong reference is a real cost -- a tagged list stays
+# alive -- so the table is bounded twice and evicts oldest-first. Eviction
+# loses a tag, which is the safe direction: absent, never wrong.
+_side_tags: "dict[int, tuple[Any, frozenset]]" = {}
+
+#: How many tagged objects the side table may pin, and roughly how many bytes.
+#: `getsizeof` measures the container rather than its contents, so it is a
+#: guard rather than an accounting -- the count is the real backstop.
+MAX_SIDE_TAGS = 2048
+MAX_SIDE_TAG_BYTES = 64 * 1024 * 1024
+
+#: How many tags were dropped to stay inside those bounds. Read by nothing yet;
+#: it exists so that "we do not know this object's origin" can later be
+#: distinguished from "this object has no origin", which are different claims.
+_side_tags_evicted = [0]
+_side_tags_bytes = [0]
+
+
+def _off() -> bool:
+    return os.environ.get("OPENAI4S_PROVENANCE_OFF") == "1"
+
+
+def set_cell_id(cell_id: str | None) -> None:
+    _current_cell_id[0] = cell_id
+
+
+def get_tags(obj: Any) -> frozenset:
+    """Return the source version_id tags carried by obj (empty if none)."""
+    t = getattr(obj, _PROV_ATTR, None)
+    if isinstance(t, frozenset):
+        return t
+    entry = _side_tags.get(id(obj))
+    # `entry[0] is obj` is the whole point: an id alone cannot tell you the
+    # object it named still exists, and answering from a recycled address is
+    # how an unrelated object acquires someone else's lineage.
+    if entry is not None and entry[0] is obj:
+        return entry[1]
+    return frozenset()
+
+
+#: Values a library hands out as one object: every missing string a CSV parses
+#: is `numpy.nan`, every element of a boolean column `numpy.True_` or
+#: `numpy.False_`, every missing timestamp `pandas.NaT`. The stdlib JSON
+#: decoder also reuses its non-finite floats across independent parses.
+#: Looked up in `sys.modules`, never imported.
+_LIBRARY_CONSTANTS = (
+    ("json.decoder", ("NaN", "PosInf", "NegInf")),
+    ("numpy", ("True_", "False_", "nan")),
+    ("pandas", ("NaT", "NA")),
+)
+
+
+def _shared_by_identity(obj: Any) -> bool:
+    """Whether this object is one of the known shared constants.
+
+    A tag lives on an object's identity -- attribute or side-table entry alike
+    -- so it is a claim about this read only while the object is this read's
+    own. Equal immutables are often one object: CPython keeps one None, True
+    and False, caches small ints, the empty str/bytes/tuple and one object per
+    latin-1 character or byte. Tagging those made `json.loads` of a tracked
+    `false`, `null`, `1` or `"\\n"` tag every such value in the process, and a
+    later write of one reported that file as its input. Refusing loses a tag,
+    which is the safe direction: absent, never wrong.
+
+    Every exact str is refused as well: even a long string may be interned or
+    held by user code. Readers carry its tag on a fresh _TaggedStr instead.
+    This is not a general alias detector for other user-shared values (see
+    docs/TODO.md).
+    """
+    if any(obj is single for single in (None, True, False, Ellipsis, NotImplemented)):
+        return True
+    kind = type(obj)
+    if kind is int:
+        # The small-int cache, asked rather than restated: arithmetic draws its
+        # results from it, so only a cached value comes back as itself.
+        return obj + 0 is obj
+    if kind is str:
+        # Whether one is cannot be told from the string: the interpreter
+        # interns identifier-like literals, equal constants of one Cell are one
+        # object, and a frame hands back the very object assigned into it.
+        # `_tag_read` carries a string's lineage on a `_TaggedStr` copy the
+        # read owns instead; that subclass is unaffected.
+        return True
+    if kind is bytes:
+        # The empty bytes and every single byte are one object each.
+        return len(obj) <= 1
+    if kind is tuple:
+        return not obj
+    for module_name, names in _LIBRARY_CONSTANTS:
+        module = sys.modules.get(module_name)
+        if module is not None and any(obj is getattr(module, n, None) for n in names):
+            return True
+    return False
+
+
+def set_tags(obj: Any, tags: frozenset) -> Any:
+    """Attach tags to obj; fall back to the side table for atomic objects.
+
+    Known shared constants are left untagged."""
+    if not tags or _shared_by_identity(obj):
+        return obj
+    try:
+        object.__setattr__(obj, _PROV_ATTR, frozenset(tags))
+    except (AttributeError, TypeError):
+        _remember_side_tag(obj, frozenset(tags))
+    return obj
+
+
+def _remember_side_tag(obj: Any, tags: frozenset) -> None:
+    """Pin one object and its tags, evicting oldest-first to stay bounded."""
+    key = id(obj)
+    previous = _side_tags.pop(key, None)
+    if previous is not None:
+        _side_tags_bytes[0] -= _approx_size(previous[0])
+    _side_tags[key] = (obj, tags)
+    _side_tags_bytes[0] += _approx_size(obj)
+    # Insertion-ordered eviction rather than true LRU: a read must not mutate
+    # the table, because reads happen from the cell thread and from background
+    # jobs, and a racing mutation on a read path is a worse bug than a slightly
+    # less clever eviction order.
+    while _side_tags and (
+        len(_side_tags) > MAX_SIDE_TAGS or _side_tags_bytes[0] > MAX_SIDE_TAG_BYTES
+    ):
+        _oldest, dropped = next(iter(_side_tags.items()))
+        del _side_tags[_oldest]
+        _side_tags_bytes[0] -= _approx_size(dropped[0])
+        _side_tags_evicted[0] += 1
+
+
+def _approx_size(obj: Any) -> int:
+    try:
+        return int(sys.getsizeof(obj))
+    except Exception:  # noqa: BLE001 - a size guard must never raise
+        return 0
+
+
+def merge_tags(*objs: Any) -> frozenset:
+    out: frozenset = frozenset()
+    for o in objs:
+        out |= get_tags(o)
+    return out
+
+
+def _canonical_path(path: Any) -> tuple[str, str] | None:
+    """Resolve one filesystem argument in the worker's real cwd.
+
+    The host process can have a different cwd from this kernel.  Send it an
+    absolute path for identity and a cwd-relative filename for display/logical
+    artifact naming.  Paths outside the worker cwd fall back to their basename.
+    """
+    try:
+        raw = os.fsdecode(os.fspath(path))
+        # Match Python's file APIs exactly: relative paths use cwd, while a
+        # literal '~' is not expanded unless user code expanded it first.
+        lexical = os.path.abspath(raw)
+        # Identity must follow filesystem symlinks before collapsing `..`.
+        # `abspath("link/../x")` is only lexical and can name a different file
+        # from the one open() actually reached through `link`.
+        absolute = os.path.realpath(raw)
+    except (TypeError, ValueError, OSError):
+        return None
+    try:
+        relative = os.path.relpath(
+            lexical,
+            os.path.abspath(_execution_root[0] or os.getcwd()),
+        )
+    except (ValueError, OSError):
+        relative = os.path.basename(absolute)
+    if relative == os.pardir or relative.startswith(os.pardir + os.sep):
+        relative = os.path.basename(absolute)
+    elif relative == os.curdir:
+        relative = os.path.basename(absolute)
+    if not relative:
+        return None
+    return absolute, relative
+
+
+def _resolve_version(path: Any) -> str | None:
+    if _host_call is None or path is None:
+        return None
+    location = _canonical_path(path)
+    if location is None:
+        return None
+    try:
+        resolved = _host_call("prov_resolve_path", [location[0]])
+    except Exception:  # noqa: BLE001 - provenance must never break user code
+        return None
+    # Enforce the ``str | None`` contract.  The host may return a non-scalar
+    # (e.g. an error/metadata dict) for an untracked path; an unhashable value
+    # would crash ``frozenset({vid})`` at the call sites and take the whole
+    # worker down (e.g. opening /proc/self/status for the RSS accounting).
+    return resolved if isinstance(resolved, str) else None
+
+
+def _first_path_arg(args: tuple, kwargs: dict, path_kw: str | None) -> Any:
+    if path_kw and path_kw in kwargs:
+        return kwargs[path_kw]
+    return args[0] if args else None
+
+
+def _prov_wrap_reader(fn: Callable, path_kw: str | None = None) -> Callable:
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        result = fn(*args, **kwargs)
+        if _off():
+            return result
+        path = _first_path_arg(args, kwargs, path_kw)
+        vid = _resolve_version(path)
+        if vid:
+            result = _tag_read(result, frozenset({vid}))
+        return result
+
+    wrapper._openai4s_wrapped = True  # type: ignore[attr-defined]
+    return wrapper
+
+
+def _report_location(location: tuple[str, str] | None, tags: frozenset) -> None:
+    if _host_call is None or not tags:
+        return
+    if location is None:
+        return
+    try:
+        _host_call(
+            "prov_record",
+            [
+                {
+                    "path": location[0],
+                    "filename": location[1],
+                    "input_version_ids": sorted(tags),
+                    "producing_cell_id": _current_cell_id[0],
+                }
+            ],
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _report_write(path: Any, tags: frozenset) -> None:
+    _report_location(_canonical_path(path), tags)
+
+
+def _prov_wrap_method_writer(cls: type, name: str, path_argno: int = 0) -> None:
+    orig = getattr(cls, name, None)
+    if orig is None or getattr(orig, "_openai4s_wrapped", False):
+        return
+
+    @functools.wraps(orig)
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        res = orig(self, *args, **kwargs)
+        if _off():
+            return res
+        path = (
+            kwargs.get("path_or_buf")
+            or kwargs.get("fname")
+            or (args[path_argno] if len(args) > path_argno else None)
+        )
+        tags = get_tags(self)
+        if path is not None:
+            _report_write(path, tags)
+        return res
+
+    wrapper._openai4s_wrapped = True  # type: ignore[attr-defined]
+    try:
+        setattr(cls, name, wrapper)
+    except (AttributeError, TypeError):
+        pass
+
+
+def _prov_wrap_func_writer(
+    mod: Any, name: str, path_argno: int = 0, obj_argno: int = 1
+) -> None:
+    orig = getattr(mod, name, None)
+    if orig is None or getattr(orig, "_openai4s_wrapped", False):
+        return
+
+    @functools.wraps(orig)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        res = orig(*args, **kwargs)
+        if _off():
+            return res
+        path = args[path_argno] if len(args) > path_argno else None
+        obj = args[obj_argno] if len(args) > obj_argno else None
+        tags = get_tags(obj)
+        if path is not None:
+            _report_write(path, tags)
+        return res
+
+    wrapper._openai4s_wrapped = True  # type: ignore[attr-defined]
+    setattr(mod, name, wrapper)
+
+
+# --- builtin open: "w" write fires lineage, read tags the handle ---------
+
+_real_open = builtins.open
+
+
+class _ProvFileWriter:
+    """Wraps a write-mode file handle: on close, report lineage from what was
+    written (tags gathered from any tagged strings that passed through write)."""
+
+    def __init__(self, fh: Any, path: Any):
+        self._fh = fh
+        # Freeze the location when open() resolves the relative path. A user
+        # may chdir before the handle closes, but that must not change identity.
+        self._location = _canonical_path(path)
+        self._tags: frozenset = frozenset()
+
+    def write(self, s: Any) -> Any:
+        self._tags |= get_tags(s)
+        return self._fh.write(s)
+
+    def writelines(self, lines: Any) -> Any:
+        seq = list(lines)
+        for ln in seq:
+            self._tags |= get_tags(ln)
+        return self._fh.writelines(seq)
+
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self._fh, item)
+
+    def __enter__(self) -> "_ProvFileWriter":
+        self._fh.__enter__()
+        return self
+
+    def __exit__(self, *exc: object) -> Any:
+        res = self._fh.__exit__(*exc)
+        _report_location(self._location, self._tags)
+        return res
+
+    def close(self) -> None:
+        self._fh.close()
+        _report_location(self._location, self._tags)
+
+
+class _ProvFileReader:
+    """Wraps a read-mode handle so.read/.readline(s) return TAGGED scalars,
+    carrying the source version_id forward through downstream string ops."""
+
+    def __init__(self, fh: Any, tags: frozenset):
+        self._fh = fh
+        self._tags = tags
+
+    def read(self, *a: Any, **k: Any) -> Any:
+        return _tag_scalar(self._fh.read(*a, **k), self._tags)
+
+    def readline(self, *a: Any, **k: Any) -> Any:
+        return _tag_scalar(self._fh.readline(*a, **k), self._tags)
+
+    def readlines(self, *a: Any, **k: Any) -> Any:
+        return [_tag_scalar(ln, self._tags) for ln in self._fh.readlines(*a, **k)]
+
+    def __iter__(self):
+        for ln in self._fh:
+            yield _tag_scalar(ln, self._tags)
+
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self._fh, item)
+
+    def __enter__(self) -> "_ProvFileReader":
+        self._fh.__enter__()
+        return self
+
+    def __exit__(self, *exc: object) -> Any:
+        return self._fh.__exit__(*exc)
+
+
+# --- tagged scalar subclasses (openai4s _prov_wrap_scalar / _PROV_SCALAR_BINOPS)
+
+# str/bytes methods that return a same-typed value we should keep tagged
+_STR_PROPAGATING = frozenset(
+    {
+        "upper",
+        "lower",
+        "strip",
+        "lstrip",
+        "rstrip",
+        "replace",
+        "title",
+        "capitalize",
+        "swapcase",
+        "format",
+        "format_map",
+        "expandtabs",
+        "join",
+        "zfill",
+        "center",
+        "ljust",
+        "rjust",
+        "casefold",
+        "encode",
+        "decode",
+        "__add__",
+        "__radd__",
+        "__mul__",
+        "__rmul__",
+        "__getitem__",
+        "__mod__",
+        "__format__",
+    }
+)
+
+
+def _make_tagged_class(base: type) -> type:
+    """Build a base-subclass whose propagating methods re-tag their results."""
+
+    class _Tagged(base):  # type: ignore[misc, valid-type]
+        _openai4s_src: frozenset = frozenset()
+
+        if base is str:
+
+            def __str__(self) -> str:
+                # print() and !s conversions must retain the read's carrier.
+                return self
+
+            def __rmod__(self, template: Any) -> Any:
+                if not isinstance(template, str):
+                    return NotImplemented
+                return self._wrap(str.__mod__(template, self))
+
+        def _wrap(self, value: Any) -> Any:
+            if isinstance(value, (str, bytes)) and not isinstance(value, _Tagged):
+                return _tag_scalar(value, self._openai4s_src)
+            return value
+
+        # A pickle names the class, and this one is local to a function, so
+        # pickling one raised. It pickles as the plain value instead -- the tag
+        # is dropped, which is the safe direction. A copy is this very value.
+        def __reduce__(self) -> tuple:
+            return base, (base.__getitem__(self, slice(None)),)
+
+        def __copy__(self) -> Any:
+            return self
+
+        def __deepcopy__(self, memo: Any) -> Any:
+            return self
+
+    def _mk(name: str) -> Callable:
+        orig = getattr(base, name)
+
+        @functools.wraps(orig)
+        def method(self: Any, *a: Any, **k: Any) -> Any:
+            res = orig(self, *a, **k)
+            return self._wrap(res)  # noqa: SLF001
+
+        return method
+
+    for _name in _STR_PROPAGATING:
+        if hasattr(base, _name):
+            setattr(_Tagged, _name, _mk(_name))
+    return _Tagged
+
+
+_TaggedStr = _make_tagged_class(str)
+_TaggedBytes = _make_tagged_class(bytes)
+
+#: Each tagged subclass with the plain type it copies, for worker code that
+#: shows or observes a value as the value itself.
+TAGGED_TYPES = ((_TaggedStr, str), (_TaggedBytes, bytes))
+
+
+def _tag_scalar(value: Any, tags: frozenset) -> Any:
+    """Return a tagged view of a str/bytes scalar (or side-table for others)."""
+    if not tags:
+        return value
+    try:
+        if isinstance(value, str):
+            out = _TaggedStr(value)
+            out._openai4s_src = frozenset(tags)  # noqa: SLF001
+            return out
+        if isinstance(value, bytes):
+            out = _TaggedBytes(value)
+            out._openai4s_src = frozenset(tags)  # noqa: SLF001
+            return out
+    except Exception:  # noqa: BLE001
+        pass
+    return set_tags(value, tags)
+
+
+def _tag_read(value: Any, tags: frozenset) -> Any:
+    """Tag what a read hands back. An exact `str` is never tagged in place --
+    `_shared_by_identity` says why -- so it comes back as a tagged copy."""
+    if type(value) is str:
+        return _tag_scalar(value, tags)
+    return set_tags(value, tags)
+
+
+def _prov_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+    fh = _real_open(file, mode, *args, **kwargs)
+    if _off():
+        return fh
+    if "w" in mode or "a" in mode or "x" in mode:
+        return _ProvFileWriter(fh, file)
+    # read mode: wrap so.read results carry the source version tag forward
+    vid = _resolve_version(file)
+    if vid:
+        return _ProvFileReader(fh, frozenset({vid}))
+    return fh
+
+
+# --- json.loads propagation ------------------------------------------------
+
+_real_json_loads = _json.loads
+
+
+def _prov_json_loads(s: Any, *args: Any, **kwargs: Any) -> Any:
+    obj = _real_json_loads(s, *args, **kwargs)
+    if _off():
+        return obj
+    tags = get_tags(s)
+    if tags:
+        obj = _tag_read(obj, tags)
+    return obj
+
+
+def install(host_call: Callable[[str, list], Any]) -> None:
+    """Monkeypatch the readers/writers. Idempotent; safe if libs are absent."""
+    global _installed, _host_call
+    _host_call = host_call
+    if _installed:
+        return
+    _execution_root[0] = os.getcwd()
+    _installed = True
+
+    # builtins
+    builtins.open = _prov_open  # type: ignore[assignment]
+    _json.loads = _prov_json_loads  # type: ignore[assignment]
+
+    # pandas
+    try:
+        import pandas as pd
+
+        for rname, pkw in (
+            ("read_csv", "filepath_or_buffer"),
+            ("read_parquet", "path"),
+            ("read_json", "path_or_buf"),
+            ("read_pickle", "filepath_or_buffer"),
+            ("read_excel", "io"),
+        ):
+            if hasattr(pd, rname):
+                setattr(pd, rname, _prov_wrap_reader(getattr(pd, rname), pkw))
+        for cls in (pd.DataFrame, pd.Series):
+            for wname in ("to_csv", "to_parquet", "to_json", "to_pickle"):
+                _prov_wrap_method_writer(cls, wname, path_argno=0)
+        _patch_dataframe_getitem(pd)
+        _patch_pandas_groupby(pd)
+    except ImportError:
+        pass
+
+    # numpy
+    try:
+        import numpy as np
+
+        np.load = _prov_wrap_reader(np.load, "file")  # type: ignore[assignment]
+        _prov_wrap_func_writer(np, "save", path_argno=0, obj_argno=1)
+    except ImportError:
+        pass
+
+    # matplotlib: wrapped as `matplotlib.figure` loads, never imported here.
+    _install_matplotlib_figure_hook()
+
+
+#: Imported by nothing in this module. Loading it loads matplotlib's font
+#: manager, which scans every system font when its cache directory is empty --
+#: and an enforced sandbox gives each kernel an empty private MPLCONFIGDIR. An
+#: eager import here cost the first Cell of every new kernel 8-48 seconds on
+#: macOS (`system_profiler`), `x = 1` included.
+_MATPLOTLIB_FIGURE = "matplotlib.figure"
+
+
+def _wrap_matplotlib_figure(module: Any) -> None:
+    figure = getattr(module, "Figure", None)
+    if isinstance(figure, type):
+        _prov_wrap_method_writer(figure, "savefig", path_argno=0)
+
+
+class _WrapAfterExecLoader:
+    """Runs one module's real loader, then wraps its writers.
+
+    Only the object the import system calls is replaced. The module gets its
+    real loader back *before* its body runs, so nothing that later reads
+    `__loader__` or `__spec__.loader` -- resources, `inspect`, a reload --
+    ever meets this shim.
+    """
+
+    def __init__(self, loader: Any) -> None:
+        self._loader = loader
+
+    def create_module(self, spec: Any) -> Any:
+        create = getattr(self._loader, "create_module", None)
+        return create(spec) if create is not None else None
+
+    def exec_module(self, module: Any) -> None:
+        module.__loader__ = self._loader
+        spec = getattr(module, "__spec__", None)
+        if spec is not None and spec.loader is self:
+            spec.loader = self._loader
+        self._loader.exec_module(module)
+        try:
+            _wrap_matplotlib_figure(module)
+        except Exception:  # noqa: BLE001 - provenance must never break an import
+            pass
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._loader, name)
+
+
+class _MatplotlibFigureImportHook:
+    """A `sys.meta_path` entry that wraps `Figure.savefig` as it is imported.
+
+    Wrapping between Cells instead would miss the commonest plotting Cell there
+    is: import, plot and save in one go. The hook resolves the spec through the
+    finders behind it, exactly as the import system would, and only swaps the
+    loader, so a module it cannot wrap still imports normally -- untracked,
+    which is the safe direction for provenance.
+    """
+
+    _openai4s_provenance_hook = True
+
+    def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> Any:
+        if fullname != _MATPLOTLIB_FIGURE:
+            return None
+        finders = list(sys.meta_path)
+        start = finders.index(self) + 1 if self in finders else 0
+        for finder in finders[start:]:
+            if getattr(finder, "_openai4s_provenance_hook", False):
+                continue
+            find_spec = getattr(finder, "find_spec", None)
+            if find_spec is None:
+                continue
+            spec = find_spec(fullname, path, target)
+            if spec is None:
+                continue
+            if getattr(spec.loader, "exec_module", None) is None:
+                return None
+            spec.loader = _WrapAfterExecLoader(spec.loader)
+            return spec
+        return None
+
+
+def _install_matplotlib_figure_hook() -> None:
+    loaded = sys.modules.get(_MATPLOTLIB_FIGURE)
+    if loaded is not None:
+        _wrap_matplotlib_figure(loaded)
+    if not any(
+        getattr(finder, "_openai4s_provenance_hook", False) for finder in sys.meta_path
+    ):
+        sys.meta_path.insert(0, _MatplotlibFigureImportHook())
+
+
+def _patch_dataframe_getitem(pd: Any) -> None:
+    """DataFrame[...] / Series[...] carry the parent's tags forward."""
+    for cls in (pd.DataFrame, pd.Series):
+        orig = cls.__getitem__
+        if getattr(orig, "_openai4s_wrapped", False):
+            continue
+
+        @functools.wraps(orig)
+        def wrapper(self: Any, key: Any, _orig=orig) -> Any:
+            res = _orig(self, key)
+            if not _off():
+                tags = get_tags(self)
+                if tags:
+                    res = _tag_read(res, tags)
+            return res
+
+        wrapper._openai4s_wrapped = True  # type: ignore[attr-defined]
+        try:
+            cls.__getitem__ = wrapper  # type: ignore[assignment]
+        except (AttributeError, TypeError):
+            pass
+
+
+#: Immutable atoms CPython shares by identity -- None, the bools, small ints,
+#: one-character strings. A side-table tag on one is not this call's input:
+#: `json.loads("false")` from a tracked file would otherwise attribute that file
+#: to every `as_index=False` grouping. A `_TaggedStr` is a subclass and counts.
+_SHARED_ATOM_TYPES = (type(None), bool, int, float, complex, str, bytes)
+
+
+def _prov_wrap_grouped_result(fn: Callable, *, is_groupby: bool = False) -> Callable:
+    """Forward native pandas behavior, then retain only known operand tags."""
+
+    @functools.wraps(fn)
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        result = fn(self, *args, **kwargs)
+        if _off():
+            return result
+        try:
+            operands = [
+                value
+                for value in (*args, *kwargs.values())
+                if type(value) not in _SHARED_ATOM_TYPES
+            ]
+            tags = merge_tags(self, result, *operands)
+            if tags:
+                set_tags(result, tags)
+            if is_groupby:
+                _patch_groupby_methods(type(result))
+        except Exception:  # noqa: BLE001 - tracing must never interrupt pandas
+            pass
+        return result
+
+    wrapper._openai4s_wrapped = True  # type: ignore[attr-defined]
+    return wrapper
+
+
+def _patch_grouped_method(cls: type, name: str, *, is_groupby: bool = False) -> None:
+    original = getattr(cls, name, None)
+    if original is None or getattr(original, "_openai4s_wrapped", False):
+        return
+    try:
+        setattr(cls, name, _prov_wrap_grouped_result(original, is_groupby=is_groupby))
+    except (AttributeError, TypeError):
+        pass
+
+
+def _patch_groupby_methods(cls: type) -> None:
+    # The public groupby/selection calls supply their real runtime types. Avoid
+    # importing pandas internals or requiring the newer api.typing namespace.
+    _patch_grouped_method(cls, "__getitem__", is_groupby=True)
+    for name in ("agg", "aggregate", "count", "size", "sum", "mean", "min", "max"):
+        _patch_grouped_method(cls, name)
+
+
+def _patch_pandas_groupby(pd: Any) -> None:
+    for cls in (pd.DataFrame, pd.Series):
+        _patch_grouped_method(cls, "groupby", is_groupby=True)
+
+
+def uninstall() -> None:
+    """Restore builtins (best-effort; used by tests)."""
+    global _installed
+    builtins.open = _real_open  # type: ignore[assignment]
+    _json.loads = _real_json_loads  # type: ignore[assignment]
+    sys.meta_path[:] = [
+        finder
+        for finder in sys.meta_path
+        if not getattr(finder, "_openai4s_provenance_hook", False)
+    ]
+    _execution_root[0] = None
+    _installed = False

@@ -1,0 +1,219 @@
+import { ConnectorSettings } from "../../features/osd/ConnectorSettings";
+import { useState } from "preact/hooks";
+import { t } from "../../i18n";
+import { api, apiErrorText } from "../../features/customize/api";
+import { refreshCustTab } from "../../features/customize/actions";
+import { nestedEditor } from "../../features/customize/state";
+import {
+  asList,
+  asString,
+  confirmAction,
+  hint,
+} from "../../features/customize/host";
+import { markCustomizeLoaded } from "../../features/customize/load";
+import { plainCopy } from "../../features/osd/plain-copy";
+import { useOptimisticToggle, useTabRead } from "./hooks";
+import { Hdr, IconGhost, Pill, Subhead, Toggle } from "./ui";
+
+export function ConnectorsTab({ expert = true }: { expert?: boolean } = {}) {
+  const [err, setErr] = useState<string | null>(null);
+  const [conns, setConns] = useState<Record<string, unknown>[]>([]);
+  const [directory, setDirectory] = useState<Record<string, unknown>[]>([]);
+  const [name, setName] = useState("");
+  const [cmd, setCmd] = useState("");
+
+  useTabRead(
+    "connectors",
+    async (current) => {
+      if (!expert) {
+        markCustomizeLoaded();
+        return;
+      }
+      const d = await api("/connectors");
+      if (!current()) return;
+      setConns(asList(d.connectors) as Record<string, unknown>[]);
+      markCustomizeLoaded();
+      try {
+        const dir = await api("/connectors/directory");
+        if (!current()) return;
+        setDirectory(asList(dir.directory) as Record<string, unknown>[]);
+      } catch {
+        if (!current()) return;
+        setDirectory([]);
+      }
+    },
+    setErr,
+    [expert],
+  );
+
+  const sub = expert ? plainCopy("connectors.subtitle.expert") : plainCopy("connectors.subtitle.simple");
+
+  if (err) {
+    return (
+      <div>
+        <Hdr title={plainCopy("settings.tab.connectors")} sub={sub} />
+        <ConnectorSettings expert={expert} />
+        <p role="alert">{err}</p>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <Hdr title={plainCopy("settings.tab.connectors")} sub={sub} />
+      <ConnectorSettings expert={expert} />
+      {expert ? (
+        <>
+          {conns.map((k) => (
+              <ConnectorRow key={asString(k.connector_id)} k={k} />
+            ))}
+          <Subhead>{t("cust.connectors.fromDirectory")}</Subhead>
+          {directory.map((item) => {
+            if (conns.some((k) => k.connector_id === item.id)) {
+              return null;
+            }
+            return (
+              <div class="cust-row" key={asString(item.id)}>
+                <div class="info">
+                  <div class="nm">{asString(item.name)}</div>
+                  <div class="ds">{asString(item.description)}</div>
+                </div>
+                <button
+                  type="button"
+                  class="outline-btn small"
+                  onClick={async () => {
+                    try {
+                      const request: Record<string, unknown> = {
+                        connector_id: item.id,
+                        name: item.name,
+                        description: item.description,
+                        command: item.command,
+                      };
+                      if (item.args) request.args = item.args;
+                      if (item.env) request.env = item.env;
+                      await api("/connectors", {
+                        method: "POST",
+                        body: JSON.stringify(request),
+                      });
+                      hint(t("toast.connectors.added", asString(item.name)));
+                      refreshCustTab("connectors");
+                    } catch (e) {
+                      hint(t("toast.addFailed", apiErrorText(e)), true);
+                    }
+                  }}
+                >
+                  {t("common.add")}
+                </button>
+              </div>
+            );
+          })}
+          <div class="cust-row">
+            <div class="info">
+              <div class="nm">{t("cust.connectors.customAddName")}</div>
+              <div class="job-submit">
+                <input
+                  class="cust-input"
+                  placeholder={t("cust.connectors.namePlaceholder")}
+                  style={{ flex: "0 0 120px" }}
+                  value={name}
+                  onInput={(e) => setName((e.target as HTMLInputElement).value)}
+                />
+                <input
+                  class="cust-input"
+                  placeholder={t("cust.connectors.cmdPlaceholder")}
+                  value={cmd}
+                  onInput={(e) => setCmd((e.target as HTMLInputElement).value)}
+                />
+                <button
+                  type="button"
+                  class="solid-btn small"
+                  onClick={async () => {
+                    const nm = name.trim();
+                    const command = cmd.trim();
+                    if (!nm || !command) return;
+                    try {
+                      await api("/connectors", {
+                        method: "POST",
+                        body: JSON.stringify({ name: nm, command: command.split(/\s+/) }),
+                      });
+                      setName("");
+                      setCmd("");
+                      refreshCustTab("connectors");
+                    } catch (e) {
+                      hint(t("toast.addFailed", apiErrorText(e)), true);
+                    }
+                  }}
+                >
+                  {t("common.add")}
+                </button>
+              </div>
+            </div>
+          </div>
+        </>
+      ) : null}
+    </div>
+  );
+}
+
+export function ConnectorRow({ k }: { k: Record<string, unknown> }) {
+  const enabled = useOptimisticToggle(!!k.enabled, (on) =>
+    api(`/connectors/${k.connector_id}/enabled`, {
+      method: "PUT",
+      body: JSON.stringify({ enabled: on }),
+    }),
+  );
+  const [testing, setTesting] = useState(false);
+  return (
+    <div class="cust-row">
+      <div class="info">
+        <div class="nm">
+          <span>{asString(k.name)}</span> <Pill>{asString(k.connector_id)}</Pill>
+        </div>
+        <div class="ds">{asString(k.description)}</div>
+      </div>
+      <IconGhost
+        name="pencil"
+        title={t("common.edit")}
+        onClick={() => {
+          nestedEditor.value = { kind: "connector", connector: k };
+        }}
+      />
+      <button
+        type="button"
+        class="outline-btn small"
+        disabled={testing}
+        onClick={async () => {
+          setTesting(true);
+          try {
+            const r = await api(`/connectors/${k.connector_id}/probe`, { method: "POST" });
+            const tools = asList(r.tools) as Array<{ name?: string }>;
+            hint(
+              r.ok
+                ? t("toast.connectors.probeOk", tools.map((x) => x.name).join("、"))
+                : t("toast.failed", asString(r.error)),
+            );
+          } catch (e) {
+            hint(t("toast.connectors.testFailed", apiErrorText(e)), true);
+          }
+          setTesting(false);
+        }}
+      >
+        {testing ? t("cust.connectors.testing") : t("cust.connectors.test")}
+      </button>
+      <Toggle on={enabled.on} onClick={enabled.toggle} />
+      <IconGhost
+        name="trash-2"
+        title={t("common.delete")}
+        onClick={async () => {
+          if (!confirmAction(t("cust.connectors.deleteConfirm", asString(k.name)))) return;
+          try {
+            await api(`/connectors/${k.connector_id}`, { method: "DELETE" });
+            refreshCustTab("connectors");
+          } catch {
+            /* original swallowed */
+          }
+        }}
+      />
+    </div>
+  );
+}

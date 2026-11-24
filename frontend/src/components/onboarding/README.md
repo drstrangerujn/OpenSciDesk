@@ -1,0 +1,20 @@
+# frontend/src/components/onboarding
+
+[中文说明](README_zh.md)
+
+M-01 first-run wizard view. Four decision steps, skip/checklist, and tri-state capability badges. The API key is an uncontrolled password field and is never copied into wizard state or text nodes.
+
+## Files
+
+| File | Responsibility |
+| --- | --- |
+| [`CapabilityBadges.tsx`](CapabilityBadges.tsx) | `true` / `false` / `unknown` pills; unknown reason is shown verbatim. |
+| [`HelpFaq.tsx`](HelpFaq.tsx) | The one context-help FAQ, shared by the wizard's path step and Settings (which pick their topics). Each entry is a native `<details>` disclosure (keyboard/touch need no handlers). States current behaviour only: ChatGPT plan authorization is self-host personal auth via `openscidesk chatgpt-plan login` on the machine running the service (no remote sign-in in the web UI), an empty model list is answered by manual entry, and updates come from the locally configured update source. |
+| [`HelpFaq.test.tsx`](HelpFaq.test.tsx) | Renders exactly the requested topics as disclosures; the plan answer names the local login command and no remote sign-in; the models answer is manual entry; the updates answer is the local source; zh serves the Chinese table; no topics renders nothing. |
+| [`index.ts`](index.ts) | Re-exports the host, badges, and readiness panel. |
+| [`onboarding.css`](onboarding.css) | Lane-local overlay; ≥40px targets at ≤900px. |
+| [`ReadinessPanel.tsx`](ReadinessPanel.tsx) | Standard-profile + network posture from GET `/onboarding`. `EnvironmentCard` / `CopyCommand` are shared with Settings -> Compute; Copy goes through `copyText`. |
+| [`ReadinessPanel.test.tsx`](ReadinessPanel.test.tsx) | A readiness Copy works over plain http through the selection copy and reports a copy that did not happen; the card carries its host's head action. |
+| [`SearchSetupCard.tsx`](SearchSetupCard.tsx) | The optional web-search choice inside the environment & network step (Tavily / You.com / built-in only / Parallel); the wizard keeps four required steps. |
+| [`SearchSetupCard.test.tsx`](SearchSetupCard.test.tsx) | The setup choices match `openai4s init`, Parallel included; choosing the keyless Parallel shows no key field and posts only `primary`. |
+| [`Wizard.tsx`](Wizard.tsx) | `#onboarding` dialog; path / Test / readiness / project. Cloud paths can explicitly fetch model ids from the selected protocol endpoint, fill the protocol default when the endpoint serves it (else the first candidate) when the model is empty, count the fetch as a provider request, and still allow manual entry; Continue with an empty model performs the same fetch before saving. A running Test disables only its own button: Skip, Checklist and Continue stay usable, and leaving the step drops the probe's late answer. Continue on a cloud or local path the wizard already saved updates that profile instead of adding a duplicate. |

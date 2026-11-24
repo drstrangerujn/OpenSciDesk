@@ -1,0 +1,18 @@
+# Citation metadata for GitHub's "Cite this repository" button.
+cff-version: 1.2.0
+message: >-
+  If you use OpenSciDesk in your research, please cite this repository.
+type: software
+title: OpenSciDesk
+abstract: >-
+  A self-hosted scientific research workbench with persistent Python/R kernels, interactive artifact canvas, 62 scientific connectors, and dual-slot review.
+authors:
+  - name: drstrangerujn
+repository-code: "https://github.com/drstrangerujn/OpenSciDesk"
+url: "https://github.com/drstrangerujn/OpenSciDesk"
+license: MIT
+keywords:
+  - agent
+  - scientific-computing
+  - code-as-action
+  - llm

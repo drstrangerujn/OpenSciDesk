@@ -1,0 +1,314 @@
+"""Configured engine order, first-run setup and search settings routes."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from openai4s import search_settings, webtools
+from openai4s.config import Config, LLMConfig
+from openai4s.server.errors import GatewayError
+from openai4s.store import get_store
+
+_KEY_ENVS = ("OPENAI4S_TAVILY_API_KEY", "YDC_API_KEY")
+
+
+@pytest.fixture(autouse=True)
+def _clean_search_env(monkeypatch):
+    # `set_key` writes os.environ itself. setenv first so teardown removes a
+    # value the code under test set, then delenv for an empty starting point.
+    for name in _KEY_ENVS:
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+
+
+def _store(tmp_path):
+    cfg = Config(data_dir=tmp_path, llm=LLMConfig(provider="deepseek", api_key="k"))
+    st = get_store(cfg.db_path)
+    st.seed_default_permission_rules()
+    return st
+
+
+# --------------------------------------------------------------------------- #
+#  stored order and switches
+# --------------------------------------------------------------------------- #
+def test_a_fresh_install_keeps_the_pre_setting_chain(tmp_path):
+    st = _store(tmp_path)
+    assert search_settings.load(st) == {
+        "order": ["tavily", "you", "builtin", "parallel"],
+        "enabled": {"tavily": True, "you": True, "builtin": True, "parallel": False},
+    }
+    assert search_settings.engine_chain(st) == webtools.SEARCH_ENGINES
+
+
+def test_order_and_switches_round_trip(tmp_path):
+    st = _store(tmp_path)
+    search_settings.save(
+        st,
+        order=["builtin", "you", "tavily"],
+        enabled={"tavily": True, "you": False, "builtin": True},
+    )
+    assert search_settings.engine_chain(st) == ("builtin", "tavily")
+
+
+def test_a_row_from_another_version_is_repaired(tmp_path):
+    st = _store(tmp_path)
+    st.set_setting(
+        search_settings.SETTING_KEY,
+        json.dumps({"order": ["gone", "you", "you"], "enabled": {"you": False}}),
+    )
+    assert search_settings.load(st) == {
+        "order": ["you", "tavily", "builtin", "parallel"],
+        "enabled": {"tavily": True, "you": False, "builtin": True, "parallel": False},
+    }
+
+
+@pytest.mark.parametrize(
+    "order, enabled",
+    [
+        (["tavily", "you"], {"tavily": True, "you": True, "builtin": True}),
+        (["tavily", 1, "you"], {"tavily": True, "you": True, "builtin": True}),
+        (["tavily", "you", "you"], {"tavily": True, "you": True, "builtin": True}),
+        (["tavily", "you", "builtin"], {"tavily": True, "you": True}),
+        (["tavily", "you", "builtin"], {"tavily": 1, "you": True, "builtin": True}),
+    ],
+)
+def test_a_malformed_configuration_is_refused(tmp_path, order, enabled):
+    st = _store(tmp_path)
+    with pytest.raises(search_settings.SearchSettingsError):
+        search_settings.save(st, order=order, enabled=enabled)
+
+
+def test_nothing_usable_is_refused_and_keyless_tavily_does_not_count(tmp_path):
+    st = _store(tmp_path)
+    only_tavily = {"tavily": True, "you": False, "builtin": False}
+    with pytest.raises(search_settings.SearchSettingsError, match="usable"):
+        search_settings.save(
+            st, order=list(webtools.SEARCH_ENGINES), enabled=only_tavily
+        )
+    search_settings.set_key(st, "tavily", "tvly-test")
+    search_settings.save(st, order=list(webtools.SEARCH_ENGINES), enabled=only_tavily)
+    assert search_settings.engine_chain(st) == ("tavily",)
+
+
+def test_setup_choice_moves_an_engine_first(tmp_path):
+    st = _store(tmp_path)
+    search_settings.apply_setup_choice(st, "you")
+    assert search_settings.load(st)["order"][0] == "you"
+    search_settings.apply_setup_choice(st, "builtin")
+    assert search_settings.engine_chain(st) == ("builtin",)
+
+
+def test_setup_choice_for_tavily_needs_a_key_and_mirrors_it(tmp_path):
+    import os
+
+    st = _store(tmp_path)
+    with pytest.raises(search_settings.SearchSettingsError, match="Tavily"):
+        search_settings.apply_setup_choice(st, "tavily")
+    view = search_settings.apply_setup_choice(st, "tavily", "tvly-secret-value")
+    assert os.environ["OPENAI4S_TAVILY_API_KEY"] == "tvly-secret-value"
+    assert view["order"][0] == "tavily"
+    assert "tvly-secret-value" not in json.dumps(view)
+
+
+def test_you_key_switches_the_reported_endpoint(tmp_path):
+    st = _store(tmp_path)
+
+    def you():
+        return next(
+            e for e in search_settings.project(st)["engines"] if e["id"] == "you"
+        )
+
+    assert you()["endpoint"] == "https://api.you.com/v1/agents/search"
+    assert you()["api_key_configured"] is False
+    search_settings.set_key(st, "you", "ydc-test")
+    assert you()["endpoint"] == "https://ydc-index.io/v1/search"
+    assert you()["api_key_configured"] is True
+
+
+# --------------------------------------------------------------------------- #
+#  configured engine dispatch
+# --------------------------------------------------------------------------- #
+def _dispatcher(tmp_path):
+    from openai4s.host_dispatch import HostDispatcher
+
+    return HostDispatcher(Config(data_dir=tmp_path), frame_id="search-frame")
+
+
+def _record_searches(monkeypatch):
+    calls = []
+
+    def fake(query, num_results=8, timeout=20.0, engines=webtools.SEARCH_ENGINES):
+        calls.append(tuple(engines))
+        return {"query": query, "count": 0, "results": []}
+
+    monkeypatch.setattr(webtools, "web_search", fake)
+    return calls
+
+
+def test_the_backups_follow_the_stored_order(tmp_path, monkeypatch):
+    calls = _record_searches(monkeypatch)
+    dispatcher = _dispatcher(tmp_path)
+    try:
+        search_settings.save(
+            dispatcher.store,
+            order=["builtin", "you", "tavily"],
+            enabled={"tavily": True, "you": False, "builtin": True},
+        )
+        dispatcher._search_web("q")
+    finally:
+        dispatcher.store.close()
+    assert calls == [("builtin", "tavily")]
+
+
+class _Hub:
+    def emitter(self, root_frame_id):
+        return lambda event: None
+
+    def broadcast(self, root_frame_id, event):
+        return None
+
+
+@pytest.fixture
+def route(tmp_path):
+    from openai4s.server import gateway as gateway_mod
+
+    cfg = Config(data_dir=tmp_path, llm=LLMConfig(provider="deepseek", api_key="k"))
+    runner = gateway_mod.SessionRunner(cfg, _Hub())
+    replies = []
+    state = {"body": {}}
+    handler = object.__new__(gateway_mod.make_handler(cfg, _Hub(), runner))
+    handler._query = lambda: {}
+    handler._body = lambda: state["body"]
+    handler._json = lambda obj, code=200: replies.append((code, obj))
+
+    def call(method, body=None):
+        state["body"] = body or {}
+        try:
+            handler._api(method, "/search/config")
+        except GatewayError as error:
+            return error.code, {"error": str(error)}
+        return replies[-1]
+
+    try:
+        yield call
+    finally:
+        runner.close()
+
+
+def test_route_reports_the_list_and_keeps_the_tavily_fields(route):
+    status, body = route("GET")
+    assert status == 200
+    assert body["endpoint"] == "https://api.tavily.com/search"
+    assert body["api_key_configured"] is False
+    assert body["order"] == ["tavily", "you", "builtin", "parallel"]
+    assert [e["id"] for e in body["engines"]] == [
+        "tavily",
+        "you",
+        "builtin",
+        "parallel",
+    ]
+    assert "doubao_configured" not in body
+
+
+def test_route_saves_order_switches_and_a_you_key(route):
+    status, body = route(
+        "PUT",
+        {
+            "order": ["you", "builtin", "tavily"],
+            "enabled": {"tavily": False, "you": True, "builtin": True},
+        },
+    )
+    assert status == 200 and body["order"] == ["you", "builtin", "tavily", "parallel"]
+    status, body = route("POST", {"engine": "you", "api_key": "ydc-route-secret"})
+    assert status == 200
+    you = next(e for e in body["engines"] if e["id"] == "you")
+    assert you["api_key_configured"] is True
+    assert "ydc-route-secret" not in json.dumps(body)
+
+
+def test_route_refuses_switching_everything_off(route):
+    status, body = route(
+        "PUT",
+        {
+            "order": ["tavily", "you", "builtin"],
+            "enabled": {"tavily": False, "you": False, "builtin": False},
+        },
+    )
+    assert status == 400 and "usable" in body["error"]
+    status, body = route("POST", {"engine": "bing", "api_key": "x"})
+    assert status == 400
+
+
+def test_route_primary_is_the_setup_choice(route):
+    status, body = route("POST", {"primary": "builtin"})
+    assert status == 200
+    assert [e["id"] for e in body["engines"] if e["enabled"]] == ["builtin"]
+
+
+# --------------------------------------------------------------------------- #
+#  openai4s init
+# --------------------------------------------------------------------------- #
+def _init(tmp_path, monkeypatch, stdin, **flags):
+    import importlib
+    import io
+    from types import SimpleNamespace
+
+    from openai4s.llm import PROVIDERS
+    from openai4s.onboarding import OnboardingService
+
+    main = importlib.import_module("openai4s.cli.main")
+    cfg = Config(
+        data_dir=tmp_path, llm=LLMConfig(provider="openai_responses", api_key="k")
+    )
+    st = get_store(cfg.db_path)
+    monkeypatch.setattr(
+        main, "_onboarding_service", lambda: (OnboardingService(cfg, st, PROVIDERS), st)
+    )
+    monkeypatch.setattr(main.sys, "stdin", io.StringIO(stdin))
+    args = SimpleNamespace(
+        provider="openai_responses",
+        model=None,
+        base_url=None,
+        non_interactive=True,
+        api_key_stdin=False,
+        clear_api_key=False,
+        search=None,
+        search_key_stdin=False,
+        json=True,
+    )
+    for name, value in flags.items():
+        setattr(args, name, value)
+    return main.cmd_init(args)
+
+
+def test_init_makes_the_search_choice_without_echoing_the_key(
+    tmp_path, monkeypatch, capsys
+):
+    code = _init(
+        tmp_path,
+        monkeypatch,
+        "tvly-cli-secret\n",
+        search="tavily",
+        search_key_stdin=True,
+    )
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    payload = json.loads(captured.out)
+    assert payload["search"]["order"][0] == "tavily"
+    assert payload["search"]["engines"][0]["usable"] is True
+    assert "tvly-cli-secret" not in captured.out + captured.err
+
+
+def test_init_refuses_two_keys_on_one_stdin(tmp_path, monkeypatch, capsys):
+    code = _init(
+        tmp_path,
+        monkeypatch,
+        "a\nb\n",
+        api_key_stdin=True,
+        search="you",
+        search_key_stdin=True,
+    )
+    assert code == 1
+    assert "one key per run" in capsys.readouterr().err

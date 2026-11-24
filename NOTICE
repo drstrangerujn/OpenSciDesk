@@ -1,0 +1,16 @@
+OpenSciDesk third-party acknowledgments
+
+- PKU-YuanGroup/OpenAI4S v1.0.1 (MIT) is the source of the inherited
+  workbench and runtime. Its copyright and MIT license appear in LICENSE.
+- zotero-docx is credited for its Zotero-aware document tooling.
+- K-Dense-AI/k-dense-byok is credited for its bring-your-own-key design.
+- synthetic-sciences/openscience is credited for the BioNeMo and remote
+  compute adapter specifications.
+
+The locally served OpenSciDesk Sans SC is a WOFF2 subset of Noto Sans SC,
+Copyright 2014–2021 Adobe. It includes the interface characters and the
+GB 2312 repertoire available in the source font, with weights 100 through 900.
+Source: https://github.com/google/fonts/tree/main/ofl/notosanssc
+License: SIL Open Font License 1.1 (openai4s/server/webui/vendor/fonts/NotoSansSC-OFL.txt).
+
+See third_party/README.md for notices on bundled third-party assets.

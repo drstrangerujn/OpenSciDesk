@@ -1,0 +1,53 @@
+# Web UI
+
+[中文说明](README_zh.md)
+
+The stdlib gateway serves this tree at `/static/`. The workbench shell is the committed Vite build in `dist/` (source in [`../../../frontend/`](../../../frontend/)). Edits under `frontend/` need `npm run build` (or `npm run dev` against a running daemon); they are not live on reload. An installed wheel serves its packaged copy. Every script is an external `src=` file under the app's CSP. The client reads and mutates over REST and follows one WebSocket event stream; canonical session state stays on the server.
+
+Molecule viewers load only the vendored 3Dmol runtime; a missing runtime falls back to text without a CDN request. Ketcher 3.7.0 lives under `vendor/ketcher/` and runs in the separate, same-origin `/ketcher` document, preserving authentication and its first-party API bridge. Only the exact vendored editor document `/static/vendor/ketcher/index.html` permits `unsafe-eval`, which its upstream runtime needs; the wrapper, app shell and Artifact policies do not gain that exception. With Stage 9 off or assets absent, that route answers a placeholder. Artifact HTML uses a different trust boundary: executable previews run on a scoped alternate loopback origin, as described below.
+
+## Runtime responsibilities
+
+- Two shells cover the product: a dashboard and a conversation workspace. Between them they expose projects, sessions, conversation, model selection, plans/reviews, approvals, artifacts, Notebook (with its per-language `.ipynb`, bundle and Markdown exports), Timeline, Context, Security, branches/recovery, Skills, connectors, and settings.
+- The Timeline surface is an interactive action ledger. A zoomable overview strip draws each attempt's real phases (queue, first response, decode) and answers hover with exact times, drag-selection with a time filter, the wheel with zoom, and the keyboard with row navigation; below it the ledger rows are windowed, grouped by turn, and searchable — the search runs over the loaded window only, and says so. All of it reads the bounded Action Ledger projection; raw arguments and provider wire state never reach it.
+- The stage-gated Auto Mode surfaces are projections too. An answer that streams as a candidate carries a review badge that follows the completion gate's verdict rather than the prose; a persistent readiness banner names the standard-profile gaps and offers a copy-only managed repair command; the Stage 9 artifact workbench adds dataset table paging and filtering, version diffs, location comments, and an Edit-in-Ketcher control. A compute badge and the run-location dialog say where a session's kernel runs and what it is still waiting for, and a banner marks the epoch where live kernel state was lost. Connector configuration is edited through explicit env patches: the configured secret *names* are listed, their values never round-trip through the browser.
+- The workbench lives in `frontend/`. Core Workbench projections go through explicit sanitizers and retain neither provider wire payloads nor raw tool arguments.
+- WebSocket events drive streaming prose, cells, activities, execution ownership, and the workbench read models. REST covers bounded reads and explicit mutations. The subscription sends `since_seq` and the stream `epoch`, so a reconnect resumes inside `replay_begin`/`replay_end` instead of refetching — and a new epoch discards every cursor the tab holds rather than numbering a stream this daemon never produced. A turn is tracked by its `execution_id`, never by the session it runs in: frames outlive turns and two turns overlap.
+- The client keeps the small amount of state a lost response would otherwise destroy. A pinned-comment admission id is minted here, from the platform CSPRNG, and written to `localStorage` *before* the message is sent, so a tab whose 202 never arrived can ask what became of those comments instead of resending them or silently dropping them. Long lists are paged rather than capped: the session list follows the server's opaque keyset cursor behind a load-more control, and an older message page is inserted in time order rather than appended, because the column already holds activity steps older than the newest page.
+- The renderer for an artifact is chosen on the server, by [`../renderers.py`](../renderers.py). Sequence, alignment, genome, Molfile/SMILES and LaTeX parsing live in [`scientific_renderers.js`](scientific_renderers.js); current viewer composition lives in `frontend/`. HTML previews start with an empty iframe sandbox. Only a successful, origin-validated grant upgrades them to `allow-scripts allow-same-origin` on the other loopback hostname, permitting interactive reports and granted sibling resources. The server binds the grant to that Host, the minting ancestor, a nonempty frame and an expiry; the app Host cannot spend it. Unsupported deployments and failed grants remain inert. App-origin Artifact responses keep their script-free CSP, and PDF iframes keep the empty sandbox. Grant URLs are script-readable bearers; CSP does not stop self-navigation carrying data outside the iframe. See the [security contract and residual risks](../../../docs/security.md#executable-artifact-previews-use-a-scoped-alternate-origin).
+- Genome tracks use recognised filename extensions to choose BED, bedGraph, VCF, GFF or GTF for the whole file. BED8–12 retain BED coordinates and labels. Missing or unknown extensions use content heuristics that check VCF reference/quality fields or GFF coordinates/strand; ambiguous custom-column data should use an explicit extension.
+- New workbench UI lives in [`../../../frontend/`](../../../frontend/). Keep DOM IDs and event names stable, because the offline static-contract test and the browser smoke test key off them.
+
+## Files
+
+| File | Responsibility |
+| --- | --- |
+| [`favicon.js`](favicon.js) | Animates the GIF favicon through WebCodecs when available, pauses in hidden tabs, clamps to 10 fps, and falls back to the static GIF. |
+| [`favicon_anim_64.gif`](favicon_anim_64.gif) | The packaged favicon source: the frames the animation decodes, and the static fallback icon. |
+| [`ketcher-page.js`](ketcher-page.js) | The `/ketcher` host page's script: loads the selected artifact into the vendored editor, and POSTs a new structure version back. External for the same reason as `login.js` — the shared CSP authorizes only same-origin scripts, so the inline `<script>` this replaces was refused and the editor never initialized. The artifact id arrives on a `data-artifact-id` attribute rather than interpolated into executable source. |
+| [`login.html`](login.html) | The team-mode sign-in page (`OPENAI4S_TEAM_MODE`). Inline styles only; its executable code is external under the shared CSP. Served at `/login` in both modes; the guard 303s unauthenticated browsers here. |
+| [`login.js`](login.js) | The sign-in page's script: POSTs `/api/v1/auth/login`, shows the one-sentence failure, and redirects home when already signed in or when team mode is off. |
+| [`replay.html`](replay.html) | The read-only replay viewer page (M2-3) — a guest's whole UI, and a member's quick look. Served at `/replay` behind the login guard; inline styles only, script external for the CSP. |
+| [`replay.js`](replay.js) | Fetches `GET /api/v1/sessions/{id}/replay` (the sanitized web-share view.json, built in place) and renders messages and scientific cells as a plain transcript. |
+| [`scientific_renderers.js`](scientific_renderers.js) | Dependency-free parsers and helpers for sequence/MSA, genome, Molfile/SMILES and LaTeX, plus renderer-descriptor validation. They return plain data and never HTML, so the viewer builds the DOM from the records; a small UMD wrapper lets the Node contract test import the same file. Current table/image/PDF/HTML/text presentation lives in `frontend/`. |
+| [`style.css`](style.css) | The whole visual system: light/dark tokens (including `--text-100/--text-300/--surface-0/--warn`), fonts, dashboard and workspace layout, activity and artifact components, dialogs, accessibility, and mobile breakpoints. `scripts/check_css_tokens.py` requires every `var(--x)` to be declared. |
+| [`theme-bootstrap.js`](theme-bootstrap.js) | Applies the saved light/dark theme and the document language (the saved pick, else the first of the browser's languages the UI has) while the document head is parsed, before the body paints; externalized so CSP authorization never depends on hashing inline HTML. |
+
+## Subdirectories
+
+| Directory | Responsibility |
+| --- | --- |
+| `dist/` | Committed Vite output of [`../../../frontend/`](../../../frontend/) and the sole SPA shell at `/` and at workbench deep links (`/static/dist/`). Rebuild with `npm run build` in `frontend/` and commit the result with the source; do not edit hashed assets by hand. Every script is an external `src=` file so this tree stays inside CSP `script-src 'self'`. |
+| `share/` | The standalone read-only share viewer (`share.html`/`share.js`/`share.css`), served by the relay tunnel's ShareRouter — separate from the main single-page app, and self-contained rather than a reduced build of it. The shell loads `share.js` and `share.css` and nothing else: no WebSocket and its own small Markdown and CSV renderers instead of `scientific_renderers.js`. The router's asset allowlist does admit `scientific_renderers.js` and the vendored 3Dmol so a richer viewer could reach for them, but nothing in the current shell requests either. |
+| `vendor/` | Vendored third-party assets: the minified 3Dmol runtime, the pinned Ketcher 3.7.0 standalone under `ketcher/`, and font files. 3Dmol is injected into its page only when a molecule artifact is opened, and falls back to plain text if the vendored file fails to load (no CDN fallback). Ketcher never joins the main document: the gateway serves it as the separate `/ketcher` page the workbench opens in an iframe when Stage 9 is on. Treat these as upstream, byte-sensitive assets; they are excluded from formatting and are not documented file-by-file here. |
+
+## Verification
+
+Run the offline UI contracts from the repository root:
+
+```bash
+uv run pytest tests/test_webui_static_contract.py
+node tests/scientific_renderers_smoke.cjs
+```
+
+Anything that changes interaction or streaming also needs a real browser: start `./start.sh` and drive the actual WebSocket flow. See the [server package overview](../README.md) and the [Web application guide](../../../docs/webapp.md).

@@ -1,0 +1,30 @@
+{
+  "name": "openai4s-webui",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "OpenAI4S workbench frontend (Preact 10 + signals + TypeScript + Vite).",
+  "engines": {
+    "node": "^22.12.0 || ^24.0.0 || >=26.0.0"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.node.json && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.node.json"
+  },
+  "dependencies": {
+    "@preact/signals": "^2.3.2",
+    "katex": "0.19.1",
+    "preact": "^10.26.9"
+  },
+  "devDependencies": {
+    "@preact/preset-vite": "^2.10.2",
+    "@types/node": "^22.15.29",
+    "jsdom": "26.1.0",
+    "typescript": "~5.8.3",
+    "vite": "^6.4.5",
+    "vitest": "^5.1.0"
+  }
+}

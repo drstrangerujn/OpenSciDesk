@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend tests
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install OpenSciDesk & test dependencies
+        run: python -m pip install -e ".[chatgpt-plan]" pytest pyyaml pillow
+      - name: Run OpenSciDesk test suite
+        run: PYTHONPATH=. pytest tests/test_osd_*.py tests/test_open_source_audit.py tests/test_citation_metadata.py -q
+
+  frontend:
+    name: Frontend checks & bundle
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install dependencies
+        working-directory: frontend
+        run: npm ci
+      - name: Typecheck, test, and build bundle
+        working-directory: frontend
+        run: npx tsc --noEmit && npm test && npm run build
+
+  hygiene:
+    name: Secret & cleanliness audit
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run source secret, open-source, and CSS audits
+        run: |
+          python3 scripts/source_secret_scan.py
+          python3 scripts/audit_open_source_cleanliness.py
+          python3 scripts/check_css_tokens.py

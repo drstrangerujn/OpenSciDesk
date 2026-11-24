@@ -1,0 +1,921 @@
+"""Evidence-review orchestration for web sessions.
+
+The service owns Reviewer-specific state and sequencing.  The gateway remains
+the adapter for HTTP, WebSocket buffering, normal turn execution, and its
+concrete ``MessageJob`` / ``GatewayError`` types.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import os
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Mapping, MutableMapping, Protocol
+
+from openai4s.endpoint_identity import normalize_endpoint
+
+
+class ReviewStore(Protocol):
+    def get_setting(self, key: str, default: str | None = None) -> str | None: ...
+
+    def list_model_profiles(self) -> list[dict]: ...
+
+    def add_step(self, **fields: Any) -> None: ...
+
+    def update_step(self, step_id: str, **fields: Any) -> None: ...
+
+    def list_artifacts(self, filters: dict) -> list[dict]: ...
+
+    def resolve_artifact_path(self, artifact_id: str) -> str | None: ...
+
+    def list_cells(self, root_frame_id: str) -> list[dict]: ...
+
+    def step_count(self, root_frame_id: str) -> int: ...
+
+    def list_steps(
+        self,
+        frame_id: str,
+        *,
+        start: int = 0,
+        limit: int = 200,
+    ) -> list[dict]: ...
+
+    def add_frame_tokens(
+        self,
+        frame_id: str,
+        *,
+        input_tokens: int,
+        output_tokens: int,
+    ) -> None: ...
+
+    def get_frame(self, frame_id: str) -> dict | None: ...
+
+    def update_frame(self, frame_id: str, **fields: Any) -> None: ...
+
+    def message_count(self, root_frame_id: str) -> int: ...
+
+    def list_messages(
+        self,
+        root_frame_id: str,
+        *,
+        start: int = 0,
+        limit: int = 1000,
+    ) -> list[dict]: ...
+
+
+class ReviewState(Protocol):
+    root_frame_id: str
+    cancel: threading.Event
+    dispatcher: Any
+
+    def execution_barrier(self): ...
+
+
+class ReviewJob(Protocol):
+    job_id: str
+    done: threading.Event
+    finished_at: float | None
+    thread: Any
+
+    def finish(
+        self,
+        result: dict | None = None,
+        error: str | None = None,
+    ) -> None: ...
+
+
+EventSink = Callable[[dict], None]
+ReviewStoreProvider = Callable[[], ReviewStore]
+
+
+_LEGACY_TRUE = frozenset({"1", "true", "yes", "on"})
+
+
+def _destination(config: Any) -> tuple[str, str]:
+    """`(provider, endpoint)`: where a request under `config` is sent.
+
+    Read after `dataclasses.replace`, so `LLMConfig.__post_init__` has already
+    filled an empty `base_url` the way dispatch would.
+    """
+    return (
+        str(getattr(config, "provider", "") or "").strip().lower(),
+        normalize_endpoint(str(getattr(config, "base_url", "") or "")),
+    )
+
+
+@dataclass(frozen=True)
+class OSDReviewDispatch:
+    slots: Any
+    author: Any
+    selection: Mapping[str, Any]
+    config: Any
+
+
+def osd_slots_configured(store: Any) -> bool:
+    get_setting = getattr(store, "get_setting", None)
+    return callable(get_setting) and (
+        os.environ.get("OPENSCIDESK_REVIEW_SLOTS") == "1"
+        or get_setting("osd.model_slots") is not None
+        or get_setting("osd.model_profiles") is not None
+    )
+
+
+def resolve_osd_review(
+    store: Any, agent_cfg: Any, *, config: Any = None, mode: str | None = None
+) -> OSDReviewDispatch:
+    """Resolve against the model that produced the answer and bind its transport."""
+    from openai4s.config import LLMConfig
+    from openai4s.llm import PROVIDERS
+    from openai4s.llm.chatgpt_plan import PLAN_BASE, PLAN_PROVIDER
+    from openai4s.llm.resolve import keyless_endpoint
+    from openscidesk.dual_slot.profiles import (
+        ModelProfile,
+        ModelSlotConfig,
+        _is_fast_model,
+        resolve_reviewer_selection,
+    )
+    from openscidesk.dual_slot.routes import _CORE_TO_OSD_WIRE, load_profiles
+
+    slots = ModelSlotConfig.load(store)
+    if mode == "off" or (mode == "review_only" and slots.review_mode == "auto_fix"):
+        slots = dataclasses.replace(slots, review_mode=mode)
+    if slots.review_mode == "off":
+        return OSDReviewDispatch(
+            slots, None, resolve_reviewer_selection(slots, ()), None
+        )
+
+    profiles = load_profiles(store, config, slots=slots)
+    provider = str(agent_cfg.provider or "").lower()
+    spec = PROVIDERS.get(provider, {})
+    osd_provider, wire = _CORE_TO_OSD_WIRE.get(
+        provider, (provider, spec.get("wire", "openai"))
+    )
+    model = agent_cfg.model or spec.get("model", "")
+    base_url = agent_cfg.base_url or spec.get("base_url", "")
+    keyless = keyless_endpoint(provider, model, base_url)
+    active = ModelProfile(
+        "",
+        osd_provider,
+        base_url,
+        model,
+        wire,
+        _is_fast_model(model),
+        "" if keyless else getattr(agent_cfg, "api_key", ""),
+        keyless=keyless,
+        data_dir=getattr(config, "data_dir", None),
+    )
+    fingerprint = active.fingerprint
+    author = profiles.get(slots.author_profile_id)
+    if author is None or author.fingerprint != fingerprint or not author.available:
+        author = next(
+            (
+                item
+                for item in profiles.values()
+                if not item.uses_runtime_config
+                and item.fingerprint == fingerprint
+                and item.available
+            ),
+            None,
+        )
+    if author is None:
+        author = dataclasses.replace(active, id=f"runtime:{fingerprint}")
+        profiles.setdefault(author.id, author)
+
+    selection = resolve_reviewer_selection(slots, profiles, author_profile=author)
+    profile = selection["profile"]
+    if profile is None:
+        return OSDReviewDispatch(slots, author, selection, None)
+    # An OSD preset may use a vendor name while the core dispatches it through
+    # a shared wire. Bind the exact endpoint before resolving any auth.
+    runtime_provider = (
+        profile.provider if profile.provider in PROVIDERS else profile.runtime_provider
+    )
+    if profile.provider == "ollama_local" and profile.keyless:
+        runtime_provider = "ollama"
+    base_url = profile.base_url
+    api_key = profile.api_key
+    if profile.provider == PLAN_PROVIDER:
+        base_url = PLAN_BASE
+        api_key = ""
+
+    timeout = min(float(getattr(agent_cfg, "timeout_s", 45)), 45)
+    runtime = LLMConfig(
+        provider=runtime_provider,
+        base_url=base_url,
+        model=profile.model,
+        api_key=api_key,
+        timeout_s=timeout,
+        total_timeout_s=max(1, timeout),
+        max_retries=0,
+        oauth_data_dir=profile.data_dir,
+        plan_team_mode=getattr(config, "team_mode", False),
+        review_profile_id=profile.id,
+        review_profile_revision=profile.revision,
+        review_same_identity=selection["same_identity"],
+    )
+    # LLMConfig may populate a blank credential from a different provider.
+    runtime.api_key = api_key
+    return OSDReviewDispatch(slots, author, selection, runtime)
+
+
+def legacy_auto_mode_selection(
+    store: ReviewStore,
+    root_frame_id: str,
+) -> dict[str, Any] | None:
+    """Map the old per-session Reviewer bool without widening its authority.
+
+    This is deliberately separate from :meth:`ReviewService.auto_enabled`.
+    The legacy manual/after-the-fact Reviewer still inherits the old global
+    setting byte-for-byte.  Auto Mode migration recognizes only the scoped
+    ``review:auto:<root>`` value, maps true to result ``review_only``, and
+    always leaves permission review with the user.
+    """
+
+    raw = store.get_setting(f"review:auto:{root_frame_id}")
+    if raw is None:
+        return None
+    enabled = str(raw or "").strip().lower() in _LEGACY_TRUE
+    return {
+        "preset": "off",
+        "result_review_mode": "review_only" if enabled else "off",
+        "approvals_reviewer": "user",
+    }
+
+
+@dataclass(frozen=True)
+class ReviewPorts:
+    """Late-bound gateway providers used by :class:`ReviewService`."""
+
+    state_for: Callable[[str, str], ReviewState]
+    emitter_for: Callable[[str], EventSink]
+    llm_config_for: Callable[[ReviewState], Any]
+    # (evidence, llm_config, root_frame_id). The session id is not used by
+    # the reviewer itself: it is what lets the composition root apply the
+    # same team-mode LLM quota gate the turn loop applies, since this port
+    # reaches the provider without passing through ChatModel.
+    review_evidence: Callable[[dict, Any, str], dict]
+    providers: Callable[[], Mapping[str, dict]]
+    clean_api_key: Callable[[Any], str]
+    # A profile's api_key field holds a broker reference once migrated.
+    # Reading it raw would send that reference to the provider as if it
+    # were a key, failing auth in a way that looks like a bad key.
+    resolve_profile_key: Callable[[Mapping[str, Any]], str]
+    job_factory: Callable[[str, str], ReviewJob]
+    busy_error: Callable[[int, str], Exception]
+    run_reviewer: Callable[..., dict | None] | None = None
+    review_config_for: Callable[[ReviewState], Any] | None = None
+    artifact_excerpt: Callable[[dict], str | None] | None = None
+    thread_factory: Callable[..., Any] | None = None
+    event_factory: Callable[[], threading.Event] | None = None
+    now: Callable[[], float] | None = None
+    # `ModelProfileService.credential`: the one rule for what a profile is
+    # dispatched under (`.usable`, `.api_key`). Without it a profile the
+    # Reviewer moves to is dispatched under its own key or none.
+    profile_credential: Callable[[Mapping[str, Any]], Any] | None = None
+    author_config_for: Callable[[ReviewState], Any] | None = None
+    session_credential: Callable[[Any, str], Any] | None = None
+
+
+class ReviewService:
+    """Build evidence, run constrained reviews, and coordinate manual jobs."""
+
+    _RESTORABLE_FRAME_STATUSES = frozenset(
+        {"ready", "done", "failed", "cancelled", "completed", "success"}
+    )
+
+    def __init__(
+        self,
+        *,
+        store: ReviewStore | ReviewStoreProvider,
+        lock: Any,
+        jobs: MutableMapping[str, ReviewJob],
+        ports: ReviewPorts,
+    ) -> None:
+        self._store_source = store
+        self.lock = lock
+        self.jobs = jobs
+        self.ports = ports
+        self.operations: dict[str, threading.Event] = {}
+        self.provider_calls: dict[str, threading.Event] = {}
+
+    @property
+    def store(self) -> ReviewStore:
+        source = self._store_source
+        return source() if callable(source) else source
+
+    def _event(self) -> threading.Event:
+        factory = self.ports.event_factory or threading.Event
+        return factory()
+
+    def _thread(self, **kwargs: Any):
+        factory = self.ports.thread_factory or threading.Thread
+        return factory(**kwargs)
+
+    def _now(self) -> float:
+        return (self.ports.now or time.time)()
+
+    def auto_enabled(self, root_frame_id: str) -> bool:
+        value = self.store.get_setting(f"review:auto:{root_frame_id}")
+        if value is None:
+            value = self.store.get_setting("auto_review_enabled", "0")
+        return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+    def llm_config(self, state: ReviewState):
+        """Resolve the Reviewer model while retaining the agent-model sentinel."""
+        config = self.ports.llm_config_for(state)
+        timeout = min(float(config.timeout_s), 45.0)
+        if osd_slots_configured(self.store):
+            dispatch = resolve_osd_review(self.store, config)
+            return dispatch.config or config
+        local_model = self.store.get_setting(f"review:model:{state.root_frame_id}")
+        if local_model == "__agent__":
+            model = None
+        else:
+            model = local_model
+        if local_model is None and not model:
+            model = self.store.get_setting("reviewer_model")
+        overrides: dict = {"timeout_s": timeout}
+        model = (model or "").strip()
+        profile: Mapping[str, Any] | None = None
+        if model:
+            profile = next(
+                (
+                    item
+                    for item in self.store.list_model_profiles()
+                    if str(item.get("model") or "").strip() == model
+                ),
+                None,
+            )
+            provider = str((profile or {}).get("provider") or "").strip()
+            if not provider:
+                provider = next(
+                    (
+                        name
+                        for name, spec in self.ports.providers().items()
+                        if str(spec.get("model") or "").strip() == model
+                    ),
+                    "",
+                )
+            overrides["model"] = model
+            if provider:
+                overrides["provider"] = provider
+            if profile is not None or (provider and provider != config.provider):
+                # Empty means this profile's provider/environment default,
+                # never the agent's possibly unrelated proxy or LAN endpoint.
+                overrides["base_url"] = str(
+                    (profile or {}).get("base_url") or ""
+                ).strip()
+        try:
+            reviewer = dataclasses.replace(config, **overrides)
+        except Exception:  # noqa: BLE001 - preserve the agent config fallback
+            return config
+        # Always assign after replace: __post_init__ refills an intentionally
+        # empty key from the environment even when the destination stayed put.
+        if _destination(reviewer) != _destination(config) or (
+            profile and profile.get("api_key")
+        ):
+            reviewer.api_key = self._profile_api_key(
+                profile
+                if profile is not None
+                else {
+                    "provider": reviewer.provider,
+                    "base_url": reviewer.base_url,
+                    "model": reviewer.model,
+                }
+            )
+        else:
+            reviewer.api_key = config.api_key
+        if profile is not None:
+            reviewer.review_profile_id = profile.get("id")
+            reviewer.review_profile_revision = profile.get("revision")
+        return reviewer
+
+    def _profile_api_key(self, profile: Mapping[str, Any]) -> str:
+        if self.ports.profile_credential is None:
+            return self.ports.resolve_profile_key(profile)
+        credential = self.ports.profile_credential(profile)
+        return str(credential.api_key or "") if credential.usable else ""
+
+    @staticmethod
+    def artifact_excerpt(artifact: dict) -> str | None:
+        path = artifact.get("path")
+        if not path or not Path(path).is_file():
+            return None
+        filename = str(artifact.get("filename") or path).lower()
+        content_type = str(artifact.get("content_type") or "").lower()
+        readable = (
+            content_type.startswith("text/")
+            or content_type
+            in {
+                "application/json",
+                "application/xml",
+                "application/javascript",
+            }
+            or filename.endswith((".md", ".txt", ".csv", ".tsv", ".json", ".py", ".r"))
+        )
+        if not readable:
+            return None
+        try:
+            # Read-bounded, for the reason `artifact_refs._read_snapshot` gives:
+            # slicing after `read_bytes()` caps the excerpt, not the allocation.
+            # This is the only other instance of that pattern in `openai4s/`,
+            # and fixing one of two is the defect this ticket already is.
+            with Path(path).open("rb") as handle:
+                data = handle.read(8_000)
+        except OSError:
+            return None
+        return data.decode("utf-8", errors="replace")
+
+    def run(
+        self,
+        state: ReviewState,
+        emit: EventSink,
+        *,
+        user_text: str,
+        assistant_text: str,
+        artifact_versions_before: dict[str, str | None],
+        cell_count_before: int,
+        step_count_before: int = 0,
+        mode: str = "auto",
+    ) -> dict | None:
+        """Persist and stream one constrained Reviewer step."""
+        root_frame_id = state.root_frame_id
+        step_id = f"review-{uuid.uuid4().hex[:12]}"
+        dispatch = None
+        if osd_slots_configured(self.store):
+            author_config_for = (
+                self.ports.author_config_for or self.ports.llm_config_for
+            )
+            dispatch = resolve_osd_review(self.store, author_config_for(state))
+            if dispatch.config is None:
+                skipped = dispatch.slots.review_mode == "off"
+                return {
+                    "verdict": "skipped" if skipped else "unavailable",
+                    "summary": dispatch.selection["reason"],
+                    "reviewer_selection": dispatch.selection["selection"],
+                }
+            config = dispatch.config
+            if self.ports.session_credential:
+                config = self.ports.session_credential(config, root_frame_id)
+        else:
+            config_provider = self.ports.review_config_for or self.llm_config
+            config = config_provider(state)
+        self.store.add_step(
+            step_id=step_id,
+            frame_id=root_frame_id,
+            kind="review",
+            title="Reviewer",
+            input={"mode": mode, "model": config.model or None},
+            status="running",
+        )
+        emit(
+            {
+                "type": "step",
+                "frame_id": root_frame_id,
+                "step_id": step_id,
+                "kind": "review",
+                "title": "Reviewer",
+                "input": {"mode": mode, "model": config.model or None},
+                "status": "running",
+            }
+        )
+        try:
+            artifacts = self.store.list_artifacts({"root_frame_id": root_frame_id})
+            changed = []
+            changed_total = 0
+            for artifact in artifacts:
+                artifact_id = artifact.get("artifact_id") or artifact.get("id")
+                if not artifact_id:
+                    continue
+                latest = artifact.get("latest_version_id")
+                if (
+                    artifact_id in artifact_versions_before
+                    and artifact_versions_before[artifact_id] == latest
+                ):
+                    continue
+                changed_total += 1
+                if len(changed) >= 64:
+                    continue
+                resolved_path = artifact.get(
+                    "path"
+                ) or self.store.resolve_artifact_path(artifact_id)
+                artifact_with_path = {**artifact, "path": resolved_path}
+                item = {
+                    "artifact_id": artifact_id,
+                    "filename": artifact.get("filename"),
+                    "content_type": artifact.get("content_type"),
+                    "size_bytes": artifact.get("size_bytes"),
+                    "latest_version_id": latest,
+                    "exists": bool(resolved_path and Path(resolved_path).is_file()),
+                }
+                excerpt = (
+                    (self.ports.artifact_excerpt or self.artifact_excerpt)(
+                        artifact_with_path
+                    )
+                    if len(changed) < 12
+                    else None
+                )
+                if excerpt:
+                    item["excerpt"] = excerpt
+                changed.append(item)
+
+            cells = self.store.list_cells(root_frame_id)[cell_count_before:]
+            execution = []
+            for cell in cells[-24:]:
+                execution.append(
+                    {
+                        "cell_index": cell.get("cell_index"),
+                        "source": str(cell.get("code") or "")[:5_000],
+                        "stdout": str(cell.get("stdout") or "")[:4_000],
+                        "stderr": str(cell.get("stderr") or "")[:2_000],
+                        "error": str(cell.get("error") or "")[:2_000],
+                        "status": cell.get("status"),
+                        "files_written": cell.get("files_written") or [],
+                        "files_read": cell.get("files_read") or [],
+                    }
+                )
+
+            tool_evidence = []
+            tool_start = max(
+                step_count_before,
+                self.store.step_count(root_frame_id) - 200,
+            )
+            for step in self.store.list_steps(
+                root_frame_id,
+                start=tool_start,
+                limit=200,
+            )[-32:]:
+                if step.get("kind") == "review":
+                    continue
+                tool_evidence.append(
+                    {
+                        "kind": step.get("kind"),
+                        "title": step.get("title"),
+                        "status": step.get("status"),
+                        "summary": step.get("summary"),
+                        "input": step.get("input"),
+                        "output": step.get("output"),
+                    }
+                )
+
+            evidence = {
+                "user_request": user_text[:16_000],
+                "final_answer": assistant_text[:24_000],
+                "submitted_output": getattr(
+                    getattr(state, "dispatcher", None),
+                    "last_output",
+                    None,
+                ),
+                "execution": execution,
+                "tool_evidence": tool_evidence,
+                "changed_artifacts": changed,
+                "changed_artifact_count": changed_total,
+                "omitted_artifact_count": max(0, changed_total - len(changed)),
+            }
+            if state.cancel.is_set():
+                output = {
+                    "verdict": "cancelled",
+                    "provider_call": "not_started",
+                }
+                self.store.update_step(
+                    step_id,
+                    status="cancelled",
+                    output=output,
+                    summary="Review cancelled",
+                )
+                emit(
+                    {
+                        "type": "step_update",
+                        "frame_id": root_frame_id,
+                        "step_id": step_id,
+                        "status": "cancelled",
+                        "output": output,
+                        "summary": "Review cancelled",
+                    }
+                )
+                return None
+
+            review_done = self._event()
+            review_cancelled = self._event()
+            review_box: dict = {}
+            with self.lock:
+                previous = self.provider_calls.get(root_frame_id)
+                if previous is not None and not previous.is_set():
+                    raise RuntimeError("a previous review call is still finishing")
+                self.provider_calls[root_frame_id] = review_done
+
+            def invoke_review() -> None:
+                try:
+                    review_box["result"] = self.ports.review_evidence(
+                        evidence,
+                        config,
+                        root_frame_id,
+                    )
+                except Exception as review_error:  # noqa: BLE001
+                    review_box["error"] = review_error
+                finally:
+                    # Account on the captured call before publishing completion.
+                    # Stop may have released its owner; the next review cannot
+                    # inherit this result or bypass its late usage.
+                    from openai4s.storage.governance import record_review_llm_usage
+
+                    result = review_box.get("result") or {}
+                    usage = result.get(
+                        "usage", getattr(review_box.get("error"), "usage", None)
+                    )
+                    charge = "result" in review_box or not getattr(
+                        review_box.get("error"), "llm_not_started", False
+                    )
+                    # Two writers, two trys. The legacy per-frame counter is a
+                    # display projection; the governance row is the ledger the
+                    # quota check reads. Sharing one `except: pass` meant a
+                    # failed counter write -- a closed Store generation on this
+                    # detached thread is the live case -- silently skipped the
+                    # ledger too, so the spend simply disappeared.
+                    if charge:
+                        try:
+                            from openai4s.llm.usage import measured_usage
+
+                            counters = measured_usage(usage)
+                            self.store.add_frame_tokens(
+                                root_frame_id,
+                                input_tokens=counters.get("input_tokens", 0),
+                                output_tokens=counters.get("output_tokens", 0),
+                            )
+                        except Exception:  # accounting must not replace the result
+                            pass
+                        try:
+                            record_review_llm_usage(self.store, root_frame_id, usage)
+                        except Exception:  # noqa: BLE001 - same contract
+                            pass
+                    review_done.set()
+                    with self.lock:
+                        if self.provider_calls.get(root_frame_id) is review_done:
+                            self.provider_calls.pop(root_frame_id, None)
+                    if review_cancelled.is_set():
+                        finished_output = {
+                            "verdict": "cancelled",
+                            "provider_call": "finished",
+                        }
+                        try:
+                            self.store.update_step(
+                                step_id,
+                                status="cancelled",
+                                output=finished_output,
+                                summary="Review cancelled",
+                            )
+                            emit(
+                                {
+                                    "type": "step_update",
+                                    "frame_id": root_frame_id,
+                                    "step_id": step_id,
+                                    "status": "cancelled",
+                                    "output": finished_output,
+                                    "summary": "Review cancelled",
+                                }
+                            )
+                        except Exception:  # noqa: BLE001 - best-effort cleanup
+                            pass
+
+            self._thread(
+                target=invoke_review,
+                name=f"openai4s-review-call-{root_frame_id}",
+                daemon=True,
+            ).start()
+            while not review_done.wait(0.2):
+                if state.cancel.is_set():
+                    review_cancelled.set()
+                    output = {
+                        "verdict": "cancelled",
+                        "provider_call": "finishing",
+                    }
+                    self.store.update_step(
+                        step_id,
+                        status="cancelled",
+                        output=output,
+                        summary=("Review cancelled · provider request finishing"),
+                    )
+                    emit(
+                        {
+                            "type": "step_update",
+                            "frame_id": root_frame_id,
+                            "step_id": step_id,
+                            "status": "cancelled",
+                            "output": output,
+                            "summary": (
+                                "Review cancelled · provider request finishing"
+                            ),
+                        }
+                    )
+                    return None
+
+            if review_box.get("error") is not None:
+                raise review_box["error"]
+            result = review_box["result"]
+            if dispatch is not None:
+                result["reviewer_selection"] = dispatch.selection["selection"]
+                result["same_model_independent_session"] = dispatch.selection[
+                    "same_identity"
+                ]
+            result["reviewed_artifacts"] = [
+                artifact["artifact_id"] for artifact in changed
+            ]
+            summary = result.get("summary") or "No issues found"
+            self.store.update_step(
+                step_id,
+                status="done",
+                output=result,
+                summary=summary,
+            )
+            emit(
+                {
+                    "type": "step_update",
+                    "frame_id": root_frame_id,
+                    "step_id": step_id,
+                    "status": "done",
+                    "output": result,
+                    "summary": summary,
+                }
+            )
+            return result
+        except Exception as error:  # noqa: BLE001 - review never fails main work
+            output = {"error": str(error)[:500], "verdict": "unavailable"}
+            self.store.update_step(
+                step_id,
+                status="error",
+                output=output,
+                summary="Review unavailable",
+            )
+            emit(
+                {
+                    "type": "step_update",
+                    "frame_id": root_frame_id,
+                    "step_id": step_id,
+                    "status": "error",
+                    "output": output,
+                    "summary": "Review unavailable",
+                }
+            )
+            return None
+
+    def cancel(self, root_frame_id: str) -> None:
+        """Reserve cancellation even before the session state is available."""
+        with self.lock:
+            self.cancel_locked(root_frame_id)
+
+    def cancel_locked(self, root_frame_id: str) -> None:
+        """Set a pending operation's signal while the shared lock is held."""
+        pending = self.operations.get(root_frame_id)
+        if pending is not None:
+            pending.set()
+
+    def call_inflight(self, root_frame_id: str) -> bool:
+        """Return whether an operation or uncancellable provider call remains."""
+        with self.lock:
+            if root_frame_id in self.operations:
+                return True
+            provider_call = self.provider_calls.get(root_frame_id)
+            return bool(provider_call is not None and not provider_call.is_set())
+
+    def submit(self, root_frame_id: str, project_id: str) -> ReviewJob:
+        """Run an on-demand Reviewer without adding conversation messages."""
+        job = self.ports.job_factory(
+            f"review-job-{uuid.uuid4().hex[:12]}",
+            root_frame_id,
+        )
+        operation_cancel = self._event()
+        with self.lock:
+            provider_call = self.provider_calls.get(root_frame_id)
+            if root_frame_id in self.operations or (
+                provider_call is not None and not provider_call.is_set()
+            ):
+                raise self.ports.busy_error(
+                    409,
+                    "a previous review call is still finishing",
+                )
+            done = [
+                job_id
+                for job_id, existing in self.jobs.items()
+                if existing.done.is_set()
+                and (self._now() - (existing.finished_at or 0)) > 300
+            ]
+            for job_id in done:
+                self.jobs.pop(job_id, None)
+            self.operations[root_frame_id] = operation_cancel
+            self.jobs[job.job_id] = job
+
+        def target() -> None:
+            emit = self.ports.emitter_for(root_frame_id)
+            frame_status = "ready"
+            job_result: dict | None = None
+            job_error: str | None = None
+            try:
+                state = self.ports.state_for(root_frame_id, project_id)
+                with state.execution_barrier():
+                    current_frame = self.store.get_frame(root_frame_id) or {}
+                    frame_status = str(current_frame.get("status") or "ready")
+                    if frame_status not in self._RESTORABLE_FRAME_STATUSES:
+                        frame_status = "ready"
+                        self.store.update_frame(
+                            root_frame_id,
+                            status=frame_status,
+                        )
+                    if operation_cancel.is_set():
+                        state.cancel.set()
+                    emit(
+                        {
+                            "type": "frame_update",
+                            "frame_id": root_frame_id,
+                            "status": "processing",
+                        }
+                    )
+                    branch_reader = getattr(self.store, "list_branch_messages", None)
+                    active_branch = getattr(self.store, "active_session_branch", None)
+                    if callable(branch_reader) and callable(active_branch):
+                        messages = branch_reader(
+                            root_frame_id,
+                            branch_id=active_branch(root_frame_id),
+                            limit=None,
+                        )[-1000:]
+                    else:
+                        message_count = self.store.message_count(root_frame_id)
+                        messages = self.store.list_messages(
+                            root_frame_id,
+                            start=max(0, message_count - 1000),
+                            limit=1000,
+                        )
+                    last_user = max(
+                        (
+                            index
+                            for index, message in enumerate(messages)
+                            if message.get("role") == "user"
+                        ),
+                        default=-1,
+                    )
+                    user_text = (
+                        str(messages[last_user].get("content") or "")
+                        if last_user >= 0
+                        else ""
+                    )
+                    assistant_text = "\n\n".join(
+                        str(message.get("content") or "")
+                        for message in messages[last_user + 1 :]
+                        if message.get("role") == "assistant"
+                    ).strip()
+                    reviewer = self.ports.run_reviewer or self.run
+                    result = reviewer(
+                        state,
+                        emit,
+                        user_text=user_text,
+                        assistant_text=assistant_text,
+                        artifact_versions_before={},
+                        cell_count_before=0,
+                        step_count_before=0,
+                        mode="manual",
+                    )
+                    job_status = "cancelled" if state.cancel.is_set() else "completed"
+                    job_result = {
+                        "status": job_status,
+                        "frame_id": root_frame_id,
+                        "review": result,
+                    }
+            except Exception as error:  # noqa: BLE001
+                job_error = str(error)
+            finally:
+                try:
+                    emit(
+                        {
+                            "type": "frame_update",
+                            "frame_id": root_frame_id,
+                            "status": frame_status,
+                        }
+                    )
+                except Exception:
+                    pass
+                with self.lock:
+                    if self.operations.get(root_frame_id) is operation_cancel:
+                        self.operations.pop(root_frame_id, None)
+                job.finish(result=job_result, error=job_error)
+
+        thread = self._thread(
+            target=target,
+            name=f"openai4s-review-{root_frame_id}",
+            daemon=True,
+        )
+        job.thread = thread
+        try:
+            thread.start()
+        except Exception:
+            with self.lock:
+                if self.operations.get(root_frame_id) is operation_cancel:
+                    self.operations.pop(root_frame_id, None)
+                self.jobs.pop(job.job_id, None)
+            raise
+        return job
+
+
+__all__ = ["ReviewPorts", "ReviewService", "legacy_auto_mode_selection"]
