@@ -73,6 +73,19 @@ rm -f "$RUNTIME/BUILD" 2>/dev/null || true
 rm -rf "$RUNTIME"/lib/python*/test "$RUNTIME"/lib/python*/idlelib \
        "$RUNTIME"/lib/python*/turtledemo "$RUNTIME"/lib/python*/lib2to3 2>/dev/null || true
 find "$RUNTIME" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+python3 - "$RUNTIME" "$STDPY_ROOT" <<'SCRUB'
+import pathlib, sys
+runtime, prefix = pathlib.Path(sys.argv[1]), sys.argv[2]
+for pat in ("_sysconfigdata*.py", "build-details.json", "*.pc"):
+    for f in runtime.rglob(pat):
+        if f.is_file():
+            txt = f.read_text(encoding="utf-8", errors="surrogateescape")
+            if prefix in txt:
+                f.write_text(txt.replace(prefix, "/install"), encoding="utf-8", errors="surrogateescape")
+SCRUB
+for dylib in "$RUNTIME"/lib/libpython*.dylib; do
+  [ -f "$dylib" ] && [ ! -L "$dylib" ] && install_name_tool -id "@rpath/$(basename "$dylib")" "$dylib"
+done
 RUNPY="$RUNTIME/bin/python3"
 echo "   runtime python: $("$RUNPY" -c 'import sys;print(sys.version.split()[0])')"
 
