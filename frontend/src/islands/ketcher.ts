@@ -23,7 +23,7 @@ export function openKetcher(a?: ArtifactRow | null, record?: number): void {
   const body = $("#modal-body");
   if (!body) return;
   const signal = beginPreviewRead(body);
-  body.innerHTML = "";
+  body.replaceChildren();
   const frame = el("iframe");
   const target = a ? artifactMetadataTarget(a) : null;
   const snapshot = target && (target.version_id || record != null) ? target : null;

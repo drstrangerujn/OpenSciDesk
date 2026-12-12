@@ -219,7 +219,7 @@ export function renderTableInto(holder: HTMLElement, fname: string, url: string)
     .catch((error: unknown) => {
       // A cancelled read (the cell was disposed) says nothing to the user.
       if (disposed || isArtifactReadAborted(error)) return;
-      holder.innerHTML = "";
+      holder.replaceChildren();
       const card = el("div", "nbc-artifact-error");
       card.setAttribute("role", "alert");
       card.appendChild(el("span", null, readFailureText(error)));

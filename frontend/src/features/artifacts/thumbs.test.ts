@@ -25,7 +25,11 @@ class Node {
   set innerHTML(value: string) {
     this.children = [];
     this.html = value;
+  }  replaceChildren(...nodes: unknown[]): void {
+    this.innerHTML = "";
+    for (const node of nodes) this.appendChild(node as never);
   }
+
   appendChild(child: Node): Node {
     this.children.push(child);
     return child;

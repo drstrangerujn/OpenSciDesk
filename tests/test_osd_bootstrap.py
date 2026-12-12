@@ -36,10 +36,11 @@ def test_telemetry_cannot_transmit(monkeypatch):
 
 
 def test_cli_version(capsys):
+    from openscidesk import __version__
     from openscidesk.cli import main
 
     assert main(["--version"]) == 0
-    assert capsys.readouterr().out == "OpenSciDesk 0.1.0\n"
+    assert capsys.readouterr().out == f"OpenSciDesk {__version__}\n"
 
 
 def test_cookie_age():
@@ -63,6 +64,7 @@ def test_scientific_connector_default(monkeypatch, value, expected):
 def test_authenticated_gateway_health_and_lazy_route(monkeypatch):
     from openai4s.config import Config
     from openai4s.server import gateway, local_auth
+    from openscidesk import __version__
 
     cfg = Config(host="127.0.0.1", port=0)
     with gateway.build_app_server(cfg) as server:
@@ -83,7 +85,7 @@ def test_authenticated_gateway_health_and_lazy_route(monkeypatch):
             assert json.load(response) == {
                 "ok": True,
                 "product": "OpenSciDesk",
-                "version": "0.1.0",
+                "version": __version__,
                 "telemetry_disabled": True,
                 "cookie_max_age_days": 30,
                 "pubmed_enabled": True,
@@ -120,9 +122,9 @@ def test_cli_launch_defaults_respect_explicit_overrides(monkeypatch, command):
     launch_defaults = {
         "OPENAI4S_STAGE1_TRUSTED_DELIVERY": "1",
         "OPENAI4S_STAGE2_AUTO_RUN_STORAGE": "1",
-        "OPENAI4S_STAGE3_SCIENTIFIC_REVIEW_SHADOW": "1",
-        "OPENAI4S_STAGE4_REVIEW_COMPLETION_GATE": "1",
-        "OPENAI4S_STAGE5_AUTO_REPAIR": "1",
+        "OPENAI4S_STAGE3_SCIENTIFIC_REVIEW_SHADOW": "0",
+        "OPENAI4S_STAGE4_REVIEW_COMPLETION_GATE": "0",
+        "OPENAI4S_STAGE5_AUTO_REPAIR": "0",
         "OPENAI4S_STAGE8_LIVE_NOTEBOOK_LINEAGE": "1",
         "OPENAI4S_STAGE9_ARTIFACT_WORKBENCH": "1",
         "OPENAI4S_STAGE10_SCIENTIFIC_CONNECTORS": "0",
@@ -131,6 +133,7 @@ def test_cli_launch_defaults_respect_explicit_overrides(monkeypatch, command):
     }
     for name in launch_defaults:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("OPENSCIDESK_REVIEW_SLOTS", raising=False)
     monkeypatch.setenv("OPENAI4S_STAGE10_SCIENTIFIC_CONNECTORS", "0")
     monkeypatch.setenv("OPENAI4S_RESULT_REVIEW_MODE", "review_only")
     argv = [command, "--help"]
@@ -155,6 +158,7 @@ def test_cli_launch_defaults_respect_explicit_overrides(monkeypatch, command):
             "OPENSCIDESK_PRODUCT_NAME",
             "OPENSCIDESK_CLI_NAME",
             "OPENSCIDESK_LOCAL_NO_AUTH",
+            "OPENSCIDESK_REVIEW_SLOTS",
         ):
             if name not in {
                 "OPENAI4S_STAGE10_SCIENTIFIC_CONNECTORS",

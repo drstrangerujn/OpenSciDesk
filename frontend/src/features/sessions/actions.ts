@@ -98,7 +98,7 @@ export async function showContextUsage(): Promise<void> {
   if (dl) dl.style.display = "none";
   const body = $("#modal-body");
   if (!body) return;
-  body.innerHTML = "";
+  body.replaceChildren();
   const card = document.createElement("div");
   card.className = "prov-card";
   const h = document.createElement("div");

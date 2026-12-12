@@ -499,3 +499,53 @@ def test_parse_manual_callback_and_manual_login(tmp_path, provider):
     assert status["available"] is True
     assert auth.plan_access_token(tmp_path) != ""
 
+
+def test_web_login_loopback_and_manual_complete_roundtrip(tmp_path, provider):
+    started = auth.start_web_login(tmp_path, mode="loopback", timeout=15)
+    assert started["mode"] == "loopback"
+    assert started["state"] == "pending"
+    assert started["start_url"].startswith("http://127.0.0.1:")
+    assert "access_token" not in json.dumps(started)
+
+    provider.browser(started["start_url"])
+    deadline = time.monotonic() + 5.0
+    status = auth.web_login_status(tmp_path)
+    while status["state"] in ("pending", "completing") and time.monotonic() < deadline:
+        time.sleep(0.05)
+        status = auth.web_login_status(tmp_path)
+    assert status["state"] == "completed"
+    assert status["active"] is False
+    assert auth.plan_access_token(tmp_path) != ""
+
+    # Manual-mode web login + explicit cancel checks.
+    manual_dir = tmp_path / "manual-instance"
+    manual_started = auth.start_web_login(manual_dir, mode="manual", timeout=15)
+    assert manual_started["mode"] == "manual"
+    assert manual_started["start_url"] == ""
+    parts = urlsplit(manual_started["authorization_url"])
+    provider.authorization = parse_qs(parts.query)
+    state = provider.authorization["state"][0]
+    redirect = provider.authorization["redirect_uri"][0]
+    callback = (
+        redirect
+        + "?"
+        + urlencode({"code": provider.code, "client_id": provider.client_id, "state": state})
+    )
+    with pytest.raises(auth.PlanAuthError):
+        auth.complete_web_login(
+            manual_dir, attempt_id="wrong-id", callback_url=callback
+        )
+    assert auth.web_login_status(manual_dir)["state"] == "pending"
+
+    completed = auth.complete_web_login(
+        manual_dir, attempt_id=manual_started["attempt_id"], callback_url=callback
+    )
+    assert completed["available"] is True
+    assert auth.plan_access_token(manual_dir) != ""
+
+    third = auth.start_web_login(manual_dir, mode="loopback", timeout=15)
+    assert third["state"] == "pending"
+    cancelled = auth.cancel_web_login()
+    assert cancelled["state"] == "cancelled"
+    assert cancelled["active"] is False
+

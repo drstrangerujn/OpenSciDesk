@@ -4,7 +4,9 @@
  * Port of app.js `messagesAtBottom` / `paintJumpPill` / `down` / `updateJumpPill`
  * (12934-12942) and the unthrottled `$("#messages").onscroll` (13384). `down()`
  * no longer writes `scrollTop` synchronously (that was the forced layout at
- * 5509).
+ * 5509). The former `#osd-scroll-progress` top bar is folded away — the
+ * ReadingRingMenu is the one compact progress indicator (MWG P1: no stacked
+ * floating badges).
  */
 
 import { _msgEarlierLoading, msgHasEarlier } from "../../stores/session";
@@ -39,18 +41,10 @@ export function paintJumpPill(): void {
   const m = messagesHost();
   const pill = $("#jump-pill");
   if (!m) return;
-  if (pill) pill.classList.toggle("hidden", messagesAtBottom(m, 60));
+  if (pill?.classList) pill.classList.toggle("hidden", messagesAtBottom(m, 60));
   const max = Math.max(0, m.scrollHeight - m.clientHeight);
   const ratio = max > 80 ? Math.min(1, Math.max(0, m.scrollTop / max)) : 0;
   updateReadingProgress(ratio, max > 240);
-  if (typeof document !== "undefined" && typeof document.getElementById === "function") {
-    const progress = document.getElementById("osd-scroll-progress");
-    const bar = progress?.firstElementChild as HTMLElement | null;
-    if (progress && bar) {
-      bar.style.setProperty("--osd-scroll-progress", String(ratio));
-      progress.dataset.visible = max > 80 && m.scrollTop > 8 ? "true" : "false";
-    }
-  }
 }
 
 function flushScroll(): void {

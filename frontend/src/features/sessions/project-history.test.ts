@@ -29,7 +29,11 @@ class Node {
     add: (cls: string) => { if (!this.classList.contains(cls)) this.className += ` ${cls}`; },
     remove: (cls: string) => { this.className = this.className.split(" ").filter((item) => item !== cls).join(" "); },
   };
-  set innerHTML(_value: string) { this.children = []; this.textContent = ""; }
+  set innerHTML(_value: string) { this.children = []; this.textContent = ""; }  replaceChildren(...nodes: unknown[]): void {
+    this.innerHTML = "";
+    for (const node of nodes) this.appendChild(node as never);
+  }
+
   setAttribute(key: string, value: string) { this.attrs[key] = value; }
   appendChild(child: Node) { this.children.push(child); return child; }
   all(): Node[] { return [this, ...this.children.flatMap((child) => child.all())]; }

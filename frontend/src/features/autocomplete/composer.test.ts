@@ -34,7 +34,11 @@ class El {
   classList = { add() {}, remove() {}, toggle() {}, contains: () => false };
   set innerHTML(_v: string) {
     this.children = [];
+  }  replaceChildren(...nodes: unknown[]): void {
+    this.innerHTML = "";
+    for (const node of nodes) this.appendChild(node as never);
   }
+
   appendChild(child: El): El {
     child.parentNode = this;
     this.children.push(child);

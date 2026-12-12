@@ -55,7 +55,11 @@ class El {
   set innerHTML(_value: string) {
     this.children = [];
     this.text = "";
+  }  replaceChildren(...nodes: unknown[]): void {
+    this.innerHTML = "";
+    for (const node of nodes) this.appendChild(node as never);
   }
+
   get firstChild(): El | null {
     return this.children[0] ?? null;
   }

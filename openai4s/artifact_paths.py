@@ -3,11 +3,36 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 JUNK_DIR_SEGMENTS = frozenset(
     {"__pycache__", "node_modules", "site-packages", "venv", ".osd_pylibs", ".osd_rlibs"}
 )
+
+_INTERNAL_JSON_NAME = re.compile(
+    r"science-[a-z0-9_-]+-[0-9a-f]{8,16}\.json|context-output-[0-9a-f]{8,32}\.json",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def _is_ephemeral_job_log(path: str) -> bool:
+    parts = Path(path.replace("\\", "/").strip()).parts
+    if not parts:
+        return False
+    name = parts[-1].lower()
+    return name == "stderr.log" or (
+        len(parts) == 3
+        and parts[0].lower() == "hpc"
+        and parts[1].lower().startswith("job-")
+        and name == "stdout.log"
+    )
+
+
+def is_internal_plumbing_artifact(path: str) -> bool:
+    """Identify search receipts, context spillovers, and job logs by path."""
+    name = Path(path.replace("\\", "/")).name
+    return _is_ephemeral_job_log(path) or bool(_INTERNAL_JSON_NAME.fullmatch(name))
 
 
 def ignored_artifact_path(path: Path) -> bool:

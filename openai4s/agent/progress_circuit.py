@@ -14,7 +14,14 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from typing import Any, Mapping, Protocol, Sequence
 
-from .actions import Action, CodeCell, FinalizeAction, NativeToolBatch
+from .actions import (
+    EXECUTE_CELL_NAME,
+    Action,
+    CodeCell,
+    ExecuteCellAction,
+    FinalizeAction,
+    NativeToolBatch,
+)
 from .models import ExecutionOutcome, ModelReply, RunState
 
 #: An Engine ``stop_reason`` (and the ``frame_update.code`` a failed turn
@@ -38,6 +45,12 @@ PROGRESS_REASONS = frozenset(
 )
 
 SAME_ACTION_THRESHOLD = 3
+#: Remote SSH/HPC jobs polled via ``compute_result`` legitimately report
+#: ``status="running"`` across many consecutive polls before finishing. Keep a
+#: bounded ceiling so truly stuck polls still stop, without killing active jobs
+#: after 3 quick checks.
+COMPUTE_POLL_SAME_ACTION_THRESHOLD = 15
+_ACTIVE_COMPUTE_STATUSES = frozenset({"running", "queued", "pending", "starting"})
 MALFORMED_THRESHOLD = 2
 SIMILAR_ERROR_THRESHOLD = 2
 LONG_TEXT_THRESHOLD = 3
@@ -209,6 +222,7 @@ class ProgressCircuit:
     #: arguments -- and it is progress exactly when the answer moves.
     same_result_digest: str | None = None
     same_action_streak: int = 0
+    _active_compute_poll: bool = False
     malformed_streak: int = 0
     error_fingerprint: str | None = None
     error_streak: int = 0
@@ -222,7 +236,7 @@ class ProgressCircuit:
         return self.trip_reason in PROGRESS_REASONS
 
     def observe_routed_action(self, action: Action | None, reply: ModelReply) -> None:
-        """A prose reply is observed here; native/code/finalize wait for execution.
+        """Observe prose here and defer executable actions until their outcome.
 
         Every trip is enforced at the next turn boundary (the Engine checks
         ``tripped`` before calling the model again), so the current group's
@@ -232,7 +246,9 @@ class ProgressCircuit:
         never fire.
         """
 
-        if isinstance(action, (NativeToolBatch, CodeCell, FinalizeAction)):
+        if isinstance(
+            action, (NativeToolBatch, CodeCell, FinalizeAction, ExecuteCellAction)
+        ):
             return
         self.observe_assistant_text(reply.content)
 
@@ -244,6 +260,9 @@ class ProgressCircuit:
             return
         if isinstance(action, FinalizeAction):
             self.observe_finalize(action.call, outcome.history_messages)
+            return
+        if isinstance(action, ExecuteCellAction):
+            self.observe_execute_cell(action.call, outcome.history_messages)
             return
         if isinstance(action, CodeCell):
             self.observe_code_progress()
@@ -270,6 +289,14 @@ class ProgressCircuit:
             return
         self.observe_native_batch((call,), results)
 
+    def observe_execute_cell(
+        self, call: _CallLike, results: Sequence[Mapping[str, Any]]
+    ) -> None:
+        if results and not any(result.get("is_error") for result in results):
+            self.observe_code_progress()
+        else:
+            self.observe_native_batch((call,), results)
+
     def observe_native_batch(
         self,
         calls: Sequence[_CallLike],
@@ -292,6 +319,7 @@ class ProgressCircuit:
         # is redacted, so across a restart a secret-bearing answer reads as
         # "moved" -- the side that does not count.
         digest = fingerprint_native_results(results) if results else None
+        self._active_compute_poll = _is_active_compute_poll(calls, results)
         if fingerprint == self.same_action_fingerprint and (
             digest is None or digest == self.same_result_digest
         ):
@@ -337,7 +365,11 @@ class ProgressCircuit:
     def observe_group(self, group: Mapping[str, Any]) -> None:
         kind = str(group.get("kind") or "")
         if kind == _NATIVE_KIND:
-            self.observe_native_batch(*_group_calls_and_results(group))
+            calls, results = _group_calls_and_results(group)
+            if len(calls) == 1 and calls[0].name == EXECUTE_CELL_NAME:
+                self.observe_execute_cell(calls[0], results)
+            else:
+                self.observe_native_batch(calls, results)
             return
         if kind == _FINALIZE_KIND:
             # The ledger writes a finalize group exactly like a one-call
@@ -391,6 +423,7 @@ class ProgressCircuit:
         self.same_action_fingerprint = None
         self.same_result_digest = None
         self.same_action_streak = 0
+        self._active_compute_poll = False
         self.empty_reply_streak = 0
 
     def _reset_error(self) -> None:
@@ -400,7 +433,12 @@ class ProgressCircuit:
     def _maybe_trip(self) -> None:
         if self.trip_reason is not None:
             return
-        if self.same_action_streak >= SAME_ACTION_THRESHOLD:
+        same_action_limit = (
+            COMPUTE_POLL_SAME_ACTION_THRESHOLD
+            if self._active_compute_poll
+            else SAME_ACTION_THRESHOLD
+        )
+        if self.same_action_streak >= same_action_limit:
             self.trip_reason = PROGRESS_REASON_SAME_ACTION
             return
         if self.malformed_streak >= MALFORMED_THRESHOLD:
@@ -445,6 +483,36 @@ def _call_is_malformed(call: _CallLike) -> bool:
     if call.parse_error:
         return True
     return call.arguments is None
+
+
+def _is_active_compute_poll(
+    calls: Sequence[_CallLike],
+    results: Sequence[Mapping[str, Any]] | None,
+) -> bool:
+    """True when a batch only polls an active remote compute job."""
+    if not calls or not results:
+        return False
+    if not all(str(getattr(c, "name", "") or "") == "compute_result" for c in calls):
+        return False
+    saw_active = False
+    for msg in results:
+        if not isinstance(msg, Mapping) or msg.get("is_error"):
+            return False
+        raw = str(msg.get("content") or "")
+        brace = raw.find("{")
+        if brace < 0:
+            return False
+        try:
+            parsed = json.loads(raw[brace:])
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(parsed, Mapping):
+            return False
+        status = str(parsed.get("status") or "").strip().lower()
+        if status not in _ACTIVE_COMPUTE_STATUSES:
+            return False
+        saw_active = True
+    return saw_active
 
 
 def _finalize_accepted(results: Sequence[Mapping[str, Any]] | None) -> bool:

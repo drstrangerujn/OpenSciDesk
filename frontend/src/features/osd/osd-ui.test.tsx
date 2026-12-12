@@ -7,6 +7,7 @@ import { Shell } from "../../components/dashboard/Shell";
 import { Customize } from "../../components/customize/Customize";
 import { ConnectorSettings } from "./ConnectorSettings";
 import { FastReviewPill } from "./DualSlotBar";
+import { EvidenceMemoryManager } from "./EvidenceMemory";
 import { LineagePane } from "./LineagePane";
 import { closeCust, openCust } from "../customize/actions";
 import { setCustomizeExpertMode } from "../customize/state";
@@ -57,7 +58,7 @@ describe("OpenSciDesk workbench", () => {
     }
   });
 
-  it("starts in Simple mode (4 core tabs) and reveals all 10 tabs plus subsections in Expert mode", async () => {
+  it("starts in Simple mode (5 core tabs) and reveals all 10 tabs plus subsections in Expert mode", async () => {
     await act(() => {
       openCust();
       render(<Customize />, root);
@@ -154,6 +155,78 @@ describe("OpenSciDesk review and documents", () => {
     await vi.waitFor(() => expect(panel.textContent).toContain("团队模式"));
     expect(panel.querySelector("button")).toBeNull();
     expect(panel.textContent).not.toContain("chatgpt-plan login");
+  });
+
+  it("supports one-click ChatGPT sign-in, manual callback completion, and plan-only quota guidance", async () => {
+    let planState: "login_required" | "ready" = "login_required";
+    let pollCount = 0;
+    const opened: string[] = [];
+    vi.stubGlobal("open", vi.fn((url: string) => {
+      opened.push(url);
+      return null;
+    }));
+    const requests = mockRoutes({
+      "/models/chatgpt-plan": () =>
+        planState === "ready"
+          ? { state: "ready", available: true, models: [{ slug: "gpt-6.2-sol", display_name: "GPT-6.2 Sol" }] }
+          : { state: "login_required", available: false, models: [] },
+      "/models/chatgpt-plan/login/start": () => ({
+        ok: true,
+        attempt_id: "att-1",
+        mode: "loopback",
+        state: "pending",
+        start_url: "http://127.0.0.1:41234/start/abc",
+        authorization_url: "https://auth.openai.com/api/accounts/authorize?state=s",
+        redirect_uri: "http://127.0.0.1:41234/auth/callback",
+        expires_in: 300,
+      }),
+      "/models/chatgpt-plan/login/status": () => {
+        pollCount += 1;
+        return { active: true, attempt_id: "att-1", mode: "loopback", state: "pending" };
+      },
+      "/models/chatgpt-plan/login/complete": () => {
+        planState = "ready";
+        return { state: "ready", available: true, models: [{ slug: "gpt-6.2-sol", display_name: "GPT-6.2 Sol" }] };
+      },
+      "/models/profiles": () => ({
+        profiles: [
+          { id: "chatgpt_plan:gpt-6.2-sol", provider: "chatgpt_plan", model: "gpt-6.2-sol", available: planState === "ready" },
+          { id: "chatgpt_plan:gpt-6-luna", provider: "chatgpt_plan", model: "gpt-6-luna", is_fast_tier: true, available: planState === "ready" },
+        ],
+      }),
+      "/models/slots": () => ({
+        slots: { author_profile_id: "", reviewer_profile_id: "", review_mode: "auto_fix", reviewer_token_ratio_cap: 0.15, max_repair_rounds: 5 },
+        plan_only: planState === "ready",
+        effective_max_repair_rounds: planState === "ready" ? 2 : 5,
+      }),
+    });
+    await act(() => {
+      openCust("models");
+      render(<Customize />, root);
+    });
+    const planPanel = root.querySelector("#osd-chatgpt-plan")!;
+    const signInBtn = await vi.waitFor(() => button("使用 ChatGPT 账号登录", planPanel));
+    await act(async () => {
+      signInBtn.click();
+    });
+    await vi.waitFor(() => expect(opened).toEqual(["http://127.0.0.1:41234/start/abc"]));
+    const toggle = await vi.waitFor(() => button("无法自动完成？粘贴回调链接", planPanel));
+    await act(() => toggle.click());
+    const input = planPanel.querySelector<HTMLInputElement>('input[type="url"]')!;
+    await act(async () => {
+      fill(input, "http://127.0.0.1:41234/auth/callback?code=c&state=s");
+    });
+    const form = planPanel.querySelector("form")!;
+    await act(async () => {
+      submit(form);
+    });
+    await vi.waitFor(() => expect(planPanel.textContent).toContain("已获得 ChatGPT 订阅授权"));
+    expect(pollCount).toBeGreaterThanOrEqual(0);
+    expect(
+      requests.mock.calls.some(([url]) => url === "/api/v1/osd/models/chatgpt-plan/login/complete"),
+    ).toBe(true);
+    const slotsPanel = root.querySelector("#osd-model-slots")!;
+    await vi.waitFor(() => expect(slotsPanel.textContent).toContain("上限为 2 轮"));
   });
 
   it("allows an explicit same-model reviewer with a truthful separate-call note", async () => {
@@ -755,7 +828,7 @@ describe("connector settings", () => {
       const tabLabels = [...root.querySelectorAll<HTMLButtonElement>(".cust-tab")].map((node) => node.textContent?.trim());
       expect(tabLabels).toContain("审阅与写作");
       expect(tabLabels).toContain("研究记录");
-      expect(tabLabels).toContain("计算环境");
+      expect(tabLabels).toContain("计算与服务器");
       for (const jargon of ["禁词", "兜底", "证据记忆", "远端算力", "审阅与红线"]) {
         expect(tabLabels.join(" ")).not.toContain(jargon);
       }
@@ -782,7 +855,8 @@ describe("connector settings", () => {
       expect(root.querySelector("#osd-evidence-memory")?.textContent).not.toContain("[stated]");
 
       await act(() => root.querySelector<HTMLButtonElement>('[data-tab="compute"]')!.click());
-      await vi.waitFor(() => expect(root.querySelector("#osd-ssh-runbook")?.textContent).toContain("SSH 远程主机配置"));
+      await vi.waitFor(() => expect(root.querySelector("#osd-ssh-runbook")?.textContent).toContain("远程服务器"));
+      expect(root.querySelector("#osd-local-packages")?.textContent).toContain("单细胞与转录组");
       expect(root.querySelector("#cust-content")?.textContent).not.toContain("远端算力");
 
       const osdCss = readFileSync("src/styles/osd.css", "utf8");
@@ -951,5 +1025,197 @@ describe("connector settings", () => {
     } finally {
       await setLang(prevLang);
     }
+  });
+
+  it("supports viewing, adding, and superseding user-confirmed profile memories", async () => {
+    const requests: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];
+    let profileRows = [
+      { id: 101, body: "姓名：张明（生物信息学研究员）", evidence_tier: "stated", scope: "profile", origin: "user" },
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const method = init?.method ?? "GET";
+        const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
+        requests.push({ url: input, method, body });
+        if (input.includes("/migration/memories/supersede")) {
+          profileRows = [{ id: 102, body: String(body?.new_body ?? ""), evidence_tier: "stated", scope: "profile", origin: "user" }];
+          return Response.json({ ok: true, memory: profileRows[0] });
+        }
+        if (input.includes("/migration/memories") && method === "POST") {
+          const added = { id: 103, body: String(body?.body ?? ""), evidence_tier: "stated", scope: "profile", origin: "user" };
+          profileRows = [...profileRows, added];
+          return Response.json({ ok: true, memory: added });
+        }
+        if (input.includes("/migration/memories")) {
+          const isProfile = input.includes("scope=profile");
+          return Response.json({ ok: true, memories: isProfile ? profileRows : [] });
+        }
+        return Response.json({ ok: true });
+      }),
+    );
+
+    await act(() => render(<EvidenceMemoryManager />, root));
+    expect(root.querySelector('input[placeholder="留空查看全部课题"]')).not.toBeNull();
+
+    await act(() => button("个人档案（跨课题）", root).click());
+    await vi.waitFor(() => expect(root.textContent).toContain("个人档案仅由您本人维护"));
+    expect(root.querySelector('input[placeholder="留空查看全部课题"]')).toBeNull();
+    await vi.waitFor(() => expect(root.textContent).toContain("张明（生物信息学研究员）"));
+    expect(requests.some((r) => r.method === "GET" && r.url.includes("scope=profile"))).toBe(true);
+
+    const textarea = root.querySelector<HTMLTextAreaElement>("#osd-evidence-memory textarea")!;
+    await act(() => {
+      textarea.value = "主要研究方向：转录组与临床队列统计";
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(() => button("添加记录", root).click());
+    await vi.waitFor(() =>
+      expect(requests.some((r) => r.method === "POST" && !r.url.includes("/supersede") && r.body?.scope === "profile")).toBe(true),
+    );
+    await vi.waitFor(() => expect(root.textContent).toContain("主要研究方向：转录组与临床队列统计"));
+
+    await act(() => button("更新并替代", root).click());
+    await act(() => {
+      textarea.value = "张明（生物信息学研究员、临床数据中心课题组）";
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(() => button("保存更新", root).click());
+    await vi.waitFor(() =>
+      expect(requests.some((r) => r.url.includes("/supersede") && r.body?.scope === "profile" && r.body?.old_id === 101)).toBe(true),
+    );
+  });
+
+  it("supports foolproof GUI SSH server setup, key generation, connection testing, and on-demand package presets in Simple mode", async () => {
+    const requests: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];
+    let hasKey = false;
+    let hosts: Array<Record<string, unknown>> = [];
+    vi.stubGlobal("confirm", vi.fn(() => true));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const method = init?.method ?? "GET";
+        const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
+        requests.push({ url: input, method, body });
+        if (input === "/api/v1/osd/compute/ssh-key") {
+          if (method === "POST") hasKey = true;
+          return Response.json(
+            hasKey
+              ? {
+                  has_key: true,
+                  public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest openscidesk",
+                  fingerprint: "SHA256:test",
+                  install_command: "mkdir -p ~/.ssh && printf ok >> ~/.ssh/authorized_keys",
+                }
+              : { has_key: false },
+          );
+        }
+        if (input === "/api/v1/osd/compute/ssh-hosts" && method === "GET") {
+          return Response.json({ hosts, runbooks: [] });
+        }
+        if (input === "/api/v1/osd/compute/ssh-hosts" && method === "POST") {
+          hosts = [
+            {
+              alias: body?.alias,
+              provider: `ssh:${String(body?.alias ?? "")}`,
+              hostname: body?.hostname,
+              user: body?.user,
+              port: body?.port ?? 22,
+              managed: true,
+              registered: true,
+              runbook: {
+                provider: `ssh:${String(body?.alias ?? "")}`,
+                memory_md: "## Resources\ncpus: 32\nmem_mb: 65536\n",
+                memory_rev: 1,
+                environments: [],
+                data_roots: [],
+                scheduler: "ssh_detached",
+                remote_residency_threshold_mb: 100,
+              },
+            },
+          ];
+          return Response.json({
+            ok: true,
+            host: hosts[0],
+            test: { ok: true, alias: body?.alias, cpus: 32, mem_mb: 65536, gpu_count: 0, os: "Linux" },
+            hosts,
+          });
+        }
+        if (input === "/api/v1/osd/compute/ssh-hosts/test" && method === "POST") {
+          return Response.json({ ok: true, alias: body?.alias, cpus: 32, mem_mb: 65536, gpu_count: 0 });
+        }
+        if (input.startsWith("/api/v1/osd/compute/ssh-hosts") && method === "DELETE") {
+          hosts = [];
+          return Response.json({ ok: true, hosts });
+        }
+        if (input === "/api/v1/kernel/install" && method === "POST") {
+          return Response.json({ ok: true, installed: body?.packages ?? [] });
+        }
+        if (input === "/api/v1/compute/local/hostinfo") {
+          return Response.json({ python: "3.13.18", cpu_count: 8, ram_gb: 16 });
+        }
+        if (input === "/api/v1/compute/gpu") {
+          return Response.json({ available: false });
+        }
+        if (input.includes("/environments")) {
+          return Response.json({ environments: [] });
+        }
+        return Response.json({ ok: true });
+      }),
+    );
+
+    await act(() => {
+      openCust("compute");
+      render(<Customize />, root);
+    });
+    expect(root.querySelector("#osd-nim-panel")).toBeNull();
+    const sshPanel = root.querySelector("#osd-ssh-runbook")!;
+    await vi.waitFor(() => expect(sshPanel.textContent).toContain("还没有添加远程服务器"));
+
+    await act(() => button("+ 添加服务器", sshPanel).click());
+    expect(sshPanel.querySelectorAll(".osd-field-error")).toHaveLength(0);
+
+    await act(() => submit(sshPanel.querySelector("form")!));
+    expect(sshPanel.textContent).toContain("请填写以字母或数字开头的英文名称");
+
+    await vi.waitFor(() => expect(button("一键生成本机密钥", sshPanel).disabled).toBe(false));
+    await act(() => button("一键生成本机密钥", sshPanel).click());
+    await vi.waitFor(() => expect(sshPanel.textContent).toContain("复制一键授权命令"));
+
+    await act(() => {
+      fill(sshPanel.querySelector<HTMLInputElement>("#osd-ssh-alias")!, "lab-srv");
+      fill(sshPanel.querySelector<HTMLInputElement>("#osd-ssh-hostname")!, "203.0.113.10");
+      fill(sshPanel.querySelector<HTMLInputElement>("#osd-ssh-user")!, "alice");
+      fill(sshPanel.querySelector<HTMLInputElement>("#osd-ssh-port")!, "22");
+    });
+    await act(() => submit(sshPanel.querySelector("form")!));
+
+    await vi.waitFor(() => expect(sshPanel.textContent).toContain("lab-srv"));
+    expect(sshPanel.textContent).toContain("32 核 CPU");
+    expect(sshPanel.textContent).toContain("64 GB 内存");
+
+    await act(() => button("测试连接", sshPanel).click());
+    expect(requests.some((r) => r.url === "/api/v1/osd/compute/ssh-hosts/test" && r.body?.alias === "lab-srv")).toBe(true);
+
+    const localPacks = root.querySelector("#osd-local-packages")!;
+    const singleCellCard = [...localPacks.querySelectorAll(".osd-pack-card")].find((node) =>
+      node.textContent?.includes("单细胞与转录组"),
+    )!;
+    await act(() => button("一键安装", singleCellCard).click());
+    await vi.waitFor(() =>
+      expect(
+        requests.some(
+          (r) =>
+            r.url === "/api/v1/kernel/install" &&
+            Array.isArray(r.body?.packages) &&
+            r.body.packages.includes("scanpy"),
+        ),
+      ).toBe(true),
+    );
+
+    await act(() => button("移除", sshPanel).click());
+    await vi.waitFor(() =>
+      expect(requests.some((r) => r.method === "DELETE" && r.url.includes("alias=lab-srv"))).toBe(true),
+    );
   });
 });

@@ -127,19 +127,28 @@ function reconcileActiveNavs(): void {
   }
 }
 
+function eligibleHeadingText(node: HTMLElement): string | null {
+  if (node.hidden) return null;
+  if (typeof node.closest === "function" && node.closest(".osd-mermaid-source, [hidden]")) {
+    return null;
+  }
+  const text = (node.textContent || "").replace(/\s+/g, " ").trim();
+  return text || null;
+}
+
 export function collectHeadings(content: HTMLElement): HeadingEntry[] {
   if (!content || typeof content.querySelectorAll !== "function") return [];
   const raw = Array.from(content.querySelectorAll<HTMLElement>("h1, h2, h3, h4"));
   const entries: HeadingEntry[] = [];
   const uid = nextHeadingUid++;
   for (const node of raw) {
-    if (node.hidden) continue;
-    if (typeof node.closest === "function" && node.closest(".osd-mermaid-source, [hidden]")) continue;
-    const text = (node.textContent || "").replace(/\s+/g, " ").trim();
+    const text = eligibleHeadingText(node);
     if (!text) continue;
     const level = Math.max(1, Math.min(4, Number(node.tagName.slice(1)) || 2));
+    // Headings usually keep their renderer-assigned ids; touch the DOM only
+    // when something is actually missing.
     if (!node.id) node.id = `osd-sec-${uid}-${entries.length + 1}`;
-    node.classList.add("osd-nav-heading");
+    if (!node.classList.contains("osd-nav-heading")) node.classList.add("osd-nav-heading");
     entries.push({ id: node.id, level, text, element: node });
   }
   return entries;
@@ -901,6 +910,52 @@ export function disposeReadingNav(content: HTMLElement | null | undefined): void
 let activeMessagesNav: { content: HTMLElement; handle: ReadingNavHandle } | null = null;
 
 /**
+ * Cheap no-write check that the cached `#messages` navigator is still pointed
+ * at what a fresh scan would pick: the last non-stopped assistant row with a
+ * settled `.md`, whose heading count and boundary heading elements are
+ * unchanged. Any mismatch falls through to the full dispose + re-attach scan.
+ */
+function cachedMessagesNavCurrent(
+  cached: { content: HTMLElement; handle: ReadingNavHandle },
+  scroller: HTMLElement,
+): boolean {
+  const { content, handle } = cached;
+  if (content.isConnected === false || typeof content.querySelectorAll !== "function") return false;
+  const row = handle.shell;
+  if (!row || row.isConnected === false || content.parentElement !== row) return false;
+  if (row.classList?.contains?.("turn-stopped")) return false;
+
+  const rows = scroller.querySelectorAll<HTMLElement>(".msg.assistant");
+  let reached = false;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const node = rows[i];
+    if (!node || node.classList?.contains?.("turn-stopped")) continue;
+    const md =
+      (node.querySelector?.(":scope > .md") as HTMLElement | null) ??
+      (node.querySelector?.(".md") as HTMLElement | null);
+    if (!md || md.classList?.contains?.("is-streaming") || md.classList?.contains?.("cursor")) continue;
+    if (node !== row || md !== content) return false;
+    reached = true;
+    break;
+  }
+  if (!reached) return false;
+
+  const previous = handle.headings;
+  const fresh = Array.from(content.querySelectorAll<HTMLElement>("h1, h2, h3, h4")).filter(
+    (h) => eligibleHeadingText(h) !== null,
+  );
+  if (fresh.length !== previous.length) return false;
+  for (let i = 0; i < fresh.length; i++) {
+    if (fresh[i] !== previous[i]!.element) return false;
+    if (eligibleHeadingText(fresh[i]!) !== previous[i]!.text) {
+      return false;
+    }
+  }
+  const textLen = (content.textContent || "").trim().length;
+  return fresh.length >= 3 || (fresh.length >= 2 && textLen >= 600);
+}
+
+/**
  * Attach or reconcile the single reading navigator for `#messages`.
  * Targets the latest finished long assistant report (`>= 3` headings, or `>= 2`
  * headings with `>= 600` non-whitespace chars), using `#messages` as the real
@@ -913,6 +968,14 @@ export function syncMessagesReadingNav(
   if (!host || typeof host.querySelectorAll !== "function") return null;
   const scroller = host as HTMLElement;
   if (scroller.isConnected === false) return null;
+
+  // Incremental updates usually leave the target unchanged; skip the scan and
+  // the dispose/attach thrashing when the cached navigator still matches.
+  const cached = activeMessagesNav;
+  if (cached && cachedMessagesNavCurrent(cached, scroller)) {
+    cached.handle.refresh();
+    return cached.handle;
+  }
 
   const rows = Array.from(scroller.querySelectorAll<HTMLElement>(".msg.assistant"));
   let targetMsg: HTMLElement | null = null;
@@ -939,11 +1002,6 @@ export function syncMessagesReadingNav(
     activeMessagesNav?.handle.dispose();
     activeMessagesNav = null;
     return null;
-  }
-
-  if (activeMessagesNav && activeMessagesNav.content === targetMd && targetMd.isConnected !== false) {
-    activeMessagesNav.handle.refresh();
-    return activeMessagesNav.handle;
   }
 
   activeMessagesNav?.handle.dispose();

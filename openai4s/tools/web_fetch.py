@@ -98,6 +98,24 @@ class WebFetchTool(Tool):
             )
         from openai4s.tools.registry import _render_result_body
 
+        low_content = result["content"].lower()
+        final_url = str(result.get("url") or "").lower()
+        if (
+            "checking your browser before accessing" in low_content
+            or ("just a moment" in low_content and "cloudflare" in low_content)
+        ):
+            extra = (
+                " For PMC / EuropePMC articles, use `science_search(database=\"pmc\", query=\"PMC...\")` "
+                "or `science_search(database=\"pubmed\", ...)` instead of scraping the HTML page."
+                if any(h in final_url for h in ("pmc.ncbi.nlm.nih.gov", "europepmc.org", "ebi.ac.uk"))
+                else ""
+            )
+            return (
+                f"[Bot-protection interstitial from {result.get('url') or 'host'}] "
+                "The site returned a browser verification page instead of article content; "
+                f"do not retry the same URL.{extra}"
+            )
+
         header = len(f"[Tool: {self.name}]\n")
         body = _render_result_body(result)
         if header + len(body) <= self.output_limit and not result.get("truncated"):
@@ -138,7 +156,19 @@ class WebFetchTool(Tool):
         ) as error:
             return {"error": str(error)}
         except Exception as error:  # noqa: BLE001
-            return {"error": f"web_fetch: {error}"}
+            msg = f"web_fetch: {error}"
+            raw_url = str(arguments.get("url") or "").lower()
+            if any(
+                host in raw_url
+                for host in ("europepmc.org", "ebi.ac.uk/europepmc", "pmc.ncbi.nlm.nih.gov")
+            ) and any(code in msg for code in ("403", "404")):
+                msg += (
+                    " (Hint: EuropePMC/PMC web pages or non-OA fullTextXML URLs often "
+                    "return 403/404; use `science_search(database=\"pmc\", query=\"PMC...\")` "
+                    "for OA full-text sections or `science_search(database=\"pubmed\", ...)` "
+                    "instead of retrying guessed URLs.)"
+                )
+            return {"error": msg}
 
 
 __all__ = ["WebFetchTool"]

@@ -134,6 +134,7 @@ describe("F-20 command palette", () => {
     skillsCatalog.value = [];
     const list = {
       innerHTML: "keep",
+      replaceChildren: () => {},
       appendChild: vi.fn(),
       querySelectorAll: () => [],
     };
@@ -147,6 +148,7 @@ describe("F-20 command palette", () => {
             className: "",
             textContent: "",
             innerHTML: "",
+            replaceChildren: () => {},
             style: {},
             appendChild: vi.fn(),
             setAttribute: vi.fn(),
@@ -218,6 +220,7 @@ describe("F-20 command palette", () => {
           className: "",
           textContent: "",
           innerHTML: "",
+          replaceChildren: () => {},
           value: "",
           style: {},
           listeners,
@@ -289,8 +292,8 @@ describe("F-20 command palette", () => {
   });
 });
 
-function paletteList(): { innerHTML: string; appendChild: ReturnType<typeof vi.fn>; querySelectorAll: () => never[] } {
-  return { innerHTML: "", appendChild: vi.fn(), querySelectorAll: () => [] };
+function paletteList(): { innerHTML: string; replaceChildren: () => void; appendChild: ReturnType<typeof vi.fn>; querySelectorAll: () => never[] } {
+  return { innerHTML: "", replaceChildren: () => {}, appendChild: vi.fn(), querySelectorAll: () => [] };
 }
 
 function stubPaletteDom(): void {
@@ -301,6 +304,7 @@ function stubPaletteDom(): void {
       className: "",
       textContent: "",
       innerHTML: "",
+      replaceChildren: () => {},
       style: {},
       appendChild: vi.fn(),
       setAttribute: vi.fn(),

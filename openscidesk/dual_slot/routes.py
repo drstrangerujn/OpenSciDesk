@@ -9,7 +9,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
-from openai4s.config import Config, LLMConfig
+from openai4s.config import Config, LLMConfig, is_placeholder_api_key
 from openai4s.llm import provider_specs
 from openai4s.llm.chatgpt_plan import (
     LEGACY_PLAN_PROVIDER,
@@ -33,18 +33,22 @@ from openai4s.server.endpoint_models import EndpointModelError, EndpointModelFet
 from openai4s.server.errors import GatewayError
 from openai4s.server.model_profiles import (
     CREDENTIAL_LOCAL,
+    ModelProfileError,
     ModelProfileService,
     clean_api_key,
     resolve_profile_key,
 )
 
 from .profiles import (
+    SLOTS_SETTING,
     ModelProfile,
     VENDOR_PRESETS,
     ModelSlotConfig,
     _is_fast_model,
     compare_models,
     discover_endpoint_models,
+    effective_max_repair_rounds,
+    is_chatgpt_plan_only,
     parse_profile,
     preset_profiles,
     probe_model_profile,
@@ -311,6 +315,89 @@ def _save_profile(store: Any, body: dict, cfg: Config) -> ModelProfile:
     return profile
 
 
+def _batch_delete_profiles(store: Any, body: dict, cfg: Config) -> dict[str, Any]:
+    if store is None:
+        raise GatewayError(503, "model profile persistence requires a Store")
+    profile_ids = body.get("profile_ids")
+    if not isinstance(profile_ids, list) or not profile_ids:
+        raise ValueError("profile_ids must be a non-empty list")
+    cleaned_ids: list[str] = []
+    for raw in profile_ids:
+        pid = str(raw or "").strip() if isinstance(raw, str) else ""
+        if pid and pid not in cleaned_ids:
+            cleaned_ids.append(pid)
+    if not cleaned_ids:
+        raise ValueError("profile_ids must be a non-empty list")
+
+    service = ModelProfileService(store, cfg, providers=provider_specs)
+    try:
+        core_result = service.delete_batch(cleaned_ids)
+    except ModelProfileError as exc:
+        raise ValueError(str(exc)) from None
+
+    deleted_set = set(core_result["deleted_ids"])
+    # Also prune any legacy `osd.model_profiles` entries matching the deleted ids.
+    with _SETTINGS_LOCK:
+        raw_legacy = store.get_setting(_PROFILES_SETTING)
+        if raw_legacy:
+            try:
+                legacy_rows = json.loads(raw_legacy)
+            except ValueError:
+                legacy_rows = []
+            if isinstance(legacy_rows, list):
+                kept = []
+                removed_legacy = []
+                for row in legacy_rows:
+                    rid = str(row.get("id") or "") if isinstance(row, dict) else ""
+                    if rid and rid in set(cleaned_ids):
+                        removed_legacy.append(row)
+                        deleted_set.add(rid)
+                    else:
+                        kept.append(row)
+                if removed_legacy:
+                    store.set_setting(_PROFILES_SETTING, json.dumps(kept))
+                    for row in removed_legacy:
+                        secret_ref = str(row.get("api_key") or "")
+                        if secret_ref:
+                            try:
+                                store.secrets.delete(secret_ref)
+                            except Exception:  # noqa: BLE001
+                                pass
+
+        cleared_slots: list[str] = []
+        slots = ModelSlotConfig.load(store, cfg.data_dir)
+        next_author = slots.author_profile_id
+        next_reviewer = slots.reviewer_profile_id
+        if next_author and next_author in deleted_set:
+            next_author = ""
+            cleared_slots.append("author_profile_id")
+        if next_reviewer and next_reviewer in deleted_set:
+            next_reviewer = ""
+            cleared_slots.append("reviewer_profile_id")
+        if cleared_slots:
+            updated_slots = replace(
+                slots,
+                author_profile_id=next_author,
+                reviewer_profile_id=next_reviewer,
+            )
+            updated_slots.save(store, cfg.data_dir)
+            profiles = load_profiles(store, cfg, slots=updated_slots)
+            author = default_author(updated_slots, profiles, store, cfg)
+            resolved = resolve_reviewer_selection(
+                updated_slots, profiles, author_profile=author
+            )
+            reviewer = resolved["profile"]
+            store.set_setting("reviewer_model", reviewer.model if reviewer else "")
+
+    return {
+        "ok": True,
+        "deleted_ids": sorted(deleted_set),
+        "deleted_count": len(deleted_set),
+        "cleared_active": bool(core_result["cleared_active"]),
+        "cleared_slots": cleared_slots,
+    }
+
+
 def default_author(
     slots: ModelSlotConfig, profiles: dict[str, ModelProfile], store: Any, cfg: Config
 ) -> ModelProfile | None:
@@ -341,6 +428,7 @@ def _slot_payload(
     author = default_author(slots, profiles, store, cfg)
     resolved = resolve_reviewer_selection(slots, profiles, author_profile=author)
     reviewer = resolved["profile"]
+    explicit_slots = bool(store is not None and store.get_setting(SLOTS_SETTING) is not None)
     return {
         "ok": True,
         "slots": asdict(slots),
@@ -354,7 +442,47 @@ def _slot_payload(
         "reviewer_selection": resolved["selection"],
         "reviewer_selection_reason": resolved["reason"],
         "reviewer_same_identity": resolved["same_identity"],
+        "plan_only": is_chatgpt_plan_only(profiles),
+        "effective_max_repair_rounds": effective_max_repair_rounds(
+            slots, profiles, explicit_slots=explicit_slots
+        ),
     }
+
+
+def _maybe_auto_activate_plan_model(store: Any, cfg: Config) -> str | None:
+    """Activate the top ChatGPT plan model when no usable model is active yet."""
+    if store is None:
+        return None
+    clear_plan_catalog()
+    status = _plan_status(cfg, refresh=True)
+    models = status.get("models") or []
+    if status.get("state") != "ready" or not models:
+        return None
+    slots = ModelSlotConfig.load(store, cfg.data_dir)
+    profiles = load_profiles(store, cfg, slots=slots)
+    if slots.author_profile_id:
+        bound_author = profiles.get(slots.author_profile_id)
+        if bound_author is not None and bound_author.available:
+            return None
+    active_id = str(store.get_setting("active_model_profile") or "").strip()
+    if active_id and active_id in profiles and profiles[active_id].available:
+        return None
+    if any(p.available and p.provider not in PLAN_PROVIDERS for p in profiles.values()):
+        return None
+    live = resolve_llm_config(cfg.llm, store)
+    if live.provider not in PLAN_PROVIDERS and not is_placeholder_api_key(live.api_key):
+        return None
+
+    top_slug = str(models[0]["slug"])
+    target_id = f"{PLAN_PROVIDER}:{top_slug}"
+    try:
+        ModelProfileService(store, cfg, providers=provider_specs).activate(target_id)
+    except Exception:  # noqa: BLE001 — lightweight test stores may lack full profile tables
+        store.set_setting("llm_provider", PLAN_PROVIDER)
+        store.set_setting("llm_base_url", PLAN_BASE)
+        store.set_setting("llm_model", top_slug)
+        store.set_setting("active_model_profile", target_id)
+    return target_id
 
 
 def _api_key(body: dict) -> str:
@@ -493,6 +621,29 @@ def handle(
         elif rest == "/chatgpt-plan":
             _require_admin(handler)
             handler._json({"ok": True, **_plan_status(cfg, refresh=True)}, 200)
+        elif rest == "/chatgpt-plan/login/status":
+            _require_admin(handler)
+            if getattr(cfg, "team_mode", False):
+                raise GatewayError(403, PLAN_MESSAGES["team_disabled"])
+            from openscidesk.chatgpt_plan_auth import (
+                claim_web_login_activation,
+                web_login_status,
+            )
+
+            login_state = web_login_status(cfg.data_dir)
+            activated = None
+            if login_state.get("state") == "completed" and claim_web_login_activation(
+                cfg.data_dir
+            ):
+                activated = _maybe_auto_activate_plan_model(store, cfg)
+            handler._json(
+                {
+                    "ok": True,
+                    **login_state,
+                    **({"activated_profile_id": activated} if activated else {}),
+                },
+                200,
+            )
         elif rest == "/profiles":
             handler._json(
                 {
@@ -520,15 +671,81 @@ def handle(
     if (method, rest) not in {
         ("PUT", "/slots"),
         ("POST", "/profiles"),
+        ("POST", "/profiles/batch-delete"),
+        ("POST", "/opencode/sync"),
         ("POST", "/discover"),
         ("POST", "/probe"),
         ("POST", "/compare"),
+        ("POST", "/chatgpt-plan/login/start"),
+        ("POST", "/chatgpt-plan/login/complete"),
+        ("POST", "/chatgpt-plan/login/cancel"),
         ("POST", "/chatgpt-plan/disconnect"),
     }:
         return False
     _require_admin(handler)
     body = handler._body()
     try:
+        if rest == "/chatgpt-plan/login/start":
+            if getattr(cfg, "team_mode", False):
+                raise GatewayError(403, PLAN_MESSAGES["team_disabled"])
+            from openscidesk.chatgpt_plan_auth import PlanAuthError, start_web_login
+
+            mode = body.get("mode", "loopback")
+            if not isinstance(mode, str):
+                raise ValueError("mode must be a string")
+            account = body.get("account")
+            if account is not None and not isinstance(account, str):
+                raise ValueError("account must be a string")
+            try:
+                started = start_web_login(
+                    cfg.data_dir,
+                    mode=mode.strip().lower() or "loopback",
+                    reconsent=bool(body.get("reconsent", False)),
+                    add=bool(body.get("add", False)),
+                    account=account,
+                )
+            except PlanAuthError as exc:
+                if exc.code == "invalid_request":
+                    raise ValueError(str(exc)) from None
+                raise GatewayError(409, str(exc), "chatgpt_plan_" + exc.code) from None
+            handler._json({"ok": True, **started}, 200)
+            return True
+        if rest == "/chatgpt-plan/login/complete":
+            if getattr(cfg, "team_mode", False):
+                raise GatewayError(403, PLAN_MESSAGES["team_disabled"])
+            from openscidesk.chatgpt_plan_auth import PlanAuthError, complete_web_login
+
+            attempt_id = body.get("attempt_id")
+            callback_url = body.get("callback_url")
+            if not isinstance(attempt_id, str) or not attempt_id.strip():
+                raise ValueError("attempt_id is required")
+            if not isinstance(callback_url, str) or not callback_url.strip():
+                raise ValueError("callback_url is required")
+            try:
+                complete_web_login(
+                    cfg.data_dir,
+                    attempt_id=attempt_id.strip(),
+                    callback_url=callback_url.strip(),
+                )
+            except PlanAuthError as exc:
+                raise GatewayError(409, str(exc), "chatgpt_plan_" + exc.code) from None
+            activated = _maybe_auto_activate_plan_model(store, cfg)
+            handler._json(
+                {
+                    "ok": True,
+                    **_plan_status(cfg, refresh=True),
+                    **({"activated_profile_id": activated} if activated else {}),
+                },
+                200,
+            )
+            return True
+        if rest == "/chatgpt-plan/login/cancel":
+            if getattr(cfg, "team_mode", False):
+                raise GatewayError(403, PLAN_MESSAGES["team_disabled"])
+            from openscidesk.chatgpt_plan_auth import cancel_web_login
+
+            handler._json({"ok": True, **cancel_web_login()}, 200)
+            return True
         if rest == "/chatgpt-plan/disconnect":
             if cfg.team_mode:
                 raise GatewayError(403, PLAN_MESSAGES["team_disabled"])
@@ -560,6 +777,18 @@ def handle(
                 "ok": True,
                 "profile": _save_profile(store, body, cfg).public(),
             }
+        elif rest == "/profiles/batch-delete":
+            payload = _batch_delete_profiles(store, body, cfg)
+        elif rest == "/opencode/sync":
+            from .opencode import sync_opencode_subscription
+
+            payload = sync_opencode_subscription(
+                store,
+                cfg,
+                plan=str(body.get("plan") or "go"),
+                api_key=_api_key(body),
+                include_free=bool(body.get("include_free", False)),
+            )
         elif rest == "/discover":
             if (
                 body.get("provider") == PLAN_PROVIDER

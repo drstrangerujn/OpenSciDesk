@@ -10,7 +10,7 @@ import { eventFrameId, isStaleTurnEvent, mine } from "../ws/guards";
 import { hasWsHandler, registerWsHandler } from "../ws/registry";
 import type { WsMessage } from "../ws/types";
 import { storedCandidateOwnsChunk } from "./identity";
-import { feed, startStream } from "./stream";
+import { feed, feedReasoning, startStream } from "./stream";
 
 function handleTextReset(m: WsMessage): void {
   const fid = eventFrameId(m);
@@ -29,6 +29,17 @@ function handleTextChunk(m: WsMessage): void {
   );
 }
 
+/**
+ * Ephemeral provider reasoning. Not a history mutation — reasoning chunks are
+ * never persisted, so marking the transcript dirty here would force a
+ * pointless REST resync after every turn that reasoned.
+ */
+function handleReasoningChunk(m: WsMessage): void {
+  const fid = eventFrameId(m);
+  if (!mine(fid) || isStaleTurnEvent(m)) return;
+  feedReasoning(String(m.chunk || ""), m);
+}
+
 function registerUnlessPresent(type: string, handler: (m: WsMessage) => void): void {
   if (!hasWsHandler(type)) registerWsHandler(type, handler);
 }
@@ -36,4 +47,5 @@ function registerUnlessPresent(type: string, handler: (m: WsMessage) => void): v
 export function registerMessageHandlers(): void {
   registerUnlessPresent("text_reset", handleTextReset);
   registerUnlessPresent("text_chunk", handleTextChunk);
+  registerUnlessPresent("reasoning_chunk", handleReasoningChunk);
 }

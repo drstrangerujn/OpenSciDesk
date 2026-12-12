@@ -23,7 +23,7 @@ import { protocolLabelOf, type ProtocolOption } from "./models";
 export type EndpointProfile = Record<string, unknown>;
 
 export type ProfileGroup = {
-  /** `provider` + normalized endpoint; stable React/Preact key. */
+  /** `provider` + normalized endpoint (or `opencode:<plan>`); stable Preact key. */
   key: string;
   provider: string;
   /** Normalized endpoint, `""` when the profile uses the protocol default. */
@@ -32,8 +32,30 @@ export type ProfileGroup = {
   /** The collapsed line: vendor name, host, or protocol label. */
   label: string;
   labelSource: "vendor" | "host" | "protocol";
+  /** Unified multi-protocol OpenCode tier when this card groups opencode.ai endpoints. */
+  opencodePlan?: "go" | "zen";
   profiles: EndpointProfile[];
 };
+
+/** Classify an `opencode.ai` inference/zen URL into its unified subscription tier. */
+export function opencodePlanOf(baseUrl: unknown): "go" | "zen" | null {
+  const endpoint = endpointGroupEndpoint(baseUrl);
+  if (!endpoint) return null;
+  try {
+    const parsed = new URL(endpoint);
+    if (parsed.hostname.toLowerCase() !== "opencode.ai") return null;
+    const p = parsed.pathname.toLowerCase().replace(/\/+$/, "");
+    if (p.startsWith("/inference/go/") || p === "/zen/go" || p.startsWith("/zen/go/")) {
+      return "go";
+    }
+    if (p.startsWith("/inference/") || p === "/zen" || p.startsWith("/zen/")) {
+      return "zen";
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
 
 /**
  * The endpoint a base URL names, the way `normalize_endpoint` compares them:
@@ -105,16 +127,24 @@ export function groupProfiles(
     if (row.deleted_at) return;
     const provider = publicText(row.provider, 64).trim().toLowerCase();
     const baseUrl = publicText(row.base_url, 300).trim();
-    const key = `${provider}\n${endpointGroupEndpoint(baseUrl)}`;
+    const ocPlan = opencodePlanOf(baseUrl);
+    const key = ocPlan
+      ? `opencode:${ocPlan}`
+      : `${provider}\n${endpointGroupEndpoint(baseUrl)}`;
     let group = byKey.get(key);
     if (!group) {
       group = {
         key,
-        provider,
-        endpoint: endpointGroupEndpoint(baseUrl),
-        host: endpointHost(baseUrl),
-        label: "",
-        labelSource: "protocol",
+        provider: ocPlan ? "opencode" : provider,
+        endpoint: ocPlan
+          ? ocPlan === "go"
+            ? "https://opencode.ai/zen/go/v1"
+            : "https://opencode.ai/zen/v1"
+          : endpointGroupEndpoint(baseUrl),
+        host: ocPlan ? "opencode.ai" : endpointHost(baseUrl),
+        label: ocPlan ? (ocPlan === "go" ? "OpenCode Go" : "OpenCode Zen") : "",
+        labelSource: ocPlan ? "vendor" : "protocol",
+        ...(ocPlan ? { opencodePlan: ocPlan } : {}),
         profiles: [],
       };
       byKey.set(key, group);
@@ -123,6 +153,9 @@ export function groupProfiles(
     group.profiles.push(row);
   });
   buckets.forEach((group) => {
+    if (group.opencodePlan) {
+      return;
+    }
     const vendor = vendorPrefixOf(
       group.profiles.map((row) => publicText(row.name, 200).trim()).filter(Boolean),
     );

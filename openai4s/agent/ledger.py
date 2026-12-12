@@ -26,7 +26,9 @@ from openai4s.tools import get_tool
 
 from .actions import (
     NO_CODE_NUDGE,
+    Action,
     CodeCell,
+    ExecuteCellAction,
     FinalizeAction,
     NativeToolBatch,
     NativeToolCall,
@@ -331,7 +333,7 @@ class RuntimeActionLedger:
     current_group_id: str | None = field(default=None, init=False)
     terminal_recorded: bool = field(default=False, init=False)
     _reply: ModelReply | None = field(default=None, init=False, repr=False)
-    _action: CodeCell | NativeToolBatch | FinalizeAction | None = field(
+    _action: Action | None = field(
         default=None, init=False, repr=False
     )
 
@@ -380,9 +382,7 @@ class RuntimeActionLedger:
                 progress_reason=getattr(event.result, "progress_reason", None),
             )
 
-    def _append_action(
-        self, action: CodeCell | NativeToolBatch | FinalizeAction | None
-    ) -> None:
+    def _append_action(self, action: Action | None) -> None:
         if self._reply is None:
             raise RuntimeError("ActionRouted arrived before ReplyReceived")
         reply = self._reply
@@ -422,11 +422,24 @@ class RuntimeActionLedger:
                 resource_keys=["agent:completion"],
             )
             self._append_call_telemetry(group["group_id"], reply)
-        elif isinstance(action, NativeToolBatch):
+        elif isinstance(action, (NativeToolBatch, ExecuteCellAction)):
             events: list[dict[str, Any]] = []
-            for sequence, call in enumerate(action.calls):
+            calls = (
+                action.calls if isinstance(action, NativeToolBatch) else (action.call,)
+            )
+            for sequence, call in enumerate(calls):
                 canonical, raw = redact_tool_call(call, self.tool_resolver)
-                if self.tool_policy_resolver is None:
+                if isinstance(action, ExecuteCellAction):
+                    language = (
+                        call.arguments.get("language")
+                        if isinstance(call.arguments, dict)
+                        else None
+                    )
+                    side_effect = "runtime_mutation"
+                    resources = (
+                        [f"kernel:{language}"] if language in ("python", "r") else ["kernel"]
+                    )
+                elif self.tool_policy_resolver is None:
                     side_effect, resources = _tool_policy(
                         call.name,
                         canonical.get("arguments"),
@@ -610,7 +623,7 @@ class RuntimeActionLedger:
         group_id = self.current_group_id
         if group_id is None:
             raise RuntimeError("OutcomeProduced arrived without an action group")
-        if isinstance(self._action, (NativeToolBatch, FinalizeAction)):
+        if isinstance(self._action, (NativeToolBatch, FinalizeAction, ExecuteCellAction)):
             calls = (
                 self._action.calls
                 if isinstance(self._action, NativeToolBatch)
@@ -693,7 +706,11 @@ class RuntimeActionLedger:
             type=(
                 "completed"
                 if reason in _SUCCESSFUL_TERMINAL_REASONS
-                else ("cancelled" if reason == "cancelled" else "failed")
+                else (
+                    "cancelled"
+                    if reason in {"cancelled", "wall_time_limit", "token_limit"}
+                    else "failed"
+                )
             ),
             result=payload,
         )

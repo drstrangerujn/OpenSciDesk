@@ -71,7 +71,7 @@ describe("reportFailure", () => {
 
   it("shows the failure, with the error's own text, as an error hint", () => {
     const shown: string[] = [];
-    const hintHost = { setAttribute() {}, innerHTML: "", appendChild: (node: { textContent: string }) => shown.push(node.textContent) };
+    const hintHost = { setAttribute() {}, innerHTML: "", replaceChildren() {}, appendChild: (node: { textContent: string }) => shown.push(node.textContent) };
     vi.stubGlobal("document", {
       querySelector: (sel: string) => (sel === "#composer-hint" ? hintHost : null),
       createElement: () => ({ textContent: "", style: {} }),

@@ -683,6 +683,25 @@ class CompletionGateService:
                 REVIEW_GATE_SETTING + str(root_frame_id),
                 json.dumps(gate, ensure_ascii=False),
             )
+            latest_raw = self.store.get_setting(f"osd.review.latest:{root_frame_id}")
+            if latest_raw:
+                try:
+                    latest = json.loads(latest_raw)
+                except (TypeError, ValueError):
+                    latest = None
+                review_run_id = str(proof.get("review_run_id") or "")
+                if isinstance(latest, dict) and (
+                    not latest.get("review_run_id")
+                    or latest.get("review_run_id") in {run_id, review_run_id}
+                ):
+                    latest["status"] = terminal
+                    latest["unverified"] = terminal != "verified"
+                    if message_id:
+                        latest["message_id"] = str(message_id)
+                    self.store.set_setting(
+                        f"osd.review.latest:{root_frame_id}",
+                        json.dumps(latest, ensure_ascii=False),
+                    )
         except Exception:  # noqa: BLE001 - terminal event is authoritative
             setting_persisted = False
         self._publish_new_events(root_frame_id, branch_id, cursor_before, emit)

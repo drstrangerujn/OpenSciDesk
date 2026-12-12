@@ -4,6 +4,7 @@ import {
   endpointGroupEndpoint,
   endpointHost,
   groupProfiles,
+  opencodePlanOf,
   readDiscovery,
   vendorPrefixOf,
 } from "./endpoint-groups";
@@ -140,6 +141,33 @@ describe("groupProfiles", () => {
       protocols,
     );
     expect(groups.map((g) => g.provider)).toEqual(["claude", "chatgpt"]);
+  });
+
+  it("unifies multi-protocol OpenCode Go endpoints into one subscription card and separates Zen", () => {
+    expect(opencodePlanOf("https://opencode.ai/inference/go/openai/v1")).toBe("go");
+    expect(opencodePlanOf("https://opencode.ai/inference/go/anthropic/v1")).toBe("go");
+    expect(opencodePlanOf("https://opencode.ai/inference/go/google/v1beta")).toBe("go");
+    expect(opencodePlanOf("https://opencode.ai/inference/openai/v1")).toBe("zen");
+    expect(opencodePlanOf("https://api.commandcode.ai/provider/v1")).toBeNull();
+
+    const groups = groupProfiles(
+      [
+        { id: "g1", provider: "chatgpt", base_url: "https://opencode.ai/inference/go/openai/v1", name: "OpenCode Go · deepseek-v4.1-flash" },
+        { id: "g2", provider: "openai_responses", base_url: "https://opencode.ai/inference/go/openai/v1", name: "OpenCode Go · gpt-6-luna" },
+        { id: "g3", provider: "claude", base_url: "https://opencode.ai/inference/go/anthropic/v1", name: "OpenCode Go · claude-haiku-5-5" },
+        { id: "g4", provider: "gemini", base_url: "https://opencode.ai/inference/go/google/v1beta", name: "OpenCode Go · gemini-4-argon" },
+        { id: "z1", provider: "chatgpt", base_url: "https://opencode.ai/inference/openai/v1", name: "OpenCode Zen · glm-5.3" },
+      ],
+      protocols,
+    );
+    expect(groups).toHaveLength(2);
+    expect(groups[0]!.key).toBe("opencode:go");
+    expect(groups[0]!.label).toBe("OpenCode Go");
+    expect(groups[0]!.opencodePlan).toBe("go");
+    expect(groups[0]!.profiles.map((p) => p.id)).toEqual(["g1", "g2", "g3", "g4"]);
+    expect(groups[1]!.key).toBe("opencode:zen");
+    expect(groups[1]!.label).toBe("OpenCode Zen");
+    expect(groups[1]!.profiles.map((p) => p.id)).toEqual(["z1"]);
   });
 });
 

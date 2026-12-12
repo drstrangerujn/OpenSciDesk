@@ -46,7 +46,11 @@ class Node {
       else this.classList.remove(cls);
     },
   };
-  set innerHTML(_value: string) { this.children = []; this.textContent = ""; }
+  set innerHTML(_value: string) { this.children = []; this.textContent = ""; }  replaceChildren(...nodes: unknown[]): void {
+    this.innerHTML = "";
+    for (const node of nodes) this.appendChild(node as never);
+  }
+
   setAttribute(key: string, value: string) { this.attrs[key] = value; }
   removeAttribute(key: string) { delete this.attrs[key]; }
   appendChild(child: Node) { this.children.push(child); return child; }

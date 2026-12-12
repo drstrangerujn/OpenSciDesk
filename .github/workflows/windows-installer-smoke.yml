@@ -1,0 +1,99 @@
+name: Windows Installer Smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-installer-smoke:
+    name: Build, install, WebView2 smoke, and uninstall on Windows
+    timeout-minutes: 20
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Pillow for icon generation
+        run: python -m pip install pillow
+
+      - name: Ensure NSIS (makensis) is available
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            choco install nsis -y
+          }
+          foreach ($dir in @("C:\Program Files (x86)\NSIS", "C:\Program Files\NSIS")) {
+            if (Test-Path (Join-Path $dir "makensis.exe")) {
+              $env:PATH = "$dir;$env:PATH"
+              "$dir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              break
+            }
+          }
+          makensis /VERSION
+
+      - name: Build OpenSciDesk Windows Setup EXE (stub payloads)
+        shell: bash
+        run: |
+          STUB_PAYLOAD=1 bash scripts/desktop/build_windows_installer.sh
+
+      - name: Verify installer silent install, WebView2 desktop launch, and silent uninstall
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setupExe = Get-ChildItem -Path "dist" -Filter "OpenSciDesk-*-windows-x86_64-setup.exe" | Select-Object -First 1
+          if (-not $setupExe) { throw "Setup EXE missing in dist/" }
+          Write-Host "Installing $($setupExe.FullName)..."
+
+          $instProc = Start-Process -Wait -PassThru -FilePath $setupExe.FullName -ArgumentList "/S"
+          if ($instProc.ExitCode -ne 0) { throw "Installer failed with exit code $($instProc.ExitCode)" }
+
+          $instDir = Join-Path $env:LocalAppData "Programs\OpenSciDesk"
+          $appExe = Join-Path $instDir "OpenSciDesk.exe"
+          $uninstExe = Join-Path $instDir "Uninstall.exe"
+          $desktopLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) "OpenSciDesk.lnk"
+          $startLnk = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\OpenSciDesk\OpenSciDesk.lnk"
+          $regPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenSciDesk"
+
+          foreach ($path in @($appExe, $uninstExe, (Join-Path $instDir "VERSION"), (Join-Path $instDir "wsl\bootstrap.sh"), $desktopLnk, $startLnk)) {
+            if (-not (Test-Path -LiteralPath $path)) { throw "Missing installed item: $path" }
+          }
+          if (-not (Test-Path -LiteralPath $regPath)) { throw "Missing Uninstall registry key: $regPath" }
+          $reg = Get-ItemProperty -LiteralPath $regPath
+          Write-Host "Installed registry entry: DisplayName=$($reg.DisplayName) DisplayVersion=$($reg.DisplayVersion) InstallLocation=$($reg.InstallLocation)"
+
+          $smokeJson = Join-Path $env:TEMP "openscidesk-win-smoke.json"
+          if (Test-Path $smokeJson) { Remove-Item -Force $smokeJson }
+          $appProc = Start-Process -Wait -PassThru -FilePath $appExe -ArgumentList "--smoke-test", $smokeJson
+          if (-not (Test-Path -LiteralPath $smokeJson)) { throw "Smoke output file not created (exit $($appProc.ExitCode))" }
+          $smokeText = Get-Content -Raw -LiteralPath $smokeJson
+          Write-Host "Smoke output:`n$smokeText"
+          $smoke = $smokeText | ConvertFrom-Json
+          if ($appProc.ExitCode -ne 0 -or -not $smoke.ok -or [string]::IsNullOrWhiteSpace($smoke.webview2_version)) {
+            throw "Windows desktop smoke failed"
+          }
+
+          Write-Host "Running silent uninstall..."
+          Start-Process -Wait -FilePath $uninstExe -ArgumentList "/S"
+          $deadline = (Get-Date).AddSeconds(20)
+          while ((Get-Date) -lt $deadline) {
+            if (-not (Test-Path -LiteralPath $appExe) -and -not (Test-Path -LiteralPath $regPath) -and -not (Test-Path -LiteralPath $desktopLnk)) {
+              break
+            }
+            Start-Sleep -Milliseconds 300
+          }
+          foreach ($removed in @($appExe, $desktopLnk, $startLnk, $regPath)) {
+            if (Test-Path -LiteralPath $removed) { throw "Item still exists after uninstall: $removed" }
+          }
+          Write-Host "WINDOWS_INSTALLER_AND_WEBVIEW2_SMOKE_OK"

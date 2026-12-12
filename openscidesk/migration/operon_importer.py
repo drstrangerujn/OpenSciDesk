@@ -452,6 +452,10 @@ def _import_memories(
             values["scope"] = "profile"
         else:
             values["scope"] = "project"
+        if values["scope"] == "profile":
+            values["project_id"] = None
+            values["artifact_id"] = None
+            values["frame_id"] = None
         if data.get("evidence_refs"):
             raw_refs = data["evidence_refs"]
             try:

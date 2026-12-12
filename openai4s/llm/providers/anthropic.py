@@ -10,7 +10,7 @@ from typing import Any
 from ..messages import _anthropic_messages
 from ..models import LLMError, TransportError, status_is_retryable
 from ..tooling import _apply_anthropic_tools, _assistant_message, _normalized_tool_call
-from ..transport import bind_call_context, streaming_refused
+from ..transport import apply_opencode_headers, bind_call_context, streaming_refused
 from ..usage import RawUsage
 
 _ANTHROPIC_VERSION = "2023-06-01"
@@ -25,6 +25,7 @@ def _chat_anthropic(
     temperature,
     stop,
     on_delta=None,
+    on_reasoning=None,
     *,
     tools=None,
     tool_choice=None,
@@ -32,7 +33,8 @@ def _chat_anthropic(
     post_json,
     post_sse,
 ) -> dict:
-    url = f"{base.rstrip('/')}/v1/messages"
+    trimmed = base.rstrip("/")
+    url = f"{trimmed}/messages" if trimmed.endswith("/v1") else f"{trimmed}/v1/messages"
     # Anthropic takes a top-level `system` string, not a system message.
     system_txt, conv = _anthropic_messages(messages)
     payload: dict[str, Any] = {
@@ -52,13 +54,20 @@ def _chat_anthropic(
         "x-api-key": cfg.api_key,
         "anthropic-version": _ANTHROPIC_VERSION,
     }
+    apply_opencode_headers(base, headers, cfg)
     want_stream = on_delta is not None and os.environ.get(
         "OPENAI4S_LLM_STREAM", "1"
     ) not in ("0", "false", "no", "off")
     if want_stream:
         try:
             return _chat_anthropic_stream(
-                url, dict(payload), headers, cfg, on_delta, post_sse=post_sse
+                url,
+                dict(payload),
+                headers,
+                cfg,
+                on_delta,
+                on_reasoning=on_reasoning,
+                post_sse=post_sse,
             )
         except _StreamStartError:
             post_json = bind_call_context(post_json, max_attempts=1)
@@ -80,11 +89,16 @@ def _chat_anthropic(
                 provider_meta={"block": block},
             )
         )
+    reasoning_blocks = [
+        b.get("thinking", "")
+        for b in blocks
+        if b.get("type") == "thinking" and b.get("thinking")
+    ]
     provider_finish = body.get("stop_reason")
     wire_state = {"anthropic_content": blocks}
     return {
         "content": text,
-        "reasoning": None,
+        "reasoning": "\n".join(reasoning_blocks) or None,
         "usage": body.get("usage", {}),
         "finish_reason": "tool_calls" if calls else provider_finish,
         "provider_finish_reason": provider_finish,
@@ -114,7 +128,9 @@ class _StreamStartError(Exception):
     """An endpoint explicitly refused streaming before semantic output."""
 
 
-def _chat_anthropic_stream(url, payload, headers, cfg, on_delta, *, post_sse) -> dict:
+def _chat_anthropic_stream(
+    url, payload, headers, cfg, on_delta, *, on_reasoning=None, post_sse
+) -> dict:
     payload["stream"] = True
     headers = {**headers, "Accept": "text/event-stream"}
     state: dict[str, Any] = {
@@ -190,6 +206,13 @@ def _chat_anthropic_stream(url, payload, headers, cfg, on_delta, *, post_sse) ->
                     "type": "thinking",
                     "thinking": [initial],
                 }
+                if initial and on_reasoning:
+                    try:
+                        on_reasoning(initial)
+                    except LLMError:
+                        raise
+                    except Exception:  # noqa: BLE001
+                        pass
             elif kind in (None, "text"):
                 initial = raw.get("text") or ""
                 state["blocks"][index] = {"type": "text", "text": [initial]}
@@ -220,7 +243,15 @@ def _chat_anthropic_stream(url, payload, headers, cfg, on_delta, *, post_sse) ->
                     delta.get("partial_json") or ""
                 )
             elif kind == "thinking_delta":
-                block.setdefault("thinking", []).append(delta.get("thinking") or "")
+                piece = delta.get("thinking") or ""
+                block.setdefault("thinking", []).append(piece)
+                if piece and on_reasoning:
+                    try:
+                        on_reasoning(piece)
+                    except LLMError:
+                        raise
+                    except Exception:  # noqa: BLE001
+                        pass
             elif kind == "signature_delta" and delta.get("signature"):
                 block["signature"] = delta["signature"]
             return
@@ -308,13 +339,18 @@ def _chat_anthropic_stream(url, payload, headers, cfg, on_delta, *, post_sse) ->
                 provider_meta={"block": block},
             )
         )
+    reasoning_blocks = [
+        b.get("thinking", "")
+        for b in blocks
+        if b.get("type") == "thinking" and b.get("thinking")
+    ]
     # Parity with the OpenAI stream's `or "stop"`: a reply whose finish reason
     # is None is indistinguishable from one the loop never finished reading.
     provider_finish = state["finish"] or "end_turn"
     wire_state = {"anthropic_content": blocks}
     return {
         "content": text,
-        "reasoning": None,
+        "reasoning": "\n".join(reasoning_blocks) or None,
         "usage": RawUsage(state["usage"], final=state["usage_final"]),
         "finish_reason": "tool_calls" if calls else provider_finish,
         "provider_finish_reason": provider_finish,

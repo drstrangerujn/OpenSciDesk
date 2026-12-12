@@ -8,7 +8,7 @@ Committed output of `frontend/` (`npm run build`). The gateway serves this tree 
 
 | File | Responsibility |
 | --- | --- |
-| `FigureCompare-CuMHZ_lu.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `FigureCompare-Dr1OHzfQ.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
 | `KaTeX_AMS-Regular-BQhdFMY1.woff2` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
 | `KaTeX_AMS-Regular-DMm9YOAa.woff` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
 | `KaTeX_AMS-Regular-DRggAlZN.ttf` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
@@ -69,10 +69,10 @@ Committed output of `frontend/` (`npm run build`). The gateway serves this tree 
 | `KaTeX_Typewriter-Regular-C0xS9mPB.woff` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
 | `KaTeX_Typewriter-Regular-CO6r4hn1.woff2` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
 | `KaTeX_Typewriter-Regular-D3Ib7_Hf.ttf` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
-| `LatexSplitEditor-B_BBJZiB.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
-| `en-Bh9tE073.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
-| `index-BIVa9aRP.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
-| `index-ByOZLrAD.css` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `LatexSplitEditor-DAC5vrge.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `en-BT5gRDOU.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `index-BbvOP6cH.css` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `index-DtvS37Vy.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
 | `mount-B832wkxM.css` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
-| `mount-DPd-Eefv.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
-| `zh-DKece8Xx.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `mount-DxaCn09g.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `zh-BLvBF3FR.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |

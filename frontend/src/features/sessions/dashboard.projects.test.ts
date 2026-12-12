@@ -51,6 +51,10 @@ function fakeEl(tag = "div", cls: string | null = null, text = ""): FakeEl {
     set innerHTML(_value: string) {
       node.children.length = 0;
     },
+    replaceChildren(...nodes: FakeEl[]) {
+      node.children.length = 0;
+      for (const n of nodes) node.appendChild(n);
+    },
   } as FakeEl;
   return node;
 }
@@ -72,6 +76,7 @@ vi.mock("./dom", () => ({
 import { api } from "./api";
 import { reportFailure } from "./chrome";
 import {
+  bindProjectSearch,
   loadDashboard,
   refreshDashRunning,
   renderDashProjects,
@@ -220,5 +225,39 @@ describe("the project directory and the dashboard search", () => {
     vi.mocked(api).mockClear();
     showWorkspace();
     expect(vi.mocked(api)).not.toHaveBeenCalled();
+  });
+});
+
+describe("IME-safe Enter in the dashboard search", () => {
+  function bindSearch(): Record<string, Array<(event: unknown) => void>> {
+    const handlers: Record<string, Array<(event: unknown) => void>> = {};
+    const input = fakeEl("input");
+    (input as unknown as {
+      addEventListener: (type: string, fn: (event: unknown) => void) => void;
+    }).addEventListener = (type, fn) => {
+      (handlers[type] ||= []).push(fn);
+    };
+    dom["#dash-project-search"] = input;
+    bindProjectSearch();
+    return handlers;
+  }
+
+  const enter = (extra: Record<string, unknown>) => ({
+    key: "Enter",
+    preventDefault: () => {},
+    ...extra,
+  });
+
+  it("an Enter that confirms a pinyin candidate does not run the search", () => {
+    vi.mocked(api).mockClear();
+    const handlers = bindSearch();
+    const keydown = handlers.keydown![0]!;
+
+    keydown(enter({ isComposing: true }));
+    keydown(enter({ keyCode: 229 }));
+    expect(vi.mocked(api)).not.toHaveBeenCalled();
+
+    keydown(enter({}));
+    expect(vi.mocked(api)).toHaveBeenCalled();
   });
 });

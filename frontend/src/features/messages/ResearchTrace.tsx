@@ -230,8 +230,13 @@ export function ResearchSourcePanel({ sources, initialIndex, opener, dismiss }: 
 
   return <dialog class="research-source-panel" ref={dialog} aria-label={source ? words.details : words.sources}
     aria-modal="true" data-placement={mobile ? "bottom" : "anchor"}
+    {...({ closedby: "any" } as Record<string, string>)}
     onCancel={(event) => { event.preventDefault(); backOrDismiss(); }}
-    onClick={(event) => { if (event.target === dialog.current) dismiss(); }}
+    onClick={(event) => {
+      const node = dialog.current;
+      if (!node || "closedBy" in HTMLDialogElement.prototype || event.target !== node) return;
+      dismiss();
+    }}
     onKeyDown={(event) => {
       if (event.key === "Escape") {
         event.preventDefault();

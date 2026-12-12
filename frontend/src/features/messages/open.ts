@@ -125,6 +125,7 @@ import { clearHistoryHostForPendingOpen, isRichDomHost, removeHistorySkeleton } 
 import { ensureMessageDom, messagesHost } from "./dom";
 import {
   cancelFramedRender,
+  foldTurnProcessNodes,
   interleaveHistory,
   renderEmptySession,
   renderHistoryItem,
@@ -132,7 +133,13 @@ import {
   type StoredMessage,
 } from "./list";
 import { ApiError } from "../sessions/api";
+import {
+  CHUNKED_RENDER_THRESHOLD,
+  RENDER_CHUNK_SIZE,
+  yieldToMain,
+} from "../sessions/messages";
 import { down, updateJumpPill } from "./scroll";
+import { closeOpenResearchSources } from "./research";
 import { flushRender, type LiveStream } from "./stream";
 
 function callLane(name: string, ...args: unknown[]): unknown {
@@ -151,6 +158,9 @@ function hideCancel(): void {
 }
 
 function resetSessionScoped(): void {
+  // The overlay belongs to a message of the session being left; closing it
+  // here replaces the old document.body MutationObserver sentinel.
+  closeOpenResearchSources();
   liveStream.value = null;
   running.value = false;
   msgCursor.value = null;
@@ -548,21 +558,28 @@ async function loadHistory(
       if (!deferred) {
         retireOrphanedStream();
         if (host && stage) {
+          closeOpenResearchSources();
           // Only history items and the retired stream are replaced. Artifact
           // tile strips, plan cards and other transcript-hosted UI keep their
           // nodes: the GET-only paths (turn end, replay gap, Retry) never
           // repaint them, unlike a full openConversation.
           const keep = (host.children ? Array.from(host.children) : []).filter((node) =>
             !node.classList?.contains("msg") && !node.classList?.contains("step") &&
+            !node.classList?.contains("turn-process-fold") &&
             !node.classList?.contains("osd-history-skeleton") &&
             node.id !== "msgs-earlier" && !node.classList?.contains("empty-session") &&
             node !== (streamAtRead as LiveStream | null)?.wrap);
           host.replaceChildren(stage, ...keep);
           if ((host as HTMLElement).dataset?.swrPreview) delete (host as HTMLElement).dataset.swrPreview;
+          // The staged step registry must be live before folding: the fold
+          // summary reads each review card's findings from it.
+          stepEls.value = stagedSteps;
+          // One collapsed group per turn keeps the reloaded transcript at the
+          // same cleanliness the live turn settled into.
+          foldTurnProcessNodes(host);
           syncMessagesReadingNav(host);
         }
         if (swrActivePaint?.gen === gen) swrActivePaint = null;
-        stepEls.value = stagedSteps;
         historyContent.value = { fid, messages, steps: stepRows };
         msgCursor.value = earlierCursor;
         msgHasEarlier.value = hasEarlier;
@@ -597,6 +614,7 @@ async function loadHistory(
     const host = messagesHost();
     removeHistorySkeleton(host);
     if (isRichDomHost(host) && host.dataset.swrPreview === fid) {
+      closeOpenResearchSources();
       delete host.dataset.swrPreview;
       host.replaceChildren();
     }
@@ -777,7 +795,8 @@ export async function openConversation(
     // execution-log merge keeps any local cell the server no longer lists.
     const host = messagesHost();
     if (host) {
-      host.innerHTML = "";
+      closeOpenResearchSources();
+      host.replaceChildren();
       syncMessagesReadingNav(host);
     }
     if (liveStream.value) flushRender(liveStream.value as LiveStream, true);
@@ -804,7 +823,7 @@ export async function openConversation(
       document.getElementById("compute-badge")?.remove();
       document.getElementById("compute-lost")?.remove();
       const viewer = document.getElementById("dock-viewer");
-      if (viewer) viewer.innerHTML = "";
+      if (viewer) viewer.replaceChildren();
     }
     callLane("closeAnnotDraft"); callLane("closeAnnotPop"); callLane("updateAnnotBadge");
     callLane("edacTeardown"); callLane("_molTeardown"); renderDockTabs();
@@ -816,16 +835,36 @@ export async function openConversation(
         feedback.value = { ...cachedSnap.feedback };
         const stage = document.createDocumentFragment();
         const stagedSteps: Record<string, unknown> = Object.create(null);
-        const liveSteps = stepEls.value;
-        stepEls.value = stagedSteps;
-        try {
-          const items = interleaveHistory(cachedSnap.messages, cachedSnap.steps);
-          for (const item of items) renderHistoryItem(item, stage);
-        } finally {
-          stepEls.value = liveSteps;
+        const items = interleaveHistory(cachedSnap.messages, cachedSnap.steps);
+        const renderChunk = (chunk: typeof items): void => {
+          const liveSteps = stepEls.value;
+          stepEls.value = stagedSteps;
+          try {
+            for (const item of chunk) renderHistoryItem(item, stage);
+          } finally {
+            stepEls.value = liveSteps;
+          }
+        };
+        if (items.length <= CHUNKED_RENDER_THRESHOLD) {
+          renderChunk(items);
+        } else {
+          // Clear stale interactive transcript before yielding between SWR chunks.
+          clearHistoryHostForPendingOpen(host);
+          syncMessagesReadingNav(host);
+          for (let i = 0; i < items.length; i += RENDER_CHUNK_SIZE) {
+            if (!current(fid, gen)) return obsolete();
+            renderChunk(items.slice(i, i + RENDER_CHUNK_SIZE));
+            if (i + RENDER_CHUNK_SIZE < items.length) {
+              await yieldToMain();
+              if (!current(fid, gen)) return obsolete();
+            }
+          }
         }
+        if (!current(fid, gen)) return obsolete();
+        closeOpenResearchSources();
         host.replaceChildren(stage);
         host.dataset.swrPreview = fid;
+        foldTurnProcessNodes(host);
         syncMessagesReadingNav(host);
         msgCursor.value = cachedSnap.cursor;
         msgHasEarlier.value = cachedSnap.hasEarlier;
@@ -841,7 +880,7 @@ export async function openConversation(
       } else {
         const plainHost = host as HTMLElement;
         if (plainHost.dataset?.swrPreview) delete plainHost.dataset.swrPreview;
-        plainHost.innerHTML = "";
+        plainHost.replaceChildren();
       }
       syncMessagesReadingNav(host);
     }

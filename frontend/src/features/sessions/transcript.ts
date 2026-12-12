@@ -28,7 +28,7 @@ export {
 export function renderComposerRefChips(): void {
   const host = $("#composer-refs");
   if (!host) return;
-  host.innerHTML = "";
+  host.replaceChildren();
   const composer = $("#composer") as HTMLTextAreaElement | null;
   const text = (composer && composer.value) || "";
   const found: Array<{ name: string; version: string }> = [];

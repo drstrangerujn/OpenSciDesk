@@ -49,6 +49,9 @@ function fakeEl(): FakeEl {
     dataset: {},
     style: {},
     innerHTML: "",
+    replaceChildren(...nodes: unknown[]) {
+      node.children = [...nodes];
+    },
     textContent: "",
     removed: false,
     appendChild(child: unknown) {

@@ -23,6 +23,7 @@ export type CustTab = (typeof CUST_TABS)[number];
 export const SIMPLE_CUST_TABS: readonly CustTab[] = [
   "general",
   "models",
+  "compute",
   "review",
   "connectors",
 ];
@@ -30,7 +31,6 @@ export const SIMPLE_CUST_TABS: readonly CustTab[] = [
 export const EXPERT_ONLY_TABS: readonly CustTab[] = [
   "memory",
   "skills",
-  "compute",
   "network",
   "permissions",
   "specialists",

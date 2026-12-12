@@ -11,8 +11,15 @@ from typing import Any, TypedDict
 from xml.etree import ElementTree as ET
 from zipfile import BadZipFile
 
+from openai4s.artifact_paths import (
+    is_internal_plumbing_artifact as is_internal_plumbing_artifact,
+)
+
 from .readonly_probes import (
     docx_fields,
+    docx_paragraph_texts,
+    extract_pptx_slides,
+    extract_xlsx_sheets,
     open_workspace_file,
     read_docx_parts,
     scan_table,
@@ -23,6 +30,44 @@ _DOI = re.compile(r"""\b10\.\d{4,9}/[^\s)\];,"']+""", re.IGNORECASE)
 _PMID = re.compile(r"\bPMID:\s*(\d{5,9})(?!\d)", re.IGNORECASE)
 _N = re.compile(r"(?<!\w)N\s*=\s*(\d{1,3}(?:,\d{3}){1,4}|\d{1,15})(?!\d|[.,]\d)")
 
+# L0 placeholder proofs. A delivered deck or sheet that still says
+# "［奖项名称］" is not a draft the user can act on, so the exact span is
+# reported with the slide/cell it lives in instead of a model guess.
+_EXCERPT_LIMIT = 120
+_FENCED_CODE = re.compile(r"(?ms)^[ \t]*(```+|~~~+)[^\n]*\n.*?^[ \t]*\1[ \t]*$")
+_INLINE_CODE = re.compile(r"(`+)(?:(?!\1).)+?\1")
+_ARTIFACT_MARKER = re.compile(r"\{\{artifact:[^{}\n]*\}\}")
+# A language annotation such as `python` opens a fence; a bare ``` does not.
+_FENCE_OPEN = re.compile(r"(?m)^[ \t]*(?:```+|~~~+)[ \t]*[A-Za-z0-9_+-]+[ \t]*$")
+_ARRAY_SLICE = re.compile(
+    r"\[\s*(?:\d+|:\s*\d*|[A-Za-z_]\w*(?:\s*[,:]\s*[A-Za-z0-9_]*)*)\s*\]"
+)
+_PLACEHOLDER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    # Full-width brackets are unambiguous placeholders: ［奖项名称］.
+    ("full_width_bracket", re.compile(r"［[^］\n]{1,60}］")),
+    # CJK square-bracket templates. The first alternative is an explicit
+    # "to be filled" prefix; the second requires a template noun.
+    (
+        "bracket_template",
+        re.compile(
+            r"\[(?:待[填补写定查核][^\]\n]{0,30}"
+            r"|[^\]\n]*(?:名称|题目|日期|单位|作者|项目|基金|奖项|课题"
+            r"|placeholder|tbd|todo)[^\]\n]*)\]",
+            re.IGNORECASE,
+        ),
+    ),
+    ("angle_template", re.compile(r"<(?:待补|待填|TBD|TODO)>", re.IGNORECASE)),
+    (
+        "brace_template",
+        re.compile(
+            r"\{\{\s*(?:TODO|TBD|placeholder|待[填补写])[^}\n]*\}\}"
+            r"|\{待[^}\n]{1,30}\}",
+            re.IGNORECASE,
+        ),
+    ),
+    ("standalone_marker", re.compile(r"(?<![A-Za-z0-9_])(?:TODO|TBD|FIXME|XXX)(?![A-Za-z0-9_])")),
+)
+
 
 class GateReceipt(TypedDict):
     passed: bool
@@ -32,7 +77,10 @@ class GateReceipt(TypedDict):
     table_summaries: list[dict]
     citation_checks: list[dict]
     docx_checks: list[dict]
+    pptx_checks: list[dict]
+    xlsx_checks: list[dict]
     style_violations: list[dict]
+    coverage: dict
 
 
 def _default_resolver() -> Callable | None:
@@ -66,6 +114,7 @@ def _finding(
     target: str,
     index: int,
     severity: str = "high",
+    repairability: str = "actionable_fix",
 ) -> None:
     receipt["findings"].append(
         {
@@ -74,6 +123,9 @@ def _finding(
             "claim_ref": claim_ref,
             "evidence": evidence,
             "anchor": {"kind": kind, "target": target, "index": index},
+            # A formatter can fix a broken field or a wrong total; only the
+            # author can supply the award name a placeholder stands for.
+            "repairability": repairability,
         }
     )
 
@@ -147,9 +199,13 @@ def _check_citations(
 def _check_artifacts(
     workspace: Path | None, artifacts: list[str], receipt: GateReceipt
 ) -> None:
+    uninspected: set[str] = set()
     for path in dict.fromkeys(artifacts):
+        if is_internal_plumbing_artifact(path):
+            continue
         suffix = Path(path).suffix.lower()
         if workspace is None:
+            uninspected.add(path)
             _finding(
                 receipt,
                 "artifact_unavailable",
@@ -201,8 +257,18 @@ def _check_artifacts(
                     _check_table(path, table, receipt)
                 elif suffix == ".docx":
                     stream.seek(0)
-                    _check_docx(path, stream, receipt)
+                    if not _check_docx(path, stream, receipt):
+                        uninspected.add(path)
+                elif suffix == ".pptx":
+                    stream.seek(0)
+                    if not _check_pptx(path, stream, receipt):
+                        uninspected.add(path)
+                elif suffix == ".xlsx":
+                    stream.seek(0)
+                    if not _check_xlsx(path, stream, receipt):
+                        uninspected.add(path)
         except (OSError, RuntimeError, ValueError):
+            uninspected.add(path)
             _finding(
                 receipt,
                 "artifact_unavailable",
@@ -212,6 +278,79 @@ def _check_artifacts(
                 target="candidate",
                 index=1,
             )
+    inspected = [
+        item["path"] for item in receipt["artifacts"] if item["path"] not in uninspected
+    ]
+    receipt["coverage"]["files_checked"] = len(inspected)
+    receipt["coverage"]["files_uninspected"] = len(uninspected)
+    # Every declared file had its bytes and its content read, nothing was cut
+    # short, and no office part failed to parse.
+    receipt["coverage"]["file_integrity"] = not uninspected
+    receipt["coverage"]["content_inspected"] = not uninspected and not receipt[
+        "coverage"
+    ]["partial_checks"]
+
+
+def _check_pptx(path: str, stream, receipt: GateReceipt) -> bool:
+    """Inspect a deck; False when the presentation XML could not be read."""
+    try:
+        deck = extract_pptx_slides(stream)
+    except (BadZipFile, ET.ParseError, KeyError, OSError, RuntimeError, ValueError):
+        _finding(
+            receipt,
+            "corrupt_presentation",
+            path,
+            "The presentation XML could not be read",
+            kind="pptx_slide",
+            target=path,
+            index=1,
+        )
+        return False
+    receipt["pptx_checks"].append({"path": path, **deck})
+    if deck["partial_check"]:
+        receipt["coverage"]["partial_checks"].append(path)
+    if not deck["slides"]:
+        _finding(
+            receipt,
+            "empty_presentation",
+            path,
+            "The presentation contains no readable slides",
+            kind="pptx_slide",
+            target=path,
+            index=1,
+        )
+    return True
+
+
+def _check_xlsx(path: str, stream, receipt: GateReceipt) -> bool:
+    """Inspect a workbook; False when the workbook XML could not be read."""
+    try:
+        workbook = extract_xlsx_sheets(stream)
+    except (BadZipFile, ET.ParseError, KeyError, OSError, RuntimeError, ValueError):
+        _finding(
+            receipt,
+            "corrupt_workbook",
+            path,
+            "The workbook XML could not be read",
+            kind="xlsx_cell",
+            target=path,
+            index=1,
+        )
+        return False
+    receipt["xlsx_checks"].append({"path": path, **workbook})
+    if workbook["partial_check"]:
+        receipt["coverage"]["partial_checks"].append(path)
+    if not workbook["sheets"]:
+        _finding(
+            receipt,
+            "empty_workbook",
+            path,
+            "The workbook contains no readable worksheets",
+            kind="xlsx_cell",
+            target=path,
+            index=1,
+        )
+    return True
 
 
 def _check_table(path: str, table: dict, receipt: GateReceipt) -> None:
@@ -274,9 +413,11 @@ def _check_counts(text: str, receipt: GateReceipt) -> None:
             )
 
 
-def _check_docx(path: str, stream, receipt: GateReceipt) -> None:
+def _check_docx(path: str, stream, receipt: GateReceipt) -> bool:
+    """Inspect Word citation fields; False only when the XML is unreadable."""
     parts = []
     error = None
+    readable = True
     try:
         for name, root in read_docx_parts(stream):
             counts, problems = docx_fields(root)
@@ -289,6 +430,7 @@ def _check_docx(path: str, stream, receipt: GateReceipt) -> None:
             )
     except (BadZipFile, ET.ParseError, KeyError, OSError, RuntimeError, ValueError):
         error = "Word XML could not be read"
+        readable = False
     if error is None and any(part["errors"] for part in parts):
         error = "Word citation fields are unbalanced or malformed"
     receipt["docx_checks"].append(
@@ -304,6 +446,152 @@ def _check_docx(path: str, stream, receipt: GateReceipt) -> None:
             target=path,
             index=0,
         )
+    return readable
+
+
+def _mask_prose(text: str) -> str:
+    """Blank fenced code, inline code, and artifact markers without moving lines."""
+    def blank(match: re.Match[str]) -> str:
+        return "".join("\n" if char == "\n" else " " for char in match.group(0))
+
+    masked = _FENCED_CODE.sub(blank, text)
+    # A fence the author never closed still holds code: mask the opener and
+    # everything after it so its TODOs are not read as prose.
+    open_fence = _FENCE_OPEN.search(masked)
+    if open_fence is not None:
+        masked = masked[: open_fence.start()] + blank(open_fence) + "".join(
+            "\n" if char == "\n" else " " for char in masked[open_fence.end() :]
+        )
+    masked = _INLINE_CODE.sub(blank, masked)
+    return _ARTIFACT_MARKER.sub(blank, masked)
+
+
+def _placeholder_hits(text: str) -> list[tuple[int, str, str]]:
+    """(offset, rule, span) for placeholder-shaped text, ignoring code spans.
+
+    ``text`` is masked as a whole so a multi-line fenced block is recognised
+    across its opening and closing line, then offsets map back to each line.
+    """
+    masked = _mask_prose(text)
+    # `[str]` in prose is a type hint and `[0]` an index; neither is a template.
+    masked = _ARRAY_SLICE.sub(lambda match: " " * len(match.group(0)), masked)
+    hits: list[tuple[int, str, str]] = []
+    claimed: list[tuple[int, int]] = []
+    for rule, pattern in _PLACEHOLDER_PATTERNS:
+        for match in pattern.finditer(masked):
+            start, end = match.span()
+            # A bare sample such as `[待补]` is reported once, not again as
+            # its inner TODO marker.
+            if any(left <= start and end <= right for left, right in claimed):
+                continue
+            claimed.append((start, end))
+            hits.append((start, rule, match.group().strip()))
+    return hits
+
+
+def _line_of(text: str, offset: int) -> tuple[int, str]:
+    """The 1-based line number and its text for a character offset."""
+    start = text.rfind("\n", 0, offset) + 1
+    end = text.find("\n", offset)
+    return text.count("\n", 0, offset) + 1, text[start : end if end >= 0 else None]
+
+
+def _excerpt(text: str, limit: int = _EXCERPT_LIMIT) -> str:
+    collapsed = " ".join(text.split())
+    return collapsed[:limit] + ("…" if len(collapsed) > limit else "")
+
+
+def _check_placeholders(
+    text: str, workspace: Path | None, artifacts: list[str], receipt: GateReceipt
+) -> None:
+    """L0 proof scan: no delivered prose, slide, paragraph, or cell is a template."""
+    seen: set[tuple[str, str, int, str]] = set()
+
+    def report(
+        rule: str, span: str, *, kind: str, target: str, index: int, line: str
+    ) -> None:
+        key = (kind, target, index, span)
+        if key in seen:
+            return
+        seen.add(key)
+        _finding(
+            receipt,
+            "unfilled_placeholder",
+            span,
+            f"Unfilled template placeholder {span!r} in {_excerpt(line, 200)}",
+            kind=kind,
+            target=target,
+            index=index,
+            # No model can invent the award or fund a user never supplied, so
+            # this is surfaced as pending user input rather than auto-repaired.
+            repairability="needs_user_input",
+        )
+
+    for offset, rule, span in _placeholder_hits(text):
+        line_number, line = _line_of(text, offset)
+        report(
+            rule, span, kind="markdown_line", target="candidate", index=line_number, line=line
+        )
+
+    if workspace is None:
+        return
+    for path in dict.fromkeys(artifacts):
+        suffix = Path(path).suffix.lower()
+        if suffix not in {".docx", ".pptx", ".xlsx"}:
+            continue
+        try:
+            with open_workspace_file(workspace, path) as stream:
+                if suffix == ".pptx":
+                    _scan_pptx_placeholders(path, stream, report)
+                elif suffix == ".xlsx":
+                    _scan_xlsx_placeholders(path, stream, report)
+                else:
+                    _scan_docx_placeholders(path, stream, report)
+        except (BadZipFile, ET.ParseError, KeyError, OSError, RuntimeError, ValueError):
+            # The artifact branch already reports an unreadable file once.
+            continue
+
+
+def _scan_pptx_placeholders(path: str, stream, report) -> None:
+    deck = extract_pptx_slides(stream)
+    for slide in deck["slides"]:
+        for _, rule, span in _placeholder_hits(slide["text"]):
+            report(
+                rule,
+                span,
+                kind="pptx_slide",
+                target=path,
+                index=slide["slide"],
+                line=slide["text"],
+            )
+
+
+def _scan_xlsx_placeholders(path: str, stream, report) -> None:
+    workbook = extract_xlsx_sheets(stream)
+    for sheet in workbook["sheets"]:
+        for cell in sheet["cells"]:
+            for _, rule, span in _placeholder_hits(cell["text"]):
+                report(
+                    rule,
+                    span,
+                    kind="xlsx_cell",
+                    target=path,
+                    index=cell["row"],
+                    line=cell["text"],
+                )
+
+
+def _scan_docx_placeholders(path: str, stream, report) -> None:
+    for paragraph_index, text in enumerate(docx_paragraph_texts(stream)):
+        for _, rule, span in _placeholder_hits(text):
+            report(
+                rule,
+                span,
+                kind="docx_paragraph",
+                target=path,
+                index=paragraph_index,
+                line=text,
+            )
 
 
 def run_deterministic_gates(
@@ -323,12 +611,29 @@ def run_deterministic_gates(
         "table_summaries": [],
         "citation_checks": [],
         "docx_checks": [],
+        # A delivery gate must say what it actually inspected. `passed` alone
+        # would let an unread deck read like a clean one.
+        "coverage": {
+            "file_integrity": True,
+            "content_inspected": True,
+            "files_checked": 0,
+            "files_uninspected": 0,
+            "partial_checks": [],
+            # Review tests never block delivery: a defect annotates the
+            # receipt, but v1 still downloads and the turn continues.
+            "allow_download": True,
+        },
+        "pptx_checks": [],
+        "xlsx_checks": [],
         "style_violations": lint_scientific_style(
             candidate_text, domain_pack, custom_banned
         ),
     }
     _check_citations(candidate_text, citation_resolver, receipt)
     _check_artifacts(workspace_dir, declared_artifacts or [], receipt)
+    _check_placeholders(
+        candidate_text, workspace_dir, declared_artifacts or [], receipt
+    )
     _check_counts(candidate_text, receipt)
     for violation in receipt["style_violations"]:
         _finding(

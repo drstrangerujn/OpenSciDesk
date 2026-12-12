@@ -16,6 +16,7 @@ import {
   filesNextCursor,
   filesOrigin,
   filesQuery,
+  showInternalArtifacts,
 } from "./state";
 import type { ArtifactIndexPage, ArtifactRow, FilesOrigin } from "./types";
 import { FILES_PAGE_SIZE } from "./types";
@@ -51,6 +52,33 @@ function originOf(a: ArtifactRow): "uploaded" | "generated" {
 }
 
 /**
+ * Internal plumbing artifacts the agent machinery persists next to real
+ * deliverables: science receipts, retrieval context snapshots, and HPC job
+ * logs. Matched case-insensitively on `/`-normalized paths so a Windows-style
+ * row hides the same way.
+ */
+const INTERNAL_PLUMBING_FILENAME = [
+  /^science-[a-z0-9_-]+-[0-9a-f]{8,16}\.json$/i,
+  /^context-output-[0-9a-f]{8,32}\.json$/i,
+  /^(?:hpc\/job-[^/]+\/)?(?:stdout|stderr)\.log$/i,
+];
+
+export function isInternalPlumbingFilename(filename?: string | null): boolean {
+  const name = String(filename ?? "").trim().replace(/\\/g, "/");
+  if (!name) return false;
+  return INTERNAL_PLUMBING_FILENAME.some((pattern) => pattern.test(name));
+}
+
+/**
+ * Rows no listing shows by default: server-hidden `priority < 0` rows always,
+ * and plumbing receipts / job logs unless the reader turned them on.
+ */
+function hiddenFromFiles(a: ArtifactRow): boolean {
+  if (isInternalPlumbingFilename(a.filename)) return !showInternalArtifacts.value;
+  return (a.priority || 0) < 0;
+}
+
+/**
  * Frame-scope filter matching B-06 semantics: filename substring,
  * content_type substring, origin from `is_user_upload`. Hidden
  * (`priority < 0`) rows stay out. Same-name rows are not merged.
@@ -61,7 +89,7 @@ export function filterArtifactsClient(rows: ArtifactRow[], filter: FilesFilter):
   const ct = filter.contentType.toLowerCase();
   const out: ArtifactRow[] = [];
   for (const a of rows) {
-    if ((a.priority || 0) < 0) continue;
+    if (hiddenFromFiles(a)) continue;
     const name = String(a.filename || "");
     if (q && !name.toLowerCase().includes(q)) continue;
     if (ct && !String(a.content_type || "").toLowerCase().includes(ct)) continue;
@@ -83,7 +111,7 @@ function sortPriorityThenId(rows: ArtifactRow[]): ArtifactRow[] {
 export function visibleArtifacts(): ArtifactRow[] {
   const src = (artifactsSignal.value as ArtifactRow[]) || [];
   return src
-    .filter((a) => (a.priority || 0) >= 0)
+    .filter((a) => !hiddenFromFiles(a))
     .slice()
     .sort((x, y) => (y.priority || 0) - (x.priority || 0));
 }
@@ -119,7 +147,7 @@ export function filesGridPending(): boolean {
 export function filesGridArtifacts(): ArtifactRow[] {
   if (!filesListingIsCurrent()) return [];
   if (filesScope.value !== "project" && (!currentId.value || artifactsFrameId.value !== currentId.value || artifactsFrameGeneration.value !== _openGen.value)) return [];
-  return filesIndexItems.value.filter((a) => (a.priority || 0) >= 0);
+  return filesIndexItems.value.filter((a) => !hiddenFromFiles(a));
 }
 
 function fetchArtifactIndex(

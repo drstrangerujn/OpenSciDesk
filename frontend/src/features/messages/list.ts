@@ -17,7 +17,10 @@ import { t } from "../../i18n/runtime";
 import { plainCopy } from "../osd/plain-copy";
 import { artifacts } from "../../stores/artifacts";
 import { currentId, feedback as feedbackSignal } from "../../stores/session";
+import { stepEls } from "../../stores/stream";
 import { branchState } from "../../stores/timeline";
+import { isInternalPlumbingFilename } from "../artifacts/files-index";
+import { showInternalArtifacts } from "../artifacts/state";
 import { copyFailedText, copyText } from "../chrome/clipboard";
 import {
   forkFromMessage,
@@ -38,9 +41,10 @@ import { iconEl } from "../sessions/icon";
 import { historyT } from "./copy";
 import { el, messagesHost } from "./dom";
 import { failureMeta } from "./failure";
-import { rememberCandidateIdentity, setMessageReviewBadge } from "./identity";
+import { rememberCandidateIdentity, setTurnReviewBadge, turnReviewStateFrom } from "./identity";
 import { cancelFrame, scheduleFrame } from "./raf";
 import { planModeRequestText, planSeed, planSeedMarker } from "./planPrompt";
+import { mountRevisionNotice } from "./revision-notice";
 import { cancelledIdentity, stoppedMarker } from "./stopped";
 import { hasResearchTrace, mountResearchTrace } from "./research";
 
@@ -64,7 +68,7 @@ export type StoredMessage = {
   cancelled?: { request_id?: unknown; execution_id?: unknown; reason?: unknown } | null;
   review_status?: unknown;
   research_trace?: unknown;
-  metadata?: { review_status?: unknown };
+  metadata?: { review_status?: unknown; [key: string]: unknown };
   [key: string]: unknown;
 };
 
@@ -222,14 +226,6 @@ function messageText(m: StoredMessage): string {
   return String(m.content || "");
 }
 
-function reviewStatusOf(m: StoredMessage): unknown {
-  const review = m.review_status || (m.metadata && m.metadata.review_status);
-  if (review && typeof review === "object" && review !== null && "status" in review) {
-    return (review as { status?: unknown }).status || review;
-  }
-  return review;
-}
-
 /**
  * One subscription for every stored row, including rows still inside the
  * off-document fragment `loadHistory` paints before `replaceChildren`.
@@ -347,7 +343,6 @@ export function renderStored(
     marker.dataset.turnStatus = "cancelled";
     marker.appendChild(stoppedMarker(stopped));
     rememberCandidateIdentity(marker, m);
-    mountResearchTrace(marker, m.research_trace);
     marker.dataset.ts = String(new Date(String(m.created_at || "")).getTime() || 0);
     (target || messagesHost())?.appendChild(marker);
     return marker;
@@ -364,6 +359,11 @@ export function renderStored(
   const w = el("div", "msg " + (m.role === "user" ? "user" : "assistant"));
   rememberCandidateIdentity(w, m);
   (w as HTMLElement & { _messageText?: string })._messageText = text;
+  // Legacy filler narration folds with the turn's process cards; the flag is
+  // the fold scanner's only signal once the row is a DOM node.
+  if (m.role !== "user" && isSyntheticFillerMessage(m) && w.dataset) {
+    w.dataset.turnFiller = "1";
+  }
   if (m.role === "user") {
     const b = el("div", "bubble");
     b.textContent = planModeRequestText(text);
@@ -376,18 +376,32 @@ export function renderStored(
     const md = el("div", "md");
     md.innerHTML = renderMd(text);
     w.appendChild(md);
+    const projectedV1 = (
+      m as { _projectedV1?: { messageId?: string; text?: string; round?: number } }
+    )._projectedV1;
+    if (projectedV1) {
+      if (w.dataset) {
+        if (projectedV1.messageId) w.dataset.v1MessageId = projectedV1.messageId;
+        w.dataset.reviewVersion = "v2";
+      }
+      (w as HTMLElement & { _v1MessageText?: string })._v1MessageText = projectedV1.text || "";
+      mountRevisionNotice(
+        w,
+        typeof projectedV1.round === "number" ? projectedV1.round : 1,
+        projectedV1.text || "",
+        text,
+      );
+    }
     mountResearchTrace(w, m.research_trace, { decorate: true });
     renderMessageRefChips(w, m.artifact_refs);
     if (m.failure && m.failure.request_id) w.appendChild(failureMeta(m.failure));
-    const review = m.review_status || (m.metadata && m.metadata.review_status);
-    const reviewStatus = reviewStatusOf(m);
-    if (reviewStatus) {
-      const truth =
-        review && typeof review === "object" && review !== null && "user_truth" in review
-          ? (review as { user_truth?: unknown }).user_truth
-          : undefined;
-      setMessageReviewBadge(w, String(reviewStatus), truth);
-      if (String(reviewStatus) !== "candidate" && w.dataset) {
+    // REST reload projects the review through the SAME chip the live
+    // `review_status` lane paints (messages/identity.ts turnReviewChip), so a
+    // reopened turn never disagrees with the badge shown while it streamed.
+    const reviewState = turnReviewStateFrom(m);
+    if (reviewState.status) {
+      setTurnReviewBadge(w, m);
+      if (reviewState.status !== "candidate" && w.dataset) {
         w.dataset.candidateResolved = "true";
       }
     }
@@ -413,10 +427,7 @@ export function renderMessageRefChips(host: HTMLElement, refs: unknown): void {
     const chip = el("span", "msg-ref-chip");
     chip.appendChild(iconEl("file-text", 11));
     chip.appendChild(el("span", null, publicText(name, 60)));
-    const parts = [String(r.version_id || "")];
-    if (r.sha256) parts.push("sha256:" + String(r.sha256).slice(0, 12));
-    if (r.materialized_target) parts.push("↗ " + String(r.source_session || "").slice(0, 12));
-    chip.title = parts.filter(Boolean).join(" · ");
+    chip.title = String(r.version_id || "");
     const pool = (artifacts.value || []) as Array<Record<string, unknown>>;
     const artifactId = r.artifact_id == null ? "" : String(r.artifact_id);
     const versionId = r.version_id == null ? "" : String(r.version_id);
@@ -426,11 +437,8 @@ export function renderMessageRefChips(host: HTMLElement, refs: unknown): void {
     const exact = !!(full && versionId && versionId !== String(full.latest_version_id ?? ""));
     const isRecordedVersion = full && (!versionId || String(full.version_id ?? full.latest_version_id ?? "") === versionId);
     const versionNumber = r.version_number ?? (isRecordedVersion ? full.version_number : undefined);
-    const producingCell = r.producing_cell_id ?? (isRecordedVersion ? full.producing_cell_id : undefined);
-    if (versionNumber != null || producingCell) {
-      const badges = [versionNumber != null ? "v" + versionNumber : "", producingCell ? "Cell" : ""].filter(Boolean);
-      if (artifactId) badges.unshift("Open");
-      chip.appendChild(el("span", "osd-ref-meta", badges.join(" · ")));
+    if (versionNumber != null) {
+      chip.appendChild(el("span", "osd-ref-meta", "v" + versionNumber));
     }
     if (full || (artifactId && versionId)) {
       const target = full ? { ...full, id: full.id ?? artifactId } : { id: artifactId, artifact_id: artifactId, filename: name };
@@ -616,12 +624,118 @@ export function renderEmptySession(host: ParentNode | null = messagesHost()): vo
   host.appendChild(wrap);
 }
 
+function revisionInfo(mm: StoredMessage): {
+  version: string;
+  v1Id: string;
+  round: number;
+  v1PreviewText: string;
+  v1PreviewCreatedAt: unknown;
+} {
+  const review =
+    mm.review_status && typeof mm.review_status === "object"
+      ? (mm.review_status as Record<string, unknown>)
+      : {};
+  const meta =
+    mm.metadata && typeof mm.metadata === "object"
+      ? (mm.metadata as Record<string, unknown>)
+      : {};
+  const version = String(
+    review.version ?? review.review_version ?? meta.version ?? meta.review_version ?? "",
+  );
+  const v1Id = String(
+    review.supersedes_message_id ??
+      review.v1_message_id ??
+      meta.supersedes_message_id ??
+      meta.v1_message_id ??
+      "",
+  );
+  const round =
+    typeof review.revision_round === "number"
+      ? review.revision_round
+      : typeof meta.revision_round === "number"
+        ? meta.revision_round
+        : 1;
+  const rawPreview =
+    review.v1_preview && typeof review.v1_preview === "object"
+      ? (review.v1_preview as Record<string, unknown>)
+      : meta.v1_preview && typeof meta.v1_preview === "object"
+        ? (meta.v1_preview as Record<string, unknown>)
+        : null;
+  return {
+    version,
+    v1Id,
+    round,
+    v1PreviewText: rawPreview ? String(rawPreview.content ?? "") : "",
+    v1PreviewCreatedAt: rawPreview ? rawPreview.created_at : undefined,
+  };
+}
+
+/**
+ * Collapse durable `v1` + `v2` revision pairs into the single canonical `v2`
+ * message carrying `_projectedV1`, matching live WebSocket `review_status` DOM.
+ */
+export function projectRevisionMessages(
+  msgs: StoredMessage[],
+  opts?: { supersededV1Ids?: Set<string> },
+): StoredMessage[] {
+  const byId = new Map<string, StoredMessage>();
+  for (const mm of msgs) {
+    if (mm.role !== "user" && typeof mm.message_id === "string" && mm.message_id) {
+      byId.set(mm.message_id, mm);
+    }
+  }
+  const hiddenV1Ids = new Set<string>(opts?.supersededV1Ids ?? []);
+  const attachedByV2 = new Map<
+    StoredMessage,
+    { messageId: string; text: string; round: number; createdAt: unknown }
+  >();
+  for (const mm of msgs) {
+    if (mm.role === "user") continue;
+    const info = revisionInfo(mm);
+    if (info.version !== "v2" || !info.v1Id || info.v1Id === mm.message_id) continue;
+    const v1Row = byId.get(info.v1Id);
+    if (v1Row) {
+      hiddenV1Ids.add(info.v1Id);
+      attachedByV2.set(mm, {
+        messageId: info.v1Id,
+        text: messageText(v1Row),
+        round: info.round,
+        createdAt: v1Row.created_at ?? mm.created_at,
+      });
+    } else if (info.v1PreviewText.trim()) {
+      hiddenV1Ids.add(info.v1Id);
+      attachedByV2.set(mm, {
+        messageId: info.v1Id,
+        text: info.v1PreviewText,
+        round: info.round,
+        createdAt: info.v1PreviewCreatedAt ?? mm.created_at,
+      });
+    }
+  }
+  const projected: StoredMessage[] = [];
+  for (const mm of msgs) {
+    if (typeof mm.message_id === "string" && hiddenV1Ids.has(mm.message_id)) continue;
+    const info = attachedByV2.get(mm);
+    if (!info) {
+      projected.push(mm);
+      continue;
+    }
+    projected.push({
+      ...mm,
+      created_at: info.createdAt,
+      _projectedV1: { messageId: info.messageId, text: info.text, round: info.round },
+    } as StoredMessage);
+  }
+  return projected;
+}
+
 export function interleaveHistory(
   msgs: StoredMessage[],
   steps: Array<{ created_at?: number; seq?: number; [key: string]: unknown }>,
+  opts?: { supersededV1Ids?: Set<string> },
 ): HistoryItem[] {
   const items: HistoryItem[] = [];
-  for (const mm of msgs) {
+  for (const mm of projectRevisionMessages(msgs, opts)) {
     items.push({
       t: new Date(String(mm.created_at || "")).getTime() || 0,
       seq: 1e15,
@@ -639,6 +753,199 @@ export function interleaveHistory(
   }
   items.sort((a, b) => a.t - b.t || a.seq - b.seq);
   return items;
+}
+
+/**
+ * Legacy persisted narration bubbles the pre-fold UI inserted between real
+ * rows: step announcements and source-checking chatter that the step cards
+ * themselves already narrate. Matched on the whole message text only.
+ */
+const SYNTHETIC_FILLER_TEXT = [
+  /^我正在执行(?:\s*\d+\s*个相关步骤|下一步)/,
+  /^我先检查相关文件和数据/,
+  /^我正在读取并核对这个来源/,
+  /^我先检索相关来源/,
+  /^I am (?:running|inspecting|reading|searching) /,
+];
+
+export function isSyntheticFillerMessage(m: StoredMessage): boolean {
+  if (!m || m.role === "user") return false;
+  if (m.review_status != null && m.review_status !== "") return false;
+  if (m.completion_delivery) return false;
+  if (m.failure) return false;
+  if (m.cancelled) return false;
+  const text = messageText(m).trim();
+  if (!text) return false;
+  return SYNTHETIC_FILLER_TEXT.some((pattern) => pattern.test(text));
+}
+
+function isProcessNode(node: HTMLElement): boolean {
+  if (!node || !node.classList) return false;
+  if (node.classList.contains("step")) return true;
+  return node.dataset?.turnFiller === "1";
+}
+
+/** A substantive assistant row: real prose, not filler, not a stop marker. */
+function isSubstantiveAssistant(node: HTMLElement | undefined): boolean {
+  if (!node || !node.classList) return false;
+  if (!node.classList.contains("msg") || !node.classList.contains("assistant")) return false;
+  if (node.dataset?.turnFiller === "1") return false;
+  return !node.classList.contains("turn-stopped");
+}
+
+/** `Saving science-*.json` and HPC job-log artifact cards (see files-index). */
+function isPlumbingSaveStep(node: HTMLElement): boolean {
+  if (!node.classList || !node.classList.contains("step")) return false;
+  const label = typeof node.querySelector === "function" ? node.querySelector(".s-lbl") : null;
+  const text = label ? label.textContent || "" : "";
+  const match = /^Saving\s+(.+)$/i.exec(text.trim());
+  if (!match) return false;
+  return isInternalPlumbingFilename(match[1]);
+}
+
+type FoldableStepHandle = { step?: { output?: unknown } | Record<string, unknown> };
+
+/** Findings on a stored/live review step card, via the shared step registry. */
+function stepIssueCount(node: HTMLElement): number {
+  const stepId = node.dataset?.stepId;
+  if (!stepId) return 0;
+  const registry = stepEls.value as Record<string, FoldableStepHandle> | null;
+  const handle = registry ? registry[stepId] : undefined;
+  const output = handle?.step && typeof handle.step === "object"
+    ? (handle.step as { output?: unknown }).output
+    : undefined;
+  const record = output && typeof output === "object" ? (output as Record<string, unknown>) : null;
+  if (!record) return 0;
+  const list = Array.isArray(record.findings)
+    ? record.findings
+    : Array.isArray(record.issues)
+      ? record.issues
+      : null;
+  return list ? list.length : 0;
+}
+
+function processFoldSummary(run: HTMLElement[], hasError: boolean): string {
+  const steps = run.filter((node) => node.classList?.contains("step"));
+  const review = steps.find((node) => node.classList.contains("step-review"));
+  let label = plainCopy("osd.turn.processSummary", run.length);
+  if (review) {
+    if (review.classList.contains("review-pass")) {
+      label += plainCopy("osd.turn.foldReviewPass");
+    } else {
+      const issues = stepIssueCount(review) || steps.filter((s) => s.classList.contains("review-issues")).length;
+      label += plainCopy("osd.turn.foldReviewIssues", Math.max(issues, 1));
+    }
+  }
+  if (hasError) label += plainCopy("osd.turn.foldErrors");
+  return label;
+}
+
+/** One collapsed `<details>` holding a run of process nodes, members intact. */
+function wrapProcessRun(host: ParentNode, run: HTMLElement[]): HTMLElement {
+  const details = document.createElement("details") as HTMLElement & { open: boolean };
+  details.className = "turn-process-fold";
+  const hasSteps = run.some((node) => node.classList?.contains("step"));
+  const summary = el(
+    "summary",
+    "turn-process-fold-summary",
+    processFoldSummary(run, run.some((node) => node.classList?.contains("err"))),
+  );
+  details.appendChild(summary);
+  const body = el("div", "turn-process-fold-body");
+  details.appendChild(body);
+  host.insertBefore(details, run[0]!);
+  let maxTs = 0;
+  for (const node of run) {
+    // Filler narration is hidden once the steps it paraphrased are in the
+    // same fold; a filler-only fold keeps its rows for the curious reader.
+    if (hasSteps && node.dataset?.turnFiller === "1") node.hidden = true;
+    if (!showInternalArtifacts.value && isPlumbingSaveStep(node)) node.hidden = true;
+    const ts = Number(node.dataset?.ts);
+    if (Number.isFinite(ts) && ts > maxTs) maxTs = ts;
+    body.appendChild(node);
+  }
+  // Time-ordered inserts and the "load earlier" boundary keep working against
+  // the fold as one unit at its newest member's timestamp.
+  if (maxTs) details.dataset.ts = String(maxTs);
+  return details;
+}
+
+/**
+ * Collapse consecutive intermediate process items in a painted history into
+ * one `.turn-process-fold`: step cards and filler narration followed by a
+ * substantive answer, or any run of two or more. Original nodes move inside
+ * the fold body (never cloned or dropped), so `#messages` queries still find
+ * them and a reader can expand the group at any time.
+ */
+export function foldTurnProcessNodes(host: ParentNode | null): void {
+  if (!host || typeof document === "undefined") return;
+  const hostEl = host as HTMLElement;
+  if (typeof hostEl.insertBefore !== "function" || typeof hostEl.appendChild !== "function") return;
+  const kids = (host as ParentNode & { children?: HTMLCollection }).children;
+  if (!kids || !kids.length) return;
+  const rows = Array.from(kids) as HTMLElement[];
+  let index = 0;
+  while (index < rows.length) {
+    const node = rows[index]!;
+    if (!isProcessNode(node)) {
+      index += 1;
+      continue;
+    }
+    let end = index;
+    while (end < rows.length && isProcessNode(rows[end]!)) end += 1;
+    const run = rows.slice(index, end);
+    const followedByAnswer = end < rows.length ? isSubstantiveAssistant(rows[end]) : false;
+    if (run.length >= 2 || followedByAnswer) wrapProcessRun(host, run);
+    index = end;
+  }
+}
+
+/**
+ * Live counterpart of `foldTurnProcessNodes`: when a turn settles, wrap its
+ * streamed step cards and the narration bubbles that preceded the final
+ * answer so the completed turn looks like its reloaded history at once.
+ * `st.md` is the final answer node; everything before it is process.
+ */
+export function foldLiveTurnProcess(
+  st: { wrap?: HTMLElement | null; md?: HTMLElement | null } | null | undefined,
+): void {
+  if (!st || !st.wrap || typeof document === "undefined") return;
+  const wrap = st.wrap;
+  // Minimal-DOM guard: a stream wrapper without real insertion hooks (a test
+  // double, or a stripped environment) keeps its children as they are.
+  if (typeof wrap.insertBefore !== "function" || typeof wrap.appendChild !== "function") return;
+  const kids = Array.from((wrap as HTMLElement & { children?: HTMLCollection }).children || []) as HTMLElement[];
+  if (!kids.length) return;
+  let answerIndex = -1;
+  for (let i = kids.length - 1; i >= 0; i--) {
+    const node = kids[i]!;
+    if (node.classList && node.classList.contains("md")) {
+      answerIndex = i;
+      break;
+    }
+  }
+  if (answerIndex <= 0) return;
+  const process = kids.slice(0, answerIndex).filter((node) => {
+    if (!node.classList) return false;
+    return node.classList.contains("step")
+      || node.classList.contains("md")
+      || node.classList.contains("live-reasoning");
+  });
+  if (!process.length) return;
+  const details = document.createElement("details") as HTMLElement & { open: boolean };
+  details.className = "turn-process-fold";
+  details.appendChild(el(
+    "summary",
+    "turn-process-fold-summary",
+    processFoldSummary(process, process.some((node) => node.classList?.contains("err"))),
+  ));
+  const body = el("div", "turn-process-fold-body");
+  details.appendChild(body);
+  wrap.insertBefore(details, process[0]!);
+  for (const node of process) {
+    if (!showInternalArtifacts.value && isPlumbingSaveStep(node)) node.hidden = true;
+    body.appendChild(node);
+  }
 }
 
 setMessageForkRefresh(() => {

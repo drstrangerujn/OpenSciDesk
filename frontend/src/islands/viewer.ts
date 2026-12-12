@@ -357,7 +357,7 @@ async function renderArtifactVersionDiff(
 ): Promise<void> {
   const request = (panel._diffRequest = (panel._diffRequest || 0) + 1);
   panel.classList.remove("hidden");
-  panel.innerHTML = "";
+  panel.replaceChildren();
   panel.appendChild(el("div", "ver-diff-title", translate("versions.diff.title", fromOrdinal, toOrdinal)));
   const status = el("div", "dock-empty", translate("versions.diff.loading"));
   panel.appendChild(status);
@@ -398,7 +398,7 @@ export async function showVersions(a: ArtifactRow): Promise<void> {
   if (dl) dl.style.display = "none";
   const body = $("#modal-body");
   if (!body) return;
-  body.innerHTML = "";
+  body.replaceChildren();
   // The modal body is shared: another artifact's versions, the fullscreen
   // preview, Ketcher and the project view all clear it and paint their own.
   // A read paints only while a node this view put there is still attached,
@@ -418,7 +418,7 @@ export async function showVersions(a: ArtifactRow): Promise<void> {
     }
     if (!owner.isConnected) return;
     const vs = (d && d.versions) || [];
-    body.innerHTML = "";
+    body.replaceChildren();
     const wrap = el("div", "ver-list"),
       diffPanel = el("section", "ver-diff hidden") as DiffPanel;
     if (!vs.length) wrap.appendChild(el("div", "dock-empty", translate("versions.empty")));
@@ -511,7 +511,7 @@ export function renderViewer(): void {
   molTeardown(v);
   edacTeardown();
   detachArtifactEditor();
-  v.innerHTML = "";
+  v.replaceChildren();
   if (!a) {
     v.appendChild(el("div", "dock-empty", translate("viewer.empty")));
     return;
@@ -634,12 +634,12 @@ export function renderViewer(): void {
         }
         abortPreviewReads(body);
         molTeardown(body);
-        body.innerHTML = "";
+        body.replaceChildren();
         const signal = beginPreviewRead(body);
         body.appendChild(el("div", "renderer-loading", "正在打开版本对比…"));
         void import("../features/artifacts/FigureCompare").then(({ FigureCompare }) => {
           if (signal.aborted || !body.isConnected) return;
-          body.innerHTML = "";
+          body.replaceChildren();
           mountArtifactPreview(body, FigureCompare, { artifact: target, url: artUrl(target) });
         }).catch((error: unknown) => {
           if (!signal.aborted) body.textContent = apiErrorText(error);

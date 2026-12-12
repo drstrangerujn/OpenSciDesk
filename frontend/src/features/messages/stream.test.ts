@@ -31,7 +31,11 @@ class El {
   set innerHTML(value: string) {
     this.children = [];
     this.html = String(value);
+  }  replaceChildren(...nodes: unknown[]): void {
+    this.innerHTML = "";
+    for (const node of nodes) this.appendChild(node as never);
   }
+
   insertAdjacentHTML(where: string, value: string): void {
     if (where !== "beforeend") throw new Error("unexpected position " + where);
     this.html += value;

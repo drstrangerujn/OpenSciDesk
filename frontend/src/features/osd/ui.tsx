@@ -85,8 +85,25 @@ export function Dialog({ title, close, drawer, children }: {
     return () => node?.close();
   }, []);
   return (
-    <dialog ref={dialog} class={`osd osd-dialog${drawer ? " osd-drawer" : ""}`} aria-label={title}
-      onCancel={(event) => { event.preventDefault(); close(); }}>
+    <dialog
+      ref={dialog}
+      class={`osd osd-dialog${drawer ? " osd-drawer" : ""}`}
+      aria-label={title}
+      {...({ closedby: "any" } as Record<string, string>)}
+      onCancel={(event) => { event.preventDefault(); close(); }}
+      onClick={(event) => {
+        const node = dialog.current;
+        if (!node || "closedBy" in HTMLDialogElement.prototype || event.target !== node) return;
+        const rect = node.getBoundingClientRect();
+        const outside =
+          (rect.width === 0 && rect.height === 0) ||
+          event.clientX < rect.left ||
+          event.clientX > rect.right ||
+          event.clientY < rect.top ||
+          event.clientY > rect.bottom;
+        if (outside) close();
+      }}
+    >
       <header class="osd-dialog-head">
         <h2>{title}</h2>
         <button type="button" aria-label="关闭" onClick={close}>关闭</button>

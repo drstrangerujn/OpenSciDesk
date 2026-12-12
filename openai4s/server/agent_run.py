@@ -7,13 +7,16 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from openai4s.agent.actions import (
+    EXECUTE_CELL_NAME,
     INCOMPLETE_CELL_NUDGE,
     MULTI_CELL_NOTE,
     NO_CODE_NUDGE,
     Action,
     CodeCell,
+    ExecuteCellAction,
     FinalizeAction,
     NativeToolBatch,
+    NativeToolCall,
     count_code_blocks,
     has_incomplete_code_block,
     is_completion_only_cell,
@@ -27,10 +30,17 @@ from openai4s.agent.events import (
     ActionRouted,
     AgentEvent,
     OutcomeProduced,
+    ReasoningDelta,
     ReplyReceived,
     RunFinished,
     TextDelta,
     TurnStarted,
+)
+from openai4s.agent.execute_cell import (
+    EXECUTE_CELL_BATCH_ERROR,
+    build_execute_cell_outcome,
+    parse_execute_cell_action,
+    refuse_execute_cell,
 )
 from openai4s.agent.finalize import (
     execute_finalize_action,
@@ -41,6 +51,7 @@ from openai4s.agent.models import ExecutionOutcome, ModelReply, RunState
 from openai4s.agent.runtime import evidence_cell_id, format_observation
 from openai4s.server.completions import action_narration, outcome_narration
 from openai4s.tools import (
+    FENCE_LINE_BREAKS,
     MAX_TOOL_CALLS_PER_TURN,
     execute_tool_call,
     finalize_tool_batch,
@@ -234,9 +245,7 @@ class CodeDraftStreamer:
 class ProseStreamer:
     """Stream narration while hiding top-level fenced blocks.
 
-    ``before_first_action`` is enabled by the Web event adapter.  The default
-    retains the older standalone helper behaviour for compatibility; actual
-    user-visible Web turns never resume streaming after their first action.
+    Callers can optionally stop narration at the first action fence.
     """
 
     def __init__(
@@ -255,37 +264,79 @@ class ProseStreamer:
         self.action_started = False
         self.emitted_any = False
         self.emitted = ""
+        self.in_safe_line = False
+
+    @staticmethod
+    def _could_be_fence_prefix(buf: str) -> bool:
+        stripped = buf.lstrip(" \t")
+        if not stripped:
+            return True
+        if stripped[0] not in ("`", "~"):
+            return False
+        fence_char = stripped[0]
+        if len(stripped) >= 3:
+            return stripped[:3] == fence_char * 3
+        return all(ch == fence_char for ch in stripped)
+
+    def _next_line(self) -> str | None:
+        buf = self.line_buf
+        for idx, ch in enumerate(buf):
+            if ch == "\r":
+                if idx + 1 == len(buf):
+                    # Wait for the next character so a chunk split across \r|\n
+                    # stays one CRLF line rather than closing as bare CR + LF.
+                    return None
+                if buf[idx + 1] == "\n":
+                    self.line_buf = buf[idx + 2 :]
+                    return buf[: idx + 2]
+                self.line_buf = buf[idx + 1 :]
+                return buf[: idx + 1]
+            if ch in FENCE_LINE_BREAKS:
+                self.line_buf = buf[idx + 1 :]
+                return buf[: idx + 1]
+        return None
+
+    def _consume_line(self, line: str, out: list[str]) -> None:
+        was_safe = self.in_safe_line
+        self.in_safe_line = False
+        delimiter = None if was_safe else parse_fence_delimiter(line)
+        if delimiter:
+            fence_char, fence_length, info = delimiter
+            if not self.fence_stack:
+                if _is_action_fence(fence_char, info):
+                    self.action_started = True
+                self.fence_stack.append((fence_char, fence_length))
+            elif (
+                fence_char != self.fence_stack[-1][0]
+                or fence_length < self.fence_stack[-1][1]
+            ):
+                pass
+            elif info:
+                self.fence_stack.append((fence_char, fence_length))
+            else:
+                self.fence_stack.pop()
+        elif not self.fence_stack and not (
+            self.before_first_action and self.action_started
+        ):
+            out.append(line)
 
     def feed(self, delta: str) -> None:
         self.acc += delta
         self.line_buf += delta
         out: list[str] = []
-        while True:
-            newline = self.line_buf.find("\n")
-            if newline < 0:
-                break
-            line = self.line_buf[: newline + 1]
-            self.line_buf = self.line_buf[newline + 1 :]
-            delimiter = parse_fence_delimiter(line)
-            if delimiter:
-                fence_char, fence_length, info = delimiter
-                if not self.fence_stack:
-                    if _is_action_fence(fence_char, info):
-                        self.action_started = True
-                    self.fence_stack.append((fence_char, fence_length))
-                elif (
-                    fence_char != self.fence_stack[-1][0]
-                    or fence_length < self.fence_stack[-1][1]
-                ):
-                    pass
-                elif info:
-                    self.fence_stack.append((fence_char, fence_length))
-                else:
-                    self.fence_stack.pop()
-            elif not self.fence_stack and not (
+        while (line := self._next_line()) is not None:
+            self._consume_line(line, out)
+        if (
+            self.line_buf
+            and not self.line_buf.endswith("\r")
+            and (self.in_safe_line or not self._could_be_fence_prefix(self.line_buf))
+        ):
+            self.in_safe_line = True
+            if not self.fence_stack and not (
                 self.before_first_action and self.action_started
             ):
-                out.append(line)
+                out.append(self.line_buf)
+            self.line_buf = ""
         self._emit_prose("".join(out))
 
     def _emit_prose(self, chunk: str) -> None:
@@ -302,11 +353,21 @@ class ProseStreamer:
         self.emitted += chunk
         self.emitted_any = True
 
-    def finalize(self) -> None:
+    def finalize(self, final_content: str | None = None) -> None:
+        if self.line_buf:
+            out: list[str] = []
+            while (line := self._next_line()) is not None:
+                self._consume_line(line, out)
+            if self.line_buf.endswith("\r"):
+                tail = self.line_buf
+                self.line_buf = ""
+                self._consume_line(tail, out)
+            self._emit_prose("".join(out))
+        content = final_content if final_content is not None else self.acc
         target = (
-            _public_prose_before_action(self.acc)
+            _public_prose_before_action(content)
             if self.before_first_action
-            else strip_fenced_blocks(self.acc)
+            else strip_fenced_blocks(content)
         )
         if target.startswith(self.emitted) and len(target) > len(self.emitted):
             self._emit_prose(target[len(self.emitted) :])
@@ -345,7 +406,7 @@ class WebEventSink:
             self._streamer = ProseStreamer(
                 self.send,
                 self.root_frame_id,
-                before_first_action=True,
+                before_first_action=False,
             )
             self._code_draft = CodeDraftStreamer(
                 self.send,
@@ -356,15 +417,25 @@ class WebEventSink:
             self._ensure_streamer().feed(event.text)
             if self._code_draft is not None:
                 self._code_draft.feed(event.text)
+        elif isinstance(event, ReasoningDelta):
+            if event.text:
+                self.send(
+                    {
+                        "type": "reasoning_chunk",
+                        "frame_id": self.root_frame_id,
+                        "turn": event.turn,
+                        "chunk": event.text,
+                    }
+                )
         elif isinstance(event, ReplyReceived):
             self._reply_received = True
             streamer = self._ensure_streamer()
-            streamer.finalize()
+            streamer.finalize(event.reply.content if streamer.acc else None)
             if self._code_draft is not None:
                 self._code_draft.finalize(event.reply.content)
             if event.reply.usage:
                 self.add_usage(event.reply.usage)
-            prose = _public_prose_before_action(event.reply.content).strip()
+            prose = strip_fenced_blocks(event.reply.content).strip()
             self.model_prose = prose
             self.current_prose = prose
             if prose:
@@ -382,14 +453,22 @@ class WebEventSink:
                     )
         elif isinstance(event, ActionRouted):
             self._current_action = event.action
+            if isinstance(event.action, ExecuteCellAction):
+                cell = parse_execute_cell_action(event.action)
+                self._current_action = cell if isinstance(cell, CodeCell) else None
             if self._code_draft is not None and (
                 not isinstance(event.action, CodeCell)
                 or is_completion_only_cell(event.action)
             ):
                 self._code_draft.clear("not_executed")
-            if self.narrate_actions and not self.current_prose and not self.cancelled():
+            if (
+                self.narrate_actions
+                and isinstance(self._current_action, CodeCell)
+                and not self.current_prose
+                and not self.cancelled()
+            ):
                 self._publish(
-                    action_narration(event.action, self.language), before_action=True
+                    action_narration(self._current_action, self.language), before_action=True
                 )
         elif isinstance(event, OutcomeProduced):
             if self._code_draft is not None:
@@ -410,30 +489,42 @@ class WebEventSink:
             # turn, so nothing above flushes the prose tail or discards a code
             # draft that was still streaming when Stop landed. Both are no-ops
             # after a turn that did route its reply.
-            if self._streamer is not None:
+            if event.result.stop_reason in (
+                "cancelled",
+                "wall_time_limit",
+                "token_limit",
+            ):
+                self.finish_interrupted(
+                    draft_reason=(
+                        "cancelled"
+                        if event.result.stop_reason == "cancelled"
+                        else "interrupted"
+                    )
+                )
+            elif self._streamer is not None:
                 self._streamer.finalize()
             if self._code_draft is not None:
                 self._code_draft.clear("cancelled")
 
-    def finish_interrupted(self) -> None:
+    def finish_interrupted(self, *, draft_reason: str = "interrupted") -> None:
         """Keep partial public prose on reopen, without creating a runnable reply."""
         if self._streamer is not None and not self._reply_received:
             self._streamer.finalize()
-            prose = _public_prose_before_action(self._streamer.acc).strip()
+            prose = strip_fenced_blocks(self._streamer.acc).strip()
             if prose:
                 self.assistant_visible.append(
                     {"at": int(time.time() * 1000) - 1, "text": prose}
                 )
             self._reply_received = True
         if self._code_draft is not None:
-            self._code_draft.clear("interrupted")
+            self._code_draft.clear(draft_reason)
 
     def _ensure_streamer(self) -> ProseStreamer:
         if self._streamer is None:
             self._streamer = ProseStreamer(
                 self.send,
                 self.root_frame_id,
-                before_first_action=True,
+                before_first_action=False,
             )
         return self._streamer
 
@@ -504,6 +595,12 @@ class WebActionExecutor:
                     refusal="run was cancelled before execution",
                     stop_reason="cancelled",
                 )
+            if isinstance(action, ExecuteCellAction):
+                return refuse_execute_cell(
+                    action,
+                    "run was cancelled before execution",
+                    stop_reason="cancelled",
+                )
             return ExecutionOutcome(stop_reason="cancelled")
         if self.plan_mode:
             return self._capture_plan(action, reply)
@@ -542,32 +639,42 @@ class WebActionExecutor:
             # claim. Count a call only once its dispatch reports ok, so none of
             # those can become finalize-time evidence. list.append is atomic
             # under the GIL, so the parallel read waves count safely.
-            executed: list[Any] = []
+            executed_calls: list[NativeToolCall] = []
 
-            def _counted_invoke(call):
+            def _counted_invoke(call: NativeToolCall) -> tuple[str, bool]:
+                if call.name == EXECUTE_CELL_NAME:
+                    return EXECUTE_CELL_BATCH_ERROR, False
                 result = self._invoke_native(call, apply_pending=False)
                 if result[1] is True and call_reaches_dispatcher(
                     call.name, self.tool_catalog, call.arguments
                 ):
-                    executed.append(call)
+                    executed_calls.append(call)
                 return result
 
             outcome = execute_native_batch(action, _counted_invoke, **kwargs)
-            if executed:
-                note_execution_evidence(state.metadata, tool_calls=len(executed))
+            if executed_calls:
+                note_execution_evidence(state.metadata, tool_calls=len(executed_calls))
             if self.cancelled() or outcome.stop_reason:
                 return outcome
             return self._apply_trailing_pending(outcome)
-        if isinstance(action, CodeCell):
-            self.admit_cell(action)
+        tool_action = action if isinstance(action, ExecuteCellAction) else None
+        cell = parse_execute_cell_action(tool_action) if tool_action else action
+        if tool_action is not None and isinstance(cell, str):
+            return refuse_execute_cell(tool_action, cell)
+        if isinstance(cell, CodeCell):
+            self.admit_cell(cell)
             self.apply_pending()
-            cell_outcome = self.execute_cell(action)
+            cell_outcome = self.execute_cell(cell)
             # ``execute_cell`` returns the gateway's full outcome dict; legacy
             # fakes (and any embedder) may still hand back the bare kernel
             # result, which always came from a real execution.
             if isinstance(cell_outcome, dict) and "result" in cell_outcome:
                 result = cell_outcome["result"]
                 executed = bool(cell_outcome.get("executed", True))
+                if not isinstance(result, dict):
+                    result = {
+                        "error": cell_outcome.get("error") or "Cell did not return a kernel result"
+                    }
             else:
                 result, executed = cell_outcome, True
             if executed:
@@ -579,8 +686,9 @@ class WebActionExecutor:
                     result.get("id") if executed and isinstance(result, dict) else None,
                 ),
             )
-            if count_code_blocks(reply.content) > 1 or has_incomplete_code_block(
-                reply.content
+            if tool_action is None and (
+                count_code_blocks(reply.content) > 1
+                or has_incomplete_code_block(reply.content)
             ):
                 observation += MULTI_CELL_NOTE
             dispatcher = self.dispatcher()
@@ -592,6 +700,26 @@ class WebActionExecutor:
                     + str(post_capture_error)
                 )
             completion = getattr(dispatcher, "last_output", None)
+            if tool_action is not None:
+                saved = cell_outcome.get("saved") or ()
+                artifacts = [
+                    f"- {item['filename']} (version {item['version_id']})"
+                    for item in saved[:20]
+                    if item.get("filename") and item.get("version_id")
+                ]
+                if artifacts:
+                    observation += "\nArtifacts:\n" + "\n".join(artifacts)
+                return build_execute_cell_outcome(
+                    tool_action,
+                    observation=observation,
+                    completion=completion,
+                    is_error=bool(
+                        not executed
+                        or result.get("error")
+                        or result.get("interrupted")
+                        or post_capture_error
+                    ),
+                )
             return self._user_observation(observation, completion=completion)
         return self._legacy_or_nudge(reply, state)
 
@@ -609,6 +737,10 @@ class WebActionExecutor:
                 action,
                 refusal="structured finalization is disabled in plan mode",
                 stop_reason="plan",
+            )
+        if isinstance(action, ExecuteCellAction):
+            return refuse_execute_cell(
+                action, "code execution is disabled in plan mode", stop_reason="plan"
             )
         return ExecutionOutcome(stop_reason="plan")
 
@@ -642,12 +774,14 @@ class WebActionExecutor:
             stop_reason=stop_reason,
         )
 
-    def _invoke_native(self, call, *, apply_pending: bool = True) -> tuple[str, bool]:
+    def _invoke_native(
+        self, call: NativeToolCall | dict, *, apply_pending: bool = True
+    ) -> tuple[str, bool]:
         if apply_pending:
             self.apply_pending()
         payload = (
             {"name": call.name, "arguments": call.arguments}
-            if hasattr(call, "name")
+            if isinstance(call, NativeToolCall)
             else call
         )
 

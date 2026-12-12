@@ -278,9 +278,19 @@ def validate_routes(specs: tuple[RouteSpec, ...]) -> tuple[RouteSpec, ...]:
 
 def declared_http_routes() -> tuple[RouteSpec, ...]:
     """All validated RouteSpec declarations on the gateway HTTP surface."""
-    from openscidesk.router import HEALTH_ROUTE, UPDATE_APPLY_ROUTE, UPDATE_STATUS_ROUTE
+    from openscidesk.router import (
+        CAPABILITIES_ROUTE,
+        HEALTH_ROUTE,
+        UPDATE_APPLY_ROUTE,
+        UPDATE_STATUS_ROUTE,
+    )
 
-    specs = [HEALTH_ROUTE, UPDATE_APPLY_ROUTE, UPDATE_STATUS_ROUTE]
+    specs = [
+        HEALTH_ROUTE,
+        CAPABILITIES_ROUTE,
+        UPDATE_APPLY_ROUTE,
+        UPDATE_STATUS_ROUTE,
+    ]
     for name in _route_modules():
         specs.extend(_route_module_specs(name))
     return _validate_route_specs(tuple(specs))

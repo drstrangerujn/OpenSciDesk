@@ -32,7 +32,11 @@ class FakeNode {
   attrs: Record<string, string> = {};
   children: FakeNode[] = [];
   classList = { add: () => {}, remove: () => {}, toggle: () => {} };
-  set innerHTML(_value: string) { this.children = []; }
+  set innerHTML(_value: string) { this.children = []; }  replaceChildren(...nodes: unknown[]): void {
+    this.innerHTML = "";
+    for (const node of nodes) this.appendChild(node as never);
+  }
+
   setAttribute(name: string, value: string) { this.attrs[name] = value; }
   appendChild(child: FakeNode) { this.children.push(child); return child; }
   texts(): string[] {

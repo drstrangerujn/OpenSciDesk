@@ -21,7 +21,11 @@ class FakeNode {
   firstChild = null;
   style: Record<string, string> = {};
   dataset: Record<string, string> = {};
-  set innerHTML(_value: string) { this.children = []; }
+  set innerHTML(_value: string) { this.children = []; }  replaceChildren(...nodes: unknown[]): void {
+    this.innerHTML = "";
+    for (const node of nodes) this.appendChild(node as never);
+  }
+
   appendChild(child: FakeNode) { this.children.push(child); return child; }
   setAttribute() {}
   getAttribute() { return null; }

@@ -456,11 +456,11 @@ export function updateAnnotBadge(): void {
   if (!bar) return;
   if (!open.length) {
     bar.classList.add("hidden");
-    bar.innerHTML = "";
+    bar.replaceChildren();
     return;
   }
   bar.classList.remove("hidden");
-  bar.innerHTML = "";
+  bar.replaceChildren();
   const chip = el("span", "annot-chip");
   const main = el("button", "annot-chip-main");
   main.appendChild(iconEl("message-square", 14));
@@ -535,7 +535,7 @@ function toggleAnnotList(anchor: HTMLElement): void {
         const id = annotationId(an);
         await deleteAnnotations(id ? [id] : []);
         pop.remove();
-        // Deleting repaints the badge (`bar.innerHTML = ""`), so `anchor` is
+        // Deleting repaints the badge (`bar.replaceChildren()`), so `anchor` is
         // gone; reopen on the chip that replaced it.
         const chip = $("#annot-bar .annot-chip");
         if (openAnnotations().length && chip) toggleAnnotList(chip);

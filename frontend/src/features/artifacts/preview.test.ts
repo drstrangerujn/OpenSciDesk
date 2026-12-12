@@ -21,6 +21,10 @@ class FakeNode {
     this.children.push(node);
     return node;
   }
+  replaceChildren(...nodes: FakeNode[]): void {
+    this.innerHTML = "";
+    for (const node of nodes) this.appendChild(node);
+  }
   remove(): void {
     if (this.parentNode) this.parentNode.children = this.parentNode.children.filter((n) => n !== this);
     this.parentNode = null;

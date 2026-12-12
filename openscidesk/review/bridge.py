@@ -207,6 +207,9 @@ def run_osd_precheck(
                 "claim_ref": claim,
                 "evidence": message,
                 "anchor": {"kind": "candidate", "target": "candidate", "index": 1},
+                # A mismatched version or a broken plan chain is repairable
+                # from evidence already present; no user input is missing.
+                "repairability": "actionable_fix",
             }
         )
         gate["passed"] = False
@@ -250,6 +253,7 @@ def run_osd_precheck(
     return {
         "findings": gate["findings"],
         "gate_receipt": gate,
+        "coverage": review_coverage(gate),
         "frozen_plan_hash": head,
     }
 
@@ -316,6 +320,9 @@ def empty_review(session_id: str) -> dict:
         "frozen_plan_hash": None,
         "budget": {},
         "gate_receipt": None,
+        # Mirrors the gate's own coverage so a caller can tell "inspected and
+        # clean" from "nothing was inspected" without reaching into the receipt.
+        "coverage": None,
         "audit": None,
         "findings": [],
         # Requested "" means automatic; the effective choice is reported so
@@ -325,6 +332,12 @@ def empty_review(session_id: str) -> dict:
         "reviewer_selection": "",
         "reviewer_same_identity": False,
     }
+
+
+def review_coverage(gate: Mapping[str, Any] | None) -> dict | None:
+    """The receipt's coverage, promoted to the review result's top level."""
+    coverage = (gate or {}).get("coverage")
+    return dict(coverage) if isinstance(coverage, Mapping) else None
 
 
 def latest_review(store, session_id: str) -> dict:
@@ -487,6 +500,7 @@ def run_osd_turn_review(
             json.loads(prior)
             if prior
             else {
+                **({"session_id": session} if session else {}),
                 "cap": cap,
                 "spent": 0,
                 "probes": 0,
@@ -494,6 +508,8 @@ def run_osd_turn_review(
                 "fingerprints": [],
             }
         )
+        if session and isinstance(state, dict):
+            state.setdefault("session_id", session)
         result = {
             **empty_review(session),
             "turn_id": turn,

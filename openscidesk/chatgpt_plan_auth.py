@@ -15,10 +15,12 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+import threading
 from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -601,7 +603,8 @@ class _Handler(BaseHTTPRequestHandler):
         server = self.server
         target = urlsplit(self.path)
         status, location = 404, ""
-        message = "Start sign-in from the OpenSciDesk CLI."
+        content_type = "text/plain; charset=utf-8"
+        message = "Start sign-in from OpenSciDesk."
         if (
             self.headers.get_all("Host") == [f"127.0.0.1:{server.server_port}"]
             and not target.scheme
@@ -610,24 +613,76 @@ class _Handler(BaseHTTPRequestHandler):
             if target.path == server.start_path and not target.query:
                 status, location = 302, server.authorization_url
             elif target.path == _CALLBACK:
+                content_type = "text/html; charset=utf-8"
                 try:
                     server.callback = _parse_callback_query(
                         target.query, server.state
                     )
                     status = 200
-                    message = "Sign-in response received. Return to OpenSciDesk."
+                    message = _CALLBACK_SUCCESS_HTML
                 except ValueError:
-                    status, message = 400, "This ChatGPT callback is invalid."
+                    status = 400
+                    message = _CALLBACK_ERROR_HTML
         body = message.encode("utf-8")
         self.send_response(status)
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         if location:
             self.send_header("Location", location)
         self.end_headers()
         self.wfile.write(body)
+
+
+_CALLBACK_SUCCESS_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>OpenSciDesk · ChatGPT Authorization</title>
+<style>
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;background:#f7f6f2;color:#1f2328;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}
+.card{max-width:440px;background:#fff;border:1px solid #e2dfd7;border-radius:14px;padding:28px;box-shadow:0 8px 28px rgba(0,0,0,.06)}
+h1{font-size:18px;margin:0 0 10px}
+p{font-size:14px;line-height:1.6;margin:6px 0;color:#4a5058}
+</style>
+</head>
+<body>
+<div class="card">
+<h1>OpenSciDesk 授权完成</h1>
+<p>已成功接收 ChatGPT 订阅授权，请关闭此标签页并返回 OpenSciDesk。</p>
+<p>Sign-in response received. Return to OpenSciDesk.</p>
+</div>
+</body>
+</html>
+"""
+
+_CALLBACK_ERROR_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>OpenSciDesk · Invalid Callback</title>
+<style>
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;background:#f7f6f2;color:#1f2328;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}
+.card{max-width:440px;background:#fff;border:1px solid #e7c9c9;border-radius:14px;padding:28px}
+h1{font-size:18px;margin:0 0 10px;color:#9b1c1c}
+p{font-size:14px;line-height:1.6;margin:6px 0;color:#4a5058}
+</style>
+</head>
+<body>
+<div class="card">
+<h1>授权链接无效</h1>
+<p>此回调链接已过期或与当前登录会话不匹配，请回到 OpenSciDesk 重新发起登录。</p>
+<p>This ChatGPT callback is invalid.</p>
+</div>
+</body>
+</html>
+"""
+
+
+class _AttemptCancelled(RuntimeError):
+    """Raised internally when a pending loopback listener is stopped early."""
 
 
 class _Listener(HTTPServer):
@@ -652,14 +707,100 @@ class _Listener(HTTPServer):
         # Suppress traceback and connection details from local HTTP failures.
         pass
 
-    def wait(self, timeout: float) -> tuple[str, str | None]:
+    def wait(
+        self, timeout: float, *, cancel_event: threading.Event | None = None
+    ) -> tuple[str, str | None]:
         deadline = time.monotonic() + timeout
-        while self.callback is None and (remaining := deadline - time.monotonic()) > 0:
-            self.timeout = min(remaining, 0.5)
+        while self.callback is None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise _AttemptCancelled()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            self.timeout = min(remaining, 0.2)
             self.handle_request()
+        if cancel_event is not None and cancel_event.is_set():
+            raise _AttemptCancelled()
         if self.callback is None:
             raise PlanAuthError("The ChatGPT sign-in callback timed out.")
         return _extract_callback_code(self.callback)
+
+
+def _prepare_login_context(
+    data_dir: Path, *, account: str | None = None, add: bool = False
+) -> tuple[dict, str, dict]:
+    _require_owner_installation()
+    _jwt()
+    if account is not None and add:
+        raise PlanAuthError("Choose an existing account or add another account.")
+    with _locked(data_dir, create=True) as root:
+        host = _host(root, create=True)
+        selected = "" if add else (account or host["active"])
+        previous = _record(root, host, selected) if selected else {}
+    return host, selected, previous
+
+
+def _resolve_client_id(previous: dict, received_id: str | None) -> str:
+    client_id = previous.get("client_id")
+    if client_id and received_id is not None and received_id != client_id:
+        raise PlanAuthError("ChatGPT returned a different registration.")
+    client_id = client_id or received_id
+    if not client_id or not _CLIENT_ID.fullmatch(client_id):
+        raise PlanAuthError("ChatGPT did not return an issued registration ID.")
+    return client_id
+
+
+def _exchange_and_save_attempt(
+    data_dir: Path,
+    *,
+    host: dict,
+    selected: str,
+    previous: dict,
+    client_id: str,
+    code: str,
+    verifier_secret: str,
+    redirect_uri: str,
+    nonce: str,
+) -> tuple[str, dict]:
+    with _locked(data_dir) as root:
+        if _host(root) != host:
+            raise PlanAuthError(
+                "The active ChatGPT account changed. Start sign-in again."
+            )
+        for path in root.glob("account-*.key"):
+            if (
+                path.stem != selected
+                and _record(root, host, path.stem)["client_id"] == client_id
+            ):
+                raise PlanAuthError(
+                    "Select the saved account for this ChatGPT registration."
+                )
+        verifier = _Verifier()
+        payload = _request(
+            _TOKEN,
+            {
+                "grant_type": "authorization_code",
+                "client_id": client_id,
+                "code": code,
+                "code_verifier": verifier_secret,
+                "redirect_uri": redirect_uri,
+                "resource": RESOURCE,
+            },
+        )
+        record = _authorization_record(
+            payload,
+            {**previous, "client_id": client_id, "host_id": host["host_id"]},
+            verifier,
+            time.time(),
+            nonce=nonce,
+        )
+        selected = selected or f"account-{uuid.uuid4().hex[:12]}"
+        _write(_record_path(root, selected), record)
+        _write(
+            root / "host.json",
+            {**host, "active": selected, "generation": host["generation"] + 1},
+        )
+    return selected, record
 
 
 def login_plan(
@@ -674,14 +815,9 @@ def login_plan(
     manual_callback: Callable[[str], str] | None = None,
 ) -> dict:
     """Explicit browser sign-in. The opener only sees a capability URL on loopback."""
-    _require_owner_installation()
-    _jwt()
-    if account is not None and add:
-        raise PlanAuthError("Choose an existing account or add another account.")
-    with _locked(data_dir, create=True) as root:
-        host = _host(root, create=True)
-        selected = "" if add else (account or host["active"])
-        previous = _record(root, host, selected) if selected else {}
+    host, selected, previous = _prepare_login_context(
+        data_dir, account=account, add=add
+    )
 
     pending = previous
     for attempt in range(2):
@@ -706,60 +842,428 @@ def login_plan(
                 redirect_uri = listener.redirect_uri
                 nonce = listener.nonce
 
-        client_id = pending.get("client_id")
-        if client_id and received_id is not None and received_id != client_id:
-            raise PlanAuthError("ChatGPT returned a different registration.")
-        client_id = client_id or received_id
-        if not client_id or not _CLIENT_ID.fullmatch(client_id):
-            raise PlanAuthError("ChatGPT did not return an issued registration ID.")
-
-        with _locked(data_dir) as root:
-            if _host(root) != host:
-                raise PlanAuthError(
-                    "The active ChatGPT account changed. Start sign-in again."
-                )
-            for path in root.glob("account-*.key"):
-                if (
-                    path.stem != selected
-                    and _record(root, host, path.stem)["client_id"] == client_id
-                ):
-                    raise PlanAuthError(
-                        "Select the saved account for this ChatGPT registration."
-                    )
-            verifier = _Verifier()
-            try:
-                payload = _request(
-                    _TOKEN,
-                    {
-                        "grant_type": "authorization_code",
-                        "client_id": client_id,
-                        "code": code,
-                        "code_verifier": verifier_secret,
-                        "redirect_uri": redirect_uri,
-                        "resource": RESOURCE,
-                    },
-                )
-            except PlanAuthError as exc:
-                if exc.code != "invalid_grant" or attempt:
-                    raise
-                # A fresh browser round-trip retains the already issued client ID.
-                pending = {**previous, "client_id": client_id}
-                continue
-            record = _authorization_record(
-                payload,
-                {**previous, "client_id": client_id, "host_id": host["host_id"]},
-                verifier,
-                time.time(),
+        client_id = _resolve_client_id(pending, received_id)
+        try:
+            _exchange_and_save_attempt(
+                data_dir,
+                host=host,
+                selected=selected,
+                previous=pending,
+                client_id=client_id,
+                code=code,
+                verifier_secret=verifier_secret,
+                redirect_uri=redirect_uri,
                 nonce=nonce,
             )
-            selected = selected or f"account-{uuid.uuid4().hex[:12]}"
-            _write(_record_path(root, selected), record)
-            _write(
-                root / "host.json",
-                {**host, "active": selected, "generation": host["generation"] + 1},
-            )
             break
+        except PlanAuthError as exc:
+            if exc.code != "invalid_grant" or attempt:
+                raise
+            # A fresh browser round-trip retains the already issued client ID.
+            pending = {**previous, "client_id": client_id}
+            continue
     return plan_status(data_dir)
+
+
+@dataclass
+class _WebLoginAttempt:
+    attempt_id: str
+    mode: str
+    data_dir: Path
+    data_dir_key: str
+    host: dict
+    selected: str
+    previous: dict
+    origin: str
+    oauth_state: str
+    nonce: str
+    verifier: str
+    redirect_uri: str
+    authorization_url: str
+    start_url: str
+    deadline: float
+    state: str = "pending"
+    error: str | None = None
+    account_id: str | None = None
+    activation_checked: bool = False
+    listener: _Listener | None = None
+    stop_event: threading.Event = field(default_factory=threading.Event)
+    thread: threading.Thread | None = None
+
+
+class WebLoginManager:
+    """In-process owner-only web UI coordinator for ChatGPT plan OAuth."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._current: _WebLoginAttempt | None = None
+
+    @staticmethod
+    def _close_listener(listener: _Listener | None) -> None:
+        if listener is not None:
+            try:
+                listener.server_close()
+            except OSError:
+                pass
+
+    @staticmethod
+    def _dir_key(data_dir: Path) -> str:
+        return str(Path(data_dir).expanduser().resolve())
+
+    def _expire_if_needed(self, attempt: _WebLoginAttempt) -> None:
+        if attempt.state == "pending" and time.monotonic() >= attempt.deadline:
+            attempt.state = "expired"
+            attempt.error = "The ChatGPT sign-in callback timed out."
+            attempt.stop_event.set()
+            listener = attempt.listener
+            attempt.listener = None
+            self._close_listener(listener)
+
+    def start(
+        self,
+        data_dir: Path,
+        *,
+        mode: str = "loopback",
+        reconsent: bool = False,
+        add: bool = False,
+        account: str | None = None,
+        timeout: float = 300.0,
+    ) -> dict[str, Any]:
+        if mode not in {"loopback", "manual"}:
+            raise PlanAuthError(
+                "Sign-in mode must be loopback or manual.", code="invalid_request"
+            )
+        host, selected, previous = _prepare_login_context(
+            data_dir, account=account, add=add
+        )
+        self.cancel()
+
+        listener: _Listener | None = None
+        if mode == "loopback":
+            listener = _Listener(
+                0, host["host_id"], previous, reconsent=reconsent
+            )
+            origin = listener.origin
+            oauth_state = listener.state
+            nonce = listener.nonce
+            verifier = listener.verifier
+            redirect_uri = listener.redirect_uri
+            authorization_url = listener.authorization_url
+            start_url = listener.origin + listener.start_path
+        else:
+            session = _AuthAttempt(
+                1455, host["host_id"], previous, reconsent=reconsent
+            )
+            origin = session.origin
+            oauth_state = session.state
+            nonce = session.nonce
+            verifier = session.verifier
+            redirect_uri = session.redirect_uri
+            authorization_url = session.authorization_url
+            start_url = ""
+
+        attempt = _WebLoginAttempt(
+            attempt_id=secrets.token_urlsafe(24),
+            mode=mode,
+            data_dir=Path(data_dir).expanduser(),
+            data_dir_key=self._dir_key(data_dir),
+            host=host,
+            selected=selected,
+            previous=previous,
+            origin=origin,
+            oauth_state=oauth_state,
+            nonce=nonce,
+            verifier=verifier,
+            redirect_uri=redirect_uri,
+            authorization_url=authorization_url,
+            start_url=start_url,
+            deadline=time.monotonic() + max(5.0, float(timeout)),
+            listener=listener,
+        )
+        with self._lock:
+            self._current = attempt
+            if mode == "loopback":
+                thread = threading.Thread(
+                    target=self._run_loopback,
+                    args=(attempt, max(5.0, float(timeout))),
+                    daemon=True,
+                )
+                attempt.thread = thread
+                thread.start()
+        return {
+            "attempt_id": attempt.attempt_id,
+            "mode": attempt.mode,
+            "state": "pending",
+            "start_url": attempt.start_url,
+            "authorization_url": attempt.authorization_url,
+            "redirect_uri": attempt.redirect_uri,
+            "expires_in": int(max(5.0, float(timeout))),
+        }
+
+    def _run_loopback(self, attempt: _WebLoginAttempt, timeout: float) -> None:
+        listener = attempt.listener
+        if listener is None:
+            return
+        try:
+            code, received_id = listener.wait(
+                timeout, cancel_event=attempt.stop_event
+            )
+        except _AttemptCancelled:
+            self._close_listener(listener)
+            return
+        except PlanAuthError as exc:
+            if attempt.stop_event.is_set():
+                self._close_listener(listener)
+                return
+            with self._lock:
+                if self._current is attempt and attempt.state == "pending":
+                    attempt.state = (
+                        "expired" if "timed out" in str(exc).lower() else "failed"
+                    )
+                    attempt.error = str(exc)
+                    attempt.listener = None
+            self._close_listener(listener)
+            return
+        except Exception:  # noqa: BLE001
+            if attempt.stop_event.is_set():
+                self._close_listener(listener)
+                return
+            with self._lock:
+                if self._current is attempt and attempt.state == "pending":
+                    attempt.state = "failed"
+                    attempt.error = "The ChatGPT sign-in listener stopped unexpectedly."
+                    attempt.listener = None
+            self._close_listener(listener)
+            return
+
+        with self._lock:
+            if (
+                self._current is not attempt
+                or attempt.state != "pending"
+                or attempt.stop_event.is_set()
+            ):
+                attempt.listener = None
+                self._close_listener(listener)
+                return
+            attempt.state = "completing"
+            attempt.listener = None
+        self._close_listener(listener)
+
+        try:
+            client_id = _resolve_client_id(attempt.previous, received_id)
+            account_id, _ = _exchange_and_save_attempt(
+                attempt.data_dir,
+                host=attempt.host,
+                selected=attempt.selected,
+                previous=attempt.previous,
+                client_id=client_id,
+                code=code,
+                verifier_secret=attempt.verifier,
+                redirect_uri=attempt.redirect_uri,
+                nonce=attempt.nonce,
+            )
+        except PlanAuthError as exc:
+            with self._lock:
+                if self._current is attempt:
+                    attempt.state = "failed"
+                    attempt.error = str(exc)
+            return
+        except Exception:  # noqa: BLE001
+            with self._lock:
+                if self._current is attempt:
+                    attempt.state = "failed"
+                    attempt.error = "OpenAI rejected or interrupted ChatGPT token exchange."
+            return
+        with self._lock:
+            if self._current is attempt:
+                attempt.state = "completed"
+                attempt.account_id = account_id
+                attempt.error = None
+
+    def complete(
+        self, data_dir: Path, *, attempt_id: str, callback_url: str
+    ) -> dict[str, Any]:
+        key = self._dir_key(data_dir)
+        with self._lock:
+            attempt = self._current
+            if (
+                attempt is None
+                or attempt.data_dir_key != key
+                or not isinstance(attempt_id, str)
+                or not attempt_id
+                or not hmac.compare_digest(attempt.attempt_id, attempt_id)
+            ):
+                raise PlanAuthError(
+                    "No matching ChatGPT sign-in attempt is active. Start sign-in again.",
+                    code="invalid_attempt",
+                )
+            self._expire_if_needed(attempt)
+            if attempt.state != "pending":
+                raise PlanAuthError(
+                    attempt.error
+                    or "This ChatGPT sign-in attempt is no longer pending. Start again.",
+                    code="invalid_attempt",
+                )
+            code, received_id = parse_manual_callback(
+                callback_url,
+                expected_origin=attempt.origin,
+                expected_state=attempt.oauth_state,
+            )
+            attempt.state = "completing"
+            attempt.stop_event.set()
+            listener = attempt.listener
+            attempt.listener = None
+            thread = attempt.thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=0.35)
+        self._close_listener(listener)
+
+        try:
+            client_id = _resolve_client_id(attempt.previous, received_id)
+            account_id, _ = _exchange_and_save_attempt(
+                attempt.data_dir,
+                host=attempt.host,
+                selected=attempt.selected,
+                previous=attempt.previous,
+                client_id=client_id,
+                code=code,
+                verifier_secret=attempt.verifier,
+                redirect_uri=attempt.redirect_uri,
+                nonce=attempt.nonce,
+            )
+        except PlanAuthError as exc:
+            with self._lock:
+                if self._current is attempt:
+                    attempt.state = "failed"
+                    attempt.error = str(exc)
+            raise
+        except Exception:
+            with self._lock:
+                if self._current is attempt:
+                    attempt.state = "failed"
+                    attempt.error = "OpenAI rejected or interrupted ChatGPT token exchange."
+            raise PlanAuthError(
+                "OpenAI rejected or interrupted ChatGPT token exchange."
+            ) from None
+        with self._lock:
+            if self._current is attempt:
+                attempt.state = "completed"
+                attempt.account_id = account_id
+                attempt.error = None
+                attempt.activation_checked = True
+        return plan_status(attempt.data_dir)
+
+    def status(self, data_dir: Path) -> dict[str, Any]:
+        key = self._dir_key(data_dir)
+        with self._lock:
+            attempt = self._current
+            if attempt is None or attempt.data_dir_key != key:
+                return {
+                    "active": False,
+                    "attempt_id": None,
+                    "mode": None,
+                    "state": "idle",
+                    "error": None,
+                    "account_id": None,
+                }
+            self._expire_if_needed(attempt)
+            return {
+                "active": attempt.state in ("pending", "completing"),
+                "attempt_id": attempt.attempt_id,
+                "mode": attempt.mode,
+                "state": attempt.state,
+                "error": attempt.error,
+                "account_id": attempt.account_id,
+            }
+
+    def claim_activation_check(self, data_dir: Path) -> bool:
+        """Return True once per completed web-login attempt so callers may auto-activate."""
+        key = self._dir_key(data_dir)
+        with self._lock:
+            attempt = self._current
+            if (
+                attempt is None
+                or attempt.data_dir_key != key
+                or attempt.state != "completed"
+                or attempt.activation_checked
+            ):
+                return False
+            attempt.activation_checked = True
+            return True
+
+    def cancel(self) -> dict[str, Any]:
+        with self._lock:
+            attempt = self._current
+            if attempt is None:
+                return {
+                    "active": False,
+                    "attempt_id": None,
+                    "mode": None,
+                    "state": "idle",
+                    "error": None,
+                    "account_id": None,
+                }
+            listener = attempt.listener
+            attempt.listener = None
+            thread = attempt.thread
+            attempt.stop_event.set()
+            if attempt.state == "pending":
+                attempt.state = "cancelled"
+                attempt.error = None
+            state_payload = {
+                "active": False,
+                "attempt_id": attempt.attempt_id,
+                "mode": attempt.mode,
+                "state": attempt.state,
+                "error": attempt.error,
+                "account_id": attempt.account_id,
+            }
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=0.35)
+        self._close_listener(listener)
+        return state_payload
+
+
+_WEB_LOGIN_MANAGER = WebLoginManager()
+
+
+def start_web_login(
+    data_dir: Path,
+    *,
+    mode: str = "loopback",
+    reconsent: bool = False,
+    add: bool = False,
+    account: str | None = None,
+    timeout: float = 300.0,
+) -> dict[str, Any]:
+    return _WEB_LOGIN_MANAGER.start(
+        data_dir,
+        mode=mode,
+        reconsent=reconsent,
+        add=add,
+        account=account,
+        timeout=timeout,
+    )
+
+
+def web_login_status(data_dir: Path) -> dict[str, Any]:
+    return _WEB_LOGIN_MANAGER.status(data_dir)
+
+
+def claim_web_login_activation(data_dir: Path) -> bool:
+    return _WEB_LOGIN_MANAGER.claim_activation_check(data_dir)
+
+
+def complete_web_login(
+    data_dir: Path, *, attempt_id: str, callback_url: str
+) -> dict[str, Any]:
+    return _WEB_LOGIN_MANAGER.complete(
+        data_dir, attempt_id=attempt_id, callback_url=callback_url
+    )
+
+
+def cancel_web_login() -> dict[str, Any]:
+    return _WEB_LOGIN_MANAGER.cancel()
 
 
 def _can_refresh(record: dict, now: float) -> bool:
@@ -922,6 +1426,7 @@ def _revoke(client_id: str, refresh_token: str) -> bool:
 def disconnect_plan(data_dir: Path, *, account: str | None = None) -> dict:
     """Clear a saved session and report whether remote revocation succeeded."""
     _require_owner_installation()
+    cancel_web_login()
     confirmed = None
     try:
         with _locked(data_dir) as root:

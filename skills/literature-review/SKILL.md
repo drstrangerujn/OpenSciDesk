@@ -11,7 +11,10 @@ capabilities:
       - api.openalex.org
       - doi.org
       - pubmed.ncbi.nlm.nih.gov
+      - eutils.ncbi.nlm.nih.gov
+      - www.ncbi.nlm.nih.gov
       - europepmc.org
+      - www.ebi.ac.uk
       - api.typesafe.ai
 metadata:
   # Non-biomodel: sends user's query (and contact email when configured) to

@@ -65,6 +65,7 @@ export {
   TOOL_LABELS,
   ensure,
   feed,
+  feedReasoning,
   flushRender,
   scheduleRender,
   sealText,

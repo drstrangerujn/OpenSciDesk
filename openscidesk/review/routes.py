@@ -21,7 +21,13 @@ from openscidesk.dual_slot.profiles import (
 )
 from openscidesk.dual_slot.routes import default_author, load_profiles
 
+from .async_review import (
+    AsyncReviewCoordinator,
+    get_async_review_config,
+    set_async_review_config,
+)
 from .bridge import latest_review
+from .deterministic_gates import is_internal_plumbing_artifact
 from .fast_auditor import (
     build_audit_instructions,
     build_repair_instructions,
@@ -297,11 +303,289 @@ def _writing_payload(store: Any) -> dict:
     }
 
 
+def _async_config_payload(store: Any) -> dict:
+    return {"ok": True, **get_async_review_config(store)}
+
+
+def _resolve_latest_turn_target(
+    store: Any,
+    session_id: str,
+    *,
+    branch_id: str | None = None,
+    artifact_id: str = "",
+    version_id: str = "",
+    task_brief: str = "",
+    user_request: str = "",
+    candidate_answer: str = "",
+) -> dict[str, Any]:
+    list_branch_boundaries = (
+        getattr(store, "list_branch_message_boundaries", None)
+        if store is not None
+        else None
+    )
+    list_boundaries = (
+        getattr(store, "list_message_boundaries", None)
+        if store is not None
+        else None
+    )
+    if callable(list_branch_boundaries):
+        messages = list_branch_boundaries(
+            session_id, branch_id=branch_id, limit=None
+        )
+    elif callable(list_boundaries):
+        try:
+            messages = list_boundaries(session_id, branch_id=branch_id)
+        except TypeError:
+            messages = list_boundaries(session_id)
+    elif store is not None:
+        try:
+            messages = store.list_messages(session_id, branch_id=branch_id)
+        except TypeError:
+            messages = store.list_messages(session_id)
+    else:
+        messages = []
+    resolved_user = user_request.strip()
+    resolved_answer = candidate_answer.strip()
+    message_id: str | None = None
+    turn_id = ""
+    resolved_branch: str | None = branch_id
+    pending_followup = False
+    asst_idx: int | None = None
+    for idx in range(len(messages) - 1, -1, -1):
+        msg = messages[idx]
+        role = msg.get("role")
+        content = str(msg.get("content") or "").strip()
+        if role not in ("user", "assistant") or not content:
+            continue
+        if role == "user":
+            pending_followup = True
+            break
+        asst_idx = idx
+        message_id = msg.get("message_id") or msg.get("id")
+        raw_meta = msg.get("metadata")
+        if isinstance(raw_meta, str) and raw_meta.strip():
+            try:
+                raw_meta = json.loads(raw_meta)
+            except (TypeError, ValueError):
+                raw_meta = {}
+        meta = raw_meta if isinstance(raw_meta, dict) else {}
+        turn_id = str(meta.get("turn_id") or "")
+        resolved_branch = branch_id or msg.get("branch_id")
+        if not resolved_answer:
+            resolved_answer = content
+        break
+    user_message_at = None
+    if asst_idx is not None:
+        for idx in range(asst_idx - 1, -1, -1):
+            msg = messages[idx]
+            if msg.get("role") == "user" and str(msg.get("content") or "").strip():
+                user_message_at = msg.get("created_at")
+                if not resolved_user:
+                    resolved_user = str(msg.get("content") or "").strip()
+                break
+
+    artifacts: list[dict[str, Any]] = []
+    if store is not None:
+        listed = store.list_artifacts({"root_frame_id": session_id})
+        if artifact_id:
+            for item in listed:
+                if (item.get("artifact_id") or item.get("id")) == artifact_id:
+                    entry = dict(item)
+                    if version_id:
+                        entry["version_id"] = version_id
+                    artifacts.append(entry)
+                    break
+        else:
+            artifacts = [
+                dict(item)
+                for item in listed
+                if (item.get("priority") or 0) >= 0
+                and not is_internal_plumbing_artifact(str(item.get("filename") or ""))
+            ]
+            assistant_message_at = (
+                messages[asst_idx].get("created_at") if asst_idx is not None else None
+            )
+            if isinstance(user_message_at, int) and isinstance(assistant_message_at, int):
+                recent = []
+                for artifact in artifacts:
+                    produced_at = artifact.get("version_created_at") or artifact.get(
+                        "created_at"
+                    )
+                    if (
+                        not artifact.get("is_user_upload")
+                        and isinstance(produced_at, int)
+                        and user_message_at <= produced_at <= assistant_message_at
+                    ):
+                        recent.append(artifact)
+                artifacts = recent or artifacts
+    if task_brief.strip():
+        resolved_user = f"{resolved_user}\n\n[Task brief] {task_brief.strip()}".strip()
+    return {
+        "user_request": resolved_user,
+        "candidate_answer": resolved_answer,
+        "message_id": message_id,
+        "turn_id": turn_id,
+        "branch_id": resolved_branch,
+        "pending_followup": pending_followup,
+        "artifacts": artifacts,
+    }
+
+
+def _run_on_demand_review(
+    handler: Any,
+    body: dict,
+    cfg: Any,
+    store: Any,
+    runner: Any,
+) -> dict:
+    project_id = _text(body, "project_id", "").strip()
+    session_id = _text(body, "session_id", "").strip()
+    if not session_id:
+        raise ValueError("session_id is required")
+    frame = _scope(handler, store, project_id or None, session_id, control=True)
+    effective_project = project_id or str(frame.get("project_id") or "default")
+    artifact_id = _text(body, "artifact_id", "").strip()
+    version_id = _text(body, "version_id", "").strip()
+    task_brief = _text(body, "task_brief", "")
+    user_request = _text(body, "user_request", "")
+    candidate_answer = _text(body, "candidate_answer", "")
+    force_tier = _text(body, "force_tier", "").strip() or None
+    expected_gen = (
+        runner._review_generation(session_id)
+        if runner is not None and callable(getattr(runner, "_review_generation", None))
+        else None
+    )
+    expected_active_branch = (
+        runner._active_branch_for_review(session_id)
+        if runner is not None
+        and callable(getattr(runner, "_active_branch_for_review", None))
+        else (
+            getattr(runner._existing_state(session_id), "branch_id", None)
+            if runner is not None and callable(getattr(runner, "_existing_state", None))
+            else None
+        )
+        or (
+            store.active_session_branch(session_id)
+            if store is not None and callable(getattr(store, "active_session_branch", None))
+            else None
+        )
+    )
+    target = _resolve_latest_turn_target(
+        store,
+        session_id,
+        branch_id=expected_active_branch,
+        artifact_id=artifact_id,
+        version_id=version_id,
+        task_brief=task_brief,
+        user_request=user_request,
+        candidate_answer=candidate_answer,
+    )
+    if not candidate_answer.strip() and not artifact_id:
+        if target.get("pending_followup"):
+            raise ValueError(
+                "cannot review previous turn while a newer user request is pending"
+            )
+        executions = getattr(runner, "executions", None)
+        snap_fn = (
+            getattr(executions, "snapshot", None) if executions is not None else None
+        )
+        if callable(snap_fn):
+            snap = snap_fn(session_id)
+            if isinstance(snap, dict) and snap.get("owner"):
+                raise ValueError(
+                    "cannot review previous turn while a newer turn is in progress"
+                )
+    if not target["candidate_answer"] and not target["artifacts"]:
+        raise ValueError("candidate_answer or target artifact is required")
+    coordinator = getattr(runner, "async_review", None)
+    temp_coordinator = None
+    if coordinator is None:
+        temp_coordinator = AsyncReviewCoordinator(
+            cfg=cfg,
+            store=store,
+            emit_for=lambda fid: (
+                runner.hub.emitter(fid)
+                if runner is not None and getattr(runner, "hub", None) is not None
+                else (lambda _evt: None)
+            ),
+            workspace_for=lambda fid: (
+                runner.active_workspace_for(fid)
+                if runner is not None and callable(getattr(runner, "active_workspace_for", None))
+                else None
+            ),
+        )
+        coordinator = temp_coordinator
+    try:
+        expected_branch = expected_active_branch or target["branch_id"]
+        has_guarded_commit = runner is not None and callable(
+            getattr(runner, "_commit_async_prose_v2", None)
+        )
+        has_guarded_reviser = runner is not None and callable(
+            getattr(runner, "_run_async_artifact_revision", None)
+        )
+        review = coordinator.run_on_demand(
+            root_frame_id=session_id,
+            project_id=effective_project,
+            branch_id=expected_branch,
+            turn_id=_text(body, "turn_id", "").strip() or target["turn_id"],
+            message_id=_text(body, "message_id", "").strip() or target["message_id"],
+            user_request=target["user_request"],
+            candidate_answer=target["candidate_answer"],
+            artifacts=target["artifacts"],
+            force_tier=force_tier,
+            expected_generation=expected_gen,
+            generation_fn=(
+                (lambda rid=session_id: runner._review_generation(rid))
+                if expected_gen is not None
+                else None
+            ),
+            branch_fn=(
+                (lambda rid=session_id: runner._active_branch_for_review(rid))
+                if runner is not None
+                and callable(getattr(runner, "_active_branch_for_review", None))
+                else (
+                    (
+                        lambda rid=session_id: store.active_session_branch(rid)
+                        or getattr(runner._existing_state(rid), "branch_id", None)
+                    )
+                    if runner is not None and store is not None
+                    else None
+                )
+            ),
+            commit_v2_fn=(
+                (
+                    lambda msg, rid=session_id, br=expected_branch, gen=expected_gen: runner._commit_async_prose_v2(
+                        rid,
+                        expected_branch=br,
+                        expected_generation=int(gen or 0),
+                        message=msg,
+                    )
+                )
+                if has_guarded_commit and expected_gen is not None
+                else None
+            ),
+            artifact_reviser=(
+                (
+                    lambda ctx, br=expected_branch, gen=expected_gen: runner._run_async_artifact_revision(
+                        {**ctx, "branch_id": br, "expected_generation": gen}
+                    )
+                )
+                if has_guarded_reviser and expected_gen is not None
+                else None
+            ),
+        )
+    finally:
+        if temp_coordinator is not None:
+            temp_coordinator.close(wait=False)
+    return {"ok": True, "session_id": session_id, **review}
+
+
 def handle(
     handler: Any, method: str, rest: str, query: dict, cfg: Any, store: Any, runner: Any
 ) -> bool:
     if (method, rest) not in {
         ("POST", "/check"),
+        ("POST", "/run"),
         ("POST", "/lint-style"),
         ("POST", "/freeze-plan"),
         ("GET", "/plans"),
@@ -310,11 +594,34 @@ def handle(
         ("PUT", "/prompt"),
         ("GET", "/writing-profile"),
         ("PUT", "/writing-profile"),
+        ("GET", "/async-config"),
+        ("PUT", "/async-config"),
     }:
         return False
     body = handler._body() if method in {"POST", "PUT"} else {}
     try:
-        if rest == "/writing-profile" and method == "GET":
+        if rest == "/async-config" and method == "GET":
+            payload = _async_config_payload(store)
+        elif rest == "/async-config" and method == "PUT":
+            if not team_policy.may_change_instance_config(handler):
+                raise GatewayError(
+                    403, "only an administrator may change async review configuration"
+                )
+            enabled = body.get("enabled")
+            if enabled is not None and not isinstance(enabled, bool):
+                raise ValueError("enabled must be a boolean")
+            clear_model = "reviewer_model" in body and body.get("reviewer_model") is None
+            model = body.get("reviewer_model") if not clear_model else None
+            updated = set_async_review_config(
+                store,
+                enabled=enabled,
+                reviewer_model=model,
+                clear_reviewer_model=clear_model,
+            )
+            payload = {"ok": True, **updated}
+        elif rest == "/run":
+            payload = _run_on_demand_review(handler, body, cfg, store, runner)
+        elif rest == "/writing-profile" and method == "GET":
             payload = _writing_payload(store)
         elif rest == "/writing-profile" and method == "PUT":
             if not team_policy.may_change_instance_config(handler):

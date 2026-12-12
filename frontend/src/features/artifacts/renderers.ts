@@ -165,7 +165,7 @@ export function rendererFailure(
   error?: unknown,
   retry?: () => void,
 ): void {
-  container.innerHTML = "";
+  container.replaceChildren();
   const card = el("div", "renderer-fallback");
   card.appendChild(iconEl("alert-triangle", 18));
   const text = el(
@@ -178,7 +178,7 @@ export function rendererFailure(
   if (retry) {
     const again = el("button", "outline-btn small", filesT("viewer.read.retry"));
     again.onclick = () => {
-      container.innerHTML = "";
+      container.replaceChildren();
       retry();
     };
     card.appendChild(again);
@@ -740,7 +740,7 @@ export function renderLatexArtifact(container: HTMLElement, a: ArtifactRow, url:
 }
 
 export function renderDownloadArtifact(container: HTMLElement, a: ArtifactRow, url: string): void {
-  container.innerHTML = "";
+  container.replaceChildren();
   const ct = String(a.content_type || "").toLowerCase();
   const nm = String(a.filename || "").toLowerCase();
   if (ct.startsWith("text/") || /json|xml|javascript/.test(ct) || TEXT_EXT.test(nm)) {
@@ -944,7 +944,7 @@ export function renderArtifactDescriptor(
   a: ArtifactRow,
   descriptor: ReturnType<typeof compatibilityRendererDescriptor>,
 ): void {
-  body.innerHTML = "";
+  body.replaceChildren();
   const renderer = descriptor.renderer || {};
   const nm = String(a.filename || "").toLowerCase();
   const rendererId = localRendererId(nm) || renderer.renderer_id || "download";
@@ -1065,7 +1065,7 @@ export function renderArtifactBody(body: HTMLElement, a: ArtifactRow): void {
   molTeardown(body);
   const signal = beginPreviewRead(body);
   const target = artifactMetadataTarget(a);
-  body.innerHTML = "";
+  body.replaceChildren();
   const loading = el("div", "renderer-loading");
   loading.appendChild(iconEl("loader", 16, "spin"));
   loading.appendChild(el("span", null, translate("viewer.loading")));

@@ -85,7 +85,7 @@ function ActiveTab({ expert }: { expert: boolean }) {
     case "connectors":
       return <ConnectorsTab expert={expert} />;
     case "compute":
-      return <ComputeTab />;
+      return <ComputeTab expert={expert} />;
     case "permissions":
       return <PermissionsTab />;
     case "network":

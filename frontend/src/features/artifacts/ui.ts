@@ -75,7 +75,7 @@ export function renderDockTabs(): void {
   if (!bar) return;
   const tabs = openTabs.value as ArtifactRow[];
   bar.toggleAttribute?.("data-has-tabs", tabs.length > 0);
-  bar.innerHTML = "";
+  bar.replaceChildren();
   tabs.forEach((a) => {
     const key = artifactTabKey(a);
     const label = (a.filename || "artifact") + (a._exactVersion ? " · " + a.version_id : "");
@@ -326,7 +326,7 @@ function paintFilesGrid(): void {
   const readFailed = filesReadFailed();
   // No cards yet is not zero files while the read that decides it is pending.
   const pending = !arts.length && !readFailed && filesGridPending();
-  list.innerHTML = "";
+  list.replaceChildren();
   // The previous grid's cards are detached now: drop the tile reads no other
   // view still shows before painting their replacements.
   pruneThumbReads();

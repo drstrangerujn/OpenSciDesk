@@ -21,12 +21,25 @@ from .host_runbook import (
     discover_ssh_hosts,
     list_runbooks,
 )
+from .ssh_setup import (
+    managed_aliases,
+    read_or_create_ssh_key,
+    remove_managed_ssh_host,
+    test_ssh_host,
+    upsert_ssh_host,
+    validate_alias,
+)
 
 _KEY = "NVIDIA_API_KEY"
 _SCOPE = "bionemo"
 _ROUTES = {
     ("GET", "/local-host"),
+    ("GET", "/ssh-key"),
+    ("POST", "/ssh-key"),
     ("GET", "/ssh-hosts"),
+    ("POST", "/ssh-hosts"),
+    ("POST", "/ssh-hosts/test"),
+    ("DELETE", "/ssh-hosts"),
     ("GET", "/runbook"),
     ("PUT", "/runbook"),
     ("GET", "/bionemo/catalog"),
@@ -59,20 +72,43 @@ def _status(key: str, source: str | None) -> dict:
     }
 
 
-def _ssh_hosts(store) -> dict:
+def _ssh_hosts(store, cfg=None) -> dict:
+    from openai4s.compute import registry
+
     runbooks = list_runbooks(store)
     by_provider = {row["provider"]: row for row in runbooks}
+    reg_hosts = (
+        registry.list_hosts(Path(cfg.data_dir))
+        if cfg is not None and getattr(cfg, "data_dir", None)
+        else {}
+    )
+    managed = managed_aliases()
     hosts = discover_ssh_hosts()
     known = {host["provider"] for host in hosts}
     for host in hosts:
+        alias = host["alias"]
+        reg_row = reg_hosts.get(alias) or {}
         host["runbook"] = by_provider.get(host["provider"])
-    for row in runbooks:
-        if row["provider"] not in known:
+        host["managed"] = alias in managed
+        host["registered"] = alias in reg_hosts
+        if reg_row.get("gpus"):
+            host["gpus"] = reg_row["gpus"]
+        if reg_row.get("gpu_count") is not None:
+            host["gpu_count"] = reg_row.get("gpu_count", 0)
+    extra_aliases = {row["provider"][4:] for row in runbooks} | set(reg_hosts)
+    for alias in sorted(extra_aliases):
+        provider = f"ssh:{alias}"
+        if provider not in known:
+            reg_row = reg_hosts.get(alias) or {}
             hosts.append(
                 {
-                    "alias": row["provider"][4:],
-                    "provider": row["provider"],
-                    "runbook": row,
+                    "alias": alias,
+                    "provider": provider,
+                    "runbook": by_provider.get(provider),
+                    "managed": alias in managed,
+                    "registered": alias in reg_hosts,
+                    "gpus": reg_row.get("gpus"),
+                    "gpu_count": reg_row.get("gpu_count", 0),
                 }
             )
     return {"hosts": hosts, "runbooks": runbooks}
@@ -273,8 +309,67 @@ def handle(handler, method, rest, query, cfg, store, runner) -> bool:
     try:
         if rest == "/local-host":
             result = _local_host(cfg, runner)
-        elif rest == "/ssh-hosts":
-            result = _ssh_hosts(store)
+        elif rest == "/ssh-key":
+            result = read_or_create_ssh_key(create=(method == "POST"))
+        elif rest == "/ssh-hosts" and method == "GET":
+            result = _ssh_hosts(store, cfg)
+        elif rest == "/ssh-hosts" and method == "POST":
+            body = handler._body()
+            entry = upsert_ssh_host(
+                alias=body.get("alias"),
+                hostname=body.get("hostname"),
+                user=body.get("user"),
+                port=body.get("port", 22),
+                identity_file=body.get("identity_file", ""),
+                proxy_jump=body.get("proxy_jump", ""),
+            )
+            test_result = None
+            if body.get("test", True):
+                test_result = test_ssh_host(
+                    entry["alias"],
+                    data_dir=Path(cfg.data_dir),
+                    store=store,
+                )
+            hosts_payload = _ssh_hosts(store, cfg)
+            result = {
+                "ok": True,
+                "host": entry,
+                "test": test_result,
+                "hosts": hosts_payload["hosts"],
+                "runbooks": hosts_payload["runbooks"],
+            }
+        elif rest == "/ssh-hosts" and method == "DELETE":
+            from openai4s.compute import registry
+
+            raw_alias = (query.get("alias") or [None])[0]
+            if not raw_alias:
+                raw_alias = handler._body().get("alias")
+            alias = validate_alias(raw_alias)
+            removed_cfg = remove_managed_ssh_host(alias)
+            removed_reg = registry.remove_host(alias, Path(cfg.data_dir))
+            hosts_payload = _ssh_hosts(store, cfg)
+            result = {
+                "ok": True,
+                "alias": alias,
+                "removed_config": removed_cfg,
+                "removed_registry": removed_reg,
+                "hosts": hosts_payload["hosts"],
+                "runbooks": hosts_payload["runbooks"],
+            }
+        elif rest == "/ssh-hosts/test":
+            body = handler._body()
+            alias = validate_alias(body.get("alias"))
+            probe = test_ssh_host(
+                alias,
+                data_dir=Path(cfg.data_dir),
+                store=store,
+            )
+            hosts_payload = _ssh_hosts(store, cfg)
+            result = {
+                **probe,
+                "hosts": hosts_payload["hosts"],
+                "runbooks": hosts_payload["runbooks"],
+            }
         elif rest == "/runbook":
             values = query.get("provider") or [None]
             provider = values[0] if isinstance(values, list) else values
@@ -320,8 +415,8 @@ def handle(handler, method, rest, query, cfg, store, runner) -> bool:
     except NimError as exc:
         status = 429 if exc.status == 429 else 502
         handler._json({"error": str(exc), "code": "bionemo_upstream_error"}, status)
-    except (OSError, ArtifactOperationError):
-        handler._json({"error": "compute data could not be read or written"}, 500)
+    except (OSError, ArtifactOperationError, RuntimeError) as exc:
+        handler._json({"error": str(exc) or "compute data could not be read or written"}, 500)
     else:
         handler._json(result, 202 if result.get("status") == "pending" else 200)
     return True

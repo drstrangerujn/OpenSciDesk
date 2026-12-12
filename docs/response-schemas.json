@@ -17792,6 +17792,35 @@
         "type": "object"
       }
     },
+    "GET /osd/capabilities [ok]": {
+      "schema": {
+        "properties": {
+          "async_review_enabled": {
+            "type": "boolean"
+          },
+          "local_project_folders": {
+            "type": "boolean"
+          },
+          "local_project_folders_enabled": {
+            "type": "boolean"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "sandbox_mode": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "async_review_enabled",
+          "local_project_folders",
+          "local_project_folders_enabled",
+          "ok",
+          "sandbox_mode"
+        ],
+        "type": "object"
+      }
+    },
     "GET /osd/health [ok]": {
       "schema": {
         "properties": {

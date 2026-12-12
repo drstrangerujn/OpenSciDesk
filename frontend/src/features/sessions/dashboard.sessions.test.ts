@@ -45,6 +45,10 @@ function fakeEl(tag = "div", cls: string | null = null, text = ""): FakeEl {
     set innerHTML(_value: string) {
       node.children.length = 0;
     },
+    replaceChildren(...nodes: FakeEl[]) {
+      node.children.length = 0;
+      for (const n of nodes) node.appendChild(n);
+    },
   } as FakeEl;
   return node;
 }

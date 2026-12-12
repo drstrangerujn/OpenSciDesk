@@ -21,6 +21,7 @@ from openai4s.config import Config
 from openai4s.server import gateway, local_auth
 from openai4s.store import get_store
 from openai4s.tools.science import ScienceListDatabasesTool, ScienceSearchTool
+from openscidesk import __version__ as OSD_VERSION
 from tests.test_osd_compute_docs import _citation, _docx
 from tests.test_osd_migration_packs import _build_operon_db
 
@@ -404,7 +405,7 @@ def test_companion_cli_public_url_and_doctor(workbench, tmp_path):
     assert report["checks"]
     product = report["openscidesk"]
     assert product["product"] == "OpenSciDesk"
-    assert product["version"] == "0.0.26"
+    assert product["version"] == OSD_VERSION
     assert product["telemetry_disabled"] is True
     assert product["cookie_max_age_days"] == 30
     assert product["connectors_count"] == 62

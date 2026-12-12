@@ -1,6 +1,8 @@
 /** Read-only source-folder selection and project file browsing. */
 import { t } from "../../i18n";
 import { _modalMode } from "../../stores/ui";
+import { localProjectFolders } from "../../stores/capabilities";
+import { ApiError } from "../artifacts/api";
 import { api, apiErrorText } from "./api";
 import { projectFilesCopy as copy } from "./copy";
 import { $, el } from "./dom";
@@ -23,7 +25,7 @@ function button(label: string, onClick: () => void, cls = "outline-btn small"): 
 }
 
 function showError(target: HTMLElement, error: unknown, retry: () => void): void {
-  target.innerHTML = "";
+  target.replaceChildren();
   const message = el("div", "project-folder-error", copy("error", apiErrorText(error)));
   message.setAttribute("role", "alert");
   target.appendChild(message);
@@ -37,7 +39,7 @@ export function resetProjectFolderPicker(folderPath?: string | null): void {
   pickerVersion += 1;
   const picker = $("#pm-folder-picker");
   if (picker) {
-    picker.innerHTML = "";
+    picker.replaceChildren();
     picker.classList.add("hidden");
   }
   if (folderPath !== undefined) {
@@ -54,12 +56,12 @@ export async function browseProjectFolder(path?: string): Promise<void> {
   const requested = path ?? ($("#pm-folder") as HTMLInputElement | null)?.value.trim() ?? "";
   const active = () => version === pickerVersion && !modal.classList.contains("hidden");
   target.classList.remove("hidden");
-  target.innerHTML = "";
+  target.replaceChildren();
   target.appendChild(el("div", "project-folder-note", t("common.loading")));
   try {
     const data = await api(`/local-folders?path=${encodeURIComponent(requested)}`) as FolderListing;
     if (!active()) return;
-    target.innerHTML = "";
+    target.replaceChildren();
     target.appendChild(el("div", "project-folder-path", data.path));
     const actions = el("div", "project-folder-actions");
     if (data.parent_path !== null) actions.appendChild(button(copy("up"), () => { void browseProjectFolder(data.parent_path!); }));
@@ -74,8 +76,27 @@ export async function browseProjectFolder(path?: string): Promise<void> {
     target.appendChild(list);
     if (data.truncated) target.appendChild(el("div", "project-folder-note", copy("limited")));
   } catch (error) {
+    if (error instanceof ApiError && error.status === 403 && error.code === "local_project_folders_only") {
+      // A reverse proxy without this daemon's filesystem answered the read;
+      // remember it so the picker controls hide until reload.
+      localProjectFolders.value = false;
+      if (active()) {
+        target.classList.add("hidden");
+        showLocalFoldersDisabledNote();
+      }
+      return;
+    }
     if (active()) showError(target, error, () => { void browseProjectFolder(requested); });
   }
+}
+
+/** One read-only sentence where the picker controls would have been. */
+export function showLocalFoldersDisabledNote(): void {
+  const picker = $("#pm-folder-picker");
+  if (!picker) return;
+  picker.classList.remove("hidden");
+  picker.replaceChildren();
+  picker.appendChild(el("div", "project-folder-note", copy("localDisabled")));
 }
 
 let browserVersion = 0;
@@ -90,7 +111,7 @@ export async function openProjectFiles(projectId: string, projectName: string): 
   if (title) title.textContent = copy("title", projectName);
   const download = $("#modal-download");
   if (download) download.style.display = "none";
-  body.innerHTML = "";
+  body.replaceChildren();
   modal.classList.remove("hidden");
   const sourcePath = el("div", "project-folder-path");
   body.appendChild(sourcePath);
@@ -112,12 +133,12 @@ export async function openProjectFiles(projectId: string, projectName: string): 
   const base = `/projects/${encodeURIComponent(projectId)}`;
   const showFile = async (path: string): Promise<void> => {
     const version = ++request;
-    content.innerHTML = "";
+    content.replaceChildren();
     content.appendChild(el("div", "project-folder-note", t("common.loading")));
     try {
       const data = await api(`${base}/file?path=${encodeURIComponent(path)}`) as FilePreview;
       if (!active(version)) return;
-      content.innerHTML = "";
+      content.replaceChildren();
       content.appendChild(button(copy("back"), () => { void showDirectory(directory); }));
       content.appendChild(el("div", "project-folder-path", data.path));
       content.appendChild(el("div", "project-folder-note", copy("bytes", data.size.toLocaleString())));
@@ -136,7 +157,7 @@ export async function openProjectFiles(projectId: string, projectName: string): 
   };
   const showDirectory = async (path: string): Promise<void> => {
     const version = ++request;
-    content.innerHTML = "";
+    content.replaceChildren();
     content.appendChild(el("div", "project-folder-note", t("common.loading")));
     try {
       const data = await api(`${base}/files?path=${encodeURIComponent(path)}`) as FolderListing;
@@ -146,7 +167,7 @@ export async function openProjectFiles(projectId: string, projectName: string): 
       up.disabled = parentPath === null;
       pathInput.value = directory;
       sourcePath.textContent = data.folder_path || "";
-      content.innerHTML = "";
+      content.replaceChildren();
       const list = el("div", "project-folder-list");
       for (const entry of data.entries) {
         const isFolder = entry.kind === "directory";

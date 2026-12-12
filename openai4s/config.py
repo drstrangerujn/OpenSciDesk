@@ -182,6 +182,24 @@ def _bounded_seconds(value: object, low: float, high: float, message: str) -> fl
     return seconds
 
 
+def _total_timeout(value: object) -> float:
+    return _bounded_seconds(
+        value, 1, 3600, "LLM total timeout must be a finite number from 1 to 3600 seconds"
+    )
+
+
+def _retry_budget(value: object) -> float:
+    return _bounded_seconds(
+        value, 0, 3600, "LLM retry budget must be a finite number from 0 to 3600 seconds"
+    )
+
+
+def _retry_max_delay(value: object) -> float:
+    return _bounded_seconds(
+        value, 1, 600, "LLM retry max delay must be a finite number from 1 to 600 seconds"
+    )
+
+
 @dataclass
 class LLMConfig:
     """Multi-provider base-model config.
@@ -225,29 +243,30 @@ class LLMConfig:
     #: composer's fast speed). ``None`` keeps the provider default.
     service_tier: str | None = None
     timeout_s: float = float(os.environ.get("OPENAI4S_LLM_TIMEOUT", "120"))
-    # Left unparsed on purpose: a ``float()`` here runs inside ``__init__``,
-    # before ``__post_init__`` can turn a bad environment value into the
-    # message below, so ``OPENAI4S_LLM_TOTAL_TIMEOUT=`` died with a raw
-    # "could not convert string to float" from the daemon's boot path.
+    # Environment defaults use the same validators as explicit constructor values.
     total_timeout_s: float = field(
-        default_factory=lambda: os.environ.get("OPENAI4S_LLM_TOTAL_TIMEOUT", "900")
+        default_factory=lambda: _total_timeout(os.environ.get("OPENAI4S_LLM_TOTAL_TIMEOUT", "900"))
     )
-    # Transport retry policy for one logical call; see ``llm/transport.py``.
-    # Parsed in ``__post_init__`` for the same reason as ``total_timeout_s``.
-    # All three stay inside ``total_timeout_s``: the deadline always wins.
+    # Transport retries and backoff share the total request deadline.
     #: Retries after a failed send that is retryable and committed nothing.
     #: The send ceiling is this + 1, never below two (see transport).
     max_retries: int = field(
-        default_factory=lambda: os.environ.get("OPENAI4S_LLM_MAX_RETRIES", "2")
+        default_factory=lambda: _bounded_retry_count(
+            os.environ.get("OPENAI4S_LLM_MAX_RETRIES", "2")
+        )
     )
     #: Total seconds one logical call may spend waiting between sends.
     retry_budget_s: float = field(
-        default_factory=lambda: os.environ.get("OPENAI4S_LLM_RETRY_BUDGET", "30")
+        default_factory=lambda: _retry_budget(
+            os.environ.get("OPENAI4S_LLM_RETRY_BUDGET", "30")
+        )
     )
     #: Ceiling on one computed backoff wait. A server's ``Retry-After`` is
     #: never shortened by it; only ``retry_budget_s`` limits that.
     retry_max_delay_s: float = field(
-        default_factory=lambda: os.environ.get("OPENAI4S_LLM_RETRY_MAX_DELAY", "8")
+        default_factory=lambda: _retry_max_delay(
+            os.environ.get("OPENAI4S_LLM_RETRY_MAX_DELAY", "8")
+        )
     )
     oauth_data_dir: Path | None = field(default=None, repr=False, compare=False)
     # Point-in-time identity of an actual Reviewer dispatch.
@@ -256,6 +275,7 @@ class LLMConfig:
     review_same_identity: bool | None = field(default=None, repr=False, compare=False)
 
     plan_team_mode: bool = field(default=False, repr=False, compare=False)
+    prompt_cache_key: str | None = None
 
     def __post_init__(self) -> None:
         # ``timeout_s`` reaches ``HTTPExchangeDeadline(idle_timeout=...)``,
@@ -277,34 +297,10 @@ class LLMConfig:
                 "LLM request timeout must be a finite number greater than 0 seconds"
             )
         self.timeout_s = request_timeout
-        if isinstance(self.total_timeout_s, bool):
-            raise ValueError(
-                "LLM total timeout must be a finite number from 1 to 3600 seconds"
-            )
-        try:
-            total_timeout = float(self.total_timeout_s)
-        except (TypeError, ValueError, OverflowError) as error:
-            raise ValueError(
-                "LLM total timeout must be a finite number from 1 to 3600 seconds"
-            ) from error
-        if not math.isfinite(total_timeout) or not 1 <= total_timeout <= 3600:
-            raise ValueError(
-                "LLM total timeout must be a finite number from 1 to 3600 seconds"
-            )
-        self.total_timeout_s = total_timeout
+        self.total_timeout_s = _total_timeout(self.total_timeout_s)
         self.max_retries = _bounded_retry_count(self.max_retries)
-        self.retry_budget_s = _bounded_seconds(
-            self.retry_budget_s,
-            0,
-            3600,
-            "LLM retry budget must be a finite number from 0 to 3600 seconds",
-        )
-        self.retry_max_delay_s = _bounded_seconds(
-            self.retry_max_delay_s,
-            1,
-            600,
-            "LLM retry max delay must be a finite number from 1 to 600 seconds",
-        )
+        self.retry_budget_s = _retry_budget(self.retry_budget_s)
+        self.retry_max_delay_s = _retry_max_delay(self.retry_max_delay_s)
         from .llm.chatgpt_plan import (
             LEGACY_PLAN_PROVIDER,
             PLAN_BASE,
@@ -928,12 +924,12 @@ class AutoModeBudgets:
     )
     same_action_no_delta_limit: int = field(
         default_factory=lambda: _strict_env_int(
-            "OPENAI4S_AUTO_SAME_ACTION_NO_DELTA_LIMIT", 3, minimum=1, maximum=3
+            "OPENAI4S_AUTO_SAME_ACTION_NO_DELTA_LIMIT", 5, minimum=0, maximum=10
         )
     )
     no_progress_turn_limit: int = field(
         default_factory=lambda: _strict_env_int(
-            "OPENAI4S_AUTO_NO_PROGRESS_TURN_LIMIT", 5, minimum=1, maximum=5
+            "OPENAI4S_AUTO_NO_PROGRESS_TURN_LIMIT", 20, minimum=0, maximum=40
         )
     )
     guardian_timeout_s: int = field(
@@ -971,8 +967,8 @@ class AutoModeBudgets:
             "max_extra_cells": (0, 30),
             "wall_time_s": (1, 900),
             "repeated_finding_limit": (1, 2),
-            "same_action_no_delta_limit": (1, 3),
-            "no_progress_turn_limit": (1, 5),
+            "same_action_no_delta_limit": (0, 10),
+            "no_progress_turn_limit": (0, 40),
             "guardian_timeout_s": (1, 90),
             "guardian_consecutive_denial_limit": (1, 3),
             "guardian_window_size": (50, 50),

@@ -14,6 +14,7 @@ from openai4s.agent.actions import (
     NO_CODE_NUDGE,
     Action,
     CodeCell,
+    ExecuteCellAction,
     FinalizeAction,
     NativeToolBatch,
     NativeToolCall,
@@ -113,7 +114,12 @@ host.submit_output(
 
 
 def test_action_type_covers_cells_native_batches_and_finalization():
-    assert set(get_args(Action)) == {CodeCell, NativeToolBatch, FinalizeAction}
+    assert set(get_args(Action)) == {
+        CodeCell,
+        NativeToolBatch,
+        FinalizeAction,
+        ExecuteCellAction,
+    }
 
 
 def test_structured_native_call_wins_over_code_cell():

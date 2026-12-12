@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { t } from "../../i18n/runtime";
 import { resetStoreFields } from "../../stores/signal-field";
 import { reviewGate } from "../../stores/stream";
 import {
@@ -93,7 +94,11 @@ class FakeEl {
       text = text.replace(/<[^>]+>/g, "");
     } while (text !== previous);
     this._text = text;
+  }  replaceChildren(...nodes: unknown[]): void {
+    this.innerHTML = "";
+    for (const node of nodes) this.appendChild(node as never);
   }
+
 
   get firstChild(): FakeEl | null {
     return this.children[0] || null;
@@ -227,12 +232,13 @@ describe("candidate / review three-state timing", () => {
   it("markCandidateReady → applyCandidateResolution → applyFinalReviewStatus", () => {
     const wrap = mountAssistant("m1");
 
-    expect(markCandidateReady({ message_id: "m1", user_truth: "candidate truth" })).toBe(true);
+    expect(markCandidateReady({ message_id: "m1", user_truth: "Candidate · provisional / not verified" })).toBe(true);
     expect(wrap.dataset.reviewStatus).toBe("candidate");
     const candidateBadge = wrap.querySelector(":scope > .review-badge");
     expect(candidateBadge).toBeTruthy();
     expect(candidateBadge?.classList.contains("review-badge-candidate")).toBe(true);
-    expect(candidateBadge?.textContent).toBe("candidate truth");
+    // The English server stamp is localized, never shown raw.
+    expect(candidateBadge?.textContent).toBe(t("review.truth.candidate"));
     expect((reviewGate.value as { status?: string }).status).toBe("candidate");
 
     const resolution = applyCandidateResolution(

@@ -286,7 +286,7 @@ export async function palSearch(query: string): Promise<void> {
   PAL.idx = 0;
   PAL.pending = null;
   if (PAL.items.length || !remote) palRender();
-  else if (PAL.listEl) PAL.listEl.innerHTML = "";
+  else if (PAL.listEl) PAL.listEl.replaceChildren();
   if (!remote) return;
   const pending = palSearchRemote(q, gen, items, !cached);
   PAL.pending = pending;
@@ -345,7 +345,7 @@ async function palSearchRemote(
 export function palRender(): void {
   const list = PAL.listEl;
   if (!list) return;
-  list.innerHTML = "";
+  list.replaceChildren();
   if (!PAL.items.length) {
     list.appendChild(el("div", "palette-empty", t("palette.empty")));
     return;

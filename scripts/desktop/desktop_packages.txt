@@ -1,0 +1,24 @@
+# OpenSciDesk slim desktop runtime manifest (lightweight core + ChatGPT OAuth).
+# Heavy scientific stacks (stats, single-cell, ML, chemistry) can be installed
+# on demand from Settings -> Compute & Servers, or bundled with BUNDLE_PROFILE=full
+# using desktop_packages_full.txt.
+
+# --- ChatGPT OAuth / networking / parsing ---
+PyJWT>=2.15.1,<3 jwt
+cryptography     cryptography
+requests         requests
+httpx            httpx
+socksio          socksio
+PySocks          socks
+beautifulsoup4   bs4
+lxml             lxml
+
+# --- light document & image utilities ---
+openpyxl         openpyxl
+pypdf            pypdf
+pillow           PIL
+pyyaml           yaml
+tabulate         tabulate
+tqdm             tqdm
+python-dateutil  dateutil
+regex            regex

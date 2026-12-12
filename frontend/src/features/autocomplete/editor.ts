@@ -110,7 +110,7 @@ export function edacClose(ec: EditorController | null | undefined): void {
 
 export function edacRender(ec: EditorController): void {
   const box = ec.pop;
-  box.innerHTML = "";
+  box.replaceChildren();
   ec.items.forEach((it, i) => {
     const row = el("div", "ac-item" + (i === ec.idx ? " on" : ""));
     row.appendChild(el("span", "ac-lbl", it.label));

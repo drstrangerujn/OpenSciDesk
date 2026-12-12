@@ -40,7 +40,11 @@ class SheetNode {
   constructor(public tag: string) {}
   set innerHTML(_value: string) {
     throw new Error("source must be rendered as text");
+  }  replaceChildren(...nodes: unknown[]): void {
+    this.innerHTML = "";
+    for (const node of nodes) this.appendChild(node as never);
   }
+
   appendChild(child: SheetNode) {
     this.children.push(child);
     return child;
@@ -157,7 +161,11 @@ it("a .json name over binary bytes gets the download tile, not 300k of garbage s
     set innerHTML(value: string) {
       if (this.tag !== "span") throw new Error("only the icon span may use innerHTML");
       this.textContent = value;
+    }    replaceChildren(...nodes: unknown[]): void {
+      this.innerHTML = "";
+      for (const node of nodes) this.appendChild(node as never);
     }
+
   }
   vi.stubGlobal("document", { createElement: (tag: string) => new TileNode(tag) });
   const host = new TileNode("div");

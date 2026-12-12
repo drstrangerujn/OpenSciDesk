@@ -58,6 +58,130 @@
   overflow-wrap: anywhere;
 }
 
+/*
+ * Async review revision notice (send/review-event.ts): a concise banner plus
+ * a collapsed v1/v2 comparison. The answer itself stays the headline; the
+ * preserved draft and the revision are model text shown through textContent.
+ */
+.review-revision-notice {
+  width: 100%;
+  max-width: var(--col);
+  margin-top: 8px;
+}
+.review-revision-banner {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 4px 0;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--osd-teal-wash, rgba(15, 118, 110, 0.08));
+  color: var(--osd-teal, #0f766e);
+  font-size: 12px;
+  font-weight: 600;
+}
+.review-revision-round {
+  font-weight: 400;
+  opacity: 0.85;
+}
+.review-revision-details {
+  margin: 4px 0;
+  font-size: 13px;
+}
+.review-revision-details summary {
+  cursor: pointer;
+  color: var(--osd-muted, #525866);
+}
+.review-revision-block {
+  margin-top: 6px;
+}
+.review-revision-label {
+  font-size: 12px;
+  color: var(--osd-muted, #525866);
+}
+.review-revision-text {
+  margin: 4px 0 0;
+  padding: 8px;
+  border: 1px solid var(--osd-rule, #dce1e8);
+  border-radius: 8px;
+  background: var(--osd-canvas, #f8f9fa);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+/*
+ * Ephemeral provider reasoning (messages/stream.ts feedReasoning): a
+ * collapsible disclosure above the live bubble. The dot pulses only while the
+ * block is live and only when the user allows motion.
+ */
+.live-reasoning {
+  width: 100%;
+  max-width: var(--col);
+  margin: 4px 0 8px;
+  font-size: 13px;
+  color: var(--text-400);
+}
+.live-reasoning > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  list-style: none;
+  color: var(--osd-muted, #525866);
+}
+.live-reasoning > summary::-webkit-details-marker {
+  display: none;
+}
+.live-reasoning-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--osd-cobalt, var(--accent));
+}
+@keyframes osd-reasoning-pulse {
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .live-reasoning[data-live="true"] .live-reasoning-dot {
+    animation: osd-reasoning-pulse 1.2s ease-in-out infinite;
+  }
+}
+.live-reasoning-text {
+  margin: 6px 0 0;
+  padding: 8px;
+  border: 1px solid var(--osd-rule, #dce1e8);
+  border-radius: 8px;
+  background: var(--osd-canvas, #f8f9fa);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+/* The per-artifact async review control on an artifact step chip (send/step.ts). */
+.s-file-chip .s-fn-review {
+  border: 0;
+  background: transparent;
+  color: var(--osd-cobalt, var(--accent));
+  cursor: pointer;
+  font-size: 11px;
+  padding: 0 2px;
+}
+.s-file-chip .s-fn-review:hover {
+  text-decoration: underline;
+}
+
 .md.is-streaming .md-table-wrap,
 .md.is-streaming .codeblock pre {
   overflow-anchor: none;
@@ -232,4 +356,35 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .osd-history-skeleton-bar { animation: none; background: var(--bg-100); }
+}
+
+/* Keep bottom clearance so scrolled-to-end turns sit above the floating ReadingRingMenu/jump control. */
+html #messages.messages {
+  padding-bottom: max(56px, env(safe-area-inset-bottom, 0px));
+}
+
+/* MWG P2: defer layout/paint work on settled historical turns; keep live/latest rows eager. */
+#messages .msg:not(:has(.is-streaming)):not(:last-child) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 240px;
+}
+
+/* MWG P2: progressive smooth <details> reveal when motion is allowed and keywords animate. */
+@media (prefers-reduced-motion: no-preference) {
+  @supports (interpolate-size: allow-keywords) {
+    #messages details.live-reasoning,
+    #messages details.review-revision-details {
+      interpolate-size: allow-keywords;
+    }
+    #messages details.live-reasoning::details-content,
+    #messages details.review-revision-details::details-content {
+      block-size: 0;
+      overflow: clip;
+      transition: block-size 180ms ease, content-visibility 180ms allow-discrete;
+    }
+    #messages details.live-reasoning[open]::details-content,
+    #messages details.review-revision-details[open]::details-content {
+      block-size: auto;
+    }
+  }
 }

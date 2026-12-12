@@ -164,7 +164,11 @@ class ProvenanceNode {
   children: ProvenanceNode[] = [];
   className = "";
   textContent = "";
-  set innerHTML(_value: string) { this.children = []; }
+  set innerHTML(_value: string) { this.children = []; }  replaceChildren(...nodes: unknown[]): void {
+    this.innerHTML = "";
+    for (const node of nodes) this.appendChild(node as never);
+  }
+
   setAttribute() {}
   appendChild(child: ProvenanceNode) { this.children.push(child); return child; }
 }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from openai4s import execution_principal
 from openai4s.tools.base import Tool
 from openai4s.tools.contexts import ControlToolContext
 from openscidesk.migration.archive_search import (
@@ -74,6 +75,11 @@ class ArchiveReadTool(Tool):
 def execute_archive_host(host_method, arguments, *, data_dir, project_id=None):
     """The dispatcher supplies the project scope independently of tool input."""
     scope = {"project_id": project_id or "default", "workbench_scope": True}
+    principal = execution_principal.current()
+    allow_profile = (
+        (principal is None and not execution_principal.team_mode_active())
+        or (principal is not None and principal.unrestricted)
+    )
     try:
         if host_method == "osd_archive_search":
             hits = search_archive(
@@ -81,6 +87,7 @@ def execute_archive_host(host_method, arguments, *, data_dir, project_id=None):
                 arguments["query"],
                 kind=arguments.get("kind"),
                 limit=arguments.get("limit", 20),
+                include_profile=allow_profile,
                 **scope,
             )
             return {"results": hits}
@@ -91,6 +98,7 @@ def execute_archive_host(host_method, arguments, *, data_dir, project_id=None):
                 kind=arguments.get("kind"),
                 offset=arguments.get("offset", 0),
                 limit=min(arguments.get("limit", 8000), 8000),
+                include_profile=allow_profile,
                 **scope,
             )
         raise ValueError("unknown archive tool")

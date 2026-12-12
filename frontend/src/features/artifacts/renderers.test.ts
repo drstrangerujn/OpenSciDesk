@@ -44,7 +44,11 @@ class FakeNode {
   }
   set innerHTML(_value: string) {
     this.children = [];
+  }  replaceChildren(...nodes: unknown[]): void {
+    this.innerHTML = "";
+    for (const node of nodes) this.appendChild(node as never);
   }
+
   appendChild(child: FakeNode): FakeNode {
     this.children.push(child);
     return child;
@@ -162,7 +166,11 @@ describe("late renderer descriptors (AUDIT A32)", () => {
     set innerHTML(_value: string) {
       for (const child of this.children) child.parent = null;
       this.children = [];
+    }    replaceChildren(...nodes: unknown[]): void {
+      this.innerHTML = "";
+      for (const node of nodes) this.appendChild(node as never);
     }
+
     appendChild(child: DomNode): DomNode {
       child.parent = this;
       this.children.push(child);
@@ -231,7 +239,11 @@ describe("preview read budget in the real preview paths (R1)", () => {
     set innerHTML(_value: string) {
       for (const child of this.children) child.parent = null;
       this.children = [];
+    }    replaceChildren(...nodes: unknown[]): void {
+      this.innerHTML = "";
+      for (const node of nodes) this.appendChild(node as never);
     }
+
     appendChild(child: Dom): Dom {
       child.parent = this;
       this.children.push(child);
@@ -519,7 +531,11 @@ describe("visible truncation and frozen preview version (A3)", () => {
       for (const child of this.children) child.parent = null;
       this.children = [];
       this.html = value;
+    }    replaceChildren(...nodes: unknown[]): void {
+      this.innerHTML = "";
+      for (const node of nodes) this.appendChild(node as never);
     }
+
     appendChild(child: Dom3): Dom3 {
       child.parent = this;
       this.children.push(child);
@@ -822,7 +838,11 @@ describe("notebook artifact routing (A3)", () => {
       for (const child of this.children) child.parent = null;
       this.children = [];
       this.html = value;
+    }    replaceChildren(...nodes: unknown[]): void {
+      this.innerHTML = "";
+      for (const node of nodes) this.appendChild(node as never);
     }
+
     appendChild(child: Dom3): Dom3 {
       child.parent = this;
       this.children.push(child);
@@ -924,7 +944,11 @@ describe("saved science-search rendering (A5)", () => {
       for (const child of this.children) child.parent = null;
       this.children = [];
       this.html = value;
+    }    replaceChildren(...nodes: unknown[]): void {
+      this.innerHTML = "";
+      for (const node of nodes) this.appendChild(node as never);
     }
+
     appendChild(child: Dom4): Dom4 {
       child.parent = this;
       this.children.push(child);
@@ -1046,7 +1070,11 @@ describe("every preview entry fails visibly and retries (A1)", () => {
       for (const child of this.children) child.parent = null;
       this.children = [];
       this.html = value;
+    }    replaceChildren(...nodes: unknown[]): void {
+      this.innerHTML = "";
+      for (const node of nodes) this.appendChild(node as never);
     }
+
     appendChild(child: PreviewNode): PreviewNode {
       child.parent = this;
       this.children.push(child);
@@ -1285,7 +1313,11 @@ describe("renderer catalog recovery in the viewer (A2)", () => {
       for (const child of this.children) child.parent = null;
       this.children = [];
       this.html = value;
+    }    replaceChildren(...nodes: unknown[]): void {
+      this.innerHTML = "";
+      for (const node of nodes) this.appendChild(node as never);
     }
+
     appendChild(child: CatNode): CatNode {
       child.parent = this;
       this.children.push(child);

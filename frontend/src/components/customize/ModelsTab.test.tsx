@@ -45,6 +45,7 @@ import {
   EndpointModelPanel,
   LocalEndpointRow,
   ModelsTab,
+  OpenCodeSubscriptionCard,
   ProfileGroup,
   ProfileRow,
   profileKeyLabel,
@@ -1263,5 +1264,101 @@ describe("page layout: groups on the page, form in its own disclosure", () => {
     const filteredRelay = renderManyGroup();
     expect(content(filteredRelay)).toContain("special-needle-model");
     expect(content(filteredRelay)).not.toContain("relay · m-2");
+  });
+
+  it("deletes a whole provider group via two-step confirm calling batch-delete", async () => {
+    mocks.fetch.mockImplementation((url: string, init?: RequestInit) => {
+      if (url === "/api/v1/osd/models/profiles/batch-delete" && init?.method === "POST") {
+        return Promise.resolve(response({ ok: true, deleted_count: 2, cleared_active: false }));
+      }
+      return Promise.resolve(response({}));
+    });
+    hookState.length = 0;
+    hookCursor = 0;
+    const deleted: string[][] = [];
+    const group = {
+      key: "chatgpt\nhttps://api.commandcode.ai/provider/v1",
+      provider: "chatgpt",
+      endpoint: "https://api.commandcode.ai/provider/v1",
+      host: "api.commandcode.ai",
+      label: "CommandCode",
+      labelSource: "vendor" as const,
+      profiles: [
+        { id: "mp-1", name: "CommandCode · m1", provider: "chatgpt", base_url: "https://api.commandcode.ai/provider/v1" },
+        { id: "mp-2", name: "CommandCode · m2", provider: "chatgpt", base_url: "https://api.commandcode.ai/provider/v1" },
+      ],
+    };
+    const renderGroup = () => {
+      hookCursor = 0;
+      return expandTree(
+        ProfileGroup({
+          group,
+          activeId: "",
+          protocols: [{ value: "chatgpt", label: "OpenAI Compat" }],
+          onEdit: () => undefined,
+          onGroupDeleted: (ids) => deleted.push(ids),
+        }),
+      ) as Node;
+    };
+    const trigger = findNode(
+      renderGroup(),
+      (n) => n.type === "button" && n.props?.["data-delete-group-trigger"] === "true",
+    )!;
+    expect(trigger).toBeTruthy();
+    (trigger.props!.onClick as () => void)();
+    const confirm = findNode(
+      renderGroup(),
+      (n) => n.type === "button" && n.props?.["data-delete-group-confirm"] === "true",
+    )!;
+    expect(confirm).toBeTruthy();
+    await (confirm.props!.onClick as () => Promise<void>)();
+    const call = mocks.fetch.mock.calls.find(
+      ([url, init]) =>
+        url === "/api/v1/osd/models/profiles/batch-delete" && (init as RequestInit)?.method === "POST",
+    );
+    expect(call).toBeTruthy();
+    expect(JSON.parse(String((call![1] as RequestInit).body))).toEqual({
+      profile_ids: ["mp-1", "mp-2"],
+    });
+    expect(deleted).toEqual([["mp-1", "mp-2"]]);
+  });
+
+  it("syncs OpenCode Go subscription models with a single API key", async () => {
+    mocks.fetch.mockImplementation((url: string, init?: RequestInit) => {
+      if (url === "/api/v1/osd/models/opencode/sync" && init?.method === "POST") {
+        return Promise.resolve(
+          response({ ok: true, plan: "go", created_count: 27, updated_count: 0, skipped_count: 0 }),
+        );
+      }
+      return Promise.resolve(response({}));
+    });
+    hookState.length = 0;
+    hookCursor = 0;
+    const renderCard = () => {
+      hookCursor = 0;
+      return expandTree(OpenCodeSubscriptionCard({ profiles: [] })) as Node;
+    };
+    const keyInput = findNode(
+      renderCard(),
+      (n) => n.type === "input" && n.props?.type === "password",
+    )!;
+    (keyInput.props!.onInput as (e: { target: { value: string } }) => void)({
+      target: { value: "oc-go-test-key" },
+    });
+    const syncBtn = findNode(
+      renderCard(),
+      (n) => n.type === "button" && n.props?.["data-opencode-sync-btn"] === "true",
+    )!;
+    await (syncBtn.props!.onClick as () => Promise<void>)();
+    const call = mocks.fetch.mock.calls.find(
+      ([url, init]) =>
+        url === "/api/v1/osd/models/opencode/sync" && (init as RequestInit)?.method === "POST",
+    );
+    expect(call).toBeTruthy();
+    expect(JSON.parse(String((call![1] as RequestInit).body))).toEqual({
+      plan: "go",
+      include_free: false,
+      api_key: "oc-go-test-key",
+    });
   });
 });

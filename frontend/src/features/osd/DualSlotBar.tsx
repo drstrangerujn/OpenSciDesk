@@ -1,5 +1,9 @@
 import { signal } from "@preact/signals";
+import { useEffect } from "preact/hooks";
+import { LANG } from "../../i18n/runtime";
 import { openCustomize } from "../customize";
+import { showToast } from "../chrome/toast";
+import { asyncReviewEnabled } from "../../stores/capabilities";
 import { currentId } from "../../stores/session";
 import { osd, type ModelProfile, type ModelSlots, type ReviewMode, type SessionSpecialistPayload, type SlotResponse } from "./api";
 import { plainCopy } from "./plain-copy";
@@ -72,6 +76,52 @@ export function ProfileOptions({ profiles, reviewer = false }: { profiles: Model
   );
 }
 
+/** Whether the review summary card is currently shown (native popover or fallback). */
+const reviewPopoverOpen = signal(false);
+const REVIEW_POPOVER_ID = "osd-review-popover";
+
+type PopoverElement = HTMLElement & {
+  togglePopover?: () => void;
+  showPopover?: () => void;
+  hidePopover?: () => void;
+};
+
+function reviewPopoverNode(): PopoverElement | null {
+  if (typeof document === "undefined" || typeof document.getElementById !== "function") return null;
+  return document.getElementById(REVIEW_POPOVER_ID) as PopoverElement | null;
+}
+
+/**
+ * Toggle the review summary card. The button carries `popovertarget`, and its
+ * click handler calls `togglePopover()` on the card (real browsers) with a
+ * manual state flip as the fallback for engines without the Popover API
+ * (jsdom, older browsers) where the card degrades to a plain positioned box.
+ */
+export function toggleReviewPopover(): void {
+  const node = reviewPopoverNode();
+  if (node && typeof node.togglePopover === "function") {
+    try {
+      node.togglePopover();
+      return;
+    } catch {
+      /* fall back to signal state */
+    }
+  }
+  reviewPopoverOpen.value = !reviewPopoverOpen.value;
+}
+
+export function closeReviewPopover(): void {
+  reviewPopoverOpen.value = false;
+  const node = reviewPopoverNode();
+  if (node && typeof node.hidePopover === "function") {
+    try {
+      node.hidePopover();
+    } catch {
+      /* already hidden */
+    }
+  }
+}
+
 export function FastReviewPill() {
   const slots = useSlots();
   const payload = slots.data;
@@ -89,24 +139,134 @@ export function FastReviewPill() {
         ? plainCopy("osd.slot.reviewOn")
         : plainCopy("osd.slot.reviewTokenOnly");
   const dotState = !payload ? "active" : mode === "off" ? "off" : effective ? "active" : "l1";
+  const open = reviewPopoverOpen.value;
+  const authorName = payload?.author
+    ? (payload.author.display_name ?? payload.author.model)
+    : payload?.slots.author_profile_id || "";
+  const reviewerName = payload?.reviewer
+    ? (payload.reviewer.display_name ?? payload.reviewer.model)
+    : (effective || "");
+  const selection = reviewerSelectionLabel(payload?.reviewer_selection);
+  useEffect(() => () => {
+    reviewPopoverOpen.value = false;
+  }, []);
   return (
-    <button
-      type="button"
-      class="osd-pill"
-      title={plainCopy("osd.slot.reviewTitle")}
-      onClick={(event) => {
-        event.stopPropagation();
-        void openCustomize("review");
-      }}
-    >
-      <span class="osd-pill-dot" data-state={dotState} aria-hidden="true" />
-      {label}
-    </button>
+    <div class="osd-fast">
+      <button
+        type="button"
+        class="osd-pill"
+        title={plainCopy("osd.slot.reviewTitle")}
+        popovertarget={REVIEW_POPOVER_ID}
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        onClick={(event) => {
+          event.stopPropagation();
+          // Native popovertarget toggles automatically when supported; run
+          // fallback toggle only when Popover API is unavailable (e.g. jsdom).
+          if (typeof reviewPopoverNode()?.togglePopover !== "function") {
+            reviewPopoverOpen.value = !reviewPopoverOpen.value;
+          }
+        }}
+      >
+        <span class="osd-pill-dot" data-state={dotState} aria-hidden="true" />
+        {label}
+      </button>
+      <div
+        id={REVIEW_POPOVER_ID}
+        popover="auto"
+        role="dialog"
+        aria-label={plainCopy("osd.slot.reviewTitle")}
+        class="osd-review-popover"
+        data-open={open ? "true" : "false"}
+        onToggle={(event: Event) => {
+          const state = (event as Event & { newState?: string }).newState;
+          if (typeof state === "string") reviewPopoverOpen.value = state !== "closed";
+        }}
+      >
+        {open && (
+          <>
+            <p class="osd-review-popover-title">{plainCopy("osd.slot.reviewTitle")}</p>
+            <p class="osd-review-popover-row">
+              <span>{plainCopy("osd.model.authorLabel")}</span>
+              <strong>{authorName || "—"}</strong>
+            </p>
+            <p class="osd-review-popover-row">
+              <span>{plainCopy("osd.model.reviewerLabel")}</span>
+              <strong>
+                {reviewerName || "—"}
+                {selection ? `（${selection}）` : ""}
+              </strong>
+            </p>
+            <p class="osd-review-popover-row">
+              <span>{plainCopy("osd.style.modeLabel")}</span>
+              <strong>{mode ? reviewModeLabels()[mode] : "—"}</strong>
+            </p>
+            <button
+              type="button"
+              class="osd-review-popover-settings"
+              onClick={() => {
+                closeReviewPopover();
+                void openCustomize("review");
+              }}
+            >
+              {LANG === "en" ? "Open review settings" : "打开审阅设置"}
+            </button>
+          </>
+        )}
+      </div>
+    </div>
   );
 }
 
 const specialistRevision = signal(0);
 const savedSpecialist = signal<SessionSpecialistPayload | null>(null);
+
+const asyncConfigRevision = signal(0);
+/** In-flight click state; null once the server answer settles it. */
+const asyncOptimistic = signal<boolean | null>(null);
+
+/**
+ * The one-click background-review toggle. Server config wins once its read
+ * lands; until then the state is the capability seed (default ON), so a
+ * delivery-first daemon never shows a stale OFF.
+ */
+export function AsyncReviewPill() {
+  const read = useRead((sig) => osd.review.getAsyncConfig(sig), asyncConfigRevision.value);
+  const server = read.data;
+  // A config body without a real boolean (older daemon, empty mock) keeps the
+  // capability seed rather than reading as off.
+  const enabled =
+    asyncOptimistic.value ??
+    (typeof server?.enabled === "boolean" ? server.enabled : asyncReviewEnabled.value);
+  async function toggle() {
+    const next = !enabled;
+    asyncOptimistic.value = next;
+    try {
+      const updated = await osd.review.setAsyncConfig({ enabled: next });
+      asyncReviewEnabled.value = updated.enabled;
+    } catch (error) {
+      showToast(plainCopy("osd.asyncReview.failed", String((error as Error)?.message ?? error)));
+    } finally {
+      asyncOptimistic.value = null;
+      asyncConfigRevision.value += 1;
+    }
+  }
+  return (
+    <button
+      type="button"
+      class="osd-pill osd-async-review-pill"
+      title={plainCopy("osd.asyncReview.toggleTitle")}
+      aria-pressed={enabled}
+      onClick={(event) => {
+        event.stopPropagation();
+        void toggle();
+      }}
+    >
+      <span class="osd-pill-dot" data-state={enabled ? "active" : "off"} aria-hidden="true" />
+      {plainCopy(enabled ? "osd.asyncReview.toggleOn" : "osd.asyncReview.toggleOff")}
+    </button>
+  );
+}
 
 export function refreshSessionSpecialist() {
   specialistRevision.value += 1;
@@ -172,6 +332,7 @@ export function DualSlotBar() {
     <div class="osd osd-dual-slot" onClick={(event) => event.stopPropagation()}>
       <SpecialistPill />
       <FastReviewPill />
+      <AsyncReviewPill />
     </div>
   );
 }

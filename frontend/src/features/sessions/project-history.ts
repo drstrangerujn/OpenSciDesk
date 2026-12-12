@@ -59,7 +59,7 @@ export async function openProjectHistory(projectId: string, projectName: string)
   if (title) title.textContent = copy("title", projectName);
   const download = $("#modal-download");
   if (download) download.style.display = "none";
-  body.innerHTML = "";
+  body.replaceChildren();
   const view = el("div", "project-history-view");
   body.appendChild(view);
   modal.classList.remove("hidden");
@@ -76,7 +76,7 @@ export async function openProjectHistory(projectId: string, projectName: string)
   view.appendChild(content);
 
   const showError = (target: HTMLElement, error: unknown, retry: () => void, saving = false) => {
-    target.innerHTML = "";
+    target.replaceChildren();
     const message = el("p", "project-folder-error", copy(saving ? "saveError" : "loadError", apiErrorText(error)));
     message.setAttribute("role", "alert");
     target.appendChild(message);
@@ -84,7 +84,7 @@ export async function openProjectHistory(projectId: string, projectName: string)
   };
 
   const renderStatus = (data: HistoryListing) => {
-    status.innerHTML = "";
+    status.replaceChildren();
     status.appendChild(el("div", "project-history-label", copy("directory")));
     status.appendChild(el("div", "project-folder-path", text(data.directory)));
     const known = ["saved", "saving", "error", "unavailable", "pending"].includes(data.status);
@@ -118,7 +118,7 @@ export async function openProjectHistory(projectId: string, projectName: string)
   };
 
   const renderSnapshot = (data: Snapshot) => {
-    content.innerHTML = "";
+    content.replaceChildren();
     content.appendChild(button(copy("back"), () => { void showList(); }));
     content.appendChild(el("h3", "project-history-title", text(data.title) || copy("untitled")));
     const revisionBar = el("div", "project-folder-actions");
@@ -163,7 +163,7 @@ export async function openProjectHistory(projectId: string, projectName: string)
     content.appendChild(panel);
     const selectTab = (tab: string) => {
       for (const node of Array.from(tabs.children)) node.setAttribute("aria-pressed", String((node as HTMLElement).dataset.tab === tab));
-      panel.innerHTML = "";
+      panel.replaceChildren();
       if (tab === "messages") {
         if (!data.messages.length) panel.appendChild(el("p", "project-folder-note", copy("noMessages")));
         for (const message of data.messages) {
@@ -222,7 +222,7 @@ export async function openProjectHistory(projectId: string, projectName: string)
 
   const showSnapshot = async (sessionId: string, revision?: string): Promise<void> => {
     const version = ++request;
-    content.innerHTML = "";
+    content.replaceChildren();
     content.appendChild(el("p", "project-folder-note", t("common.loading")));
     try {
       const data = snapshot(await api(detailUrl(sessionId, revision)), sessionId);
@@ -240,17 +240,17 @@ export async function openProjectHistory(projectId: string, projectName: string)
     const version = ++request;
     refresh.disabled = save;
     saveNow.disabled = save;
-    content.innerHTML = "";
+    content.replaceChildren();
     content.appendChild(el("p", "project-folder-note", save ? copy("saving") : t("common.loading")));
     if (save) {
-      status.innerHTML = "";
+      status.replaceChildren();
       status.appendChild(el("strong", "project-history-state saving", copy("saving")));
     }
     try {
       const data = listing(await api(base, save ? { method: "POST", body: "{}" } : undefined));
       if (!active(version)) return;
       renderStatus(data);
-      content.innerHTML = "";
+      content.replaceChildren();
       content.appendChild(el("h3", "project-history-title", copy("sessions")));
       if (!data.sessions.length) content.appendChild(el("p", "project-folder-note", copy("empty")));
       for (const session of data.sessions) {
@@ -265,7 +265,7 @@ export async function openProjectHistory(projectId: string, projectName: string)
     } catch (error) {
       if (active(version)) {
         if (save) {
-          status.innerHTML = "";
+          status.replaceChildren();
           status.appendChild(el("strong", "project-history-state error", copy("error")));
         }
         showError(content, error, () => { void showList(save); }, save);

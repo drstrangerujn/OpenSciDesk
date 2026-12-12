@@ -95,17 +95,16 @@ function openSources(message: HTMLElement, opener: HTMLElement, index: number | 
     _messagesFollow.value = false;
   }
   opener.setAttribute("aria-expanded", "true");
-  const observer = new MutationObserver(() => { if (!message.isConnected) close(); });
-  observer.observe(doc.body, { childList: true, subtree: true });
 
   function close(): void {
     if (opened?.owner === message) opened = undefined;
-    observer.disconnect();
     render(null, root);
     root.remove();
     opener.setAttribute("aria-expanded", "false");
     if (scroller?.classList.contains("research-source-lock")) {
       scroller.classList.remove("research-source-lock");
+      // A detached message means the session moved on: leaving the follow
+      // flag and scroll position alone beats restoring a stale snapshot.
       if (message.isConnected) {
         _messagesFollow.value = follow;
         scroller.scrollTop = scrollTop;
@@ -122,6 +121,7 @@ function openSources(message: HTMLElement, opener: HTMLElement, index: number | 
   }
 
   function refresh(): void {
+    if (!message.isConnected) { close(); return; }
     const sources = mounted.get(message)?.snapshot.sources ?? [];
     if (!sources.length) { close(); return; }
     render(createElement(ResearchSourcePanel, { sources, initialIndex: index, opener, dismiss: close }), root);
@@ -129,6 +129,15 @@ function openSources(message: HTMLElement, opener: HTMLElement, index: number | 
 
   opened = { owner: message, refresh, close };
   refresh();
+}
+
+/**
+ * Close the one open research source overlay, if any. Session switches call
+ * this instead of watching `document.body` for the transcript disappearing —
+ * a per-open MutationObserver on the whole body costs more than it saves.
+ */
+export function closeOpenResearchSources(): void {
+  opened?.close();
 }
 
 function refreshResearch(message: HTMLElement, state: ResearchState): void {

@@ -259,7 +259,7 @@ export function molecule(container: HTMLElement, url: string, nm: string, artifa
   molTeardown(container);
   const controller = new AbortController();
   const signal = controller.signal;
-  container.innerHTML = "";
+  container.replaceChildren();
   const wrap = el("div", "mol-wrap");
   const bar = el("div", "mol-bar");
   let cur = "cartoon";
@@ -379,7 +379,7 @@ export function molecule(container: HTMLElement, url: string, nm: string, artifa
   }
 
   function paintContacts(): void {
-    contacts.innerHTML = "";
+    contacts.replaceChildren();
     if (!activeLigand) return;
     const group = (ligandGroups.get(activeLigand) ?? []).filter(ligandVisible);
     if (!group.length) return;
@@ -444,7 +444,7 @@ export function molecule(container: HTMLElement, url: string, nm: string, artifa
     pickedAtom = undefined;
     measuredAtom = undefined;
     measurementCount = 0;
-    measures.innerHTML = "";
+    measures.replaceChildren();
     applyStyle(cur);
     clearLabel.hidden = true;
     viewer?.render();
@@ -517,7 +517,7 @@ export function molecule(container: HTMLElement, url: string, nm: string, artifa
   /** The bounded read failed (over limit / timeout / HTTP): say so, keep download. */
   const showFailure = (error: unknown): void => {
     if (stale() || isArtifactReadAborted(error)) return;
-    view.innerHTML = "";
+    view.replaceChildren();
     const card = el("div", "renderer-fallback");
     const text = el("div", "renderer-fallback-text", readFailureText(error));
     text.setAttribute("role", "alert");
@@ -633,7 +633,7 @@ export function molecule(container: HTMLElement, url: string, nm: string, artifa
             measuredAtom = undefined;
             if (measurementCount >= 20) {
               viewer.removeAllLabels?.();
-              measures.innerHTML = "";
+              measures.replaceChildren();
               measurementCount = 0;
             }
             const value = `d = ${distance.toFixed(2)} Å`;

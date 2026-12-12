@@ -223,7 +223,7 @@ function observePreviews(strip: HTMLElement): void {
 }
 
 function paintStrip(strip: HTMLElement, pid: string): void {
-  strip.innerHTML = "";
+  strip.replaceChildren();
   const entry = previews.get(pid);
   if (!entry || entry.status === "loading") {
     strip.appendChild(el("div", "folder-art-skel"));

@@ -111,7 +111,7 @@ describe("interactive ask_user cards, artifact chips, and auto-open figures", ()
     expect(renderMd("Ref {{artifact:art_9}}", { resources: "none" })).not.toContain("<button");
   });
 
-  it("auto-opens newly completed visual artifacts on live updates without triggering on history replay", () => {
+  it("never auto-opens completed artifacts on live updates or history replay", () => {
     const artPayload = {
       artifacts: [
         {
@@ -131,6 +131,7 @@ describe("interactive ask_user cards, artifact chips, and auto-open figures", ()
       output: artPayload,
     });
     expect(mocks.openViewer).not.toHaveBeenCalled();
+    expect(mocks.dockOpen).not.toHaveBeenCalled();
 
     addLiveStep({
       step_id: "live-1",
@@ -139,18 +140,13 @@ describe("interactive ask_user cards, artifact chips, and auto-open figures", ()
       status: "running",
       input: { files: ["volcano.png"] },
     });
-    expect(mocks.openViewer).not.toHaveBeenCalled();
-
     updateLiveStep({
       step_id: "live-1",
       status: "done",
       output: artPayload,
     });
-    expect(mocks.dockOpen).toHaveBeenCalledTimes(1);
-    expect(mocks.openViewer).toHaveBeenCalledTimes(1);
-    expect(mocks.openViewer.mock.calls[0]?.[0]).toMatchObject({
-      artifact_id: "art-img-1",
-      filename: "volcano.png",
-    });
+    // The viewer opens only from an explicit click on the file chip.
+    expect(mocks.dockOpen).not.toHaveBeenCalled();
+    expect(mocks.openViewer).not.toHaveBeenCalled();
   });
 });

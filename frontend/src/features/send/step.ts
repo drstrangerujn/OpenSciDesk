@@ -7,6 +7,7 @@
  */
 
 import { t } from "../../i18n/runtime";
+import { currentId } from "../../stores/session";
 import { stepEls, stream as liveStream } from "../../stores/stream";
 import { bytes, looksBinary } from "../artifacts/api";
 import { artUrl } from "../artifacts/cache";
@@ -17,6 +18,8 @@ import { renderMd } from "../md/render";
 import { el } from "../messages/dom";
 import { down } from "../messages/scroll";
 import { ensure, sealText, type LiveStream } from "../messages/stream";
+import { osd } from "../osd/api";
+import { plainCopy } from "../osd/plain-copy";
 import { shortRuntime } from "../notebook/kernel";
 import { publicText } from "../scrub/scrub";
 import { apiErrorText } from "../sessions/api";
@@ -101,6 +104,28 @@ function openArt(meta: Record<string, unknown>): void {
   dockOpen();
   void Promise.resolve(openViewer(stepArtifact(meta)))
     .catch((error: unknown) => hint(t("toast.failed", apiErrorText(error)), true));
+}
+
+/**
+ * "审阅此产物" on an artifact chip: run the async review scoped to exactly
+ * this artifact version. Delivery is never blocked; the result lands as a
+ * `review_status` event on the producing turn.
+ */
+async function reviewArtifact(meta: Record<string, unknown>): Promise<void> {
+  const artifactId = String(meta.artifact_id || "");
+  if (!artifactId) return;
+  hint(plainCopy("osd.asyncReview.running"), false, true);
+  try {
+    await osd.review.run({
+      session_id: String(meta.root_frame_id || currentId.value || ""),
+      project_id: typeof meta.project_id === "string" ? meta.project_id : undefined,
+      artifact_id: artifactId,
+      version_id: typeof meta.version_id === "string" ? meta.version_id : undefined,
+    });
+    hint(plainCopy("osd.asyncReview.started"));
+  } catch (error) {
+    hint(plainCopy("osd.asyncReview.failed", apiErrorText(error)), true);
+  }
 }
 
 export function binElide(len: number): HTMLElement {
@@ -348,6 +373,21 @@ function delegateStepBody(_inp: Record<string, unknown>, out: Record<string, unk
   return wrap;
 }
 
+/** "p. 3 · line 12" — where in the document a review finding applies. */
+function reviewAnchorText(anchor: unknown): string {
+  const list = Array.isArray(anchor) ? anchor : anchor ? [anchor] : [];
+  const parts = list.map((raw) => {
+    const a = rec(raw);
+    const idx = a.index != null ? String(a.index) : "";
+    if (a.kind === "pdf_page" && idx) return t("review.loc.page", idx);
+    if (a.kind === "markdown_line" && idx) return t("review.loc.line", idx);
+    if (a.kind === "docx_paragraph" && idx) return t("review.loc.paragraph", idx);
+    if (a.kind === "csv_cell") return t("review.loc.cell", String(a.row ?? ""), String(a.column ?? ""));
+    return "";
+  }).filter(Boolean);
+  return parts.join(" · ");
+}
+
 export function stepBody(step: Step): HTMLElement {
   const k = step.kind;
   const inp = rec(step.input);
@@ -367,21 +407,70 @@ export function stepBody(step: Step): HTMLElement {
     return box;
   }
   if (k === "review") {
-    const issues = Array.isArray(out.issues) ? out.issues : [];
-    if (out.verdict === "pass") return box;
-    issues.forEach((raw) => {
+    const verdict = String(out.verdict || "");
+    const running = step.status === "running";
+    const findings = Array.isArray(out.findings) ? out.findings : Array.isArray(out.issues) ? out.issues : [];
+    const verdictKey = running
+      ? "review.verdict.running"
+      : verdict === "pass"
+        ? "review.verdict.pass"
+        : verdict === "incomplete"
+          ? "review.verdict.incomplete"
+          : verdict === "issues"
+            ? "review.verdict.issues"
+            : "review.verdict.unknown";
+    const vhead = el("div", "review-verdict");
+    vhead.appendChild(el("strong", null, t(verdictKey)));
+    const summary = String(out.summary || step.summary || "").trim();
+    if (summary) vhead.appendChild(el("span", "review-verdict-summary", publicText(summary, 300)));
+    box.appendChild(vhead);
+    const coverage = Array.isArray(out.coverage)
+      ? out.coverage
+      : typeof out.coverage === "string" && out.coverage.trim()
+        ? [out.coverage]
+        : [];
+    if (coverage.length) {
+      box.appendChild(
+        el("div", "review-coverage", t("review.coverage") + ": " + publicList(coverage, 6, 160).join("；")),
+      );
+    }
+    // Deliverables this review actually verified, when the run reports them.
+    const reviewedArtifacts = Array.isArray(out.reviewed_artifacts)
+      ? out.reviewed_artifacts.map(String).filter(Boolean)
+      : [];
+    if (reviewedArtifacts.length) {
+      box.appendChild(
+        el(
+          "div",
+          "review-artifacts",
+          plainCopy("osd.review.reviewedArtifacts") + ": " + publicList(reviewedArtifacts, 6, 160).join("；"),
+        ),
+      );
+    }
+    findings.forEach((raw) => {
       const issue = rec(raw);
       const row = el("div", "review-issue " + (issue.severity || "medium"));
       const head = el("div", "review-issue-head");
       head.appendChild(el("span", "review-severity", String(issue.severity || "medium")));
       head.appendChild(el("strong", null, String(issue.title || sendCopy("reviewFinding"))));
+      if (issue.category) head.appendChild(el("span", "review-category", publicText(issue.category, 60)));
       row.appendChild(head);
       if (issue.detail) row.appendChild(el("div", "review-detail", String(issue.detail)));
+      const loc = reviewAnchorText(issue.anchor ?? issue.anchors);
+      if (loc) row.appendChild(el("div", "review-location", loc));
       if (issue.evidence) {
         row.appendChild(el("div", "review-evidence", String(issue.evidence)));
       }
+      if (issue.suggested_fix) {
+        row.appendChild(el("div", "review-fix", t("review.suggestedFix") + ": " + String(issue.suggested_fix)));
+      }
       box.appendChild(row);
     });
+    if (!running && !findings.length) {
+      box.appendChild(
+        el("div", "review-empty", verdict === "incomplete" ? t("review.empty.incomplete") : t("review.empty.pass")),
+      );
+    }
     return box;
   }
   if (k === "search") {
@@ -550,41 +639,52 @@ export function stepBody(step: Step): HTMLElement {
         : arts.map((a) => a.filename)
     ).filter(Boolean) as unknown[];
     const env = inp.environment || "python";
-    const kvRow = (label: string, text: unknown): HTMLElement => {
-      const r = el("div", "s-kv");
-      r.appendChild(el("span", "s-k", label));
-      r.appendChild(el("div", "s-v", text == null ? "" : String(text)));
-      return r;
+    const warnText = (a: Record<string, unknown>): string => {
+      if (a.placeholder) return String(a.placeholder);
+      if (a.l0 || a.level === "l0") return t("step.artifact.l0Warning");
+      return typeof a.warning === "string" && a.warning ? a.warning : "";
     };
-    const kvNodeRow = (label: string, node: HTMLElement): HTMLElement => {
-      const r = el("div", "s-kv");
-      r.appendChild(el("span", "s-k", label));
-      const v = el("div", "s-v");
-      v.appendChild(node);
-      r.appendChild(v);
-      return r;
-    };
-    const fl = el("div", "s-files");
-    fl.appendChild(el("span", "s-brk", "["));
-    files.forEach((fn, i) => {
+    const chips = el("div", "s-file-chips");
+    files.forEach((fn) => {
       const meta = arts.find((a) => a.filename === fn);
-      const line = el("div", "s-frow");
+      const chip = el("span", "s-file-chip");
       const nm = el(
         "span",
         "s-fn" + (meta && meta.artifact_id ? " clk" : ""),
-        '"' + String(fn) + '"',
+        String(fn),
       );
       if (meta && meta.artifact_id) {
         nm.title = t("step.artifact.openArtifact");
         nm.onclick = () => openArt(meta);
       }
-      line.appendChild(nm);
-      if (i < files.length - 1) line.appendChild(el("span", "s-comma", ","));
-      fl.appendChild(line);
+      chip.appendChild(nm);
+      if (meta && meta.artifact_id) {
+        const dl = el("a", "s-fn-dl") as HTMLAnchorElement;
+        try {
+          dl.href = artUrl({ ...stepArtifact(meta), _exactVersion: !!meta.version_id });
+        } catch {
+          dl.removeAttribute("href");
+        }
+        dl.setAttribute("download", "");
+        dl.title = t("common.download");
+        dl.setAttribute("aria-label", t("common.download"));
+        dl.innerHTML = icon("download", 12);
+        chip.appendChild(dl);
+        const rv = el("button", "s-fn-review") as HTMLButtonElement;
+        rv.type = "button";
+        rv.textContent = plainCopy("osd.asyncReview.runArtifact");
+        rv.title = plainCopy("osd.asyncReview.runArtifact");
+        rv.onclick = () => {
+          void reviewArtifact(meta);
+        };
+        chip.appendChild(rv);
+      }
+      const warn = meta ? warnText(meta) : "";
+      if (warn) chip.appendChild(el("span", "s-fn-warn", publicText(warn, 80)));
+      chips.appendChild(chip);
     });
-    fl.appendChild(el("span", "s-brk", "]"));
-    box.appendChild(kvNodeRow("files", fl));
-    box.appendChild(kvRow("environment", env));
+    box.appendChild(chips);
+    box.appendChild(el("div", "s-env-tag", String(env)));
     if (arts.length && (arts[0]?.artifact_id || arts[0]?.checksum)) {
       const wrap = el("div", "s-out");
       const tgl = el("button", "s-out-tgl", t("step.artifact.showOutput"));
@@ -765,7 +865,7 @@ export function stepBody(step: Step): HTMLElement {
 }
 
 function paintStepBody(handle: StepHandle): void {
-  handle.body.innerHTML = "";
+  handle.body.replaceChildren();
   handle.body.appendChild(stepBody(handle.step));
   handle.bodyStale = false;
 }
@@ -788,10 +888,7 @@ export function applyStepState(handle: StepHandle, paint: StepPaint = {}): void 
       (step.summary != null ? String(step.summary) : "") ||
       (step.output && rec(step.output).error ? t("step.status.failed") : "");
   }
-  if (
-    ((step.kind === "plan" || step.kind === "artifact") && status !== "running") ||
-    step.kind === "ask_user"
-  ) {
+  if ((step.kind === "plan" && status !== "running") || step.kind === "ask_user") {
     card.classList.add("open");
   }
   if (step.kind === "review") {
@@ -845,6 +942,7 @@ export function buildStepCard(step: Step, paint: StepPaint = {}): StepHandle {
   card.appendChild(h);
   card.appendChild(body);
   const handle: StepHandle = { card, body, meta, ic, step };
+  if (step.step_id) card.dataset.stepId = String(step.step_id);
   h.onclick = () => {
     const open = card.classList.toggle("open");
     if (open && handle.bodyStale) paintStepBody(handle);
@@ -864,31 +962,6 @@ function stepRegistry(): Record<string, StepHandle> {
   return els;
 }
 
-const PRIMARY_AUTO_OPEN_RE =
-  /\.(png|jpe?g|gif|webp|svg|pdf|docx|xlsx|xls|csv|tsv|parquet|h5ad|loom|pdb|cif|sdf|mol|nwk)$/i;
-const autoOpenedArtifacts = new WeakSet<Step>();
-
-function maybeAutoOpenArtifact(step: Step): void {
-  if (step.kind !== "artifact" || step.status !== "done" || autoOpenedArtifacts.has(step)) {
-    return;
-  }
-  const out = rec(step.output);
-  const rawList = Array.isArray(out.artifacts)
-    ? out.artifacts
-    : out.artifact_id || out.filename
-      ? [out]
-      : [];
-  const primary = rawList.map(rec).find((item) => {
-    if (!item.artifact_id) return false;
-    const name = String(item.filename || "").toLowerCase();
-    const ct = String(item.content_type || "").toLowerCase();
-    return ct.startsWith("image/") || PRIMARY_AUTO_OPEN_RE.test(name);
-  });
-  if (!primary) return;
-  autoOpenedArtifacts.add(step);
-  openArt(primary);
-}
-
 export function addLiveStep(m: Record<string, unknown>): void {
   const existing = stepRegistry()[String(m.step_id || "")];
   if (existing && existing.card && existing.card.isConnected) {
@@ -899,7 +972,6 @@ export function addLiveStep(m: Record<string, unknown>): void {
     if (m.output != null) existing.step.output = rec(m.output);
     if (m.summary != null) existing.step.summary = String(m.summary);
     applyStepState(existing, LAZY_BODY);
-    maybeAutoOpenArtifact(existing.step);
     if (m.kind === "review" && m.status !== "running") hint("");
     down();
     return;
@@ -931,7 +1003,6 @@ export function addLiveStep(m: Record<string, unknown>): void {
   st.wrap.appendChild(st.md);
   st.text = "";
   liveStream.value = st;
-  maybeAutoOpenArtifact(handle.step);
   if (m.kind === "review" && handle.step.status === "running") hint(sendCopy("reviewing"), false, true);
   down();
 }
@@ -943,7 +1014,6 @@ export function updateLiveStep(m: Record<string, unknown>): void {
   h.step.output = rec(m.output);
   if (m.summary != null) h.step.summary = String(m.summary);
   applyStepState(h, LAZY_BODY);
-  maybeAutoOpenArtifact(h.step);
   if (h.step.kind === "review" && m.status !== "running") hint("");
   down();
 }

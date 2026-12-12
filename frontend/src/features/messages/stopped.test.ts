@@ -95,7 +95,11 @@ class FakeEl {
       text = text.replace(/<[^>]+>/g, "");
     } while (text !== previous);
     this._text = text;
+  }  replaceChildren(...nodes: unknown[]): void {
+    this.innerHTML = "";
+    for (const node of nodes) this.appendChild(node as never);
   }
+
   get innerHTML(): string {
     return this._text;
   }

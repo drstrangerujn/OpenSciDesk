@@ -26,7 +26,10 @@ import {
   INITIAL_RENDER_BATCH,
   addMsgActions,
   cancelFramedRender,
+  foldLiveTurnProcess,
+  foldTurnProcessNodes,
   insertMessageByTime,
+  isSyntheticFillerMessage,
   nextBatchEnd,
   renderEmptySession,
   renderMessageRefChips,
@@ -34,6 +37,7 @@ import {
   scheduleFramedRender,
   type HistoryItem,
 } from "./list";
+import { showInternalArtifacts } from "../artifacts/state";
 
 afterEach(() => {
   cancelFramedRender();
@@ -241,6 +245,10 @@ class RowEl {
   }
   get firstChild(): RowEl | null {
     return this.children[0] ?? null;
+  }
+  replaceChildren(...nodes: RowEl[]): void {
+    this.children = [...nodes];
+    for (const node of nodes) node.parentNode = this;
   }
   setAttribute(name: string, value: string): void {
     this.attrs[name] = String(value);
@@ -459,7 +467,23 @@ describe("stored rows, first page and older page alike", () => {
     const chips = row.querySelectorAll(".msg-ref-chip");
     expect(chips).toHaveLength(1);
     expect(chips[0]!.textContent).toContain("growth.csv");
-    expect(chips[0]!.title).toBe("v-1 · sha256:abcdef012345");
+    // Developer metadata (sha256, source session) no longer leaks into the title.
+    expect(chips[0]!.title).toBe("v-1");
+  });
+
+  it.each(ROW_RENDERERS)("%s: a stopped turn shows the real stop reason and no research-trace links", (_name, render) => {
+    const row = render({
+      role: "assistant",
+      content: "Partial narration.",
+      cancelled: { reason: "loop_detected", request_id: "r-1", execution_id: "e-1" },
+      research_trace: { steps: [{ title: "a web page", url: "https://example.com/trace" }] },
+    }) as unknown as RowEl;
+    const marker = row.querySelector(".msg-stopped")!;
+    expect(marker).not.toBeNull();
+    expect(marker.dataset.stopReason).toBe("loop_detected");
+    expect(marker.textContent).toContain("Stopped: loop detected");
+    // The marker is not a vehicle for unrelated web links.
+    expect(row.textContent).not.toContain("https://example.com/trace");
   });
 
   function forkButton(row: RowEl | null): RowEl | null {
@@ -872,5 +896,180 @@ describe("stored rows, first page and older page alike", () => {
     expect(doc.composer.value).not.toBe("");
     expect(doc.composer.style.height).toBe("64px");
     expect(doc.composer.focused).toBe(1);
+  });
+});
+
+describe("turn process fold (stored history decluttering)", () => {
+  let doc: RowDoc;
+
+  beforeEach(async () => {
+    await setLang("zh");
+    resetStoreFields();
+    showInternalArtifacts.value = false;
+    doc = new RowDoc();
+    vi.stubGlobal("document", doc);
+  });
+
+  afterEach(() => {
+    showInternalArtifacts.value = false;
+  });
+
+  function stepNode(ts: string, extraClasses = ""): RowEl {
+    const node = new RowEl("div");
+    node.className = ("step step-code" + (extraClasses ? " " + extraClasses : "")).trim();
+    node.dataset.ts = ts;
+    return node;
+  }
+
+  function msgNode(role: "user" | "assistant", ts: string, text: string): RowEl {
+    const node = new RowEl("div");
+    node.className = "msg " + role;
+    node.dataset.ts = ts;
+    node.textContent = text;
+    return node;
+  }
+
+  function fillerNode(ts: string): RowEl {
+    const node = msgNode("assistant", ts, "我正在执行 3 个相关步骤");
+    node.dataset.turnFiller = "1";
+    return node;
+  }
+
+  it("recognizes the legacy filler bubbles and nothing else", () => {
+    const fillerTexts = [
+      "我正在执行 3 个相关步骤",
+      "我正在执行下一步",
+      "我先检查相关文件和数据",
+      "我正在读取并核对这个来源",
+      "我先检索相关来源",
+      "I am running the remaining steps.",
+      "I am inspecting the source.",
+    ];
+    for (const text of fillerTexts) {
+      expect(isSyntheticFillerMessage({ role: "assistant", content: text }), text).toBe(true);
+    }
+    expect(isSyntheticFillerMessage({ role: "user", content: "我正在执行 3 个相关步骤" })).toBe(false);
+    expect(isSyntheticFillerMessage({ role: "assistant", content: "我正在执行分析并给出结论：p = 0.03。" })).toBe(false);
+    expect(isSyntheticFillerMessage({ role: "assistant", content: "我正在执行 3 个相关步骤", review_status: { status: "candidate" } })).toBe(false);
+    expect(isSyntheticFillerMessage({ role: "assistant", content: "我先检索相关来源", failure: { request_id: "r-1" } })).toBe(false);
+    expect(isSyntheticFillerMessage({ role: "assistant", content: "我先检索相关来源", cancelled: { reason: "user" } })).toBe(false);
+    expect(isSyntheticFillerMessage({ role: "assistant", content: "" })).toBe(false);
+  });
+
+  it("a stored filler row is flagged so the fold scanner can see it", () => {
+    const filler = renderFirstPage({ role: "assistant", content: "我正在执行 4 个相关步骤" }) as unknown as RowEl;
+    expect(filler.dataset.turnFiller).toBe("1");
+    const real = renderFirstPage({ role: "assistant", content: "结论：组间差异显著（p = 0.02）。" }) as unknown as RowEl;
+    expect(real.dataset.turnFiller).toBeUndefined();
+  });
+
+  it("consecutive steps and fillers before an answer collapse into one fold", () => {
+    const host = doc.messages;
+    const user = msgNode("user", "100", "请分析队列数据");
+    const stepA = stepNode("110");
+    const filler = fillerNode("120");
+    const stepB = stepNode("130", "step-review review-pass");
+    const answer = msgNode("assistant", "140", "最终答案：差异显著。");
+    [user, stepA, filler, stepB, answer].forEach((node) => host.appendChild(node));
+
+    foldTurnProcessNodes(host as unknown as ParentNode);
+
+    const folds = host.querySelectorAll(".turn-process-fold");
+    expect(folds).toHaveLength(1);
+    const fold = folds[0]!;
+    // The fold sits where the run began and carries the newest member's ts so
+    // time-ordered inserts still place rows around it.
+    expect(fold.dataset.ts).toBe("130");
+    const summary = fold.querySelector(".turn-process-fold-summary")!;
+    expect(summary.textContent).toContain("执行与审阅过程");
+    expect(summary.textContent).toContain("3");
+    expect(summary.textContent).toContain("审阅通过");
+    // Original nodes survive inside the fold body — `#messages` queries that
+    // walk descendants still find every step card.
+    const body = fold.querySelector(".turn-process-fold-body")!;
+    expect(body.children).toHaveLength(3);
+    expect(host.querySelectorAll(".step")).toHaveLength(2);
+    // Steps explain the filler, so the filler row hides inside the fold.
+    expect(filler.hidden).toBe(true);
+    // The user question and the answer stay outside, untouched.
+    expect(user.parentNode).toBe(host);
+    expect(answer.parentNode).toBe(host);
+    expect(answer.classList.contains("assistant")).toBe(true);
+  });
+
+  it("a lone step without a following answer stays unfolded; one filler before an answer folds", () => {
+    const host = doc.messages;
+    const lone = stepNode("200");
+    host.appendChild(lone);
+    foldTurnProcessNodes(host as unknown as ParentNode);
+    expect(host.querySelectorAll(".turn-process-fold")).toHaveLength(0);
+
+    const host2 = new RowEl("div");
+    const filler = fillerNode("210");
+    const answer = msgNode("assistant", "220", "答案。");
+    host2.appendChild(filler);
+    host2.appendChild(answer);
+    foldTurnProcessNodes(host2 as unknown as ParentNode);
+    const folds = host2.querySelectorAll(".turn-process-fold");
+    expect(folds).toHaveLength(1);
+    // No step cards inside: the narration row stays visible when expanded.
+    expect(filler.hidden).toBe(false);
+    expect(answer.parentNode).toBe(host2);
+  });
+
+  it("plumbing save step cards hide inside the fold unless raw artifacts are on", () => {
+    const host = doc.messages;
+    const save = stepNode("300");
+    const label = new RowEl("span");
+    label.className = "s-lbl";
+    label.textContent = "Saving science-run-0011223344.json";
+    save.appendChild(label);
+    const step = stepNode("310");
+    const answer = msgNode("assistant", "320", "答案。");
+    [save, step, answer].forEach((node) => host.appendChild(node));
+
+    foldTurnProcessNodes(host as unknown as ParentNode);
+    expect(save.hidden).toBe(true);
+    expect(step.hidden).toBe(false);
+
+    showInternalArtifacts.value = true;
+    const host2 = doc.createElement("div") as RowEl;
+    const save2 = stepNode("330");
+    const label2 = new RowEl("span");
+    label2.className = "s-lbl";
+    label2.textContent = "Saving hpc/job-9/stdout.log";
+    save2.appendChild(label2);
+    const answer2 = msgNode("assistant", "340", "答案。");
+    host2.appendChild(save2);
+    host2.appendChild(answer2);
+    foldTurnProcessNodes(host2 as unknown as ParentNode);
+    expect(save2.hidden).toBe(false);
+  });
+
+  it("a completed live turn folds its streamed steps and narration, keeping the answer out", () => {
+    const wrap = new RowEl("div");
+    const narration = new RowEl("div");
+    narration.className = "md";
+    narration.textContent = "我正在执行 2 个相关步骤";
+    const step = stepNode("410", "err");
+    const answerMd = new RowEl("div");
+    answerMd.className = "md";
+    answerMd.textContent = "最终答案。";
+    wrap.appendChild(narration);
+    wrap.appendChild(step);
+    wrap.appendChild(answerMd);
+
+    foldLiveTurnProcess({ wrap: wrap as unknown as HTMLElement, md: answerMd as unknown as HTMLElement });
+
+    const folds = wrap.querySelectorAll(".turn-process-fold");
+    expect(folds).toHaveLength(1);
+    const fold = folds[0]!;
+    const body = fold.querySelector(".turn-process-fold-body")!;
+    expect(body.children).toHaveLength(2);
+    expect(wrap.querySelectorAll(".step")).toHaveLength(1);
+    expect(fold.querySelector(".turn-process-fold-summary")!.textContent).toContain("含报错");
+    // The answer stays a direct child: reading nav and candidate replacement
+    // keep their `:scope > .md` contract.
+    expect(answerMd.parentNode).toBe(wrap);
   });
 });

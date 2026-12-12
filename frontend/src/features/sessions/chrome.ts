@@ -28,7 +28,7 @@ export function hint(text?: string | null, err?: boolean, spin?: boolean): void 
   if (!h) return;
   h.setAttribute("role", "status");
   h.setAttribute("aria-live", "polite");
-  h.innerHTML = "";
+  h.replaceChildren();
   if (!text) return;
   if (spin) {
     h.appendChild(iconEl("loader", 13, "spin"));

@@ -9,6 +9,7 @@ import {
   filesGridArtifacts,
   filesGridPending,
   filesReadFailed,
+  isInternalPlumbingFilename,
   setFilesContentType,
   setFilesOrigin,
   visibleArtifacts,
@@ -16,6 +17,7 @@ import {
 } from "./files-index";
 import { jsonResponse } from "./http-stub";
 import { loadArtifacts } from "./load";
+import type { FilesFilter } from "./files-index";
 import { upsertArtifactFromEvent } from "../ws/handlers";
 import { artifactCreatedSideEffects } from "./events";
 import {
@@ -30,6 +32,7 @@ import {
   filesNextCursor,
   filesQuery,
   resetFilesIndexState,
+  showInternalArtifacts,
 } from "./state";
 import type { ArtifactRow } from "./types";
 import { FILES_MAX_PAGE_SIZE, FILES_PAGE_SIZE } from "./types";
@@ -563,6 +566,81 @@ describe("Files grid pending state (AUDIT A63)", () => {
   });
 });
 
+
+describe("internal plumbing artifacts stay hidden until asked for", () => {
+  beforeEach(() => {
+    resetStoreFields();
+    resetFilesIndexState();
+    setArtifactsFetch(null);
+    showInternalArtifacts.value = false;
+  });
+
+  afterEach(() => {
+    setArtifactsFetch(null);
+    showInternalArtifacts.value = false;
+  });
+
+  it("matches the three plumbing filename families and nothing else", () => {
+    expect(isInternalPlumbingFilename("science-litreview-9f2a3b4c5d6e.json")).toBe(true);
+    expect(isInternalPlumbingFilename("science-cohort_n-9F2A3B4C.json")).toBe(true);
+    expect(isInternalPlumbingFilename("context-output-0123456789abcdef.json")).toBe(true);
+    expect(isInternalPlumbingFilename("hpc/job-abc123/stdout.log")).toBe(true);
+    expect(isInternalPlumbingFilename("stderr.log")).toBe(true);
+    expect(isInternalPlumbingFilename("HPC\\job-x\\stderr.LOG")).toBe(true);
+    expect(isInternalPlumbingFilename("science-litreview-9f2a3b4c5d6e.json.bak")).toBe(false);
+    expect(isInternalPlumbingFilename("science-notplumbing.json")).toBe(false);
+    expect(isInternalPlumbingFilename("context-output-nothex.json")).toBe(false);
+    expect(isInternalPlumbingFilename("hpc/stdout.log")).toBe(false);
+    expect(isInternalPlumbingFilename("report.csv")).toBe(false);
+    expect(isInternalPlumbingFilename("")).toBe(false);
+    expect(isInternalPlumbingFilename(null)).toBe(false);
+    expect(isInternalPlumbingFilename(undefined)).toBe(false);
+  });
+
+  it("filterArtifactsClient drops plumbing rows unless showInternalArtifacts is on", () => {
+    const rows = [
+      row({ id: "1", filename: "report.csv" }),
+      row({ id: "2", filename: "science-plan-0011ff2233.json" }),
+      row({ id: "3", filename: "context-output-deadbeef.json" }),
+      row({ id: "4", filename: "hpc/job-77/stdout.log" }),
+      row({ id: "5", filename: "stdout.log" }),
+      row({ id: "6", filename: "hidden.csv", priority: -1 }),
+    ];
+    const filter: FilesFilter = { q: "", contentType: "", origin: "" };
+    expect(filterArtifactsClient(rows, filter).map((a) => a.id)).toEqual(["1"]);
+    showInternalArtifacts.value = true;
+    expect(filterArtifactsClient(rows, filter).map((a) => a.id)).toEqual(["1", "2", "3", "4", "5"]);
+    showInternalArtifacts.value = false;
+    expect(filterArtifactsClient(rows, filter).map((a) => a.id)).toEqual(["1"]);
+  });
+
+  it("the Files grid and conversation tiles hide plumbing by default and honor the toggle", async () => {
+    currentId.value = "frame-a";
+    artifactsFrameId.value = currentId.value;
+    artifactsSignal.value = [
+      row({ id: "keep", filename: "plot.png" }),
+      row({ id: "plumb", filename: "science-run-0011223344.json" }),
+      row({ id: "plumb-neg", filename: "science-neg-0011223344.json", priority: -1 }),
+      row({ id: "job", filename: "hpc/job-9/stderr.log" }),
+      row({ id: "prio", filename: "old.csv", priority: -1 }),
+    ];
+    await browseFiles({ reset: true });
+    expect(filesGridArtifacts().map((a) => a.id)).toEqual(["keep"]);
+    expect(visibleArtifacts().map((a) => a.id)).toEqual(["keep"]);
+    // The Files toolbar toggle re-browses under the new visibility.
+    showInternalArtifacts.value = true;
+    await browseFiles({ reset: true });
+    // Frame scope sorts by priority (desc) then id (desc).
+    expect(filesGridArtifacts().map((a) => a.id)).toEqual(["plumb", "keep", "job", "plumb-neg"]);
+    expect(visibleArtifacts().some((a) => a.id === "plumb-neg")).toBe(true);
+    // Unrelated `priority < 0` rows stay hidden even when plumbing receipts are shown.
+    expect(filesGridArtifacts().some((a) => a.id === "prio")).toBe(false);
+    expect(visibleArtifacts().some((a) => a.id === "prio")).toBe(false);
+    showInternalArtifacts.value = false;
+    await browseFiles({ reset: true });
+    expect(filesGridArtifacts().map((a) => a.id)).toEqual(["keep"]);
+  });
+});
 
 describe("project refresh capacity and ownership", () => {
   beforeEach(() => { resetStoreFields(); resetFilesIndexState(); filesScope.value = "project"; project.value = "p"; });

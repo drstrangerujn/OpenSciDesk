@@ -22,6 +22,7 @@ from openscidesk.migration.evidence_memory import (
     connect_knowledge_db,
     default_data_dir,
     knowledge_db_path,
+    normalized_scope,
     validate_grounding,
 )
 from openscidesk.migration.operon_importer import import_operon_sqlite
@@ -77,6 +78,14 @@ def _requester(handler: Any, store: Any) -> tuple[Any, Any] | None:
     return store, identity
 
 
+def _norm_opt_scope(scope: Any) -> str | None:
+    if scope is None:
+        return None
+    if isinstance(scope, str) and not scope.strip():
+        return None
+    return normalized_scope(scope)
+
+
 def _guard_project(
     handler: Any,
     store: Any,
@@ -97,11 +106,12 @@ def _guard_project(
     existing row passes `implicit_default=False`, because there an omitted
     project means "the row's", not `default`.
     """
+    norm_scope = _norm_opt_scope(scope)
     context = _requester(handler, store)
     if context is None:
         return
     store, identity = context
-    if scope == "profile":
+    if norm_scope == "profile":
         raise _HttpError(403, "administrator permission required")
     if project_id is None and not implicit_default:
         return
@@ -144,14 +154,17 @@ def _visible_rows(
     are filtered rather than refused: a member keeps the reads of their own
     projects and never sees another team's standing context.
     """
+    norm_scope = _norm_opt_scope(scope)
     context = _requester(handler, store)
     if context is None:
         return rows
     store, identity = context
-    if scope == "profile":
+    if norm_scope == "profile":
         raise _HttpError(403, "administrator permission required")
     kept = []
     for row in rows:
+        if str(row.get("scope") or "").strip().lower() == "profile":
+            continue
         if team_policy.may_use_memory_scope(store, identity, row.get("project_id")):
             kept.append(row)
     return kept
@@ -216,8 +229,13 @@ def _dispatch(
             project_id = _q1(query, "project_id")
             frame_id = _q1(query, "frame_id")
             artifact_id = _q1(query, "artifact_id")
-            scope = _q1(query, "scope")
-            if project_id is not None or frame_id is not None or artifact_id is not None:
+            scope = _norm_opt_scope(_q1(query, "scope"))
+            if (
+                scope == "profile"
+                or project_id is not None
+                or frame_id is not None
+                or artifact_id is not None
+            ):
                 _guard_project(handler, store, project_id, scope)
                 _guard_frame(handler, store, frame_id)
                 _guard_artifact(handler, store, artifact_id)
@@ -233,6 +251,11 @@ def _dispatch(
             )
             if project_id is None and frame_id is None and artifact_id is None:
                 rows = _visible_rows(handler, store, rows, scope)
+            elif _requester(handler, store) is not None:
+                rows = [
+                    r for r in rows
+                    if str(r.get("scope") or "").strip().lower() != "profile"
+                ]
             return {"ok": True, "memories": rows}, 200
         body = _request_body(handler)
         validate_grounding(
@@ -240,7 +263,8 @@ def _dispatch(
             body.get("evidence_refs"),
             body.get("evidence"),
         )
-        _guard_project(handler, store, body.get("project_id"), body.get("scope"))
+        norm_scope = _norm_opt_scope(body.get("scope"))
+        _guard_project(handler, store, body.get("project_id"), norm_scope)
         _guard_frame(handler, store, body.get("frame_id"))
         _guard_frame(handler, store, body.get("source_frame_id"))
         _guard_artifact(handler, store, body.get("artifact_id"))
@@ -252,7 +276,7 @@ def _dispatch(
                 project_id=body.get("project_id"),
                 origin=body.get("origin"),
                 category=body.get("category"),
-                scope=body.get("scope", "project"),
+                scope=norm_scope or "project",
                 artifact_id=body.get("artifact_id"),
                 frame_id=body.get("frame_id"),
                 source_frame_id=body.get("source_frame_id"),
@@ -267,11 +291,12 @@ def _dispatch(
         validate_grounding(
             body.get("evidence_tier"), body.get("evidence_refs"), body.get("evidence")
         )
+        norm_scope = _norm_opt_scope(body.get("scope"))
         _guard_project(
             handler,
             store,
             body.get("project_id"),
-            body.get("scope"),
+            norm_scope,
             implicit_default=False,
         )
         _guard_frame(handler, store, body.get("frame_id"))
@@ -281,7 +306,12 @@ def _dispatch(
         if existing is not None:
             # The replacement inherits the old row's scope, so the caller
             # must own *that* scope even when the body omits it.
-            _guard_project(handler, store, existing.get("project_id"), existing.get("scope"))
+            _guard_project(
+                handler,
+                store,
+                existing.get("project_id"),
+                _norm_opt_scope(existing.get("scope")),
+            )
             _guard_frame(handler, store, existing.get("frame_id"))
             _guard_artifact(handler, store, existing.get("artifact_id"))
         return {
@@ -291,7 +321,7 @@ def _dispatch(
                 body.get("new_body"),
                 body.get("evidence_tier"),
                 project_id=body.get("project_id"),
-                scope=body.get("scope"),
+                scope=norm_scope,
                 artifact_id=body.get("artifact_id"),
                 frame_id=body.get("frame_id"),
                 evidence=body.get("evidence"),
@@ -300,7 +330,9 @@ def _dispatch(
         }, 200
     if rest == "/memories/recall":
         body = _request_body(handler)
-        _guard_project(handler, store, body.get("project_id"), body.get("scope"))
+        _guard_project(
+            handler, store, body.get("project_id"), _norm_opt_scope(body.get("scope"))
+        )
         _guard_frame(handler, store, body.get("frame_id"))
         for artifact_id in body.get("artifact_ids") or ():
             _guard_artifact(handler, store, artifact_id)
@@ -317,6 +349,7 @@ def _dispatch(
             "recall": memory.recall_for_turn(
                 query_text,
                 max_chars=min(2000, int(body.get("max_chars", 2000))),
+                include_profile=(_requester(handler, store) is None),
                 **args,
             ),
         }, 200
@@ -338,6 +371,7 @@ def _dispatch(
             project_id=project_id,
             kind=kind,
             limit=limit,
+            include_profile=(_requester(handler, store) is None),
         )
         if project_id is None:
             results = _visible_rows(handler, store, results)

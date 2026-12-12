@@ -71,7 +71,7 @@ export function hint(message: string, err?: boolean, spin?: boolean): void {
   if (message && !spin) showToast(message, Boolean(err));
   const h = $("#composer-hint");
   if (!h) return;
-  h.innerHTML = "";
+  h.replaceChildren();
   if (!message) return;
   if (spin) {
     h.appendChild(iconEl("loader", 13, "spin"));

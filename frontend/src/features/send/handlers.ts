@@ -24,6 +24,7 @@ import {
 import { handleEnvironmentReadinessTerminal } from "./environment";
 import { setCancelHidden } from "./host";
 import { renderPermissionCard, resolvePermissionCard } from "./permission";
+import { handleReviewStatusEvent } from "./review-event";
 import { renderPlanCard, updatePlanProgress } from "./plan";
 import { renderAttachmentProblems, renderRefProblems } from "./problems";
 import { addLiveStep, updateLiveStep } from "./step";
@@ -136,6 +137,11 @@ function handleCandidateResolved(m: WsMessage): void {
   if (mine(fid) || mine(m.root_frame_id)) applyCandidateResolution(m, fid);
 }
 
+/** The async review lane's live projection. Never forces scroll. */
+function handleReviewStatus(m: WsMessage): void {
+  handleReviewStatusEvent(m);
+}
+
 /**
  * Turn-ticket / turnDone body of `frame_update` (app.js:5296-5310).
  * F-06 already gated on `mine(frame_id) || mine(fid)` before calling this.
@@ -173,5 +179,6 @@ export function registerSendHandlers(): void {
   registerWsHandler("candidate_ready", handleCandidateReady);
   registerWsHandler("auto_run_terminal", handleAutoRunTerminal);
   registerWsHandler("candidate_resolved", handleCandidateResolved);
+  registerWsHandler("review_status", handleReviewStatus);
   installed = true;
 }

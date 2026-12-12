@@ -168,9 +168,29 @@ def _configured_bash_allowed_roots() -> list[str]:
     return [item for item in raw.split(os.pathsep) if item.strip()]
 
 
+_OSD_STEP_TITLES = {
+    "osd_archive_search": ("search", "Searching the project archive"),
+    "osd_archive_read": ("tool", "Reading an archived source"),
+    "osd_memory_search": ("search", "Searching project memories"),
+    "osd_memory_write": ("tool", "Saving a project memory"),
+    "osd_memory_supersede": ("tool", "Correcting a project memory"),
+}
+
+
 def _step_begin(method: str, args: list) -> tuple[str, str, dict] | None:
     """(kind, title, input) for a visible tool call, else None."""
     a = args[0] if args and isinstance(args[0], dict) else {}
+    if method in _OSD_STEP_TITLES:
+        kind, title = _OSD_STEP_TITLES[method]
+        details = {
+            key: a[key]
+            for key in ("limit", "offset", "old_id")
+            if type(a.get(key)) is int and 0 <= a[key] <= 2**63 - 1
+        }
+        for key in ("query", "body", "new_body"):
+            if isinstance(a.get(key), str):
+                details[f"{key}_chars"] = len(a[key])
+        return kind, title, details
     if method == "web_search":
         return ("search", "Searching the web", {"query": a.get("query", "")})
     if method == "web_fetch":
@@ -1049,6 +1069,16 @@ def _delegate_step_projection(result: Any, ok: bool) -> tuple[dict, str, str]:
 
 def _step_end(method: str, kind: str, result: Any, ok: bool) -> tuple[dict, str]:
     """(output, one-line summary) for a finished step."""
+    if method in _OSD_STEP_TITLES:
+        # Search snippets, source content, memory bodies and validation errors
+        # may all contain private text. Keep them out of the persistent card.
+        if not ok or _declared_failure_reason(result) is not None:
+            return {"error": "failed"}, "failed"
+        if kind == "search" and isinstance(result, dict):
+            rows = result.get("results", result.get("memories"))
+            if isinstance(rows, list):
+                return {"count": len(rows)}, _plural(len(rows), "result")
+        return {}, "done"
     if kind == "delegate":
         # Before the generic declared-failure read: a max_turns envelope
         # carries a top-level ``error`` beside its structured fields, and the
@@ -1339,6 +1369,7 @@ class HostDispatcher:
         # the same status off the supervisor; shell authorization must not
         # guess from env when a live worker has already reported.
         self._sandbox_status_local = threading.local()
+        self.sandbox_status_provider: Callable[[], Mapping[str, Any] | None] | None = None
         # Canonical action attribution is bound by the engine/kernel manager
         # at the actual invocation boundary.  Thread-local storage matters for
         # parallel read-only native tools: each approval must point back to its
@@ -1639,7 +1670,17 @@ class HostDispatcher:
 
     def _current_sandbox_status(self) -> dict[str, Any] | None:
         value = getattr(self._sandbox_status_local, "value", None)
-        return dict(value) if isinstance(value, dict) else None
+        if isinstance(value, dict):
+            return dict(value)
+        provider = getattr(self, "sandbox_status_provider", None)
+        if callable(provider):
+            try:
+                measured = provider()
+            except Exception:  # noqa: BLE001 - fail closed when probe fails
+                return None
+            if isinstance(measured, Mapping):
+                return dict(measured)
+        return None
 
     @contextmanager
     def bind_download_cancellation(
@@ -1906,6 +1947,31 @@ class HostDispatcher:
         self._session_tool_catalog = None
         self._session_tool_scope = None
 
+    _LOCAL_PROJECT_TOOL_METHODS = frozenset(
+        {
+            "project_list_dir",
+            "project_read_file",
+            "project_glob",
+            "project_grep",
+            "project_import_file",
+        }
+    )
+
+    def _tool_visible(self, tool: Any) -> bool:
+        if getattr(tool, "host_method", None) in self._LOCAL_PROJECT_TOOL_METHODS:
+            from openai4s.project_folders import (
+                ProjectFolderError,
+                require_local_project_folders,
+            )
+
+            try:
+                require_local_project_folders(self.cfg)
+            except ProjectFolderError:
+                return False
+        if self._child_execution_policy is not None:
+            return bool(self._child_execution_policy.visible(tool))
+        return True
+
     def tool_catalog(self) -> SessionToolCatalog:
         """Return the dynamic, session-local model/execution catalog."""
 
@@ -1916,11 +1982,7 @@ class HostDispatcher:
             # model cannot define code without a durable session identity.
             if self._session_tool_scope != ("", "", ""):
                 self._session_tool_catalog = SessionToolCatalog(
-                    tool_filter=(
-                        self._child_execution_policy.visible
-                        if self._child_execution_policy is not None
-                        else None
-                    )
+                    tool_filter=self._tool_visible
                 )
                 self._session_tool_scope = ("", "", "")
             assert self._session_tool_catalog is not None
@@ -1939,11 +2001,7 @@ class HostDispatcher:
             )
             self._session_tool_catalog = SessionToolCatalog(
                 registry,
-                tool_filter=(
-                    self._child_execution_policy.visible
-                    if self._child_execution_policy is not None
-                    else None
-                ),
+                tool_filter=self._tool_visible,
             )
             self._session_tool_scope = identity
         return self._session_tool_catalog
@@ -3259,6 +3317,7 @@ class HostDispatcher:
             LOAD_SINK,
             admit,
             bind_skill_load,
+            host_only_boundary_holds,
             load_event_metadata,
         )
 
@@ -3267,6 +3326,21 @@ class HostDispatcher:
         capability = getattr(skill, "network", None)
         if capability is None:
             return None
+        sandbox_status = self._current_sandbox_status()
+        # For `host_only` skills, verify measured sandbox confinement BEFORE
+        # persisting/binding the load event so a refused load never leaves a
+        # stale host_only binding poisoning subsequent skill loads in this frame.
+        # (`raw_required` intentionally remains fail-closed and binds below.)
+        if (
+            capability.mode == "host_only"
+            and capability.declaration == "declared"
+            and not host_only_boundary_holds(sandbox_status)
+        ):
+            return (
+                "skill requires Host-only network but the measured sandbox "
+                "does not confine the kernel to the Host path "
+                "(the load is refused, not just the next Cell)"
+            )
         metadata = load_event_metadata(
             skill_id=skill.name,
             version=str(getattr(skill, "version", "") or ""),
@@ -3311,7 +3385,7 @@ class HostDispatcher:
         decision = admit(
             sink=LOAD_SINK,
             frame_id=self.frame_id,
-            sandbox_status=self._current_sandbox_status(),
+            sandbox_status=sandbox_status,
         )
         if not decision.allowed:
             return f"{decision.refusal_message()} (the load is refused, not just the next Cell)"
@@ -3404,7 +3478,35 @@ class HostDispatcher:
         return self.compute.submit(kw)
 
     def _m_compute_result(self, kw: dict) -> Any:
-        result = self._compute_guard(lambda: self.compute.result(kw))
+        raw_wait = kw.get("wait_seconds")
+        try:
+            wait_seconds = max(0.0, min(30.0, float(raw_wait or 0)))
+        except (TypeError, ValueError):
+            wait_seconds = 0.0
+        query = {k: v for k, v in kw.items() if k != "wait_seconds"}
+        result = self._compute_guard(lambda: self.compute.result(query))
+        if (
+            wait_seconds > 0
+            and isinstance(result, dict)
+            and str(result.get("status") or "").lower()
+            in {"running", "queued", "pending", "starting"}
+        ):
+            deadline = time.monotonic() + wait_seconds
+            cancel_check = self._current_download_cancellation()
+            while time.monotonic() < deadline:
+                if callable(cancel_check) and cancel_check():
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(2.0, remaining))
+                if callable(cancel_check) and cancel_check():
+                    break
+                result = self._compute_guard(lambda: self.compute.result(query))
+                if not isinstance(result, dict) or str(
+                    result.get("status") or ""
+                ).lower() not in {"running", "queued", "pending", "starting"}:
+                    break
         if not self.cfg.roadmap_features.stage11_durable_remote_compute:
             return result
         if not isinstance(result, dict) or set(result) == {"error"}:
@@ -3972,8 +4074,8 @@ class HostDispatcher:
         )
 
 
-def _bind_osd_host_method(method: str, runner_attr: str):
-    def _method(self, spec: Mapping[str, Any] | None = None) -> Any:
+def _bind_osd_host_method(method: str, runner_attr: str) -> Callable[..., Any]:
+    def _method(self: HostDispatcher, spec: Mapping[str, Any] | None = None) -> Any:
         return getattr(self, runner_attr)(method, spec)
 
     _method.__name__ = f"_m_{method}"

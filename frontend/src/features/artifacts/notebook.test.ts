@@ -114,7 +114,11 @@ class FakeNode {
     for (const child of this.children) child.parent = null;
     this.children = [];
     this.html = value;
+  }  replaceChildren(...nodes: unknown[]): void {
+    this.innerHTML = "";
+    for (const node of nodes) this.appendChild(node as never);
   }
+
   appendChild(child: FakeNode): FakeNode {
     child.parent = this;
     this.children.push(child);

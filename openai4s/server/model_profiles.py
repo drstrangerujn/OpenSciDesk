@@ -1853,6 +1853,153 @@ class ModelProfileService:
             "skipped_count": len(skipped),
         }
 
+    def sync_mixed_batch(
+        self,
+        entries: list[Mapping[str, Any]],
+        *,
+        api_key: str = "",
+        reuse_key_from_ids: tuple[str, ...] | list[str] = (),
+        rotate_existing_key: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically create/sync profiles spanning multiple protocols under one key.
+
+        Used by multi-protocol subscriptions such as OpenCode Go / Zen where a
+        single subscription key serves Chat Completions, Responses, Anthropic
+        Messages, and Gemini models across vendor-owned sub-endpoints.
+        """
+        if not isinstance(entries, list) or not entries:
+            raise ModelProfileError("no model entries to sync")
+        if len(entries) > self.BATCH_MAX_MODELS:
+            raise ModelProfileError(
+                f"too many models requested (max {self.BATCH_MAX_MODELS})"
+            )
+
+        cleaned_key = clean_api_key(api_key)
+        if not cleaned_key and reuse_key_from_ids:
+            wanted = {str(pid or "").strip() for pid in reuse_key_from_ids if str(pid or "").strip()}
+            for existing in self.store.list_model_profiles():
+                if existing.get("deleted_at") or str(existing.get("id") or "") not in wanted:
+                    continue
+                resolved = clean_api_key(self.resolve_key(existing))
+                if resolved:
+                    cleaned_key = resolved
+                    break
+
+        normalized_entries: list[tuple[str, str, str, str]] = []
+        seen_keys: set[tuple[str, str, str]] = set()
+        for raw in entries:
+            if not isinstance(raw, Mapping):
+                continue
+            provider = self._protocol(raw.get("provider"))
+            if provider == PLAN_PROVIDER:
+                raise ModelProfileError(
+                    "Select ChatGPT plan models in Continue with ChatGPT settings"
+                )
+            base_url = normalize_endpoint(raw.get("base_url"))
+            model = str(raw.get("model") or "").strip()
+            if not model:
+                continue
+            if len(model.encode("utf-8")) > self.BATCH_MAX_MODEL_ID_BYTES:
+                raise ModelProfileError("a model id is too long (max 512 bytes)")
+            triple = (provider, base_url, model)
+            if triple in seen_keys:
+                continue
+            seen_keys.add(triple)
+            name = str(raw.get("name") or "").strip() or model
+            normalized_entries.append((provider, base_url, model, name))
+
+        if not normalized_entries:
+            raise ModelProfileError("no valid model entries to sync")
+
+        created: list[dict[str, Any]] = []
+        updated: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
+        rotated_old: list[dict[str, Any]] = []
+        now_ms = self._clock_ms()
+        shared_ref: list[str] = []
+
+        def credential_ref(profile_id: str, current: list[dict[str, Any]]) -> str:
+            if shared_ref:
+                return shared_ref[0]
+            if not cleaned_key:
+                shared_ref.append("")
+                return ""
+            for other in current:
+                raw_ref = str(other.get("api_key") or "")
+                if not raw_ref or other.get("deleted_at") or not is_ref(raw_ref):
+                    continue
+                if self.resolve_key(other) == cleaned_key:
+                    shared_ref.append(raw_ref)
+                    return raw_ref
+            shared_ref.append(self._store_key(profile_id, cleaned_key))
+            return shared_ref[0]
+
+        def mutate(profiles: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            created.clear()
+            updated.clear()
+            skipped.clear()
+            rotated_old.clear()
+            live_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+            for p in profiles:
+                if p.get("deleted_at"):
+                    continue
+                k = (
+                    str(p.get("provider") or "").strip().lower(),
+                    normalize_endpoint(str(p.get("base_url") or "")),
+                    str(p.get("model") or "").strip(),
+                )
+                live_by_key.setdefault(k, p)
+
+            for provider, base_url, model, name in normalized_entries:
+                key = (provider, base_url, model)
+                twin = live_by_key.get(key)
+                if twin is not None:
+                    if rotate_existing_key and cleaned_key:
+                        current_val = clean_api_key(self.resolve_key(twin))
+                        if current_val != cleaned_key:
+                            new_ref = credential_ref(self._id_factory(), profiles)
+                            rotated_old.append(dict(twin))
+                            twin["api_key"] = new_ref
+                            updated.append(dict(twin))
+                            continue
+                    skipped.append(
+                        {
+                            "model": model,
+                            "provider": provider,
+                            "profile_id": str(twin.get("id") or ""),
+                            "reason": "already_configured",
+                        }
+                    )
+                    continue
+                profile_id = self._id_factory()
+                profile = {
+                    "id": profile_id,
+                    "name": name,
+                    "provider": provider,
+                    "base_url": base_url,
+                    "model": model,
+                    "api_key": credential_ref(profile_id, profiles),
+                }
+                self._seal_revision(profile, now_ms=now_ms)
+                profiles.append(profile)
+                live_by_key[key] = profile
+                created.append(profile)
+            return created
+
+        created_rows = self.store.mutate_model_profiles(mutate)
+        for old_row in rotated_old:
+            self._forget_key(old_row)
+        active_id = str(self.store.get_setting("active_model_profile") or "")
+        if active_id and any(str(u.get("id") or "") == active_id for u in updated) and cleaned_key:
+            self.store.set_secret_setting("llm_api_key", cleaned_key, scope="llm")
+        return {
+            "created": [self.public_profile(row) for row in created_rows],
+            "created_count": len(created_rows),
+            "updated_count": len(updated),
+            "skipped": skipped,
+            "skipped_count": len(skipped),
+        }
+
     def activate(self, profile_id: str) -> tuple[dict[str, Any], str]:
         profile = self.resolve_profile(profile_id)
         if profile is None:
@@ -2025,6 +2172,57 @@ class ModelProfileService:
             # Tombstoning its owner must not leave that copy available to the
             # LLM transport.
             self.store.set_secret_setting("llm_api_key", "", scope="llm")
+
+    def delete_batch(self, profile_ids: list[str] | tuple[str, ...]) -> dict[str, Any]:
+        """Atomically tombstone a group of profiles and destroy orphaned secrets."""
+        if not isinstance(profile_ids, (list, tuple)):
+            raise ModelProfileError("profile_ids must be a list of profile IDs")
+        wanted: list[str] = []
+        for raw in profile_ids:
+            pid = str(raw or "").strip() if isinstance(raw, str) else ""
+            if pid and pid not in wanted:
+                wanted.append(pid)
+        if not wanted:
+            raise ModelProfileError("no profile IDs to delete")
+        if len(wanted) > self.BATCH_MAX_MODELS:
+            raise ModelProfileError(
+                f"too many profiles requested (max {self.BATCH_MAX_MODELS})"
+            )
+        wanted_set = set(wanted)
+        tombstoned: list[dict[str, Any]] = []
+        now = int(time.time() * 1000)
+
+        def mark(profiles: list[dict[str, Any]]) -> None:
+            tombstoned.clear()
+            for profile in profiles:
+                pid = str(profile.get("id") or "")
+                if pid not in wanted_set or profile.get("deleted_at"):
+                    continue
+                if profile.get("managed_by_plan") or profile.get("provider") in PLAN_PROVIDERS:
+                    continue
+                tombstoned.append(dict(profile))
+                profile["deleted_at"] = now
+                profile["api_key"] = ""
+
+        self.store.mutate_model_profiles(mark)
+        for profile in tombstoned:
+            self._forget_key(profile)
+        deleted_ids = [str(p.get("id") or "") for p in tombstoned if p.get("id")]
+        if deleted_ids:
+            affected_keys: set[str] = set()
+            for pid in deleted_ids:
+                affected_keys.update(self._receipt_keys_for_profile(pid))
+            self._recompute_receipt_evidence(affected_keys)
+        cleared_active = False
+        if str(self.store.get_setting("active_model_profile") or "") in set(deleted_ids):
+            self.store.set_setting("active_model_profile", "")
+            self.store.set_secret_setting("llm_api_key", "", scope="llm")
+            cleared_active = True
+        return {
+            "deleted_ids": deleted_ids,
+            "deleted_count": len(deleted_ids),
+            "cleared_active": cleared_active,
+        }
 
     def migrate_profile_keys(self) -> dict:
         """Move any plaintext profile key behind a reference.

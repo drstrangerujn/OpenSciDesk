@@ -82,6 +82,8 @@ export function bindProjectSearch(): void {
       searchProjectsNow();
     }
     if (event.key === "Enter") {
+      // An Enter that confirms a pinyin candidate must not run the search.
+      if (event.isComposing || event.keyCode === 229) return;
       event.preventDefault();
       searchProjectsNow();
     }
@@ -216,7 +218,7 @@ export function renderDashProjects(): void {
   const pc = $("#dash-projects");
   if (!pc) return;
   const prevRects = captureFlipRects(pc);
-  pc.innerHTML = "";
+  pc.replaceChildren();
   const shown = dashProjectList();
   const list = shown.rows.value as ProjectLike[];
   annotateRunningCounts(list, _dashFrames);
@@ -364,7 +366,7 @@ export function renderDashRecent(frames: SessionLike[]): void {
   const recent = recentDashboardSessions(frames);
   const sc = $("#dash-sessions");
   if (!sc) return;
-  sc.innerHTML = "";
+  sc.replaceChildren();
   if (dashFramesFailed) {
     const notice = el("div", "dash-empty", sessionCopy("sessionsError"));
     notice.setAttribute("role", "alert");
@@ -426,7 +428,7 @@ export function renderDashRunning(frames: SessionLike[]): void {
   }
   const sec = $("#dash-running");
   if (!sec) return;
-  sec.innerHTML = "";
+  sec.replaceChildren();
   if (!running.length || $("#dash-run-strip")) {
     sec.classList.add("hidden");
     return;

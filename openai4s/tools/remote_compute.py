@@ -106,7 +106,9 @@ class GetRemoteComputeJobResultTool(Tool):
     name = "compute_result"
     host_method = "compute_result"
     description = (
-        "Read one remote job's current or terminal result and harvest ready outputs."
+        "Read one remote job's current or terminal result and harvest ready outputs. "
+        "Optionally set wait_seconds (0-30) to wait briefly while a job is running. "
+        "Do NOT read hpc/<job_id>/stdout.log until status is terminal (succeeded/failed)."
     )
     parameters = {
         "properties": {
@@ -119,6 +121,12 @@ class GetRemoteComputeJobResultTool(Tool):
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 256,
+            },
+            "wait_seconds": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 30,
+                "description": "Optional seconds (0-30) to wait for a running job before returning.",
             },
         },
         "required": ["provider", "job_id"],
@@ -152,10 +160,13 @@ class GetRemoteComputeJobResultTool(Tool):
         return _provider_and_job_resources(arguments)
 
     def execute(self, runtime: ControlToolContext, arguments: dict) -> dict:
-        return runtime.invoke(
-            self.host_method,
-            {"provider": arguments["provider"], "job_id": arguments["job_id"]},
-        )
+        payload: dict[str, Any] = {
+            "provider": arguments["provider"],
+            "job_id": arguments["job_id"],
+        }
+        if "wait_seconds" in arguments and arguments["wait_seconds"] is not None:
+            payload["wait_seconds"] = int(arguments["wait_seconds"])
+        return runtime.invoke(self.host_method, payload)
 
 
 class CancelRemoteComputeJobTool(Tool):

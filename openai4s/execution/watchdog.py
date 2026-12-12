@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import os
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, TypeVar
 
@@ -100,6 +101,7 @@ def execute_with_watchdog(
     paused: Flag = _never,
     after_restart: Callable[[Any], None] | None = None,
     thread_name: str | None = None,
+    hard_deadline_monotonic: float | None = None,
 ) -> T:
     """Run one exact lease and recover a worker that stops producing frames.
 
@@ -110,8 +112,16 @@ def execute_with_watchdog(
     the caller can persist it before observing cancel.
     """
     kernel = lease.kernel
-    if not policy.enabled:
+    if not policy.enabled and hard_deadline_monotonic is None:
         return run(kernel)
+
+    remaining = policy.timeout_s if policy.enabled else math.inf
+    limit_label = f"{int(policy.timeout_s)}s" if policy.enabled else "hard deadline"
+    if (
+        hard_deadline_monotonic is not None
+        and time.monotonic() >= hard_deadline_monotonic
+    ):
+        raise TimeoutError(f"cell exceeded {limit_label} before execution started")
 
     box: dict[str, Any] = {}
 
@@ -123,20 +133,34 @@ def execute_with_watchdog(
 
     worker = threading.Thread(target=invoke, name=thread_name, daemon=True)
     worker.start()
-    remaining = policy.timeout_s
     poll_s = max(0.001, policy.poll_s)
     cancellation_triggered = False
     while remaining > 0:
-        slice_s = min(remaining, poll_s)
+        if (
+            hard_deadline_monotonic is not None
+            and time.monotonic() >= hard_deadline_monotonic
+        ):
+            break
+        slice_s = poll_s if not math.isfinite(remaining) else min(remaining, poll_s)
+        if hard_deadline_monotonic is not None:
+            slice_s = min(
+                slice_s, max(0.001, hard_deadline_monotonic - time.monotonic())
+            )
         worker.join(slice_s)
         if not worker.is_alive():
             return _completed(box)
         if _flag(cancelled):
             cancellation_triggered = True
             break
+        if (
+            hard_deadline_monotonic is not None
+            and time.monotonic() >= hard_deadline_monotonic
+        ):
+            break
         if _flag(paused):
             continue
-        remaining -= slice_s
+        if math.isfinite(remaining):
+            remaining -= slice_s
 
     delivered = supervisor.interrupt_if_current(lease)
     # The grace period exists for a worker that is unwinding. A stop that
@@ -160,7 +184,7 @@ def execute_with_watchdog(
             "error": (
                 "cell interrupted after cancellation"
                 if cancellation_triggered
-                else f"cell interrupted after exceeding {int(policy.timeout_s)}s"
+                else f"cell interrupted after exceeding {limit_label}"
             ),
         }
 
@@ -211,7 +235,7 @@ def execute_with_watchdog(
                 "fresh kernel."
             )
         raise KernelResetUnavailableTimeout(
-            f"cell exceeded {int(policy.timeout_s)}s with no result and was "
+            f"cell exceeded {limit_label} with no result and was "
             "stopped; the old kernel was reset and its variables were cleared, "
             "but the replacement failed to initialize and is unavailable. "
             "Retry to start a fresh kernel, break the work into smaller steps, "
@@ -224,7 +248,7 @@ def execute_with_watchdog(
                 "and variables from earlier cells were cleared."
             )
         raise TimeoutError(
-            f"cell exceeded {int(policy.timeout_s)}s with no result and was "
+            f"cell exceeded {limit_label} with no result and was "
             "stopped; the kernel was reset (variables from earlier cells were "
             "cleared). Break the work into smaller steps, or raise "
             "OPENAI4S_CELL_TIMEOUT."

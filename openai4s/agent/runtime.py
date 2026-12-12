@@ -8,6 +8,7 @@ dispatcher-backed control tools without importing those concrete services.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import queue
@@ -39,12 +40,14 @@ from openai4s.tools import (
 )
 
 from .actions import (
+    EXECUTE_CELL_NAME,
     INCOMPLETE_CELL_NUDGE,
     MULTI_CELL_NOTE,
     NO_CODE_NUDGE,
     NO_NATIVE_COMPLETION_NUDGE,
     Action,
     CodeCell,
+    ExecuteCellAction,
     FinalizeAction,
     NativeToolBatch,
     count_code_blocks,
@@ -66,6 +69,13 @@ from .control import (
     tool_parallel_policy,
 )
 from .events import AgentEvent, OutcomeProduced, ReplyReceived
+from .execute_cell import (
+    EXECUTE_CELL_BATCH_ERROR,
+    build_execute_cell_outcome,
+    parse_execute_cell_action,
+    refuse_execute_cell,
+    with_execute_cell,
+)
 from .finalize import (
     execute_finalize_action,
     execution_evidence,
@@ -396,6 +406,17 @@ class CompletionSignal:
         return self.read()
 
 
+def _accepts_keyword(fn: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (ValueError, TypeError):
+        return False
+    return any(
+        p.name == name or p.kind is inspect.Parameter.VAR_KEYWORD
+        for p in params
+    )
+
+
 @dataclass
 class ChatModel:
     """Adapt the blocking ``chat`` function to ``ModelPort``."""
@@ -436,6 +457,8 @@ class ChatModel:
         self,
         messages: Sequence[Mapping[str, Any]],
         on_delta: Callable[[str], None],
+        *,
+        on_reasoning: Callable[[str], None] | None = None,
     ) -> Mapping[str, Any]:
         """One provider call, with its telemetry riding along.
 
@@ -446,7 +469,7 @@ class ChatModel:
         """
         probe = _CallProbe(stream=self.stream)
         try:
-            reply = self._complete(messages, on_delta, probe)
+            reply = self._complete(messages, on_delta, probe, on_reasoning=on_reasoning)
         except BaseException as error:
             try:
                 error.call_telemetry = probe.record("error")  # type: ignore[attr-defined]
@@ -466,6 +489,8 @@ class ChatModel:
         messages: Sequence[Mapping[str, Any]],
         on_delta: Callable[[str], None],
         probe: _CallProbe,
+        *,
+        on_reasoning: Callable[[str], None] | None = None,
     ) -> Mapping[str, Any]:
         if self.quota_gate is not None:
             self.quota_gate()
@@ -526,6 +551,7 @@ class ChatModel:
             return _cancelled_model_reply()
 
         deltas = TextBuffer(cancelled=is_cancelled, remaining=call_state.remaining)
+        reasoning_deltas: queue.SimpleQueue[str] = queue.SimpleQueue()
 
         _PROVIDER_CALL_BUDGET.admit(self.call_scope)
         detached_call = _PROVIDER_CALL_BUDGET.track(self.call_scope)
@@ -608,6 +634,13 @@ class ChatModel:
                     deltas.put(text)
 
             kwargs["on_delta"] = emit_delta
+            if on_reasoning is not None and _accepts_keyword(self.chat_fn, "on_reasoning"):
+
+                def emit_reasoning(text: str) -> None:
+                    if text and not is_cancelled():
+                        reasoning_deltas.put(text)
+
+                kwargs["on_reasoning"] = emit_reasoning
         kwargs["should_cancel"] = _CancelProbe(
             is_cancelled,
             abort_stream=not self.drain_cancelled_stream,
@@ -662,6 +695,21 @@ class ChatModel:
         except BaseException:
             detached_call.settle()
             raise
+        def _drain_reasoning() -> None:
+            if on_reasoning is None:
+                return
+            while True:
+                try:
+                    chunk = reasoning_deltas.get_nowait()
+                except queue.Empty:
+                    return
+                if is_cancelled():
+                    return
+                try:
+                    on_reasoning(chunk)
+                except Exception:  # noqa: BLE001 - UI callback must not break model call
+                    pass
+
         while True:
             if is_cancelled():
                 return abandon()
@@ -671,6 +719,7 @@ class ChatModel:
                 abandon()
                 raise
             if self.stream:
+                _drain_reasoning()
                 try:
                     delta = deltas.get(timeout=0.05)
                 except queue.Empty:
@@ -678,10 +727,12 @@ class ChatModel:
                     # check, with the provider's last chunk already queued. Only
                     # an empty queue means there is nothing left to project.
                     if finished.is_set() and deltas.empty():
+                        _drain_reasoning()
                         break
                     continue
                 if is_cancelled():
                     return abandon()
+                _drain_reasoning()
                 try:
                     on_delta(delta)
                 except BaseException:
@@ -1172,7 +1223,7 @@ class LocalActionExecutor:
             return ()
         from .finalize import with_finalize_response
 
-        return with_finalize_response(catalog.specs_for(messages))
+        return with_execute_cell(with_finalize_response(catalog.specs_for(messages)))
 
     def bind_progress_circuit(self, state: RunState) -> None:
         """Restore the process cache from the Action Ledger, if present."""
@@ -1213,19 +1264,23 @@ class LocalActionExecutor:
             )
         if isinstance(action, NativeToolBatch):
             return self._execute_native(action, state)
-        if isinstance(action, CodeCell):
+        tool_action = action if isinstance(action, ExecuteCellAction) else None
+        cell = parse_execute_cell_action(tool_action) if tool_action else action
+        if tool_action is not None and isinstance(cell, str):
+            return refuse_execute_cell(tool_action, cell)
+        if isinstance(cell, CodeCell):
             # Keep the lazy runtime genuinely lazy: readiness and other local
             # admission checks run before safety, action-context binding, or a
             # Python/R worker can be created.
             try:
-                self.admit_cell(action)
+                self.admit_cell(cell)
+                return self._execute_code(cell, reply, state, tool_action=tool_action)
             except BaseException as exc:
                 from openai4s.egress import is_boundary_refusal
 
                 if is_boundary_refusal(exc):
-                    return self._egress_boundary_outcome(exc)
+                    return self._egress_boundary_outcome(exc, tool_action=tool_action)
                 raise
-            return self._execute_code(action, reply, state)
         return self._execute_legacy_or_nudge(reply, state)
 
     def _execute_native(
@@ -1315,6 +1370,8 @@ class LocalActionExecutor:
                 return execute_with_capture()
 
         def invoke(call):
+            if call.name == EXECUTE_CELL_NAME:
+                return EXECUTE_CELL_BATCH_ERROR, False
             result = dispatch(call)
             if result[1] is True and call_reaches_dispatcher(
                 call.name, self.tool_catalog, call.arguments
@@ -1356,13 +1413,20 @@ class LocalActionExecutor:
         return outcome
 
     def _execute_code(
-        self, action: CodeCell, reply: ModelReply, state: RunState
+        self,
+        action: CodeCell,
+        reply: ModelReply,
+        state: RunState,
+        *,
+        tool_action: ExecuteCellAction | None = None,
     ) -> ExecutionOutcome:
         if action.language != "r" and self.apply_pending_env is not None:
             self.apply_pending_env()
         refusal = self.pre_exec_gate(action.code, state.messages)
         if refusal is not None:
             self.log(f"[safety] cell not executed: {refusal}")
+            if tool_action is not None:
+                return refuse_execute_cell(tool_action, refusal)
             return self._user_observation(refusal)
         attempt = self._allocate_code_attempt()
         hooks = self.cell_hooks
@@ -1385,11 +1449,12 @@ class LocalActionExecutor:
                         result = self.execute_r(action.code, cell_id=attempt[2])
                 else:
                     group_id = getattr(self.action_ledger, "current_group_id", None)
+                    tool_call_id = tool_action.call.id if tool_action else None
                     context = (
                         {
                             "action_group_id": group_id,
-                            "action_id": f"{group_id}:action",
-                            "tool_call_id": None,
+                            "action_id": tool_call_id or f"{group_id}:action",
+                            "tool_call_id": tool_call_id,
                         }
                         if group_id
                         else None
@@ -1435,7 +1500,7 @@ class LocalActionExecutor:
                 finally:
                     if attempt is not None:
                         self._finish_code_attempt(attempt, "egress_boundary_refused")
-                return self._egress_boundary_outcome(exc)
+                return self._egress_boundary_outcome(exc, tool_action=tool_action)
             try:
                 if hooks is not None:
                     failed_result = (
@@ -1478,8 +1543,9 @@ class LocalActionExecutor:
                 self.dispatcher, attempt[2] if attempt is not None else None
             ),
         )
-        if count_code_blocks(reply.content) > 1 or has_incomplete_code_block(
-            reply.content
+        if tool_action is None and (
+            count_code_blocks(reply.content) > 1
+            or has_incomplete_code_block(reply.content)
         ):
             observation += MULTI_CELL_NOTE
         revalidate = getattr(self.dispatcher, "revalidate_pending_completion", None)
@@ -1490,6 +1556,15 @@ class LocalActionExecutor:
                 + str(post_capture_error)
             )
         completion = getattr(self.dispatcher, "last_output", None)
+        if tool_action is not None:
+            return build_execute_cell_outcome(
+                tool_action,
+                observation=observation,
+                completion=completion,
+                is_error=bool(
+                    result.get("error") or result.get("interrupted") or post_capture_error
+                ),
+            )
         return self._user_observation(observation, completion=completion)
 
     def _allocate_code_attempt(self) -> tuple[Any, str, str] | None:
@@ -1614,7 +1689,9 @@ class LocalActionExecutor:
             observation = self.prose_nudge
         return self._user_observation(observation)
 
-    def _egress_boundary_outcome(self, exc: BaseException) -> ExecutionOutcome:
+    def _egress_boundary_outcome(
+        self, exc: BaseException, *, tool_action: ExecuteCellAction | None = None
+    ) -> ExecutionOutcome:
         from openai4s.egress import (
             EGRESS_BOUNDARY_UNAVAILABLE,
             boundary_refusal_decision,
@@ -1628,6 +1705,10 @@ class LocalActionExecutor:
             reason = str(decision.get("reason") or "")
             message = f"{EGRESS_BOUNDARY_UNAVAILABLE}: {reason}"
         print(f"error: {message}", file=sys.stderr)
+        if tool_action is not None:
+            return refuse_execute_cell(
+                tool_action, message, stop_reason=EGRESS_BOUNDARY_UNAVAILABLE
+            )
         return ExecutionOutcome(
             ({"role": "user", "content": message},),
             observation=message,

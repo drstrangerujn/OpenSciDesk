@@ -45,7 +45,7 @@ export function renderQueueStrip(): void {
   queueCancelPending.forEach((id) => {
     if (!queue.some((item: any) => item.execution_id === id)) queueCancelPending.delete(id);
   });
-  box.innerHTML = "";
+  box.replaceChildren();
   box.classList.toggle("hidden", !queue.length);
   if (!queue.length) return;
   box.appendChild(el("div", "queue-head", t("queue.waiting", queue.length)));

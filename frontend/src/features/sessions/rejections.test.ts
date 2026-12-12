@@ -37,7 +37,11 @@ class FakeNode {
   classList = { add: () => {}, remove: () => {}, contains: () => false, toggle: () => {} };
   onclick: ((event?: unknown) => void) | null = null;
   onkeydown: ((event?: unknown) => void) | null = null;
-  set innerHTML(_value: string) { this.children = []; }
+  set innerHTML(_value: string) { this.children = []; }  replaceChildren(...nodes: unknown[]): void {
+    this.innerHTML = "";
+    for (const node of nodes) this.appendChild(node as never);
+  }
+
   appendChild(child: FakeNode) { this.children.push(child); return child; }
   setAttribute() {}
   removeAttribute() {}

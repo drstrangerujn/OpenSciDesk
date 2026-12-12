@@ -14,7 +14,7 @@ OpenSciDesk is a self-hosted scientific research workbench for computational bio
 - **62 keyless scientific connectors + Search Pool + Custom MCP Hub**: toggleable databases across 6 categories (literature & preprints, genomics & variants, single-cell & cancer multi-omics, protein structures & pathways, medicinal chemistry & clinical trials, open data repositories), multi-key web search pooling (Tavily, Exa, Parallel, Brave) with scholarly keyless fallback, and a GUI manager for custom `stdio` / Streamable HTTP MCP servers with tool probing and `.mcp.json` import/export.
 - **Dual-slot independent review (REV-01 to REV-07)**: deterministic result checks plus an optional separately configured reviewer model to catch unsupported claims before completion.
 - **Manuscript-ready output & safe sharing**: edit `.docx` drafts without breaking Zotero citation fields, write in the built-in split LaTeX editor, and package single sessions as reproducible **`.science.zip` (RO-Crate 1.1)** bundles for collaborators without exposing API keys or other projects.
-- **Multi-provider models, project-scoped memory & remote compute**: combine OpenAI, DeepSeek, GLM, OpenAI-compatible endpoints (batch fetch & multi-select), local Ollama, or personal ChatGPT subscription OAuth (`openscidesk chatgpt-plan login`); keep memories shared within a project and isolated across projects; track progress on 3D project folders and a full-width 52-week activity heatmap; dispatch heavy jobs via SSH runbooks (`nohup` / `at` / `Slurm` + remote large-file residency) and 10 BioNeMo NIM structural biology models, or import existing Claude Science archives.
+- **Multi-provider models, project-scoped memory & remote compute**: combine OpenAI, DeepSeek, GLM, OpenAI-compatible endpoints (batch fetch & multi-select), local Ollama, or personal ChatGPT subscription OAuth directly via one-click **Continue with ChatGPT** in **Settings → Models** (`openscidesk chatgpt-plan login` CLI fallback preserved); keep memories shared within a project and isolated across projects; track progress on 3D project folders and a full-width 52-week activity heatmap; dispatch heavy jobs via SSH runbooks (`nohup` / `at` / `Slurm` + remote large-file residency) and 10 BioNeMo NIM structural biology models, or import existing Claude Science archives. When configured solely with a single ChatGPT subscription, automatic review favors fast low-cost models/tiers with low reasoning effort and defaults uncustomized installs to a 2-round quota-saving cap.
 
 | Interactive Figure Canvas | Scientific Connectors & Models |
 | --- | --- |
@@ -24,9 +24,27 @@ OpenSciDesk is a self-hosted scientific research workbench for computational bio
 
 ## Installation
 
-OpenSciDesk runs as a local or private-server daemon paired with a browser UI. Choose either the **One-Sentence AI Install** or the **Manual Step-by-Step Guide** below.
+Choose the standalone **Desktop App** for personal computers (no server or terminal setup required), or install from source using the **One-Sentence AI Install** or **Manual Step-by-Step Guide** below.
 
-### Option 1: One-Sentence AI Install
+### Option 1: Desktop App (macOS & Windows, Recommended for Personal Computers)
+
+Download prebuilt desktop installers from [GitHub Releases](https://github.com/drstrangerujn/OpenSciDesk/releases/latest) (see [CHANGELOG.md](CHANGELOG.md) for release notes). Standalone desktop bundles ship slim by default—embedding CPython 3.13 plus `PyJWT[crypto]` and lightweight document utilities—so the installer downloads and launches fast. Need heavy local scientific stacks (`numpy`/`pandas`, single-cell `scanpy`, ML, or `rdkit`)? Install one-click presets inside **Settings → Compute & Servers** (or build a full offline bundle with `BUNDLE_PROFILE=full`), or add a remote Linux server visually over SSH for heavy compute:
+
+- **macOS (`OpenSciDesk-<version>-macos-arm64.dmg`)**: Native Swift/AppKit + `WKWebView` app (`OpenSciDesk.app`) with macOS Seatbelt sandboxing, local lifecycle management, and system-browser OAuth redirect. Drag `OpenSciDesk.app` to **Applications**; for ad-hoc signed local builds, right-click → **Open** (or **System Settings → Privacy & Security → Open Anyway**) on first launch, then click **Continue with ChatGPT** in **Settings → Models**.
+- **Windows (`OpenSciDesk-<version>-windows-x86_64-setup.exe`)**: Standard one-click Windows Setup Installer (`.exe`) installing the native `.NET 8` + `WebView2` desktop app (`OpenSciDesk.exe`, Desktop & Start Menu shortcuts, Add/Remove Programs uninstaller) alongside a pre-built minimal Ubuntu 24.04 + `bubblewrap` + `openssh-client` WSL2 rootfs—no `.cmd` windows, no manual Store install, and one-click WSL2 enablement if needed. (Fallback portable ZIP: `scripts/desktop/build_windows_app.sh`.)
+- **Linux (`OpenSciDesk-<version>-linux-x86_64.tar.gz`)**: Self-contained relocatable bundle (`./OpenSciDesk`, optional `./install.sh`).
+
+Build from source on each target platform via:
+
+```sh
+bash scripts/desktop/build_macos_app.sh          # macOS arm64 / x86_64 .dmg
+bash scripts/desktop/build_linux_bundle.sh       # Linux x86_64 / aarch64 .tar.gz
+bash scripts/desktop/build_windows_installer.sh  # Windows x86_64 Setup .exe (WebView2 + WSL2)
+```
+
+---
+
+### Option 2: One-Sentence AI Install
 
 Copy and paste this single prompt into Claude Code, Codex, Cursor, Antigravity, or any terminal-capable coding agent:
 
@@ -36,7 +54,7 @@ If deploying on a remote server for external/reverse-proxy access, append: `and 
 
 ---
 
-### Option 2: Detailed Manual Installation
+### Option 3: Detailed Manual Installation
 
 #### 1. Supported Platforms & Prerequisites
 
@@ -162,7 +180,7 @@ Open **Settings → Models** in the web UI, enter your provider base URL and API
 | --- | --- |
 | OpenAI or OpenAI-compatible APIs (DeepSeek, GLM, relays, vLLM, etc.) | Select protocol, enter Base URL and API key, fetch and select models. |
 | Ollama | Start Ollama locally, pull models, and point to your local Ollama endpoint. |
-| ChatGPT Subscription | Authorize via `openscidesk chatgpt-plan login` (use `--manual` on a headless/SSH server). |
+| ChatGPT Subscription | Click **Sign in with ChatGPT** in **Settings → Models** (loopback on local desktop, or paste callback URL on remote servers; `openscidesk chatgpt-plan login` CLI preserved). Single-account ChatGPT-only installs automatically use lightweight tiers / low reasoning effort for review and default to 2 repair rounds to conserve quota. |
 | 62 Connectors & Custom MCP | Open **Settings → Data & Search** (switch to **Expert**) to toggle built-in sources or add `stdio` / HTTP MCP servers. |
 | Remote / Public Access Password | Set a login password with `openscidesk set-password` before exposing behind a reverse proxy. |
 

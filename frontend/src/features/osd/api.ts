@@ -47,6 +47,8 @@ export type SlotResponse = {
   effective_reviewer_profile_id?: string | null;
   /** Informative: how the effective reviewer was chosen (explicit / auto / none / off). */
   reviewer_selection?: string;
+  plan_only?: boolean;
+  effective_max_repair_rounds?: number;
 };
 export type ChatGPTPlanStatus = {
   state: "ready" | "login_required" | "reauthorization_required" | "catalog_unavailable"
@@ -55,6 +57,27 @@ export type ChatGPTPlanStatus = {
   account_id?: string | null;
   models: { slug: string; display_name: string }[];
   revocation_confirmed?: boolean;
+  activated_profile_id?: string | null;
+};
+export type ChatGPTPlanLoginStart = {
+  ok?: boolean;
+  attempt_id: string;
+  mode: "loopback" | "manual";
+  state: "pending";
+  start_url: string;
+  authorization_url: string;
+  redirect_uri: string;
+  expires_in: number;
+};
+export type ChatGPTPlanLoginStatus = {
+  ok?: boolean;
+  active: boolean;
+  attempt_id: string | null;
+  mode: "loopback" | "manual" | null;
+  state: "idle" | "pending" | "completing" | "completed" | "failed" | "cancelled" | "expired";
+  error?: string | null;
+  account_id?: string | null;
+  activated_profile_id?: string | null;
 };
 type Vendor = { provider: string; protocol: string; base_url: string; models: string[] };
 type ModelEndpoint = { provider: string; base_url: string; api_key?: string };
@@ -119,6 +142,12 @@ export type ReviewReceipt = {
   audit?: { verdict?: string; reviewer_calls?: number; findings?: Finding[] } | null;
   reviewer?: { findings?: Finding[] };
   stop_reason?: string;
+  /** Deliverable paths this receipt actually verified (the run/gate response). */
+  reviewed_artifacts?: string[];
+  audit_verdict?: string;
+  revision_notice?: string;
+  revision_round?: number;
+  version?: string;
 };
 export type FrozenPlan = {
   project_id: string;
@@ -170,6 +199,55 @@ export type WritingProfilePayload = {
   rendered_prompt: string;
 };
 
+export type ReviewTier = "T0" | "T1" | "T2" | "T3";
+/**
+ * Async (non-blocking) review lifecycle. `pending`/`reviewing` are in flight,
+ * `revising` is producing the `v2` replacement, and the rest are settled —
+ * `l0_only`/`skipped`/`cancelled_superseded` explicitly never claim Verified.
+ */
+export type AsyncReviewStatus =
+  | "pending"
+  | "reviewing"
+  | "revising"
+  | "verified"
+  | "completed_with_issues"
+  | "l0_only"
+  | "skipped"
+  | "cancelled_superseded";
+export type AsyncReviewConfig = {
+  ok: boolean;
+  enabled: boolean;
+  reviewer_model: string | null;
+};
+export type AsyncReviewRunInput = Scope & {
+  turn_id?: string;
+  message_id?: string;
+  artifact_id?: string;
+  version_id?: string;
+  task_brief?: string;
+  force_tier?: ReviewTier;
+};
+export type AsyncReviewRunResult = {
+  ok: boolean;
+  session_id: string;
+  status: AsyncReviewStatus | string;
+  tier: ReviewTier | string;
+  version: "v1" | "v2";
+  findings: Finding[];
+  actionable: Finding[];
+  needs_user_input: Finding[];
+  revision_round: number;
+  revision_notice: string;
+  updated_message_id?: string;
+  updated_text?: string;
+  /** The sync run also settles the deterministic gate when a fast slot exists. */
+  gate_receipt?: GateReceipt | null;
+  /** Deliverable paths the run verified; shown as audited-deliverable pills. */
+  reviewed_artifacts?: string[];
+  audit_verdict?: string;
+  stop_reason?: string;
+};
+
 export type Database = { id: string; label: string; description?: string; category: string; category_label_zh: string; category_label_en?: string; default_enabled: boolean; enabled: boolean };
 export type ConnectorCategory = { id: string; label_zh: string; label_en: string; total: number; enabled: number };
 export type ConnectorPreference = { id: string; enabled: boolean } | { category: string; enabled: boolean } | { enabled_ids: string[] } | { reset: true };
@@ -202,11 +280,51 @@ export type Runbook = {
 };
 export type SshHost = {
   alias: string;
+  provider?: string;
   hostname?: string;
   user?: string;
   port?: number;
+  proxy_jump?: string;
   status?: string;
+  managed?: boolean;
+  registered?: boolean;
+  gpus?: string | null;
+  gpu_count?: number;
   runbook?: Runbook;
+};
+export type SshKeyInfo = {
+  has_key: boolean;
+  key_path?: string | null;
+  public_key?: string | null;
+  fingerprint?: string | null;
+  install_command?: string | null;
+  ssh_available?: boolean;
+  keygen_available?: boolean;
+};
+export type SshHostUpsertInput = {
+  alias: string;
+  hostname: string;
+  user: string;
+  port?: number;
+  identity_file?: string;
+  proxy_jump?: string;
+  test?: boolean;
+};
+export type SshTestResult = {
+  ok: boolean;
+  alias: string;
+  os?: string | null;
+  cpus?: number;
+  mem_mb?: number;
+  gpus?: string | null;
+  gpu_count?: number;
+  environments?: string[];
+  error_code?: string;
+  error?: string;
+  hint_zh?: string;
+  hint_en?: string;
+  hosts?: SshHost[];
+  runbooks?: Runbook[];
 };
 export type NimModel = { id: string; label?: string; name?: string; description?: string; input_schema?: JsonObject };
 export type NimStatus = { configured?: boolean; masked?: string; source?: string };
@@ -245,10 +363,13 @@ export type ScienceExportInclude = Record<"notebook" | "artifacts" | "provenance
 export type ScienceExport = { path?: string; filename?: string; sha256?: string; download_url?: string; artifact?: { url?: string } };
 
 export type Tier = "stated" | "observed" | "inferred" | "hypothesis";
+/** Where a memory record lives; `profile` is the user's own cross-project dossier. */
+export type MemoryScope = "profile" | "project" | "artifact" | "frame";
 export type EvidenceMemory = {
   id: number | string;
   body: string;
   evidence_tier: Tier;
+  scope?: MemoryScope;
   project_id?: string;
   subject_project_id?: string;
   origin?: string;
@@ -338,9 +459,26 @@ function send<T>(path: string, body: object, method: Method = "POST", query?: Qu
 export const osd = {
   aside: createAsideApi(request),
   health: (signal?: AbortSignal) => get<{ ok: boolean; product: string; version: string }>("/health", signal),
+  capabilities: (signal?: AbortSignal) =>
+    get<{
+      ok?: boolean;
+      local_project_folders?: boolean;
+      local_project_folders_enabled?: boolean;
+      sandbox_mode?: string;
+      async_review_enabled?: boolean;
+      [key: string]: unknown;
+    }>("/capabilities", signal),
   models: {
     catalog: (signal?: AbortSignal) => get<{ catalog: Vendor[] }>("/models/catalog", signal),
     chatgptPlan: (signal?: AbortSignal) => get<ChatGPTPlanStatus>("/models/chatgpt-plan", signal),
+    startChatGPTPlanLogin: (body: { mode?: "loopback" | "manual"; reconsent?: boolean; add?: boolean } = {}) =>
+      send<ChatGPTPlanLoginStart>("/models/chatgpt-plan/login/start", body),
+    chatGPTPlanLoginStatus: (signal?: AbortSignal) =>
+      get<ChatGPTPlanLoginStatus>("/models/chatgpt-plan/login/status", signal),
+    completeChatGPTPlanLogin: (attempt_id: string, callback_url: string) =>
+      send<ChatGPTPlanStatus>("/models/chatgpt-plan/login/complete", { attempt_id, callback_url }),
+    cancelChatGPTPlanLogin: () =>
+      send<ChatGPTPlanLoginStatus>("/models/chatgpt-plan/login/cancel", {}),
     disconnectChatGPTPlan: () => send<ChatGPTPlanStatus>("/models/chatgpt-plan/disconnect", {}),
     profiles: (signal?: AbortSignal) => get<{ profiles: ModelProfile[] }>("/models/profiles", signal),
     slots: (signal?: AbortSignal) => get<SlotResponse>("/models/slots", signal),
@@ -365,6 +503,11 @@ export const osd = {
       get<WritingProfilePayload>("/review/writing-profile", signal),
     saveWritingProfile: (patch: Partial<WritingProfile> & { learn_dont_use?: string[] }) =>
       send<WritingProfilePayload>("/review/writing-profile", patch, "PUT"),
+    getAsyncConfig: (signal?: AbortSignal) =>
+      get<AsyncReviewConfig>("/review/async-config", signal),
+    setAsyncConfig: (patch: { enabled?: boolean; reviewer_model?: string | null }) =>
+      send<AsyncReviewConfig>("/review/async-config", patch, "PUT"),
+    run: (body: AsyncReviewRunInput) => send<AsyncReviewRunResult>("/review/run", body),
   },
   connectors: {
     catalog: (signal?: AbortSignal) => get<{ count: number; enabled_count: number; categories: ConnectorCategory[]; databases: Database[] }>("/connectors/catalog", signal),
@@ -392,7 +535,17 @@ export const osd = {
   },
   compute: {
     localHost: (signal?: AbortSignal) => get<LocalHostInfo>("/compute/local-host", signal),
+    sshKey: (signal?: AbortSignal) => get<SshKeyInfo>("/compute/ssh-key", signal),
+    createSshKey: () => send<SshKeyInfo>("/compute/ssh-key", {}),
     sshHosts: (signal?: AbortSignal) => get<{ hosts: SshHost[]; runbooks?: Runbook[] }>("/compute/ssh-hosts", signal),
+    addSshHost: (body: SshHostUpsertInput) =>
+      send<{ ok: boolean; host: SshHost; test?: SshTestResult | null; hosts: SshHost[]; runbooks?: Runbook[] }>("/compute/ssh-hosts", body),
+    testSshHost: (alias: string) => send<SshTestResult>("/compute/ssh-hosts/test", { alias }),
+    deleteSshHost: (alias: string) =>
+      request<{ ok: boolean; alias: string; hosts?: SshHost[]; runbooks?: Runbook[] }>("/compute/ssh-hosts", {
+        method: "DELETE",
+        query: { alias },
+      }),
     runbook: (provider: string, signal?: AbortSignal) => get<{ runbook?: Runbook } & Partial<Runbook>>("/compute/runbook", signal, { provider }),
     saveRunbook: (book: Omit<Runbook, "memory_rev">) => send<{ runbook?: Runbook } & Partial<Runbook>>("/compute/runbook", { ...book, mode: "update" }, "PUT", { provider: book.provider }),
     nimCatalog: (signal?: AbortSignal) => get<{ models?: NimModel[]; catalog?: NimModel[]; key_status?: NimStatus }>("/compute/bionemo/catalog", signal),
@@ -412,11 +565,11 @@ export const osd = {
   migration: {
     importOperon: (dbPath: string) => send<{ result: ImportCounts }>("/migration/import-operon", { db_path: dbPath }),
     stats: (signal?: AbortSignal) => get<{ exists: boolean; counts?: MigrationCounts }>("/migration/stats", signal),
-    memories: (query: { tier?: Tier; project_id?: string; include_superseded?: boolean }, signal?: AbortSignal) =>
+    memories: (query: { tier?: Tier; project_id?: string; include_superseded?: boolean; scope?: MemoryScope }, signal?: AbortSignal) =>
       get<{ memories: EvidenceMemory[] }>("/migration/memories", signal, query),
-    addMemory: (body: { body: string; evidence_tier: Tier; project_id?: string; origin?: string }) =>
+    addMemory: (body: { body: string; evidence_tier: Tier; project_id?: string; origin?: string; scope?: MemoryScope }) =>
       send<{ memory: EvidenceMemory }>("/migration/memories", body),
-    supersedeMemory: (body: { old_id: EvidenceMemory["id"]; new_body: string; evidence_tier: Tier }) =>
+    supersedeMemory: (body: { old_id: EvidenceMemory["id"]; new_body: string; evidence_tier: Tier; scope?: MemoryScope }) =>
       send<{ memory: EvidenceMemory }>("/migration/memories/supersede", body),
     search: (query: { q: string; kind?: ArchiveKind; project_id?: string; limit?: number }) =>
       get<{ results: ArchiveHit[] }>("/migration/search", undefined, query),

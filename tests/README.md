@@ -585,6 +585,7 @@ Put a focused regression assertion here. Put reusable scripted scenarios, fake p
 | [`test_text_features_skill.py`](test_text_features_skill.py) | `features.custom` limit checks (kind, count, instruction length, state size), `featurize` column shape and NaN handling, Score normalization to [0, 1], test-split isolation until freeze, loader/sidecar/capability, and a kernel-cell round-trip against the loopback fake. |
 | [`test_judgment_llm_backend.py`](test_judgment_llm_backend.py) | Optional `LlmBackend`: three question types, non-JSON output, probabilities that do not sum to 1, unknown choice names, `charge_call` metering, `calibrated=False`, and a typesafe `unavailable` path that never calls `chat()`. |
 | [`test_target_druggability_skill.py`](test_target_druggability_skill.py) | Offline target-screening contracts: optional RDKit descriptors, incomplete and qualified evidence, endpoint separation, neutral reporting, and the documented recipe through the real Host facade, connectors, artifact store, and lineage. |
+| [`test_osd_gap_closure_backend.py`](test_osd_gap_closure_backend.py) | P1/P2 gap-closure regressions: engine token/wall-time reservation and deadline clamping, `narrate_actions` and budget-stop prose persistence, explicit auto-review gating, profile/archive authorization isolation, strict official OpenAI host check, and cross-page `v1_preview` REST projection. |
 
 - [`browser_editor.mjs`](browser_editor.mjs): Real conditional-editor actions, delayed reads, conflicts, lost saves, and refresh protection; shared by the browser matrix.
 

@@ -27,10 +27,20 @@ const COPY: Record<"en" | "zh", Record<string, string>> = {
   en: {
     "turn.stopped.user": "Stopped by user",
     "turn.stopped.autoBudget": "Stopped: the Auto Mode budget was reached",
+    "turn.stopped.loopDetected": "Stopped: loop detected",
+    "turn.stopped.wallTime": "Stopped: wall-time limit reached",
+    "turn.stopped.tokenLimit": "Stopped: token limit reached",
+    "turn.stopped.budgetUnknown": "Stopped: budget measurement unavailable",
+    "turn.stopped.budget": "Stopped: budget reached",
   },
   zh: {
     "turn.stopped.user": "已由用户停止",
     "turn.stopped.autoBudget": "已停止：已达到自动模式预算",
+    "turn.stopped.loopDetected": "已停止：检测到循环",
+    "turn.stopped.wallTime": "已停止：达到时间上限",
+    "turn.stopped.tokenLimit": "已停止：达到 Token 上限",
+    "turn.stopped.budgetUnknown": "已停止：预算计量不可用",
+    "turn.stopped.budget": "已停止：达到预算上限",
   },
 };
 
@@ -38,19 +48,58 @@ export function stoppedT(key: string): string {
   return (COPY[LANG] || COPY.en)[key] ?? COPY.en[key] ?? key;
 }
 
+export type StoppedReason =
+  | "user"
+  | "auto_budget"
+  | "loop_detected"
+  | "wall_time_s"
+  | "token_limit"
+  | "budget_measurement_unavailable"
+  | "budget_stopped";
+
 export type StoppedIdentity = {
-  reason: "user" | "auto_budget";
+  reason: StoppedReason;
   request_id?: string;
   execution_id?: string;
+};
+
+const STOPPED_REASONS: readonly StoppedReason[] = [
+  "user",
+  "auto_budget",
+  "loop_detected",
+  "wall_time_s",
+  "token_limit",
+  "budget_measurement_unavailable",
+  "budget_stopped",
+];
+
+const STOP_KEY: Record<StoppedReason, string> = {
+  user: "turn.stopped.user",
+  auto_budget: "turn.stopped.autoBudget",
+  loop_detected: "turn.stopped.loopDetected",
+  wall_time_s: "turn.stopped.wallTime",
+  token_limit: "turn.stopped.tokenLimit",
+  budget_measurement_unavailable: "turn.stopped.budgetUnknown",
+  budget_stopped: "turn.stopped.budget",
 };
 
 /** Accept only the allowlisted shape; anything else is not a marker. */
 export function cancelledIdentity(value: unknown): StoppedIdentity | null {
   if (!value || typeof value !== "object") return null;
   const raw = value as Record<string, unknown>;
-  const reason = raw.reason;
-  if (reason !== "user" && reason !== "auto_budget") return null;
-  const out: StoppedIdentity = { reason };
+  let reason = raw.reason;
+  if (reason === "engine_limit") {
+    reason =
+      raw.terminal_reason === "wall_time_limit"
+        ? "wall_time_s"
+        : raw.terminal_reason === "token_limit"
+          ? "token_limit"
+          : "budget_stopped";
+  }
+  if (typeof reason !== "string" || !STOPPED_REASONS.includes(reason as StoppedReason)) {
+    return null;
+  }
+  const out: StoppedIdentity = { reason: reason as StoppedReason };
   if (typeof raw.request_id === "string" && raw.request_id) {
     out.request_id = raw.request_id.slice(0, 96);
   }
@@ -68,13 +117,7 @@ export function stoppedMarker(identity: StoppedIdentity): HTMLElement {
   const ic = el("span", "ic");
   ic.innerHTML = STOP_ICON;
   box.appendChild(ic);
-  box.appendChild(
-    el(
-      "span",
-      "lbl",
-      stoppedT(identity.reason === "auto_budget" ? "turn.stopped.autoBudget" : "turn.stopped.user"),
-    ),
-  );
+  box.appendChild(el("span", "lbl", stoppedT(STOP_KEY[identity.reason])));
   return box;
 }
 

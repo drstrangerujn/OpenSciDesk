@@ -9,8 +9,8 @@ for that decision (CoreCoder-style: one small core, two thin loop bodies):
   ``r``/``R`` → R kernel) lives only here;
 - structured native tool calls take precedence over code through
   ``route_action`` so the control plane cannot race scientific execution;
-- the engine-owned ``finalize_response`` call is routed as a distinct terminal
-  action only when it is the sole native call in a reply;
+- engine-owned ``finalize_response`` and ``execute_cell`` calls are routed as
+  distinct actions only when they are the sole native call in a reply;
 - replies without native calls keep the existing fence extractor, so a quoted
   ```` ```tool ```` inside a cell can never hijack a turn;
 - the one-cell-per-step counter and the no-action nudge text live here so the
@@ -43,6 +43,7 @@ R_INFOS = ("r",)
 # literal here, at the routing boundary, so importing actions remains free of
 # registry/finalization implementation side effects.
 FINALIZE_RESPONSE_NAME = "finalize_response"
+EXECUTE_CELL_NAME = "execute_cell"
 
 
 @dataclass(frozen=True)
@@ -92,7 +93,14 @@ class FinalizeAction:
     call: NativeToolCall
 
 
-Action: TypeAlias = CodeCell | NativeToolBatch | FinalizeAction
+@dataclass(frozen=True)
+class ExecuteCellAction:
+    """One engine-owned request to run a scientific kernel cell."""
+
+    call: NativeToolCall
+
+
+Action: TypeAlias = CodeCell | NativeToolBatch | FinalizeAction | ExecuteCellAction
 
 
 def is_completion_only_cell(cell: CodeCell | str, language: str = "python") -> bool:
@@ -182,6 +190,8 @@ def route_action(
     )
     if len(calls) == 1 and calls[0].name == FINALIZE_RESPONSE_NAME:
         return FinalizeAction(calls[0])
+    if len(calls) == 1 and calls[0].name == EXECUTE_CELL_NAME:
+        return ExecuteCellAction(calls[0])
     if calls:
         return NativeToolBatch(calls)
     return extract_action(content)
@@ -255,7 +265,8 @@ MULTI_CELL_NOTE = (
 INCOMPLETE_CELL_NUDGE = (
     "[system] The previous model reply ended inside an incomplete code cell, "
     "so NOTHING from that cell was executed. Send one smaller, complete "
-    "```python or ```r cell beginning before its first required dependency. "
+    "```python or ```r cell or call execute_cell directly as the sole tool call. "
+    "Begin before the cell's first required dependency. "
     "Do not continue from or paste only the truncated tail."
 )
 
@@ -305,7 +316,7 @@ _ANNOUNCED_CELL = re.compile(
 
 # Native tools that do run code: a reply that names a cell next to one of them
 # is not a promise it broke.
-_CODE_RUNNING_TOOLS = frozenset({"exec_background"})
+_CODE_RUNNING_TOOLS = frozenset({"exec_background", EXECUTE_CELL_NAME})
 
 
 def unexecuted_cell_note(content: str, action: Action | None) -> str:
@@ -314,7 +325,7 @@ def unexecuted_cell_note(content: str, action: Action | None) -> str:
     It names the cell ``extract_action`` would have run had the reply carried
     no native calls, so it fires exactly when routing made that choice.
     """
-    if not isinstance(action, (NativeToolBatch, FinalizeAction)):
+    if not isinstance(action, (NativeToolBatch, FinalizeAction, ExecuteCellAction)):
         return ""
     cell = extract_action(content if isinstance(content, str) else "")
     if cell is None:

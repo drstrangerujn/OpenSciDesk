@@ -353,6 +353,8 @@ def _instance_secret_entries(data_dir: Path) -> list[tuple[str, str]]:
     # The daemon SQLite DB: its settings/connectors tables hold the LLM API
     # keys and MCP tokens that host.query's QUERY_DENYLIST deliberately hides.
     entries.append(("prefix", str(data_dir / "openai4s.db")))
+    entries.append(("prefix", str(data_dir / "osd_knowledge.db")))
+    entries.append(("prefix", str(data_dir / "osd_aside.db")))
     # The daemon's access token, which is a sibling of the DB rather than a
     # prefix of it -- so the entry above never covered it. Verified under an
     # enforced sandbox: the DB was blocked and this file was read. It is the
@@ -388,6 +390,87 @@ def _instance_secret_entries(data_dir: Path) -> list[tuple[str, str]]:
     return entries
 
 
+def _instance_data_dirs() -> tuple[Path, ...]:
+    """Resolve and deduplicate the known instance data directories."""
+
+    data_env = os.environ.get("OPENAI4S_DATA_DIR")
+    instance_dirs: list[Path] = []
+    if data_env:
+        instance_dirs.append(Path(data_env).expanduser())
+    instance_dirs.append(Path.home() / ".openai4s")
+    instance_dirs.append(Path.home() / ".openscidesk")
+    deduped: list[Path] = []
+    seen_dirs: set[str] = set()
+    for data_dir in instance_dirs:
+        try:
+            resolved = data_dir.resolve()
+        except OSError:
+            resolved = data_dir
+        key = str(resolved)
+        if key in seen_dirs:
+            continue
+        seen_dirs.add(key)
+        deduped.append(resolved)
+    return tuple(deduped)
+
+
+_MASKED_DATA_DIR_ALLOWED_SUBDIRS = (
+    "conda",
+    "environments",
+    "user-skills",
+    "imported_skills",
+    "dynamic-tools",
+    "venv",
+    ".venv",
+)
+
+
+def _masked_data_dir_isolation(
+    workspace: str | os.PathLike[str],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Mask whole instance data directories while keeping runtime/skill subtrees."""
+
+    try:
+        ws = Path(workspace).expanduser().resolve(strict=False)
+    except OSError:
+        ws = Path(workspace)
+    masked: list[Path] = []
+    for candidate in _instance_data_dirs():
+        if not candidate.is_dir():
+            continue
+        if candidate == ws or ws in candidate.parents:
+            continue
+        if any(parent == candidate or parent in candidate.parents for parent in masked):
+            continue
+        masked = [existing for existing in masked if candidate not in existing.parents]
+        masked.append(candidate)
+    allowed: list[Path] = []
+    for root in masked:
+        for name in _MASKED_DATA_DIR_ALLOWED_SUBDIRS:
+            sub = root / name
+            if not sub.is_dir():
+                continue
+            if sub == ws or sub in ws.parents or ws in sub.parents:
+                continue
+            if sub not in allowed and not any(p in sub.parents for p in allowed):
+                allowed.append(sub)
+        try:
+            py_prefix = Path(sys.prefix).expanduser().resolve(strict=False)
+        except OSError:
+            py_prefix = Path(sys.prefix)
+        if (
+            py_prefix.is_dir()
+            and root in py_prefix.parents
+            and py_prefix != ws
+            and py_prefix not in ws.parents
+            and ws not in py_prefix.parents
+            and py_prefix not in allowed
+            and not any(p in py_prefix.parents for p in allowed)
+        ):
+            allowed.append(py_prefix)
+    return tuple(str(path) for path in masked), tuple(str(path) for path in allowed)
+
+
 def _default_secret_read_denials(
     workspace: str | os.PathLike[str],
 ) -> tuple[tuple[str, str], ...]:
@@ -407,22 +490,7 @@ def _default_secret_read_denials(
     # with a custom data dir, a benchmark, the test suite, or a second daemon)
     # -- credentials equally sensitive whichever instance owns them. Resolve so
     # the two passes de-duplicate when the configured dir *is* the default.
-    data_env = os.environ.get("OPENAI4S_DATA_DIR")
-    instance_dirs: list[Path] = []
-    if data_env:
-        instance_dirs.append(Path(data_env).expanduser())
-    default_dir = Path.home() / ".openai4s"
-    instance_dirs.append(default_dir)
-    instance_dirs.append(Path.home() / ".openscidesk")
-    seen_dirs: set[str] = set()
-    for data_dir in instance_dirs:
-        try:
-            key = str(data_dir.resolve())
-        except OSError:
-            key = str(data_dir)
-        if key in seen_dirs:
-            continue
-        seen_dirs.add(key)
+    for data_dir in _instance_data_dirs():
         entries.extend(_instance_secret_entries(data_dir))
     # The git-ignored daemon .env, discovered the same way config._load_dotenv
     # walks for it.
@@ -615,18 +683,14 @@ def _bwrap_read_masks(deny_read: Sequence[tuple[str, str]]) -> list[str]:
 
     masks: list[str] = []
     seen: set[str] = set()
-    for kind, path in deny_read:
-        targets = [path]
-        if kind == "prefix":
-            targets = [path, path + "-wal", path + "-shm", path + "-journal"]
-        for target in targets:
-            if target in seen:
-                continue
-            seen.add(target)
-            if os.path.isdir(target):
-                masks.extend(["--tmpfs", target])
-            elif os.path.exists(target):
-                masks.extend(["--ro-bind", "/dev/null", target])
+    for _kind, target in deny_read:
+        if target in seen:
+            continue
+        seen.add(target)
+        if os.path.isdir(target):
+            masks.extend(["--tmpfs", target])
+        elif os.path.exists(target):
+            masks.extend(["--ro-bind", "/dev/null", target])
     return masks
 
 
@@ -653,6 +717,10 @@ def _bwrap_daemon_environ_mask() -> list[str]:
     return ["--ro-bind", "/dev/null", environ]
 
 
+def _path_is_or_under(path: str, root: str) -> bool:
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
 def wrap_bwrap_command(
     command: Sequence[str],
     *,
@@ -662,6 +730,8 @@ def wrap_bwrap_command(
     allow_raw_network: bool = False,
     deny_read: Sequence[tuple[str, str]] = (),
     read_isolation: KernelReadIsolation | None = None,
+    masked_data_dirs: Sequence[str | os.PathLike[str]] = (),
+    masked_dir_allowed: Sequence[str | os.PathLike[str]] = (),
     info_fd: int | None = None,
     seccomp_fd: int | None = None,
     new_session: bool = True,
@@ -670,11 +740,28 @@ def wrap_bwrap_command(
 
     workspace_s = str(workspace)
     temp_s = str(temp_dir)
+    workspace_resolved = str(Path(workspace_s).expanduser().resolve(strict=False))
+    temp_resolved = str(Path(temp_s).expanduser().resolve(strict=False))
     isolation = _workspace_isolation_paths(workspace, read_isolation)
     wsl_host = wsl.is_wsl()
     wsl_denials = wsl.read_denials() if wsl_host else ()
     isolation_roots = tuple(str(root) for root in isolation[1]) if isolation else ()
     allowed_roots = tuple(str(root) for root in isolation[2]) if isolation else ()
+    effective_masked_dirs = tuple(
+        str(Path(root).expanduser().resolve(strict=False))
+        for root in masked_data_dirs
+        if os.path.isdir(root)
+        and not any(
+            _path_is_or_under(
+                str(Path(root).expanduser().resolve(strict=False)), iso_root
+            )
+            for iso_root in isolation_roots
+        )
+        and str(Path(root).expanduser().resolve(strict=False)) != workspace_resolved
+        and not _path_is_or_under(
+            str(Path(root).expanduser().resolve(strict=False)), workspace_resolved
+        )
+    )
     wrapped = [
         str(executable),
         "--die-with-parent",
@@ -718,11 +805,31 @@ def wrap_bwrap_command(
         # so it remains available even after its parent was covered by tmpfs.
         for root in isolation_roots:
             wrapped.extend(["--tmpfs", root])
+    for root in effective_masked_dirs:
+        wrapped.extend(["--tmpfs", root])
     wrapped.extend(["--bind", workspace_s, workspace_s])
     for root in allowed_roots:
-        if root == str(Path(temp_s).resolve(strict=False)):
+        if root == temp_resolved:
             continue
         wrapped.extend(["--ro-bind", root, root])
+    masked_allowed_rebinds: list[str] = []
+    for raw_allowed in masked_dir_allowed:
+        allowed_s = str(Path(raw_allowed).expanduser().resolve(strict=False))
+        if not os.path.isdir(allowed_s):
+            continue
+        if not any(_path_is_or_under(allowed_s, m) for m in effective_masked_dirs):
+            continue
+        if (
+            _path_is_or_under(allowed_s, workspace_resolved)
+            or _path_is_or_under(workspace_resolved, allowed_s)
+            or _path_is_or_under(allowed_s, temp_resolved)
+            or _path_is_or_under(temp_resolved, allowed_s)
+        ):
+            continue
+        if any(_path_is_or_under(allowed_s, iso) for iso in allowed_roots):
+            continue
+        masked_allowed_rebinds.append(allowed_s)
+        wrapped.extend(["--ro-bind", allowed_s, allowed_s])
     wrapped.extend(["--bind", temp_s, temp_s])
     for _, path in wsl_denials:
         if path not in wsl.WRITABLE_MASKS and os.path.isdir(path):
@@ -733,9 +840,19 @@ def wrap_bwrap_command(
         # the exact trusted exception binds stay read-only.
         for root in isolation_roots:
             wrapped.extend(["--remount-ro", root])
+    for root in effective_masked_dirs:
+        wrapped.extend(["--remount-ro", root])
+    filtered_deny_read = [
+        (kind, path)
+        for kind, path in deny_read
+        if not any(_path_is_or_under(path, m) for m in effective_masked_dirs)
+        or _path_is_or_under(path, workspace_resolved)
+        or _path_is_or_under(path, temp_resolved)
+        or any(_path_is_or_under(path, allowed) for allowed in masked_allowed_rebinds)
+    ]
     # Mask secret paths after the workspace/temp binds (so a denial still wins
     # when the workspace nests a secret) and before --chdir/--.
-    wrapped.extend(_bwrap_read_masks(deny_read))
+    wrapped.extend(_bwrap_read_masks(filtered_deny_read))
     # ...and after `--proc /proc` above, which is what makes this reachable:
     # the mount would otherwise replace whatever was bound over it.
     if not isolation_roots and not wsl_host:
@@ -1092,6 +1209,8 @@ class KernelSandbox:
         owns_temp_dir: bool = False,
         deny_read: Sequence[tuple[str, str]] = (),
         read_isolation: KernelReadIsolation | None = None,
+        masked_data_dirs: Sequence[str | os.PathLike[str]] = (),
+        masked_dir_allowed: Sequence[str | os.PathLike[str]] = (),
     ) -> None:
         self.status = status
         self._executable = executable
@@ -1099,6 +1218,8 @@ class KernelSandbox:
         self._allow_raw_network = allow_raw_network
         self._owns_temp_dir = owns_temp_dir
         self._deny_read = tuple(deny_read)
+        self._masked_data_dirs = tuple(str(path) for path in masked_data_dirs)
+        self._masked_dir_allowed = tuple(str(path) for path in masked_dir_allowed)
         isolation = _workspace_isolation_paths(status.workspace, read_isolation)
         self._read_isolation = (
             KernelReadIsolation(
@@ -1182,6 +1303,8 @@ class KernelSandbox:
                 allow_raw_network=self._allow_raw_network,
                 deny_read=self._deny_read,
                 read_isolation=self._read_isolation,
+                masked_data_dirs=self._masked_data_dirs,
+                masked_dir_allowed=self._masked_dir_allowed,
                 info_fd=info_fd,
                 seccomp_fd=self._seccomp_file.fileno() if self._seccomp_file else None,
                 # The *spawner* owns the session here, not bubblewrap. Asking
@@ -1764,6 +1887,8 @@ def _run_self_test(
     runner: Runner,
     deny_read: Sequence[tuple[str, str]] = (),
     read_isolation: KernelReadIsolation | None = None,
+    masked_data_dirs: Sequence[str | os.PathLike[str]] = (),
+    masked_dir_allowed: Sequence[str | os.PathLike[str]] = (),
 ) -> tuple[bool, str]:
     token = f"{os.getpid()}-{threading.get_ident()}"
     workspace_file = workspace / f".openai4s-sandbox-test-{token}"
@@ -1853,6 +1978,8 @@ def _run_self_test(
             allow_raw_network=allow_raw_network,
             deny_read=deny_read,
             read_isolation=read_isolation,
+            masked_data_dirs=masked_data_dirs,
+            masked_dir_allowed=masked_dir_allowed,
             # The argv the runtime actually launches, flag for flag. This is
             # the gate that decides whether `auto` degrades visibly and whether
             # `enforce` fails closed, and its whole claim is that it proves the
@@ -1990,7 +2117,17 @@ def create_kernel_sandbox(
     # a best-effort hardening switch. `auto` may degrade for a single-user
     # scientific kernel, but a team kernel must never run when this boundary
     # is absent or its read-bypass self-test fails.
-    must_enforce = requested_mode == "enforce" or normalized_isolation is not None
+    proxy_origins = bool(os.environ.get("OPENAI4S_TRUSTED_PROXY_ORIGINS", "").strip())
+    host_env = os.environ.get("OPENAI4S_HOST", "").strip().lower()
+    non_loopback_host = bool(
+        host_env and host_env not in {"127.0.0.1", "::1", "localhost"}
+    )
+    must_enforce = (
+        requested_mode == "enforce"
+        or normalized_isolation is not None
+        or proxy_origins
+        or non_loopback_host
+    )
     if allow_raw_network is None:
         allow_network = _parse_bool(
             os.environ.get(_RAW_NETWORK_ENV), name=_RAW_NETWORK_ENV, default=False
@@ -1999,9 +2136,9 @@ def create_kernel_sandbox(
         allow_network = bool(allow_raw_network)
 
     if requested_mode == "off":
-        if normalized_isolation is not None:
+        if normalized_isolation is not None or proxy_origins or non_loopback_host:
             raise SandboxUnavailableError(
-                "team read isolation was requested, but "
+                "restricted isolation or external/proxy binding was requested, but "
                 f"{_SANDBOX_ENV}=off disables the required OS boundary"
             )
         return KernelSandbox(
@@ -2119,6 +2256,11 @@ def create_kernel_sandbox(
             allowed_roots=tuple(str(root) for root in isolation[2]),
         )
     deny_read = _default_secret_read_denials(workspace_path)
+    masked_data_dirs, masked_dir_allowed = (
+        _masked_data_dir_isolation(workspace_path)
+        if backend == "bubblewrap"
+        else ((), ())
+    )
     passed, self_test_detail = _run_self_test(
         backend=backend,
         executable=executable,
@@ -2128,6 +2270,8 @@ def create_kernel_sandbox(
         runner=runner,
         deny_read=deny_read,
         read_isolation=normalized_isolation,
+        masked_data_dirs=masked_data_dirs,
+        masked_dir_allowed=masked_dir_allowed,
     )
     if not passed:
         shutil.rmtree(temp_path, ignore_errors=True)
@@ -2179,6 +2323,8 @@ def create_kernel_sandbox(
         owns_temp_dir=True,
         deny_read=deny_read,
         read_isolation=normalized_isolation,
+        masked_data_dirs=masked_data_dirs,
+        masked_dir_allowed=masked_dir_allowed,
     )
 
 

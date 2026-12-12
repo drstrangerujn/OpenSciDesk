@@ -5,14 +5,31 @@ from __future__ import annotations
 import os
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 from ..effort import is_reasoning_model
 from ..messages import _openai_messages
 from ..models import LLMError, TransportError, status_is_retryable
 from ..resolve import keyless_endpoint
 from ..tooling import _apply_chat_tools, _assistant_message, _normalized_tool_call
-from ..transport import _BROWSER_UA, bind_call_context, streaming_refused
+from ..transport import (
+    _BROWSER_UA,
+    apply_opencode_headers,
+    bind_call_context,
+    streaming_refused,
+)
 from ..usage import RawUsage
+
+
+def _official_openai_host(base: str, *, allow_chatgpt: bool = False) -> bool:
+    parsed = urlsplit(base)
+    if parsed.scheme != "https":
+        return False
+    if parsed.port not in (None, 443):
+        return False
+    hostname = (parsed.hostname or "").rstrip(".").lower()
+    allowed = ("api.openai.com", "chatgpt.com") if allow_chatgpt else ("api.openai.com",)
+    return hostname in allowed
 
 
 def _chat_openai(
@@ -24,6 +41,7 @@ def _chat_openai(
     temperature,
     stop,
     on_delta=None,
+    on_reasoning=None,
     *,
     post_json,
     post_sse,
@@ -36,6 +54,8 @@ def _chat_openai(
         "model": model,
         "messages": _openai_messages(messages),
     }
+    if getattr(cfg, "prompt_cache_key", None) and _official_openai_host(base):
+        payload["prompt_cache_key"] = cfg.prompt_cache_key
     limit = max_tokens or cfg.max_tokens
     # Resolve effort before sampling: GPT-5.1/5.2/5.4 default to `none`, which
     # accepts temperature even though their token limit uses the newer key.
@@ -78,6 +98,7 @@ def _chat_openai(
         cfg.provider == "ollama" and keyless_endpoint(cfg.provider, model, base)
     ):
         headers["Authorization"] = f"Bearer {cfg.api_key}"
+    apply_opencode_headers(base, headers, cfg)
     # Real token streaming: when a delta callback is supplied AND streaming isn't
     # explicitly disabled, POST with `stream:true` and forward each token to
     # on_delta as it arrives, so prose renders live instead of one blob per turn.
@@ -93,6 +114,7 @@ def _chat_openai(
                 headers,
                 cfg,
                 on_delta,
+                on_reasoning=on_reasoning,
                 post_sse=post_sse,
             )
         except _StreamStartError:
@@ -215,7 +237,9 @@ def _fragment_index(fragment: dict, calls: dict[int, dict]) -> int:
     return latest
 
 
-def _chat_openai_stream(url, payload, headers, cfg, on_delta, *, post_sse) -> dict:
+def _chat_openai_stream(
+    url, payload, headers, cfg, on_delta, *, on_reasoning=None, post_sse
+) -> dict:
     payload["stream"] = True
     # Ask for a usage row on the terminal chunk (ignored by proxies that don't
     # grok it; harmless when unsupported).
@@ -292,6 +316,13 @@ def _chat_openai_stream(url, payload, headers, cfg, on_delta, *, post_sse) -> di
         if rc:
             state["output_committed"] = True
             reasoning.append(rc)
+            if on_reasoning:
+                try:
+                    on_reasoning(rc)
+                except LLMError:
+                    raise
+                except Exception:  # noqa: BLE001 — a UI callback must not kill the stream
+                    pass
         for fragment in delta.get("tool_calls") or ():
             state["output_committed"] = True
             index = _fragment_index(fragment, state["tool_calls"])

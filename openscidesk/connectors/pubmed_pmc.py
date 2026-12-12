@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import os
 import re
+import threading
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from typing import Any, Iterable, Mapping
 
-from . import ConnectorError, Transport, request, request_json
+from . import ConnectorError, ConnectorHTTPError, Transport, request, request_json
 
 __all__ = ["fetch_pmc_fulltext_sections", "search_pubmed"]
 
@@ -16,6 +18,56 @@ _EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 _BIOC = "https://www.ncbi.nlm.nih.gov/research/bionlp/RESTful/pmcoa.cgi/BioC_json"
 _DEFAULT_TIMEOUT = 30.0
 _RETRACTION_TYPES = ("retracted publication", "retraction of publication")
+_NCBI_RATE_LOCK = threading.Lock()
+_NCBI_LAST_REQUEST_AT = 0.0
+_NCBI_RETRY_DELAYS: tuple[float, ...] = (0.6, 1.2, 2.4)
+_NCBI_SLEEP = time.sleep
+
+
+def _pace_ncbi(url: str) -> None:
+    global _NCBI_LAST_REQUEST_AT
+    if not str(url).startswith(_EUTILS):
+        return
+    min_interval = 0.12 if _api_key() else 0.38
+    with _NCBI_RATE_LOCK:
+        now = time.monotonic()
+        wait = (_NCBI_LAST_REQUEST_AT + min_interval) - now
+        if wait > 0:
+            _NCBI_SLEEP(wait)
+            now = time.monotonic()
+        _NCBI_LAST_REQUEST_AT = now
+
+
+def _is_retryable_ncbi_error(exc: BaseException) -> bool:
+    if isinstance(exc, ConnectorHTTPError):
+        return exc.status in (429, 503)
+    code = getattr(exc, "code", None)
+    if code is None:
+        resp = getattr(exc, "response", None)
+        code = getattr(resp, "status_code", None)
+    if code in (429, 503):
+        return True
+    low = str(exc).lower()
+    return "429" in low or "too many requests" in low or "503" in low
+
+
+def _ncbi_request(
+    url: str, *, transport: Transport | None, timeout: float, as_json: bool = False
+) -> Any:
+    is_live = transport is None or getattr(transport, "__name__", "") == "_rich_fetch"
+    delays = _NCBI_RETRY_DELAYS if is_live else ()
+    for attempt in range(len(delays) + 1):
+        if is_live:
+            _pace_ncbi(url)
+        try:
+            if as_json:
+                return request_json(url, transport=transport, timeout=timeout)
+            return request(url, transport=transport, timeout=timeout)
+        except Exception as exc:  # noqa: BLE001
+            if _is_retryable_ncbi_error(exc) and attempt < len(delays):
+                _NCBI_SLEEP(delays[attempt])
+                continue
+            raise
 
 
 def _api_key() -> str | None:
@@ -198,7 +250,7 @@ def search_pubmed(
             "sort": "relevance",
         }
     )
-    payload = request_json(search_url, transport=transport, timeout=timeout)
+    payload = _ncbi_request(search_url, transport=transport, timeout=timeout, as_json=True)
     result = payload.get("esearchresult") if isinstance(payload, Mapping) else None
     ids = result.get("idlist") if isinstance(result, Mapping) else None
     if not isinstance(ids, list):
@@ -210,7 +262,7 @@ def search_pubmed(
     fetch_url = f"{_EUTILS}/efetch.fcgi?" + _with_key(
         {"db": "pubmed", "id": ",".join(pmids), "retmode": "xml", "rettype": "abstract"}
     )
-    response = request(fetch_url, transport=transport, timeout=timeout)
+    response = _ncbi_request(fetch_url, transport=transport, timeout=timeout)
     try:
         root = ET.fromstring(response.text)
     except ET.ParseError as exc:
@@ -234,7 +286,7 @@ def _resolve_pmcid(identifier: str, transport: Transport | None, timeout: float)
         {"db": "pubmed", "id": value, "retmode": "xml", "rettype": "abstract"}
     )
     try:
-        response = request(fetch_url, transport=transport, timeout=timeout)
+        response = _ncbi_request(fetch_url, transport=transport, timeout=timeout)
         root = ET.fromstring(response.text)
     except (ConnectorError, ET.ParseError):
         return value

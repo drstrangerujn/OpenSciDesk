@@ -12,6 +12,9 @@ from openai4s.agent.actions import (
     NativeToolBatch,
     is_completion_only_cell,
 )
+from openai4s.artifact_paths import (
+    is_internal_plumbing_artifact as _is_internal_plumbing_path,
+)
 from openai4s.server.urls import completion_artifact_url
 
 _CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
@@ -52,10 +55,22 @@ def response_language(text: Any) -> str:
 #: Why a turn ended ``cancelled``. ``user`` covers an explicit Stop over REST
 #: or the socket; ``auto_budget`` is an Auto Mode budget denial, which ends the
 #: turn through the same cancel signal but was nobody's Stop.
-CANCEL_REASONS = ("user", "auto_budget")
+CANCEL_REASONS = (
+    "user",
+    "auto_budget",
+    "loop_detected",
+    "wall_time_s",
+    "token_limit",
+    "budget_stopped",
+    "budget_exhausted",
+    "budget_measurement_unavailable",
+    "quota_exceeded",
+)
 
 
-def cancellation_marker(reason: str, language: str = "en") -> str:
+def cancellation_marker(
+    reason: str, language: str = "en", *, terminal_reason: str | None = None
+) -> str:
     """The durable, user-visible line that closes a cancelled turn.
 
     A turn stopped mid-Cell otherwise reopens with nothing after the
@@ -63,6 +78,43 @@ def cancellation_marker(reason: str, language: str = "en") -> str:
     the stopped cell is still running.
     """
     zh = language == "zh"
+    specific = str(terminal_reason or reason or "")
+    if specific == "loop_detected":
+        return (
+            "_已停止：检测到重复无进展循环。_"
+            if zh
+            else "_Stopped: repeated no-progress loop detected._"
+        )
+    if specific in {"wall_time_s", "wall_time_limit"}:
+        return (
+            "_已停止：自动模式运行超时。_"
+            if zh
+            else "_Stopped: the Auto Mode time limit was reached._"
+        )
+    if specific == "token_limit":
+        return (
+            "_已停止：本轮运行达到 Token 上限。_"
+            if zh
+            else "_Stopped: this turn reached its token limit._"
+        )
+    if specific == "budget_exhausted":
+        return (
+            "_已停止：自动模式配额已用尽。_"
+            if zh
+            else "_Stopped: the Auto Mode budget was exhausted._"
+        )
+    if specific == "budget_measurement_unavailable":
+        return (
+            "_已停止：自动模式预算计量不可用。_"
+            if zh
+            else "_Stopped: Auto Mode budget measurement is unavailable._"
+        )
+    if specific == "quota_exceeded":
+        return (
+            "_已停止：模型配额已用尽。_"
+            if zh
+            else "_Stopped: quota exceeded._"
+        )
     if reason == "auto_budget":
         return (
             "_已停止：已达到自动模式预算。_"
@@ -375,6 +427,8 @@ def _artifact_lines(
         if not isinstance(artifact, dict):
             continue
         name = str(artifact.get("filename") or "artifact")
+        if (artifact.get("priority") or 0) < 0 or _is_internal_plumbing_path(name):
+            continue
         version_id = artifact.get("version_id") or artifact.get("latest_version_id")
         ident = str(artifact.get("artifact_id") or artifact.get("id") or "")
         target = completion_artifact_url(

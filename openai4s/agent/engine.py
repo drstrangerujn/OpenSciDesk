@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import inspect
+import math
+import time
 from copy import deepcopy
 from dataclasses import replace
 from typing import Any, Callable, Iterable, Mapping, Sequence, cast
+
+from openai4s.agent.compaction import estimate_tokens
+from openai4s.llm.models import LLMDeadlineExceeded, StreamTimeoutError
+from openai4s.llm.usage import measured_total
 
 from .actions import announced_cell_note, route_action, unexecuted_cell_note
 from .events import (
     ActionRouted,
     OutcomeProduced,
+    ReasoningDelta,
     ReplyReceived,
     RunFinished,
     RunStarted,
@@ -69,6 +77,47 @@ def _detach_tool_spec(spec: Any) -> Mapping[str, Any]:
     return value
 
 
+def _cached_read_tokens(usage: Mapping[str, Any]) -> int:
+    for key in ("cache_read", "cache_read_input_tokens", "cached_tokens"):
+        val = usage.get(key)
+        if type(val) is int and val > 0:
+            return val
+    for detail_key in ("input_tokens_details", "prompt_tokens_details"):
+        details = usage.get(detail_key)
+        if isinstance(details, Mapping):
+            val = details.get("cached_tokens")
+            if type(val) is int and val > 0:
+                return val
+    return 0
+
+
+def _reply_token_budget(usage: Mapping[str, Any]) -> int:
+    measured: int | None = measured_total(usage)
+    if measured is not None:
+        total = measured
+    else:
+        # Custom ModelPorts can return the public usage mapping without transport
+        # evidence. Its counts can stop this local loop, never enter a billing ledger.
+        def count(name: str, alias: str = "") -> int:
+            value = usage.get(name, usage.get(alias))
+            return value if type(value) is int and value >= 0 else 0
+
+        total = max(
+            count("total_tokens"),
+            count("input_tokens", "prompt_tokens") + count("output_tokens", "completion_tokens"),
+        )
+    # Prompt-cache reads repeat the unchanged prefix on every tool-calling step
+    # of a long research session. Counting cached reads at 100% weight aborts a
+    # normal 150k-context session after 3 tool calls; charge uncached input +
+    # output (floored at output tokens) instead.
+    cached = _cached_read_tokens(usage)
+    if cached > 0:
+        out = usage.get("output_tokens", usage.get("completion_tokens"))
+        floor_out = out if type(out) is int and out > 0 else 0
+        return max(floor_out, total - cached)
+    return total
+
+
 class AgentEngine:
     """Coordinate context, model, routing, execution, and terminal states."""
 
@@ -84,9 +133,19 @@ class AgentEngine:
         reply_interceptor: ReplyInterceptor | None = None,
         tool_schema_provider: Callable[[RunState], Sequence[Any]] | None = None,
         max_turns: int = 32,
+        max_wall_time_s: float | None = None,
+        max_total_tokens: int | None = None,
     ) -> None:
         if max_turns < 0:
             raise ValueError("max_turns must be non-negative")
+        if max_wall_time_s is not None and (
+            not math.isfinite(max_wall_time_s) or max_wall_time_s < 0
+        ):
+            raise ValueError("max_wall_time_s must be finite and non-negative")
+        if max_total_tokens is not None and max_total_tokens < 0:
+            raise ValueError("max_total_tokens must be non-negative")
+        self.max_wall_time_s = max_wall_time_s
+        self.max_total_tokens = max_total_tokens
         self.model = model
         self.executor = executor
         self.context_policy = context_policy or PassthroughContext()
@@ -198,6 +257,16 @@ class AgentEngine:
                 completion=completion,
                 stop_reason="submitted",
             )
+        budget_reason = self._budget_stop(state)
+        if budget_reason:
+            return EngineStep(
+                state.turn,
+                tuple(dict(m) for m in state.messages),
+                None,
+                None,
+                None,
+                stop_reason=budget_reason,
+            )
         circuit = self._circuit(state)
         if circuit.tripped:
             return EngineStep(
@@ -231,15 +300,61 @@ class AgentEngine:
         elif callable(decision_hook):
             decision_hook(turn, prepared)
 
+        # Context preparation or tool projection may have exhausted the engine
+        # wall-clock deadline or token budget (including prompt reservation);
+        # stop before issuing another model request.
+        budget_reason = self._budget_stop(state, reserve_prompt=True)
+        if budget_reason:
+            return EngineStep(
+                turn,
+                prepared,
+                None,
+                None,
+                None,
+                stop_reason=budget_reason,
+            )
+
         def on_delta(text: str) -> None:
             self.event_sink.emit(TextDelta(text, turn))
 
+        def on_reasoning(text: str) -> None:
+            self.event_sink.emit(ReasoningDelta(text, turn))
+
         raw_reply = sampled_reply
         if raw_reply is None:
-            raw_reply = self.model.complete(state.messages, on_delta)
+            try:
+                params = inspect.signature(self.model.complete).parameters.values()
+                accepts_reasoning = any(
+                    p.name == "on_reasoning" or p.kind is inspect.Parameter.VAR_KEYWORD
+                    for p in params
+                )
+            except (ValueError, TypeError):
+                accepts_reasoning = False
+            try:
+                if accepts_reasoning:
+                    raw_reply = cast(Any, self.model).complete(
+                        state.messages, on_delta, on_reasoning=on_reasoning
+                    )
+                else:
+                    raw_reply = self.model.complete(state.messages, on_delta)
+            except (LLMDeadlineExceeded, StreamTimeoutError):
+                if (
+                    self.max_wall_time_s is not None
+                    and self._budget_stop(state) == "wall_time_limit"
+                ):
+                    return EngineStep(
+                        turn, prepared, None, None, None, stop_reason="wall_time_limit"
+                    )
+                raise
         reply = self._reply(raw_reply)
-        if reply.finish_reason == "cancelled":
-            return EngineStep(turn, prepared, None, None, None, stop_reason="cancelled")
+        if self.max_total_tokens is not None:
+            state.metadata["_engine_tokens_used"] = (
+                state.metadata.get("_engine_tokens_used", 0) + _reply_token_budget(reply.usage)
+            )
+        if reply.finish_reason in ("cancelled", "wall_time_limit", "token_limit"):
+            return EngineStep(
+                turn, prepared, None, None, None, stop_reason=reply.finish_reason
+            )
         intercepted = self.reply_interceptor.intercept(reply, state)
         if intercepted is not None:
             reply = self._reply(intercepted)
@@ -250,7 +365,29 @@ class AgentEngine:
         state.last_action = action
         circuit.observe_routed_action(action, reply)
         self.event_sink.emit(ActionRouted(action, turn))
-        outcome = self.executor.execute(action, reply, state)
+        # A paid reply can exhaust either budget. Close any declared tool calls
+        # in history without starting their side effects after the limit.
+        budget_reason = self._budget_stop(state)
+        if budget_reason:
+            notice = f"[Observation] Action was not executed: {budget_reason}."
+            messages = tuple(
+                {
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "wire_id": call.wire_id,
+                    "name": call.name,
+                    "content": notice,
+                    "is_error": True,
+                }
+                for call in reply.tool_calls
+            )
+            outcome = ExecutionOutcome(
+                history_messages=messages or ({"role": "user", "content": notice},),
+                observation=notice,
+                stop_reason=budget_reason,
+            )
+        else:
+            outcome = self.executor.execute(action, reply, state)
         if not isinstance(outcome, ExecutionOutcome):
             raise TypeError("executor must return ExecutionOutcome")
         outcome = self._note_unexecuted_cell(
@@ -289,7 +426,41 @@ class AgentEngine:
                 completion=completion,
                 stop_reason="submitted",
             )
-        return EngineStep(turn, prepared, reply, action, outcome)
+        return EngineStep(
+            turn, prepared, reply, action, outcome, stop_reason=self._budget_stop(state)
+        )
+
+    def _budget_stop(
+        self, state: RunState, *, reserve_prompt: bool = False
+    ) -> str | None:
+        """Evaluate engine wall-time and outer-reply token ceilings.
+
+        ``max_total_tokens`` accumulates ``_reply_token_budget`` across outer
+        ``AgentEngine`` model replies and halts before starting another call or
+        executing another routed action once reached.
+        """
+        if self.max_wall_time_s is not None:
+            now = time.monotonic()
+            started = state.metadata.setdefault("_engine_started_monotonic", now)
+            deadline = float(started) + float(self.max_wall_time_s)
+            state.metadata["_engine_deadline_monotonic"] = deadline
+            if now >= deadline:
+                return "wall_time_limit"
+        if self.max_total_tokens is not None:
+            remaining_tokens = max(
+                0,
+                int(self.max_total_tokens) - int(state.metadata.get("_engine_tokens_used", 0)),
+            )
+            state.metadata["_engine_remaining_tokens"] = remaining_tokens
+            if remaining_tokens <= 0:
+                return "token_limit"
+            if reserve_prompt:
+                prompt_est = estimate_tokens(state.messages)
+                remaining_output = max(0, remaining_tokens - prompt_est)
+                state.metadata["_engine_remaining_output_tokens"] = remaining_output
+                if remaining_output <= 0:
+                    return "token_limit"
+        return None
 
     def _state(
         self,

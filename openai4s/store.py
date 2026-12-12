@@ -47,6 +47,7 @@ All timestamps are epoch-ms. Booleans are 0/1. One DB per data_dir.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -2684,6 +2685,21 @@ class Store:
             # read mmap I/O while keeping journal_mode and synchronous durable.
             self._conn.execute("PRAGMA cache_size = -65536")
             self._conn.execute("PRAGMA temp_store = MEMORY")
+            # Opt-in WAL: the default rollback journal is untouched unless the
+            # operator asks for WAL explicitly. FULL durability is preserved.
+            # SQLite persists journal_mode=WAL in the database header once
+            # enabled, so unsetting OPENAI4S_SQLITE_WAL leaves an existing WAL
+            # database in WAL mode until explicitly reset offline via
+            # ``PRAGMA journal_mode = DELETE``.
+            if os.environ.get("OPENAI4S_SQLITE_WAL", "").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            ):
+                self._conn.execute("PRAGMA busy_timeout = 5000")
+                self._conn.execute("PRAGMA journal_mode = WAL")
+                self._conn.execute("PRAGMA synchronous = FULL")
             try:
                 self._conn.execute("PRAGMA mmap_size = 268435456")
             except sqlite3.Error:
@@ -3136,6 +3152,27 @@ class Store:
         **fields: Any,
     ) -> dict[str, Any]:
         return self._completion_deliveries.bind_imported_message(**fields)
+
+    def get_message_preview(
+        self,
+        root_frame_id: str,
+        message_id: str,
+        *,
+        branch_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        visible = self.list_branch_message_boundaries(
+            root_frame_id,
+            branch_id=branch_id,
+            limit=None,
+        )
+        for row in visible:
+            if row.get("message_id") == message_id:
+                return {
+                    "message_id": row["message_id"],
+                    "content": row["content"],
+                    "created_at": row["created_at"],
+                }
+        return None
 
     def list_messages(
         self,
@@ -4287,6 +4324,7 @@ class Store:
         preserve_content_type: bool = False,
         reuse_policy: str = "any",
         reuse_matching_head: bool = False,
+        priority: int = 0,
     ) -> dict:
         return self._artifacts.record_cell_artifact(
             path=path,
@@ -4306,12 +4344,279 @@ class Store:
             preserve_content_type=preserve_content_type,
             reuse_policy=reuse_policy,
             reuse_matching_head=reuse_matching_head,
+            priority=priority,
         )
 
     def commit_artifact_upload(self, **fields) -> dict:
         """Thin facade for the upload repository's cross-store transaction."""
 
         return self._artifacts.commit_artifact_upload(**fields)
+
+    def commit_review_revision_bundle(
+        self,
+        *,
+        entries: Sequence[Mapping[str, Any]],
+        source: Mapping[str, Any],
+        frame_id: str,
+        root_frame_id: str,
+        project_id: str,
+        producing_cell_id: str,
+        branch_id: str | None = None,
+        v2_message: Mapping[str, Any] | None = None,
+        publish_files: Callable[[Sequence[dict[str, Any]]], dict[str, str] | None] | None = None,
+        journal_key: str | None = None,
+        journal_payload: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically publish multi-file review artifacts, lineage edges, and v2 message."""
+
+        import uuid as _uuid
+
+        encoded_source = json.dumps(dict(source), ensure_ascii=False)
+        resolved_branch = branch_id or root_frame_id
+        planned: list[dict[str, Any]] = []
+        committed_message: dict[str, Any] | None = None
+
+        with self._lock:
+            explicit_scope, resolved_root, resolved_project = (
+                self._artifacts._resolve_artifact_write_scope(
+                    frame_id=frame_id,
+                    root_frame_id=root_frame_id,
+                    project_id=project_id,
+                )
+            )
+            now = self._artifacts._clock_ms()
+            try:
+                self._conn.execute("SAVEPOINT async_review_bundle")
+                for entry in entries:
+                    existing = entry.get("existing")
+                    filename = str(
+                        existing.get("filename")
+                        if existing is not None
+                        else entry["filename"]
+                    )
+                    content_type = entry.get("content_type")
+                    path = str(entry["path"])
+                    size_bytes = int(entry["size_bytes"])
+                    checksum = str(entry["checksum"])
+                    snapshot_path = entry.get("snapshot_path")
+                    version_id = str(
+                        entry.get("version_id") or f"v-{_uuid.uuid4().hex[:12]}"
+                    )
+                    if existing is not None:
+                        artifact_id = str(existing["artifact_id"])
+                        expected_prev_vid = entry.get("expected_previous_version_id")
+                        expected_prev_updated = entry.get("expected_previous_updated_at")
+                        current = self._conn.execute(
+                            "SELECT project_id,root_frame_id,latest_version_id,updated_at "
+                            "FROM artifacts WHERE artifact_id=?",
+                            (artifact_id,),
+                        ).fetchone()
+                        if current is None:
+                            raise KeyError(f"no such artifact {artifact_id!r}")
+                        row_root = resolved_root if explicit_scope else current["root_frame_id"]
+                        row_project = resolved_project if explicit_scope else current["project_id"]
+                        if (
+                            current["root_frame_id"] is not None
+                            and row_root is not None
+                            and current["root_frame_id"] != row_root
+                        ):
+                            raise ValueError("artifact belongs to a different root frame")
+                        if (
+                            current["root_frame_id"] is not None
+                            and current["project_id"] != row_project
+                        ):
+                            raise ValueError("artifact belongs to a different project")
+                        if (
+                            current["latest_version_id"] != expected_prev_vid
+                            or current["updated_at"] != expected_prev_updated
+                        ):
+                            raise RuntimeError("artifact changed before review publication")
+                        self._conn.execute(
+                            "INSERT INTO artifact_versions(version_id,artifact_id,filename,"
+                            "content_type,size_bytes,checksum,path,snapshot_path,"
+                            "producing_cell_id,frame_id,created_at,env_snapshot_id,source) "
+                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (
+                                version_id,
+                                artifact_id,
+                                filename,
+                                content_type,
+                                size_bytes,
+                                checksum,
+                                path,
+                                snapshot_path,
+                                producing_cell_id,
+                                frame_id,
+                                now,
+                                None,
+                                encoded_source,
+                            ),
+                        )
+                        self._conn.execute(
+                            "UPDATE artifacts SET latest_version_id=?,updated_at=? "
+                            "WHERE artifact_id=?",
+                            (version_id, now, artifact_id),
+                        )
+                        if expected_prev_vid:
+                            self._conn.execute(
+                                "INSERT INTO lineage_edges(edge_id,input_version_id,"
+                                "output_version_id,producing_cell_id,frame_id,created_at) "
+                                "VALUES(?,?,?,?,?,?)",
+                                (
+                                    f"e-{_uuid.uuid4().hex[:12]}",
+                                    expected_prev_vid,
+                                    version_id,
+                                    producing_cell_id,
+                                    frame_id,
+                                    now,
+                                ),
+                            )
+                    else:
+                        artifact_id = str(
+                            entry.get("artifact_id") or f"a-{_uuid.uuid4().hex[:12]}"
+                        )
+                        root_clause = (
+                            "root_frame_id=?"
+                            if resolved_root is not None
+                            else "root_frame_id IS NULL"
+                        )
+                        root_args = (resolved_root,) if resolved_root is not None else ()
+                        raced = self._conn.execute(
+                            "SELECT 1 FROM artifacts WHERE filename=? AND project_id=? "
+                            f"AND {root_clause} LIMIT 1",
+                            (filename, resolved_project, *root_args),
+                        ).fetchone()
+                        if raced is not None:
+                            raise RuntimeError(
+                                "artifact appeared before review publication"
+                            )
+                        self._conn.execute(
+                            "INSERT INTO artifact_versions(version_id,artifact_id,filename,"
+                            "content_type,size_bytes,checksum,path,snapshot_path,"
+                            "producing_cell_id,frame_id,created_at,env_snapshot_id,source) "
+                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (
+                                version_id,
+                                artifact_id,
+                                filename,
+                                content_type,
+                                size_bytes,
+                                checksum,
+                                path,
+                                snapshot_path,
+                                producing_cell_id,
+                                frame_id,
+                                now,
+                                None,
+                                encoded_source,
+                            ),
+                        )
+                        self._conn.execute(
+                            "INSERT INTO artifacts(artifact_id,project_id,root_frame_id,"
+                            "filename,content_type,is_user_upload,priority,"
+                            "latest_version_id,created_at,updated_at) "
+                            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                            (
+                                artifact_id,
+                                resolved_project,
+                                resolved_root,
+                                filename,
+                                content_type,
+                                0,
+                                0,
+                                version_id,
+                                now,
+                                now,
+                            ),
+                        )
+                    ver_count_row = self._conn.execute(
+                        "SELECT COUNT(*) AS c FROM artifact_versions WHERE artifact_id=?",
+                        (artifact_id,),
+                    ).fetchone()
+                    planned.append(
+                        {
+                            "artifact_id": artifact_id,
+                            "version_id": version_id,
+                            "filename": filename,
+                            "path": path,
+                            "content_type": content_type,
+                            "size_bytes": size_bytes,
+                            "checksum": checksum,
+                            "created_at": now,
+                            "version_number": int(ver_count_row["c"] if ver_count_row else 1),
+                        }
+                    )
+
+                if v2_message is not None:
+                    msg_now = self._frames._clock_ms()
+                    msg_id = f"m-{_uuid.uuid4().hex[:12]}"
+                    seq_row = self._conn.execute(
+                        "SELECT COALESCE(MAX(seq),-1)+1 AS s FROM messages "
+                        "WHERE root_frame_id=?",
+                        (root_frame_id,),
+                    ).fetchone()
+                    seq = int(seq_row["s"] if seq_row else 0)
+                    msg_meta = v2_message.get("metadata")
+                    msg_content = str(v2_message.get("content") or "")
+                    self._conn.execute(
+                        "INSERT INTO messages(message_id,root_frame_id,branch_id,frame_id,"
+                        "seq,role,content,metadata,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                        (
+                            msg_id,
+                            root_frame_id,
+                            resolved_branch,
+                            frame_id,
+                            seq,
+                            "assistant",
+                            msg_content,
+                            json.dumps(dict(msg_meta), ensure_ascii=False) if msg_meta else None,
+                            msg_now,
+                        ),
+                    )
+                    committed_message = {
+                        "message_id": msg_id,
+                        "root_frame_id": root_frame_id,
+                        "branch_id": resolved_branch,
+                        "seq": seq,
+                        "role": "assistant",
+                        "content": msg_content,
+                        "created_at": msg_now,
+                    }
+
+                if publish_files is not None:
+                    snapshot_updates = publish_files(planned) or {}
+                    for item in planned:
+                        final_snap = snapshot_updates.get(item["version_id"])
+                        if final_snap:
+                            self._conn.execute(
+                                "UPDATE artifact_versions SET snapshot_path=? "
+                                "WHERE version_id=?",
+                                (final_snap, item["version_id"]),
+                            )
+                            item["snapshot_path"] = final_snap
+
+                if journal_key and journal_payload is not None:
+                    self._conn.execute(
+                        "INSERT INTO settings(key,value,updated_at) VALUES(?,?,?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, "
+                        "updated_at=excluded.updated_at",
+                        (
+                            str(journal_key),
+                            json.dumps(dict(journal_payload), ensure_ascii=False),
+                            now,
+                        ),
+                    )
+
+                self._conn.execute("RELEASE SAVEPOINT async_review_bundle")
+                self._conn.commit()
+            except BaseException:
+                try:
+                    self._conn.execute("ROLLBACK TO SAVEPOINT async_review_bundle")
+                    self._conn.execute("RELEASE SAVEPOINT async_review_bundle")
+                except sqlite3.Error:
+                    self._conn.rollback()
+                raise
+        return {"artifacts": planned, "message": committed_message}
 
     def artifact_by_scope_filename(self, *args, **kwargs) -> dict | None:
         """Thin facade for exact nullable-root upload lookup."""
@@ -4597,6 +4902,24 @@ class Store:
 
     def delete_setting_if_value(self, key: str, expected_value: str) -> bool:
         return self._settings.delete_if_value(key, expected_value)
+
+    def list_settings_with_prefix(self, prefix: str) -> list[tuple[str, str]]:
+        escaped = (
+            str(prefix)
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT key, value FROM settings WHERE key LIKE ? ESCAPE '\\'",
+                (f"{escaped}%",),
+            ).fetchall()
+        return [
+            (str(row["key"]), str(row["value"]))
+            for row in rows
+            if row["value"] is not None
+        ]
 
     # --- web shares (public read-only snapshots) -------------------------
     def get_share(self, share_id: str) -> dict | None:

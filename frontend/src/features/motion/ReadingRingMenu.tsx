@@ -1,9 +1,16 @@
 /**
  * Floating circular reading progress ring + session outline jump menu (`ReadingRingMenu`).
  * Uses module `@preact/signals` (zero Preact hooks) so Shell unit tests render cleanly.
+ *
+ * MWG P1 consolidation: this ring is the workspace's ONE compact scroll
+ * progress indicator — the former `#osd-scroll-progress` top bar folded into
+ * it, and the outline menu carries the "jump to bottom" action so the floating
+ * controls never stack.
  */
 import { signal } from "@preact/signals";
+import { t } from "../../i18n/runtime";
 import { LANG } from "../../i18n/runtime";
+import { down } from "../messages/scroll";
 import { prefersReducedMotion } from "./sliding";
 
 export interface ReadingProgressState {
@@ -143,12 +150,34 @@ export function ReadingRingMenu() {
                   <span class="osd-reading-menu-lbl">{item.label}</span>
                 </button>
               ))}
+              <span class="osd-reading-menu-fade" aria-hidden="true" />
             </div>
           ) : (
             <div class="osd-reading-menu-empty">
               {zh ? "暂无可跳转标题或提问" : "No headings or prompts yet"}
             </div>
           )}
+          <button
+            type="button"
+            role="menuitem"
+            class="osd-reading-menu-jump"
+            onClick={() => {
+              closeOutline();
+              down(true);
+            }}
+          >
+            <svg width="12" height="12" viewBox="0 0 20 20" aria-hidden="true">
+              <path
+                d="M4 7.5 10 13.5 16 7.5"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+            {t("scroll.jumpBottom")}
+          </button>
         </div>
       ) : null}
       <button

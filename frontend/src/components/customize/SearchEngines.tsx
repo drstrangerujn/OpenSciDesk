@@ -159,6 +159,8 @@ function EngineRow({
               onInput={(e) => setKey((e.target as HTMLInputElement).value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
+                  // An Enter that confirms a pinyin candidate must not save the key.
+                  if (e.isComposing || e.keyCode === 229) return;
                   e.preventDefault();
                   void saveKey();
                 }

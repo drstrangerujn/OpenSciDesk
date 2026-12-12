@@ -13,6 +13,7 @@ import {
   filesIndexLoading,
   filesOrigin,
   filesQuery,
+  showInternalArtifacts,
 } from "../../features/artifacts/state";
 import { renderFilesGrid } from "../../features/artifacts/ui";
 import { FILES_PAGE_SIZE } from "../../features/artifacts/types";
@@ -39,6 +40,16 @@ function applyOrigin(origin: FilesOrigin): void {
 
 function applyType(value: string): void {
   setFilesContentType(value);
+  void browseFiles({ reset: true }).then(() => renderFilesGrid());
+}
+
+/**
+ * Plumbing receipts and job logs stay out of the grid until this is on.
+ * The listing itself is re-browsed so frame scope recomputes from the session
+ * array under the new visibility instead of only re-filtering the old page.
+ */
+function applyInternalVisible(value: boolean): void {
+  showInternalArtifacts.value = value;
   void browseFiles({ reset: true }).then(() => renderFilesGrid());
 }
 
@@ -141,6 +152,14 @@ export function FilesPanel() {
             </button>
           ))}
         </span>
+        <label class="files-internal-toggle" title={filesT("files.showInternal")}>
+          <input
+            type="checkbox"
+            checked={showInternalArtifacts.value}
+            onChange={(e) => applyInternalVisible((e.currentTarget as HTMLInputElement).checked)}
+          />
+          <span>{filesT("files.showInternal")}</span>
+        </label>
       </div>
       {currentListing && filesIndexError.value ? <div class="files-index-note">{filesIndexError.value}</div> : null}
       <div id="results-list" class="files-grid" />

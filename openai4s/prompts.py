@@ -100,7 +100,11 @@ Use the `search_skills` tool to retrieve full recipes; you may fan out several
 queries. You may ONLY use a skill you actually retrieved here — NEVER invent,
 assume, or half-remember a skill. Load skills only when the task is ANALYTICAL
 (real data/domain work); skip retrieval for trivial or purely conversational
-turns."""
+turns. If the user explicitly instructs you not to use skills, workflows, or
+templates and to write custom analysis code directly, obey that instruction
+immediately and skip `search_skills` and `load_skill` for that analysis task
+(only load host infrastructure skills if strictly required to dispatch remote
+compute)."""
 
 # --- exact text extraction (render<->source mapping) ---------------------
 # Contract: whatever you output must appear VERBATIM in the raw source —

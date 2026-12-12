@@ -3,6 +3,7 @@
 import atexit
 import copy
 import functools
+import json
 import os
 import re
 import shutil
@@ -189,19 +190,38 @@ if str(_REPO) not in sys.path:
 # directory exists.
 
 
+_REAL_DATA_DIRS_ENV = "_OPENAI4S_TEST_REAL_DATA_DIRS"
+_SUITE_FLOOR_ENV = "_OPENAI4S_TEST_SUITE_FLOOR"
+_IS_XDIST_WORKER = bool(os.environ.get("PYTEST_XDIST_WORKER"))
+
+
 def _real_data_dirs() -> tuple[Path, ...]:
-    """Where this developer's data lives, read before any fixture moves it."""
+    """Resolve protected roots before redirecting the suite to scratch space."""
 
     roots: list[Path] = []
-    # An exported OPENAI4S_DATA_DIR is the real data dir just as much as the
-    # default is; the per-test fixture only shadows it.
-    exported = os.environ.get("OPENAI4S_DATA_DIR")
-    if exported:
-        roots.append(Path(exported).expanduser())
+    inherited = os.environ.get(_REAL_DATA_DIRS_ENV)
+    if inherited:
+        for item in json.loads(inherited):
+            if item:
+                roots.append(Path(item).expanduser())
+    if not _IS_XDIST_WORKER:
+        # A nested controller can inherit protected roots and export new ones.
+        # Only the previous controller's scratch floor should be skipped.
+        floor = os.environ.get(_SUITE_FLOOR_ENV)
+        floor_path = Path(floor).expanduser().resolve() if floor else None
+        for var in ("OPENAI4S_DATA_DIR", "OPENSCIDESK_DATA_DIR"):
+            exported = os.environ.get(var)
+            if exported:
+                path = Path(exported).expanduser().resolve()
+                if path != floor_path:
+                    roots.append(path)
     try:
-        roots.append(Path.home() / ".openai4s")
+        home = Path.home()
     except RuntimeError:  # no resolvable home directory
         pass
+    else:
+        roots.append(home / ".openai4s")
+        roots.append(home / ".openscidesk")
     return tuple(dict.fromkeys(root.resolve() for root in roots))
 
 
@@ -248,6 +268,11 @@ class _RealDataDirGuard:
 
 
 _REAL_DATA_DIR_GUARD = _RealDataDirGuard(_real_data_dirs())
+if not _IS_XDIST_WORKER:
+    # Workers inherit these roots after the controller replaces the exports.
+    os.environ[_REAL_DATA_DIRS_ENV] = json.dumps(
+        [str(root) for root in _REAL_DATA_DIR_GUARD.roots]
+    )
 
 
 # The per-test redirect in `isolated_openai4s_home` is function-scoped, but
@@ -264,6 +289,9 @@ _REAL_DATA_DIR_GUARD = _RealDataDirGuard(_real_data_dirs())
 # would refuse every pre-redirect Store in scratch space.
 _SUITE_DATA_DIR = tempfile.mkdtemp(prefix="openai4s-suite-data-")
 os.environ["OPENAI4S_DATA_DIR"] = _SUITE_DATA_DIR
+if not _IS_XDIST_WORKER:
+    os.environ[_SUITE_FLOOR_ENV] = _SUITE_DATA_DIR
+os.environ.pop("OPENSCIDESK_DATA_DIR", None)
 atexit.register(shutil.rmtree, _SUITE_DATA_DIR, ignore_errors=True)
 
 
@@ -343,6 +371,7 @@ def isolated_openai4s_home(tmp_path, monkeypatch):
         {v for names in config_mod._NATIVE_KEY_ENV.values() for v in names}
     ):
         monkeypatch.delenv(native, raising=False)
+    monkeypatch.delenv("OPENSCIDESK_DATA_DIR", raising=False)
     monkeypatch.setenv("OPENAI4S_DATA_DIR", str(tmp_path / "openai4s-data"))
     monkeypatch.setenv("OPENAI4S_LLM_PROVIDER", "deepseek")
     monkeypatch.setenv("OPENAI4S_DEEPSEEK_API_KEY", "test-key")

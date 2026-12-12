@@ -60,7 +60,8 @@ export async function api(
 
 /** Exact configuration routes used by Customize; probes and jobs stay excluded. */
 const CONFIG_POSTS = new Set([
-  "/model-profiles", "/model-profiles/batch", "/connectors", "/permissions", "/permissions/reset",
+  "/model-profiles", "/model-profiles/batch", "/osd/models/profiles/batch-delete",
+  "/osd/models/opencode/sync", "/connectors", "/permissions", "/permissions/reset",
   "/config/llm", "/search/config",
   "/compute/remote",
 ]);

@@ -25,7 +25,10 @@ from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
 
+from openscidesk.migration.cjk_fts import cjk_index_text, cjk_match_expression
+
 KNOWLEDGE_DB_NAME = "osd_knowledge.db"
+_MEMORY_FTS_VERSION = "cjk_bigram_v2"
 
 MEMORY_SCOPES = ("profile", "project", "artifact", "frame")
 
@@ -220,6 +223,27 @@ def knowledge_db_path(data_dir: Path | str) -> Path:
     return Path(data_dir).expanduser() / KNOWLEDGE_DB_NAME
 
 
+def _open_read_only(path: Path) -> sqlite3.Connection:
+    path = path.resolve()
+    uri = path.as_uri() + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        conn.execute("PRAGMA schema_version").fetchone()
+    except sqlite3.Error as exc:
+        conn.close()
+        # SQLite needs to initialize WAL sidecars even on a read-only open.
+        # A sealed directory without a WAL already has all pages in the DB.
+        if (
+            "readonly database" not in str(exc)
+            or path.parent.stat().st_mode & 0o222
+            or path.with_name(path.name + "-wal").exists()
+        ):
+            raise
+        conn = sqlite3.connect(uri + "&immutable=1", uri=True)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -322,41 +346,65 @@ def imported_store_id(source_id: str) -> str:
     return source_id if source_id.startswith("mem_") else f"operon_mem_{source_id}"
 
 
+def _fts_exists(conn: sqlite3.Connection) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='osd_memory_text'"
+    ).fetchone() is not None
+
+
+def _uses_cjk_fts(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT value FROM osd_meta WHERE key='memory_fts_version'"
+    ).fetchone()
+    return row is not None and row[0] == _MEMORY_FTS_VERSION
+
+
+def rebuild_memory_fts(conn: sqlite3.Connection) -> int:
+    """Replace and populate the memory index in a single transaction."""
+    # A savepoint also permits compaction to include this in its transaction.
+    conn.execute("SAVEPOINT rebuild_memory_fts")
+    try:
+        for suffix in ("add", "edit", "remove"):
+            conn.execute(f"DROP TRIGGER IF EXISTS osd_memory_text_{suffix}")
+        conn.execute("DROP TABLE IF EXISTS osd_memory_text")
+        conn.execute(
+            "CREATE VIRTUAL TABLE osd_memory_text USING fts5(body, tokenize='unicode61')"
+        )
+        conn.execute(
+            "CREATE TRIGGER osd_memory_text_remove AFTER DELETE ON osd_memories "
+            "BEGIN DELETE FROM osd_memory_text WHERE rowid = old.id; END"
+        )
+        rows = conn.execute("SELECT id, body FROM osd_memories")
+        indexed = conn.executemany(
+            "INSERT INTO osd_memory_text(rowid, body) VALUES (?, ?)",
+            ((rowid, cjk_index_text(body)) for rowid, body in rows),
+        ).rowcount
+        conn.execute(
+            "INSERT INTO osd_meta(key, value) VALUES ('memory_fts_version', ?)"
+            " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (_MEMORY_FTS_VERSION,),
+        )
+    except BaseException:
+        conn.execute("ROLLBACK TO rebuild_memory_fts")
+        raise
+    finally:
+        conn.execute("RELEASE rebuild_memory_fts")
+    return indexed
+
+
 def _fts_ready(conn: sqlite3.Connection) -> bool:
-    if conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE name='osd_memory_text'"
-    ).fetchone():
+    if _fts_exists(conn):
         return True
-    # Build once, then keep the external-content index in the writer's own
-    # transaction, including bulk imports. Minimal SQLite builds use overlap.
-    with conn:
-        conn.execute("BEGIN IMMEDIATE")
-        if conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE name='osd_memory_text'"
-        ).fetchone():
-            return True
-        try:
-            conn.execute(
-                "CREATE VIRTUAL TABLE osd_memory_text USING fts5(body, content='osd_memories', content_rowid='id')"
-            )
-        except sqlite3.OperationalError as exc:
-            if "no such module: fts5" in str(exc):
-                return False
-            raise
-        conn.execute("INSERT INTO osd_memory_text(osd_memory_text) VALUES ('rebuild')")
-        conn.execute(
-            "CREATE TRIGGER osd_memory_text_add AFTER INSERT ON osd_memories BEGIN "
-            "INSERT INTO osd_memory_text(rowid,body) VALUES (new.id,new.body); END"
-        )
-        conn.execute(
-            "CREATE TRIGGER osd_memory_text_edit AFTER UPDATE OF body ON osd_memories BEGIN "
-            "INSERT INTO osd_memory_text(osd_memory_text,rowid,body) VALUES ('delete',old.id,old.body); "
-            "INSERT INTO osd_memory_text(rowid,body) VALUES (new.id,new.body); END"
-        )
-        conn.execute(
-            "CREATE TRIGGER osd_memory_text_remove AFTER DELETE ON osd_memories BEGIN "
-            "INSERT INTO osd_memory_text(osd_memory_text,rowid,body) VALUES ('delete',old.id,old.body); END"
-        )
+    # Recheck under the write lock when two first recalls race initialization.
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not _fts_exists(conn):
+                rebuild_memory_fts(conn)
+    except sqlite3.OperationalError as exc:
+        if "no such module: fts5" in str(exc):
+            return False
+        raise
     return True
 
 
@@ -401,7 +449,15 @@ def _age(timestamp, now):
     return f"{hours}h ago" if hours else "<1h ago"
 
 
-def _scope_subject(scope, artifact_id, frame_id):
+def _scope_subject(scope, artifact_id, frame_id, project_id=None):
+    if scope == "profile" and (
+        (project_id is not None and str(project_id).strip())
+        or (artifact_id is not None and str(artifact_id).strip())
+        or (frame_id is not None and str(frame_id).strip())
+    ):
+        raise ValueError(
+            "profile scope cannot be bound to a project, artifact, or frame"
+        )
     if scope == "artifact" and not artifact_id:
         raise ValueError("artifact scope requires artifact_id")
     if scope == "frame" and not frame_id:
@@ -437,7 +493,9 @@ class EvidenceMemory:
         if not text:
             raise ValueError("memory body must be a non-empty string")
         scope = normalized_scope(scope)
-        _scope_subject(scope, artifact_id, frame_id)
+        if scope == "profile" and project_id == "":
+            project_id = None
+        _scope_subject(scope, artifact_id, frame_id, project_id)
         now = now_iso()
         cursor = conn.execute(
             "INSERT INTO osd_memories(project_id, artifact_id, frame_id, source_frame_id,"
@@ -463,6 +521,14 @@ class EvidenceMemory:
             "SELECT * FROM osd_memories WHERE id=?", (cursor.lastrowid,)
         ).fetchone()
         memory = _memory_row(row)
+        # Legacy external-content indexes require the exact source body for
+        # their delete/update triggers, so their own insert trigger owns them.
+        if _fts_exists(conn) and _uses_cjk_fts(conn):
+            conn.execute("DELETE FROM osd_memory_text WHERE rowid = ?", (memory["id"],))
+            conn.execute(
+                "INSERT INTO osd_memory_text(rowid, body) VALUES (?, ?)",
+                (memory["id"], cjk_index_text(text)),
+            )
         if store is not None:
             project, block, content = workbench_projection(memory)
             try:
@@ -563,13 +629,24 @@ class EvidenceMemory:
                 old_memory = _memory_row(old)
                 project, _, _ = workbench_projection(old_memory)
                 if (
+                    old["scope"] == "profile"
+                    and project_id is not None
+                    and str(project_id).strip()
+                ):
+                    raise ValueError(
+                        "profile scope cannot be bound to a project, artifact, or frame"
+                    )
+                if (
                     project_id is not None
                     and old["scope"] != "profile"
                     and str(project_id) not in (old["project_id"], project)
                 ):
                     raise KeyError(f"memory not found in project: {old_id}")
+                norm_expected_scope = (
+                    normalized_scope(scope) if scope is not None else None
+                )
                 for field, expected in (
-                    ("scope", scope),
+                    ("scope", norm_expected_scope),
                     ("artifact_id", artifact_id),
                     ("frame_id", frame_id),
                 ):
@@ -680,9 +757,11 @@ class EvidenceMemory:
         limit=6,
         now=None,
         max_body_chars=None,
+        include_profile: bool = True,
     ) -> list[dict]:
         limit = min(100, max(0, int(limit)))
-        if not limit or not knowledge_db_path(self._data_dir).is_file():
+        db_path = knowledge_db_path(self._data_dir)
+        if not limit or not db_path.is_file():
             return []
         if isinstance(artifact_ids, str):
             artifact_ids = [artifact_ids]
@@ -692,9 +771,10 @@ class EvidenceMemory:
             project[len("operon_") :] if project.startswith("operon_") else project
         )
         scope_sql = [
-            "scope='profile'",
-            "(scope='project' AND (project_id IS NOT NULL OR ?='default'))",
+            "(lower(trim(m.scope))='project' AND (m.project_id IS NOT NULL OR ?='default'))",
         ]
+        if include_profile:
+            scope_sql.insert(0, "(lower(trim(m.scope))='profile' AND m.project_id IS NULL)")
         scope_args = [project]
         if frame_id:
             scope_sql.append("(scope='frame' AND frame_id=?)")
@@ -703,11 +783,16 @@ class EvidenceMemory:
             placeholders = ",".join("?" for _ in artifacts)
             scope_sql.append(f"(scope='artifact' AND artifact_id IN ({placeholders}))")
             scope_args.extend(artifacts)
-        terms = list(
-            dict.fromkeys(re.findall(r"\w+", str(query_text or "")[:4096].casefold()))
-        )[:32]
-        conn = connect_knowledge_db(self._data_dir)
+        query_text = str(query_text or "")[:4096]
+        terms = list(dict.fromkeys(re.findall(r"\w+", query_text.casefold())))[:32]
+        conn = _open_read_only(db_path)
         try:
+            conn.execute("BEGIN")
+            if terms and not _fts_exists(conn):
+                conn.close()
+                conn = connect_knowledge_db(self._data_dir)
+                _fts_ready(conn)
+                conn.execute("BEGIN")
             join = ""
             rank = "0.0"
             projection = "m.*"
@@ -720,12 +805,19 @@ class EvidenceMemory:
                 args.append(max(0, int(max_body_chars)))
             overlap = "0.0"
             if terms:
-                if _fts_ready(conn):
+                match = ""
+                if _fts_exists(conn):
+                    match = (
+                        cjk_match_expression(query_text, require_all=False)
+                        if _uses_cjk_fts(conn)
+                        else " OR ".join(f'"{term}"' for term in terms)
+                    )
+                if match:
                     join = (
                         " LEFT JOIN (SELECT rowid,rank AS score FROM osd_memory_text "
                         " WHERE osd_memory_text MATCH ?) AS hit ON hit.rowid=m.id "
                     )
-                    args.append(" OR ".join(f'"{term}"' for term in terms))
+                    args.append(match)
                     rank = "coalesce(hit.score,0)"
                 # Tokenizers do not necessarily segment Chinese words or
                 # preserve punctuation. Literal substrings also break BM25 ties.
@@ -737,13 +829,21 @@ class EvidenceMemory:
                     )
                     overlap = "overlap(m.body)"
             args.extend([project, origin_project, *scope_args, limit])
+            scope_gate = (
+                "((lower(trim(m.scope))='profile' AND m.project_id IS NULL) "
+                "OR (lower(trim(m.scope))!='profile' AND "
+                "(m.project_id IS NULL OR m.project_id=? OR (m.source_id IS NOT NULL AND m.project_id=?))))"
+                if include_profile
+                else "(lower(trim(m.scope))!='profile' AND "
+                "(m.project_id IS NULL OR m.project_id=? OR (m.source_id IS NOT NULL AND m.project_id=?)))"
+            )
             rows = conn.execute(
                 f"SELECT {projection} FROM osd_memories m"
                 + join
                 + " WHERE superseded_by IS NULL "
                 " AND evidence_tier IN ('stated','observed','inferred') AND "
-                "(scope='profile' OR project_id IS NULL OR project_id=? OR "
-                "(source_id IS NOT NULL AND project_id=?)) AND ("
+                + scope_gate
+                + " AND ("
                 + " OR ".join(scope_sql)
                 + ") "
                 "ORDER BY CASE evidence_tier WHEN 'stated' THEN 0 WHEN 'observed' THEN 1 ELSE 2 END, "
@@ -771,6 +871,7 @@ class EvidenceMemory:
         limit=6,
         max_chars=2000,
         now=None,
+        include_profile: bool = True,
     ) -> str:
         opening, closing = "<memory_recall>\n", "\n</memory_recall>"
         remaining = int(max_chars) - len(opening) - len(closing)
@@ -785,6 +886,7 @@ class EvidenceMemory:
             limit=limit,
             now=now,
             max_body_chars=remaining + 1,
+            include_profile=include_profile,
         ):
             label = f"[{memory['scope']}] [{memory['evidence_tier']}] {escape(memory['age'])} — "
             budget = remaining - len(label) - bool(lines)

@@ -28,7 +28,11 @@ class Node {
   open = false;
   scrollIntoView = vi.fn();
   classList = { add: vi.fn(), remove: vi.fn() };
-  set innerHTML(_html: string) { this.children = []; this.textContent = ""; }
+  set innerHTML(_html: string) { this.children = []; this.textContent = ""; }  replaceChildren(...nodes: unknown[]): void {
+    this.innerHTML = "";
+    for (const node of nodes) this.appendChild(node as never);
+  }
+
   setAttribute(key: string, value: string) { this.attributes[key] = value; }
   getAttribute(key: string) { return this.attributes[key] ?? null; }
   appendChild(child: Node) { child.parentElement = this; this.children.push(child); return child; }

@@ -58,6 +58,8 @@ export type LiveStream = {
   toolMeta: HTMLElement | null;
   toolHandle: StreamingPreHandle | null;
   thought?: HTMLElement;
+  /** The ephemeral `reasoning_chunk` disclosure (stream.ts feedReasoning). */
+  reasoning?: { details: HTMLDetailsElement; text: Text };
   _stableAt: number;
   _mdCut: MdCutState;
   _dirty: boolean;
@@ -75,7 +77,7 @@ function ensureDual(st: LiveStream): void {
   // sealed/tail and the cut state describing text that is no longer shown.
   if (st.sealed && st.tail && st.sealed.parentNode === st.md) return;
   resetMdState(st);
-  st.md.innerHTML = "";
+  st.md.replaceChildren();
   st.sealed = el("div", "md-sealed");
   st.tail = el("div", "md-tail");
   st.md.appendChild(st.sealed);
@@ -256,10 +258,54 @@ export function scheduleRender(st: LiveStream): void {
 export function sealText(st: LiveStream | null): void {
   if (!st || !st.md) return;
   settleThought(st);
+  collapseReasoning(st);
   flushRender(st, true);
   st.md.classList.remove("cursor");
   st.md.classList.remove("is-streaming");
   resetMdState(st);
+}
+
+/**
+ * The `reasoning_chunk` viewer is ephemeral: once prose seals it collapses and
+ * stops pulsing. Chunks stay readable on demand until the turn's node leaves
+ * the document; they are never part of the persisted answer.
+ */
+function collapseReasoning(st: LiveStream): void {
+  const details = st.reasoning?.details;
+  if (!details) return;
+  details.removeAttribute("open");
+  details.dataset.live = "false";
+}
+
+/**
+ * Provider reasoning chunks stream into a collapsible `<details>` block above
+ * the live bubble. Chunks append through a Text node — never innerHTML — and
+ * the block only ever lives inside the current stream wrapper.
+ */
+export function feedReasoning(chunk: string, event?: WsMessage | null): void {
+  const add = String(chunk || "");
+  if (!add) return;
+  const st = ensure();
+  if (!st) return;
+  rememberCandidateIdentity(st.wrap, event);
+  let reasoning = st.reasoning;
+  if (!reasoning || !reasoning.details.isConnected) {
+    const details = el("details", "live-reasoning") as HTMLDetailsElement;
+    const summary = el("summary", "live-reasoning-summary");
+    summary.appendChild(el("span", "live-reasoning-dot"));
+    summary.appendChild(el("span", "live-reasoning-label", t("reasoning.live.title")));
+    const pre = el("pre", "live-reasoning-text");
+    const text = document.createTextNode("");
+    pre.appendChild(text);
+    details.appendChild(summary);
+    details.appendChild(pre);
+    st.wrap.insertBefore(details, st.wrap.firstChild);
+    reasoning = { details, text };
+    st.reasoning = reasoning;
+  }
+  reasoning.details.dataset.live = "true";
+  reasoning.text.appendData(add);
+  down();
 }
 
 /** app.js:5452-5460. */

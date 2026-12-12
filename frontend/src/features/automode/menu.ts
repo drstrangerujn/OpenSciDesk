@@ -179,7 +179,7 @@ function bodyFor(status: AutoModeStatus): HTMLElement[] {
 
 /** Paint `status` into the block. Exported for the language-switch repaint and tests. */
 export function paintAutoModeBlock(node: HTMLElement, status: AutoModeStatus = autoModeStatus()): void {
-  node.innerHTML = "";
+  node.replaceChildren();
   node.dataset.phase = status.phase;
   node.setAttribute("aria-busy", status.phase === "loading" ? "true" : "false");
   node.appendChild(el("div", "am-title", autoModeT("autoMode.block")));

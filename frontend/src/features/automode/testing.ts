@@ -78,6 +78,11 @@ export class FakeEl {
     return this.children[0] || null;
   }
 
+  replaceChildren(...nodes: FakeEl[]): void {
+    this.textContent = "";
+    for (const node of nodes) this.appendChild(node);
+  }
+
   appendChild<T extends FakeEl>(child: T): T {
     child.parent = this;
     this.children.push(child);

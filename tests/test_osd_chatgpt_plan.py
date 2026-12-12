@@ -594,3 +594,189 @@ def test_plan_catalog_failure_and_interrupted_stream_are_refusals(
     with pytest.raises(chatgpt_plan.PlanAccessError) as exc:
         _chat_responses([], cfg, cfg.base_url, cfg.model, 10, 0, None, post_sse=stream)
     assert exc.value.state == "catalog_unavailable"
+
+
+def test_fast_model_detection_plan_only_quota_and_reviewer_low_effort(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.delenv("OPENAI4S_LLM_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI4S_DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI4S_LLM_PROVIDER", "chatgpt")
+
+    from openai4s.config import Config
+    from openai4s.llm import chatgpt_plan as plan_mod, provider_specs
+    from openai4s.server.model_profiles import ModelProfileService
+    from openai4s.store import Store
+    from openscidesk import chatgpt_plan_auth as auth_mod
+    from openscidesk.dual_slot.profiles import (
+        ModelSlotConfig,
+        _is_fast_model,
+        effective_max_repair_rounds,
+        is_chatgpt_plan_only,
+        resolve_reviewer_selection,
+    )
+    from openscidesk.dual_slot.routes import handle, load_profiles
+
+    for fast_name in ("gpt-6-luna", "gpt-5-mini", "gpt-5-nano", "gpt-spark"):
+        assert _is_fast_model(fast_name) is True
+    assert _is_fast_model("gpt-6.2-sol") is False
+
+    catalog_reply = {
+        "models": [
+            {
+                "slug": "gpt-6.2-sol",
+                "display_name": "GPT-6.2 Sol",
+                "visibility": "list",
+                "priority": 1,
+                "default_reasoning_level": "medium",
+                "supported_reasoning_levels": [
+                    {"effort": "low", "description": "Fast"},
+                    {"effort": "medium", "description": "Balanced"},
+                    {"effort": "high", "description": "Deep"},
+                ],
+            },
+            {
+                "slug": "gpt-6-luna",
+                "display_name": "GPT-6 Luna",
+                "visibility": "list",
+                "priority": 2,
+                "default_reasoning_level": "medium",
+                "supported_reasoning_levels": [
+                    {"effort": "low", "description": "Fast"},
+                    {"effort": "medium", "description": "Balanced"},
+                ],
+            },
+            {
+                "slug": "gpt-fixed-mini",
+                "display_name": "GPT Fixed Mini",
+                "visibility": "list",
+                "priority": 3,
+                "supported_reasoning_levels": [],
+            },
+        ]
+    }
+    monkeypatch.setattr(auth_mod, "plan_access_token", lambda *_a, **_k: "plan-tok")
+    monkeypatch.setattr(
+        auth_mod,
+        "plan_status",
+        lambda *_a, **_k: {"status": "connected", "available": True, "account_id": "account-1"},
+    )
+
+    class Reply:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def read(self, _):
+            return json.dumps(catalog_reply).encode("utf-8")
+
+    monkeypatch.setattr(
+        plan_mod, "build_opener", lambda *_: SimpleNamespace(open=lambda *_a, **_k: Reply())
+    )
+    plan_mod.clear_plan_catalog()
+    try:
+        cfg = Config(data_dir=tmp_path)
+        store = Store(cfg.db_path)
+        ModelProfileService(store, cfg, providers=provider_specs)
+        profiles = load_profiles(store, cfg)
+        assert is_chatgpt_plan_only(profiles) is True
+        slots = ModelSlotConfig.load(store, cfg.data_dir)
+        assert effective_max_repair_rounds(slots, profiles, explicit_slots=False) == 2
+        assert effective_max_repair_rounds(slots, profiles, explicit_slots=True) == 5
+
+        author = profiles["chatgpt_plan:gpt-6.2-sol"]
+        resolved = resolve_reviewer_selection(slots, profiles, author_profile=author)
+        assert resolved["selection"] == "automatic"
+        assert resolved["profile"].model == "gpt-6-luna"
+
+        sent_payloads = []
+
+        def capture_sse(url, payload, headers, timeout, consume):
+            sent_payloads.append(payload)
+            consume({"type": "response.output_text.delta", "delta": "ok"})
+            consume({"type": "response.completed", "response": {"output": []}})
+
+        reviewer_cfg = LLMConfig(
+            provider="chatgpt_plan",
+            oauth_data_dir=tmp_path,
+            model="gpt-6-luna",
+            review_profile_id="chatgpt_plan:gpt-6-luna",
+        )
+        _chat_responses(
+            [{"role": "user", "content": "audit"}],
+            reviewer_cfg,
+            reviewer_cfg.base_url,
+            reviewer_cfg.model,
+            256,
+            0,
+            None,
+            post_sse=capture_sse,
+        )
+        assert sent_payloads[-1]["reasoning"] == {"effort": "low"}
+
+        # Models without supported_reasoning_levels omit reasoning.effort cleanly.
+        fixed_cfg = LLMConfig(
+            provider="chatgpt_plan",
+            oauth_data_dir=tmp_path,
+            model="gpt-fixed-mini",
+            review_profile_id="chatgpt_plan:gpt-fixed-mini",
+        )
+        _chat_responses(
+            [{"role": "user", "content": "audit"}],
+            fixed_cfg,
+            fixed_cfg.base_url,
+            fixed_cfg.model,
+            256,
+            0,
+            None,
+            post_sse=capture_sse,
+        )
+        assert "reasoning" not in sent_payloads[-1]
+
+        # Test web-login routes + auto-activation of top plan model.
+        monkeypatch.setattr(
+            auth_mod,
+            "start_web_login",
+            lambda *_a, **_k: {
+                "attempt_id": "att-xyz",
+                "mode": "loopback",
+                "state": "pending",
+                "start_url": "http://127.0.0.1:41234/start/tok",
+                "authorization_url": "https://auth.openai.com/api/accounts/authorize?x=1",
+                "redirect_uri": "http://127.0.0.1:41234/auth/callback",
+                "expires_in": 300,
+            },
+        )
+        monkeypatch.setattr(
+            auth_mod,
+            "complete_web_login",
+            lambda *_a, **_k: {"available": True, "status": "connected"},
+        )
+        observed = []
+        handler = SimpleNamespace(
+            _body=lambda: {"mode": "loopback"},
+            _json=lambda body, code: observed.append((code, body)),
+            _team_identity=SimpleNamespace(is_admin=True),
+        )
+        assert handle(handler, "POST", "/chatgpt-plan/login/start", {}, cfg, store, None)
+        assert observed.pop()[1]["attempt_id"] == "att-xyz"
+
+        handler._body = lambda: {
+            "attempt_id": "att-xyz",
+            "callback_url": "http://127.0.0.1:41234/auth/callback?code=c&state=s",
+        }
+        assert handle(handler, "POST", "/chatgpt-plan/login/complete", {}, cfg, store, None)
+        code, body = observed.pop()
+        assert code == 200
+        assert body["activated_profile_id"] == "chatgpt_plan:gpt-6.2-sol"
+        assert store.get_setting("active_model_profile") == "chatgpt_plan:gpt-6.2-sol"
+
+        assert handle(handler, "GET", "/slots", {}, cfg, store, None)
+        _, slots_body = observed.pop()
+        assert slots_body["plan_only"] is True
+        assert slots_body["effective_max_repair_rounds"] == 2
+        assert slots_body["effective_reviewer_profile_id"] == "chatgpt_plan:gpt-6-luna"
+    finally:
+        plan_mod.clear_plan_catalog()

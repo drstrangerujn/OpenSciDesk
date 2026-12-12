@@ -288,7 +288,7 @@ function hidePopup(): void {
   const b = $("#composer-ac");
   if (!b) return;
   b.classList.add("hidden");
-  b.innerHTML = "";
+  b.replaceChildren();
 }
 
 export function acClose(): void {
@@ -366,7 +366,7 @@ function syncHint(): void {
 export function acRender(): void {
   const box = ensureComposerAc();
   if (!box) return;
-  box.innerHTML = "";
+  box.replaceChildren();
   const list = el("div", "ac-list");
   ac.items.forEach((it, i) => {
     const row = el("div", "ac-item" + (i === ac.idx ? " on" : ""));

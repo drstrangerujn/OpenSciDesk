@@ -2966,7 +2966,11 @@ class ComputeManager:
             )
         out = check.stdout.decode("utf-8", "replace").strip()
         if out == "RUNNING":
-            return {"status": "running", "job_id": job["job_id"]}
+            return {
+                "status": "running",
+                "job_id": job["job_id"],
+                "hint": "job still running on remote host — call compute_result again (optionally with wait_seconds=15); hpc/<job_id>/ outputs are harvested after completion",
+            }
         if out == "NORC":
             # The process is gone but left no exit code: OOM-killed, host
             # rebooted, or SIGKILLed. Reporting success here is exactly the

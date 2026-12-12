@@ -98,7 +98,11 @@ class FakeEl {
       text = text.replace(/<[^>]+>/g, "");
     } while (text !== previous);
     this._text = text;
+  }  replaceChildren(...nodes: unknown[]): void {
+    this.innerHTML = "";
+    for (const node of nodes) this.appendChild(node as never);
   }
+
 
   syncHidden(): void {
     this.offsetParent = this.classList.contains("hidden") ? null : this;

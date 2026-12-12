@@ -938,6 +938,10 @@ describe("Notebook immutable output selection", () => {
     attrs: Record<string, string> = {};
     constructor(public tag: string) {}
     appendChild(child: ArtifactNode) { this.children.push(child); child.parent = this; return child; }
+    replaceChildren(...nodes: ArtifactNode[]) {
+      this.children = [...nodes];
+      for (const node of nodes) node.parent = this;
+    }
     remove() { if (this.parent) this.parent.children = this.parent.children.filter((c) => c !== this); }
     setAttribute(name: string, value: string) { this.attrs[name] = value; }
   }

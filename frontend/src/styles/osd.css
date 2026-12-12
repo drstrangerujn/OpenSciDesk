@@ -10,6 +10,8 @@
   --osd-teal-wash: #e9f7f4;
   --osd-amber: #b45309;
   --osd-amber-wash: #fff4e4;
+  --osd-danger: #c62828;
+  --osd-danger-wash: #fdecec;
   --osd-on-accent: #ffffff;
   /* Type and radius scale (0.0.9): 12 / 13 / 14 / 16 / 20 / 28 and 6 / 10 / pill. */
   --osd-fs-xs: 12px;
@@ -52,6 +54,8 @@ html:lang(zh) {
   --osd-teal-wash: #183b3a;
   --osd-amber: #ffbe73;
   --osd-amber-wash: #42301f;
+  --osd-danger: #f87171;
+  --osd-danger-wash: #3f1f24;
   --osd-on-accent: #101727;
 }
 
@@ -1268,11 +1272,12 @@ button.osd-host-card[aria-pressed="true"] {
 }
 .osd .osd-hash-chip:hover { color: var(--osd-cobalt); text-decoration: underline dotted; text-underline-offset: 3px; }
 
-/* Composer tray: one quiet row of ghost chips above the input. */
-#workspace .nb-tray { flex-wrap: nowrap; }
-.osd.osd-dual-slot { flex-wrap: nowrap; gap: 2px; }
+/* Composer tray: quiet row of ghost chips above the input; wrap cleanly on narrow viewports. */
+#workspace .nb-tray { flex-wrap: wrap; row-gap: 4px; }
+.osd.osd-dual-slot { flex-wrap: wrap; gap: 2px 4px; max-inline-size: 100%; }
 .osd.osd-dual-slot .osd-specialist-pill,
 .osd.osd-dual-slot button.osd-pill {
+  flex: 0 0 auto;
   height: 26px;
   border-color: transparent;
   background: transparent;
@@ -1286,7 +1291,67 @@ button.osd-host-card[aria-pressed="true"] {
   color: var(--osd-ink);
 }
 .osd.osd-dual-slot .osd-pill-label { border-inline-end: 0; padding-inline-end: 0; }
-.osd.osd-dual-slot select.osd-specialist-select { font-size: var(--osd-fs-xs); color: inherit; height: 24px; line-height: 24px; max-inline-size: clamp(96px, 16vw, 180px); }
+.osd.osd-dual-slot select.osd-specialist-select { font-size: var(--osd-fs-xs); color: inherit; height: 24px; line-height: 24px; max-inline-size: clamp(96px, 28vw, 180px); }
+.osd.osd-dual-slot .osd-fast { flex: 0 0 auto; }
+@media (max-width: 640px) {
+  .osd.osd-dual-slot .osd-specialist-pill,
+  .osd.osd-dual-slot button.osd-pill {
+    padding-inline: 8px;
+  }
+}
+
+/* Review summary card: a native popover="auto" anchored to the review pill.
+   Without Popover API support it degrades to the anchored fallback box via
+   [data-open="true"]; `:popover-open` stays in its own rule so older engines
+   that drop unknown pseudo-classes keep the fallback rule intact. */
+.osd-review-popover {
+  display: none;
+  position: absolute;
+  inset: auto auto calc(100% + 7px) 0;
+  z-index: 5;
+  width: min(320px, calc(100vw - 48px));
+  gap: 8px;
+  margin: 0;
+  border: 1px solid var(--osd-rule);
+  border-radius: var(--osd-r-md);
+  background: var(--osd-paper);
+  color: var(--osd-ink);
+  padding: 12px;
+  box-shadow: var(--shadow-pop);
+  font: 400 var(--osd-fs-sm)/1.6 var(--osd-display);
+  text-align: start;
+}
+.osd-review-popover[data-open="true"] {
+  display: grid;
+}
+.osd-review-popover:popover-open {
+  display: grid;
+  position: fixed;
+  inset: auto 24px 96px auto;
+  margin: 0;
+}
+.osd-review-popover:empty { display: none; }
+.osd-review-popover-title {
+  margin: 0;
+  color: var(--osd-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+}
+.osd-review-popover-row { margin: 0; display: flex; justify-content: space-between; gap: 12px; }
+.osd-review-popover-row span { color: var(--osd-muted); flex: none; }
+.osd-review-popover-row strong { font-weight: 500; overflow-wrap: anywhere; text-align: end; }
+.osd-review-popover-settings { justify-self: start; }
+@media (max-width: 640px) {
+  .osd-review-popover,
+  .osd-review-popover[data-open="true"] {
+    position: fixed;
+    inset: auto 12px 96px 12px;
+    width: auto;
+  }
+  .osd-review-popover:popover-open { inset-inline: 12px; width: auto; }
+}
 
 /* Drawers: a light veil instead of greying out the whole workbench. */
 .osd-drawer::backdrop { background: color-mix(in srgb, var(--osd-ink) 12%, transparent); }
@@ -1352,4 +1417,302 @@ button.osd-host-card[aria-pressed="true"] {
 }
 #workspace #tab-session:focus-within {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--osd-cobalt) 35%, var(--osd-rule));
+}
+
+/* ------------------------------------------------------------------ */
+/* Transparent review visibility & decluttered turns (chat + dock).   */
+
+/* The review chip is a real button now: it opens the Review inspector. */
+#messages button.review-badge {
+  font: inherit;
+  text-align: start;
+  appearance: none;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+#messages button.review-badge:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+#messages button.review-badge:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring, 0 0 0 3px color-mix(in srgb, var(--accent, #a9583e) 18%, transparent));
+  border-radius: 4px;
+}
+
+/* Compact, always-open issue list under the chip. Never a bare verdict. */
+.review-findings-inline {
+  margin: 6px 0 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--danger-bg, #f6e2de) 32%, transparent);
+  padding: 6px 10px;
+}
+.review-findings-inline > summary {
+  cursor: pointer;
+  color: var(--warn-text, #8a5b08);
+  font-size: 12px;
+  font-weight: 600;
+  list-style: none;
+}
+.review-findings-inline > summary::-webkit-details-marker { display: none; }
+.review-findings-list { margin: 6px 0 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+.review-finding-row {
+  border-top: 1px solid var(--line-soft, var(--border));
+  padding-top: 6px;
+  display: grid;
+  gap: 2px;
+}
+.review-finding-row:first-child { border-top: 0; padding-top: 0; }
+.review-finding-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
+.review-finding-severity {
+  flex: none;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--danger);
+}
+.review-finding-row[data-severity="low"] .review-finding-severity { color: var(--warn-text, #8a5b08); }
+.review-finding-head strong { font-size: 13px; }
+.review-finding-loc { color: var(--text-300, var(--osd-muted)); font-size: 12px; }
+.review-finding-evidence,
+.review-finding-fix { margin: 0; font-size: 12.5px; line-height: 1.55; overflow-wrap: anywhere; }
+.review-finding-fix { color: var(--text-300, var(--osd-muted)); }
+
+/* One collapsed group per turn: steps and narration stay reachable. */
+#messages details.turn-process-fold {
+  margin: 6px 0;
+  border: 1px solid var(--line-soft, var(--border));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--text-100, transparent) 4%, transparent);
+}
+#messages details.turn-process-fold > summary {
+  cursor: pointer;
+  padding: 6px 10px;
+  font-size: 12px;
+  color: var(--text-300, var(--osd-muted));
+  user-select: none;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+#messages details.turn-process-fold > summary::before {
+  content: "▸";
+  font-size: 10px;
+  transition: transform .12s ease;
+}
+#messages details.turn-process-fold[open] > summary::before { transform: rotate(90deg); }
+#messages details.turn-process-fold > summary::-webkit-details-marker { display: none; }
+#messages details.turn-process-fold > summary:hover { color: var(--text-000, inherit); }
+#messages .turn-process-fold-body {
+  padding: 2px 10px 8px;
+  display: grid;
+  gap: 8px;
+}
+#messages .turn-process-fold-body > .msg[hidden],
+#messages .turn-process-fold-body > .step[hidden] { display: none; }
+
+/* The manual copy-paste form stays out of the Review pane's front rows. */
+.osd-manual-review-fold {
+  margin-top: 14px;
+  border: 1px solid var(--osd-rule);
+  border-radius: var(--osd-r-md, 10px);
+  padding: 8px 12px;
+}
+.osd-manual-review-fold > summary {
+  cursor: pointer;
+  color: var(--osd-muted);
+  font-size: var(--osd-fs-sm);
+  user-select: none;
+}
+.osd-manual-review-fold > summary:hover { color: var(--osd-ink); }
+.osd-manual-review-fold[open] > summary { margin-bottom: 8px; }
+
+/* Audited deliverables: one quiet pill row under the verdict. */
+.osd-reviewed-artifacts {
+  margin: 0 0 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+}
+.osd-reviewed-artifacts-label {
+  color: var(--osd-muted);
+  font-size: var(--osd-fs-xs);
+  font-weight: 600;
+}
+.osd-reviewed-artifacts-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.osd-reviewed-artifacts-list li {
+  border: 1px solid var(--osd-rule);
+  border-radius: 999px;
+  padding: 1px 10px;
+  font-size: var(--osd-fs-xs);
+}
+.osd-reviewed-artifacts-list li code { font-family: var(--mono, monospace); }
+
+/* Remote SSH server setup cards & on-demand local package presets */
+.osd-server-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr));
+  gap: 12px;
+}
+.osd-server-card {
+  container-type: inline-size;
+  display: grid;
+  gap: 10px;
+  align-content: start;
+  padding: 14px 16px;
+  background: var(--osd-paper);
+  border: 1px solid var(--osd-rule);
+  border-radius: var(--osd-r-md, 10px);
+}
+.osd-server-card.is-empty {
+  background: var(--osd-canvas);
+}
+.osd-server-card > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.osd-server-meta {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.osd-server-endpoint {
+  font-family: var(--mono, monospace);
+  font-size: var(--osd-fs-xs);
+  color: var(--osd-muted);
+  overflow-wrap: anywhere;
+}
+.osd-server-specs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.osd-server-card > footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 2px;
+}
+@container (max-width: 260px) {
+  .osd-server-card > header {
+    flex-wrap: wrap;
+  }
+}
+.osd-server-advanced {
+  margin-top: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--osd-rule);
+  display: grid;
+  gap: 10px;
+}
+.osd-server-form-card {
+  background: var(--osd-canvas);
+  padding: 16px;
+  gap: 12px;
+}
+.osd-server-form {
+  display: grid;
+  gap: 12px;
+}
+.osd-field {
+  display: grid;
+  gap: 4px;
+  align-content: start;
+  min-width: 0;
+}
+.osd-field > label {
+  font-weight: 500;
+  font-size: var(--osd-fs-sm);
+}
+.osd-field > input {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--osd-rule);
+  border-radius: var(--osd-r-sm, 6px);
+  padding: 7px 10px;
+  background: var(--osd-paper);
+  color: var(--osd-ink);
+  font: inherit;
+}
+.osd-field > input:is(:user-invalid, .osd-field-invalid) {
+  border-color: var(--osd-danger);
+  background: var(--osd-danger-wash);
+}
+.osd-field-error {
+  color: var(--osd-danger);
+  font-size: var(--osd-fs-xs);
+  line-height: 1.5;
+}
+.osd-server-details {
+  border-top: 1px solid var(--osd-rule);
+  padding-top: 8px;
+}
+.osd-server-details > summary {
+  cursor: pointer;
+  color: var(--osd-muted);
+  font-size: var(--osd-fs-sm);
+}
+.osd-key-box {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  background: var(--osd-paper);
+  border: 1px solid var(--osd-rule);
+  border-radius: var(--osd-r-sm, 6px);
+}
+.osd-key-cmd {
+  font-family: var(--mono, monospace);
+  font-size: var(--osd-fs-xs);
+  border-radius: var(--osd-r-sm, 6px);
+  padding: 8px 10px;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.osd-local-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.osd-pack-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 10px;
+}
+.osd-pack-card {
+  container-type: inline-size;
+  display: grid;
+  gap: 8px;
+  align-content: space-between;
+  padding: 12px 14px;
+  background: var(--osd-paper);
+  border: 1px solid var(--osd-rule);
+  border-radius: var(--osd-r-md, 10px);
+}
+.osd-pack-card > p {
+  font-size: var(--osd-fs-xs);
+}
+.osd-local-custom {
+  display: grid;
+  gap: 8px;
+  padding-top: 4px;
+}
+.osd-local-custom > .osd-actions > input {
+  flex: 1 1 220px;
+  min-width: 0;
 }

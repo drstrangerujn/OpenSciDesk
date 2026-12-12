@@ -292,7 +292,11 @@ class ScientificReviewService:
             if mode not in {"off", "review_only", "auto_fix"}:
                 mode = "review_only"
                 selection["result_review_mode"] = mode
-        if mode == "off" and selection.get("approvals_reviewer") != "auto_review":
+        if (
+            mode == "off"
+            and selection.get("approvals_reviewer") != "auto_review"
+            and str(selection.get("preset") or "off") == "off"
+        ):
             return None
         turn_token = hashlib.sha256(str(turn_id).encode("utf-8")).hexdigest()[:12]
         return self._start_auto_mode_run(
@@ -1002,10 +1006,7 @@ class ScientificReviewService:
         data_dir = getattr(self.config, "data_dir", None)
         if not callable(get_setting):
             return False
-        if (
-            osd_slots_configured(self.store)
-            or bool(data_dir and (Path(data_dir) / "osd_knowledge.db").is_file())
-        ):
+        if osd_slots_configured(self.store):
             return True
         # Freezing a plan can be the first OSD action in an existing session.
         # Include that chain in L1 even before the user configures Fast.
@@ -1793,12 +1794,19 @@ class ScientificReviewService:
         )
         step_id = step_id or f"review-{mode}-{uuid.uuid4().hex[:12]}"
         snapshot = result.get("snapshot") or {}
+        findings = list(result.get("findings") or result.get("issues") or [])
         output = {
             "mode": mode,
             "stage": stage,
             "verdict": result.get("verdict"),
             "summary": result.get("summary"),
-            "findings": result.get("findings") or [],
+            "findings": findings,
+            "issues": findings,
+            **(
+                {"coverage": result.get("coverage")}
+                if result.get("coverage") is not None
+                else {}
+            ),
             "evidence_snapshot_sha256": snapshot.get("snapshot_sha256"),
             "reviewer": result.get("reviewer"),
             "same_model_independent_session": result.get(

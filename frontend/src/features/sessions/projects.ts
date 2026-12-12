@@ -15,6 +15,7 @@ import {
   projectsQuery,
 } from "../../stores/session";
 import { _modalMode } from "../../stores/ui";
+import { localProjectFolders } from "../../stores/capabilities";
 import { api, apiErrorText } from "./api";
 import { binds } from "./binds";
 import { hint, reportFailure } from "./chrome";
@@ -114,7 +115,7 @@ export async function openProjectResearchView(initialTab = "timeline"): Promise<
   if (dl) dl.style.display = "none";
   const body = $("#modal-body");
   if (!body) return;
-  body.innerHTML = "";
+  body.replaceChildren();
   $("#modal")?.classList.remove("hidden");
   const tabs = el("div", "project-research-tabs");
   const content = el("div", "project-research-content");
@@ -127,7 +128,7 @@ export async function openProjectResearchView(initialTab = "timeline"): Promise<
     count?: number;
     groups?: Array<{ session?: { name?: string; root_frame_id?: string } }>;
   }) => {
-    content.innerHTML = "";
+    content.replaceChildren();
     const summary = el(
       "div",
       "project-research-summary",
@@ -154,7 +155,7 @@ export async function openProjectResearchView(initialTab = "timeline"): Promise<
     });
   };
   const renderLineage = (data: ReturnType<typeof sanitizeProjectLineage>) => {
-    content.innerHTML = "";
+    content.replaceChildren();
     content.appendChild(
       el(
         "div",
@@ -205,7 +206,7 @@ export async function openProjectResearchView(initialTab = "timeline"): Promise<
     Array.from(tabs.children).forEach((button) => {
       (button as HTMLElement).classList.toggle("active", (button as HTMLElement).dataset.tab === tab);
     });
-    content.innerHTML = "";
+    content.replaceChildren();
     content.appendChild(el("div", "dock-empty", t("common.loading")));
     try {
       if (!cache[tab]) {
@@ -225,7 +226,7 @@ export async function openProjectResearchView(initialTab = "timeline"): Promise<
       else renderLineage(cache[tab] as ReturnType<typeof sanitizeProjectLineage>);
     } catch (error) {
       if (_modalMode.value === mode) {
-        content.innerHTML = "";
+        content.replaceChildren();
         content.appendChild(
           el("div", "timeline-error", publicText((error as Error) && (error as Error).message, 240)),
         );
@@ -266,7 +267,7 @@ export function renderProjMenu(): void {
   }
   const m = $("#proj-menu");
   if (!m) return;
-  m.innerHTML = "";
+  m.replaceChildren();
   const item = (label: string, iconName: string, onClick: () => void) => {
     const it = el("div", "proj-item");
     it.setAttribute("role", "menuitem");
@@ -287,10 +288,10 @@ export function renderProjMenu(): void {
       (p) => (p.project_id || p.id) === project.value,
     );
     if (cur) item(t("proj.menu.settings"), "settings", () => openProjectModal(cur));
-    if (cur?.folder_path) item(projectFilesCopy("files"), "files", () => {
+    if (cur?.folder_path && localProjectFolders.value) item(projectFilesCopy("files"), "files", () => {
       void openProjectFiles(cur.project_id || cur.id || "", cur.name || t("proj.fallbackName"));
     });
-    if (cur?.folder_path) item(projectHistoryCopy("menu"), "clock", () => {
+    if (cur?.folder_path && localProjectFolders.value) item(projectHistoryCopy("menu"), "clock", () => {
       void openProjectHistory(cur.project_id || cur.id || "", cur.name || t("proj.fallbackName"));
     });
     item(t("projectResearch.menu"), "provenance", () => {

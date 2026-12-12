@@ -57,6 +57,10 @@ STAGE10_DATABASES: tuple[ScienceDatabase, ...] = (
 
 _NCBI = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 _CTGOV = "https://clinicaltrials.gov/api/v2/studies"
+_NCBI_RATE_LOCK = threading.Lock()
+_NCBI_LAST_REQUEST_AT = 0.0
+_NCBI_RETRY_DELAYS: tuple[float, ...] = (0.6, 1.2, 2.4)
+_NCBI_SLEEP: Callable[[float], None] = time.sleep
 _CACHE_TTL_S = 60.0
 _CACHE_MAX_ENTRIES = 32
 #: The cache holds canonical JSON bytes, not upstream Python object graphs.
@@ -213,11 +217,62 @@ def official_stage10_enabled(config: Any) -> bool:
     )
 
 
+def _ncbi_api_key() -> str:
+    return str(os.environ.get("NCBI_API_KEY") or "").strip()
+
+
 def _ncbi(params: Mapping[str, Any]) -> str:
     query = dict(params)
     query.setdefault("tool", "openai4s")
     query.setdefault("retmode", "json")
+    api_key = _ncbi_api_key()
+    if api_key:
+        query.setdefault("api_key", api_key)
     return f"{_NCBI}/{query.pop('op')}?{urllib.parse.urlencode(query)}"
+
+
+def _pace_ncbi(url: str) -> None:
+    """Keep live NCBI E-utilities calls below NCBI's 3 req/s keyless ceiling."""
+    global _NCBI_LAST_REQUEST_AT
+    if not str(url).startswith(_NCBI):
+        return
+    min_interval = 0.12 if _ncbi_api_key() else 0.38
+    with _NCBI_RATE_LOCK:
+        now = time.monotonic()
+        wait = (_NCBI_LAST_REQUEST_AT + min_interval) - now
+        if wait > 0:
+            _NCBI_SLEEP(wait)
+            now = time.monotonic()
+        _NCBI_LAST_REQUEST_AT = now
+
+
+def _is_rate_limit_error(error: BaseException) -> bool:
+    code = getattr(error, "code", None)
+    if code is None:
+        resp = getattr(error, "response", None)
+        code = getattr(resp, "status_code", None)
+    if code in (429, 503):
+        return True
+    message = str(error).lower()
+    return (
+        "429" in message
+        or "too many requests" in message
+        or "503" in message
+        or "service unavailable" in message
+    )
+
+
+def _retry_after_seconds(error: BaseException, fallback: float) -> float:
+    headers = getattr(error, "headers", None)
+    if headers is None:
+        resp = getattr(error, "response", None)
+        headers = getattr(resp, "headers", None)
+    raw = headers.get("Retry-After") if headers is not None and hasattr(headers, "get") else None
+    try:
+        parsed = float(raw) if raw is not None else fallback
+    except (TypeError, ValueError):
+        parsed = fallback
+    return max(0.0, min(parsed, 4.0))
 
 
 def search_clinvar(
@@ -463,16 +518,24 @@ def _json(service: Any, url: str, timeout: float) -> Any:
     cache: doing so would retain invalid schemas before their caller rejects
     them and would keep fields that never appear in the public result.
     """
+    from openai4s.host.science import ScienceConnectorService
 
-    try:
-        return service._json(url, timeout)
-    except ScienceConnectorError as error:
-        message = str(error).lower()
-        if "429" in message or "too many requests" in message:
-            raise ScienceConnectorError(
-                "upstream rate limited (429); retry later"
-            ) from error
-        raise
+    is_live = getattr(service, "_fetch", None) == ScienceConnectorService._default_fetch
+    delays = _NCBI_RETRY_DELAYS if is_live else ()
+    for attempt in range(len(delays) + 1):
+        if is_live:
+            _pace_ncbi(url)
+        try:
+            return service._json(url, timeout)
+        except Exception as error:  # noqa: BLE001
+            if _is_rate_limit_error(error):
+                if attempt < len(delays):
+                    _NCBI_SLEEP(_retry_after_seconds(error, delays[attempt]))
+                    continue
+                raise ScienceConnectorError(
+                    "upstream rate limited (429); retry later"
+                ) from error
+            raise
 
 
 def write_search_artifact(workspace: Path, result: Mapping[str, Any]) -> dict[str, Any]:

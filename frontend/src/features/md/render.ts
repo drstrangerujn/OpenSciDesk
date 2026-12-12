@@ -16,6 +16,7 @@
  */
 
 import { t } from "../../i18n/runtime";
+import { artifacts, projectArtifacts } from "../../stores/artifacts";
 import {
   formatCellLinkLabel,
   formatCellLinkTitle,
@@ -26,6 +27,23 @@ import { esc, escQuote } from "./esc";
 import { mdHighlight } from "./highlight";
 import { inlineMath, renderMath, renderMermaid } from "./rich";
 import { closesDisplayMath, displayMathLine } from "./stable-cut";
+
+/**
+ * `{{artifact:id}}` names the file, not the raw id, whenever the session or
+ * project artifact cache knows the id. An unknown id falls back to itself.
+ */
+function artifactDisplayName(refId: string): string {
+  const pool = [
+    ...((artifacts.value || []) as Array<Record<string, unknown>>),
+    ...((projectArtifacts.value || []) as Array<Record<string, unknown>>),
+  ];
+  const hit = pool.find((a) => {
+    if (!a || typeof a !== "object") return false;
+    const id = String(a.artifact_id ?? a.id ?? "");
+    return id === refId || String(a.version_id ?? "") === refId;
+  });
+  return (hit && String(hit.filename || "")) || refId;
+}
 
 const COPY_ICON =
   '<svg class="ic-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>';
@@ -137,7 +155,9 @@ export function mdInline(t: string | null | undefined, options: MdRenderOptions 
       /\[([^[\]]+)\]\(([^)]*)\)/g,
       (_m, text: string, href: string) => (href ? text + " (" + href + ")" : text),
     );
-    t = t.replace(/\{\{artifact:([A-Za-z0-9._:-]+)\}\}/g, "$1");
+    t = t.replace(/\{\{artifact:([A-Za-z0-9._:-]+)\}\}/g, (_m, refId: string) =>
+      esc(artifactDisplayName(refId)),
+    );
   } else {
     t = t.replace(
       /!\[([^[\]]*)\]\((data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+)\)/g,
@@ -160,7 +180,7 @@ export function mdInline(t: string | null | undefined, options: MdRenderOptions 
         '<button type="button" class="osd-art-ref" data-artifact-ref="' +
         escQuote(refId) +
         '">' +
-        refId +
+        esc(artifactDisplayName(refId)) +
         "</button>",
     );
   }

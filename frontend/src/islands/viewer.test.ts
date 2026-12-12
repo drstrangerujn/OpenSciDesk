@@ -40,6 +40,7 @@ it.each([true, false])("the Viewer menu copy respects exact=%s", (exact) => {
     innerHTML = ""; textContent = ""; className = ""; title = "";
     onclick?: () => void;
     appendChild(child: Node) { this.children.push(child); return child; }
+    replaceChildren(...nodes: Node[]) { this.children = [...nodes]; }
     append(...children: Node[]) { this.children.push(...children); }
     dataset: Record<string, string> = {};
     setAttribute() {}
@@ -73,6 +74,7 @@ describe("Viewer Copy link (AUDIT A17, A19)", () => {
     innerHTML = ""; textContent = ""; className = ""; title = "";
     onclick?: () => void;
     appendChild(child: Node) { this.children.push(child); return child; }
+    replaceChildren(...nodes: Node[]) { this.children = [...nodes]; }
     append(...children: Node[]) { this.children.push(...children); }
     dataset: Record<string, string> = {};
     setAttribute() {}
@@ -156,6 +158,7 @@ it.each([true, false])("Edit is offered only on the latest tab (exact=%s)", (exa
     innerHTML = ""; textContent = ""; className = ""; title = "";
     onclick?: () => void;
     appendChild(child: Node) { this.children.push(child); return child; }
+    replaceChildren(...nodes: Node[]) { this.children = [...nodes]; }
     append(...children: Node[]) { this.children.push(...children); }
     dataset: Record<string, string> = {};
     setAttribute() {}
@@ -187,6 +190,7 @@ class MetadataNode {
   href = ""; download = ""; dataset: Record<string, string> = {};
   onclick?: () => void;
   appendChild(child: MetadataNode) { this.children.push(child); return child; }
+  replaceChildren(...nodes: MetadataNode[]) { this.children = [...nodes]; }
   append(...children: MetadataNode[]) { this.children.push(...children); }
   setAttribute() {}
   click() {}
@@ -463,7 +467,11 @@ describe("versions modal ownership (AUDIT A29)", () => {
     }
     get textContent(): string { return this.text + this.children.map((c) => c.textContent).join(""); }
     set textContent(value: string) { this.clear(); this.text = value; }
-    set innerHTML(_value: string) { this.clear(); }
+    set innerHTML(_value: string) { this.clear(); }    replaceChildren(...nodes: unknown[]): void {
+      this.innerHTML = "";
+      for (const node of nodes) this.appendChild(node as never);
+    }
+
     appendChild(child: ModalNode) { child.parent = this; this.children.push(child); return child; }
     setAttribute() {}
     private clear() {

@@ -24,6 +24,7 @@ import functools
 import http.client
 import inspect
 import json
+import os
 import random
 import socket
 import time
@@ -31,6 +32,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 from openai4s.http_deadline import (
     HTTPExchangeDeadline,
@@ -758,6 +760,31 @@ _BROWSER_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
+
+
+def is_opencode_endpoint(base: str) -> bool:
+    """Return True when ``base`` targets opencode.ai inference endpoints."""
+    try:
+        parsed = urlsplit(str(base or "").strip())
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").rstrip(".").lower()
+    return host == "opencode.ai" or host.endswith(".opencode.ai")
+
+
+def apply_opencode_headers(
+    base: str, headers: dict[str, str], cfg: Any = None
+) -> dict[str, str]:
+    """Attach required session/client/UA headers when calling opencode.ai."""
+    if not is_opencode_endpoint(base):
+        return headers
+    headers.setdefault(
+        "User-Agent", os.environ.get("OPENAI4S_LLM_USER_AGENT", _BROWSER_UA)
+    )
+    session_id = str(getattr(cfg, "prompt_cache_key", None) or "").strip() or "openscidesk"
+    headers.setdefault("x-opencode-session", session_id)
+    headers.setdefault("x-opencode-client", "openscidesk")
+    return headers
 
 
 def post_sse(

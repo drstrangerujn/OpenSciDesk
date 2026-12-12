@@ -312,7 +312,7 @@ def test_review_retry_has_unique_admission_and_marks_started_token_unknown(tmp_p
 
 def test_same_action_fourth_call_is_refused_before_invoke(tmp_path):
     store = _store(tmp_path)
-    _start(store)
+    _start(store, budgets=_budgets(same_action_no_delta_limit=3))
     fingerprint = canonical_action_fingerprint(
         kind="tool", name="read_file", arguments={"path": "a.csv"}
     )
@@ -337,7 +337,7 @@ def test_same_action_fourth_call_is_refused_before_invoke(tmp_path):
 
 def test_five_no_delta_turns_refuse_the_sixth(tmp_path):
     store = _store(tmp_path)
-    _start(store)
+    _start(store, budgets=_budgets(no_progress_turn_limit=5))
     admitted = 0
     for index in range(6):
         try:

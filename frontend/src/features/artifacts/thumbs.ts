@@ -312,7 +312,7 @@ function fillDataPreview(d: HTMLElement, a: ArtifactRow): void {
   )
     .then((state) => {
       if (d.isConnected === false) return;
-      d.innerHTML = "";
+      d.replaceChildren();
       if (state.truncated) {
         // Only a prefix was read: name the columns, never a row count.
         d.appendChild(el("div", "rc", filesT("files.thumb.partial")));
@@ -338,7 +338,7 @@ function fillDataPreview(d: HTMLElement, a: ArtifactRow): void {
     })
     .catch((error: unknown) => {
       if (d.isConnected === false) return;
-      d.innerHTML = "";
+      d.replaceChildren();
       d.appendChild(dataCol("table", "data"));
       // A structured tile cannot show a reason inline, but it must not hide
       // why it fell back: keep the classified reason as the tile's tooltip.
@@ -439,14 +439,14 @@ function fillImageThumb(tile: HTMLElement, a: ArtifactRow): void {
   const fail = (error?: unknown) => {
     if (tile.isConnected === false || (error !== undefined && isArtifactReadAborted(error))) return;
     if (tile.dataset) tile.dataset.revealState = "error";
-    tile.innerHTML = "";
+    tile.replaceChildren();
     const holder = el("div");
     tile.appendChild(holder);
     thumbFallback(holder, "file");
   };
   const apply = (objectUrl: string) => {
     if (tile.isConnected === false) return;
-    tile.innerHTML = "";
+    tile.replaceChildren();
     const im = el("img");
     im.alt = a.filename || "";
     tile.appendChild(im);

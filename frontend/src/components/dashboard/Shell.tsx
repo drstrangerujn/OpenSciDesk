@@ -6,6 +6,7 @@ import { bindWorkbench } from "../../features/sessions/boot";
 import { routesToWorkspace } from "../../features/sessions/dom";
 import { projectFilesCopy } from "../../features/sessions/copy";
 import { browseProjectFolder } from "../../features/sessions/project-files";
+import { localProjectFolders } from "../../stores/capabilities";
 import { dashProjectView, setDashProjectView } from "../../features/sessions/dashboard-folders";
 import { DashActivity } from "./DashActivity";
 import { DashRunStrip } from "./DashRunStrip";
@@ -335,9 +336,6 @@ export function Shell() {
                 />
               </div>
             </div>
-            <div id="osd-scroll-progress" class="osd-scroll-progress" aria-hidden="true">
-              <span class="osd-scroll-progress-bar" />
-            </div>
             <HistoryLoadStatus />
             <div id="messages" class="messages" />
             <div class="composer-wrap">
@@ -537,22 +535,28 @@ export function Shell() {
               data-i18n-ph="projModal.name.placeholder"
               placeholder="Project name"
             />
-            <label for="pm-folder">{projectFilesCopy("folder")}</label>
-            <div class="project-folder-actions">
-              <input
-                id="pm-folder"
-                type="text"
-                class="project-folder-input"
-                placeholder={projectFilesCopy("folderPlaceholder")}
-                aria-describedby="pm-folder-help pm-history-help"
-              />
-              <button id="pm-browse" class="outline-btn" type="button" onClick={() => { void browseProjectFolder(); }}>
-                {projectFilesCopy("browse")}
-              </button>
-            </div>
-            <p id="pm-folder-help" class="project-folder-note">{projectFilesCopy("folderHelp")}</p>
-            <p id="pm-history-help" class="project-folder-note">{projectFilesCopy("historyHelp")}</p>
-            <div id="pm-folder-picker" class="project-folder-picker hidden" aria-live="polite" />
+            {localProjectFolders.value ? (
+              <>
+                <label for="pm-folder">{projectFilesCopy("folder")}</label>
+                <div class="project-folder-actions">
+                  <input
+                    id="pm-folder"
+                    type="text"
+                    class="project-folder-input"
+                    placeholder={projectFilesCopy("folderPlaceholder")}
+                    aria-describedby="pm-folder-help pm-history-help"
+                  />
+                  <button id="pm-browse" class="outline-btn" type="button" onClick={() => { void browseProjectFolder(); }}>
+                    {projectFilesCopy("browse")}
+                  </button>
+                </div>
+                <p id="pm-folder-help" class="project-folder-note">{projectFilesCopy("folderHelp")}</p>
+                <p id="pm-history-help" class="project-folder-note">{projectFilesCopy("historyHelp")}</p>
+                <div id="pm-folder-picker" class="project-folder-picker hidden" aria-live="polite" />
+              </>
+            ) : (
+              <p class="project-folder-note">{projectFilesCopy("localDisabled")}</p>
+            )}
             <label data-i18n="skill.label.desc">Description</label>
             <textarea
               id="pm-desc"

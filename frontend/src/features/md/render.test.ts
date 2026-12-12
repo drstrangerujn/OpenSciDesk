@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import { resetStoreFields } from "../../stores/signal-field";
+import { artifacts, projectArtifacts } from "../../stores/artifacts";
 import { esc } from "./esc";
 import { renderMd, mdInline } from "./render";
 
@@ -226,5 +228,34 @@ describe("notebook-only resource-free rendering (F7)", () => {
     expect(renderMd("[x](https://ex.com)", { resources: "default" })).toBe(
       renderMd("[x](https://ex.com)"),
     );
+  });
+});
+
+describe("{{artifact:id}} resolves the real filename", () => {
+  afterEach(() => {
+    artifacts.value = [];
+    projectArtifacts.value = [];
+    resetStoreFields();
+  });
+
+  it("shows the cached filename and keeps the raw id as the clickable ref", () => {
+    artifacts.value = [{ id: "a-growth", artifact_id: "a-growth", filename: "growth curve.csv" }];
+    const html = mdInline("see {{artifact:a-growth}} now");
+    expect(html).toContain('data-artifact-ref="a-growth"');
+    expect(html).toContain(">growth curve.csv</button>");
+    expect(html).not.toContain(">a-growth</button>");
+  });
+
+  it("matches a version ref and falls back to the id when unknown", () => {
+    artifacts.value = [{ id: "a-1", artifact_id: "a-1", version_id: "v-9", filename: "fit.png" }];
+    expect(mdInline("{{artifact:v-9}}")).toContain(">fit.png</button>");
+    expect(mdInline("{{artifact:a-missing}}")).toContain(">a-missing</button>");
+  });
+
+  it("reads the project cache too, and notebook mode shows the filename as text", () => {
+    projectArtifacts.value = [{ id: "a-p", artifact_id: "a-p", filename: "report.md" }];
+    expect(mdInline("{{artifact:a-p}}")).toContain(">report.md</button>");
+    expect(mdInline("{{artifact:a-p}}", { resources: "none" })).toBe("report.md");
+    expect(mdInline("{{artifact:a-p}}", { resources: "none" })).not.toContain("{{artifact:");
   });
 });

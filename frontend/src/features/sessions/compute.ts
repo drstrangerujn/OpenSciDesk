@@ -219,7 +219,7 @@ function renderComputeBadge(): void {
     host.insertBefore(badge, host.firstChild);
   }
   if (state.phase !== "available") {
-    badge.innerHTML = "";
+    badge.replaceChildren();
     badge.appendChild(iconEl("server", 13));
     const previous = status?.location === "cluster"
       ? status.workload?.profile || t("compute.status.cluster")
@@ -242,7 +242,7 @@ function renderComputeBadge(): void {
   const readiness = status.readiness || {};
   const allocation = status.allocation || {};
   const workload = status.workload || {};
-  badge.innerHTML = "";
+  badge.replaceChildren();
   badge.appendChild(iconEl("server", 13));
   const ready = !!readiness.ready;
   const blockedKey = COMPUTE_BLOCKED_LABEL[readiness.blocked_on || ""];
@@ -283,7 +283,7 @@ function renderComputeLostBanner(): void {
     messages.parentNode.insertBefore(banner, messages);
   }
   const shown = banner;
-  shown.innerHTML = "";
+  shown.replaceChildren();
   shown.appendChild(iconEl("alert-triangle", 15));
   const text = el("div", "cl-text");
   text.appendChild(el("strong", null, t("compute.lost.title")));
@@ -338,7 +338,7 @@ export async function openRunLocationDialog(fid: string | null | undefined): Pro
   if (title) title.textContent = t("compute.dialog.title");
   const download = $("#modal-download");
   if (download) download.style.display = "none";
-  body.innerHTML = "";
+  body.replaceChildren();
   wrap.appendChild(el("div", "rl-hint", t("compute.status.loading")));
   body.appendChild(wrap);
   openModalEl(modal);
@@ -362,7 +362,7 @@ export async function openRunLocationDialog(fid: string | null | undefined): Pro
           ? { phase: "unavailable", error: latest.error || t("compute.status.unavailable") }
           : { phase: "loading" };
   }
-  wrap.innerHTML = "";
+  wrap.replaceChildren();
   // Busy is announced on the region whose actions change, not on the shared
   // modal: a viewer that reuses #modal must not inherit this dialog's state.
   wrap.setAttribute("aria-busy", "false");

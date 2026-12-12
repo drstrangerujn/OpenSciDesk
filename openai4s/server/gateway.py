@@ -39,6 +39,7 @@ import zipfile
 from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -50,6 +51,7 @@ from openscidesk import router as osd_router
 from openai4s import execution_principal, memory_budget
 from openai4s.agent.actions import NO_NATIVE_COMPLETION_NUDGE
 from openai4s.agent.engine import AgentEngine
+from openai4s.agent.execute_cell import with_execute_cell
 from openai4s.agent.finalize import with_finalize_response
 from openai4s.agent.ledger import (
     RuntimeActionLedger,
@@ -65,6 +67,7 @@ from openai4s.agent.task_modes import TaskMode, resolve_task_mode, task_mode_pro
 from openai4s.config import (
     DATA_ROOT_USERS_DIR,
     Config,
+    LLMConfig,
     _canonical_http_origin,
     data_root_policies,
     get_config,
@@ -87,6 +90,7 @@ from openai4s.llm import (
     provider_specs,
 )
 from openai4s.llm import effort as llm_effort
+from openai4s.llm.models import LLMDeadlineExceeded, StreamTimeoutError
 from openai4s.mcp_protocol import openai4s_python_module
 from openai4s.observability import (
     carry_context,
@@ -148,6 +152,7 @@ from openai4s.server.artifacts import (
     ArtifactOperationError,
     PromotionTarget,
     WorkspaceSnapshot,
+    _is_internal_plumbing_path,
     artifact_receipt_map,
 )
 from openai4s.server.auto_budget import (
@@ -2238,6 +2243,8 @@ class SessionState:
         self.active_auto_mode_run_id: str | None = None
         self.guardian_blocked_reason: str | None = None
         self.auto_budget_terminal_reason: str | None = None
+        self.turn_generation: int = 0
+        self._active_run_state: Any = None
         # Per-session model override (from the composer dropdown) + plan flag.
         self.model: str | None = None
         #: The composer's reasoning-effort level for this turn (``quick`` /
@@ -2267,6 +2274,7 @@ class SessionState:
         self.task_mode_binding: bool = False
         self.last_model_prose: str = ""
         self.last_engine_completion = None
+        self.resolved_completion: tuple[str, Any] | None = None
         # Set only around one AgentEngine CodeCell dispatch so the compatible
         # ``_execute_and_log`` call shape need not expose ledger internals.
         self.active_action_group_id: str | None = None
@@ -2365,6 +2373,7 @@ class MessageJob:
         self.thread: threading.Thread | None = None
         self.execution_id: str | None = None
         self.execution_owner: dict[str, str] | None = None
+        self.review_generation: int | None = None
         # Captured here, on the request thread that constructs the job. The
         # failure a user reads and the log line for the work that failed have
         # to be the same id, or the id ties nothing to anything.
@@ -2957,6 +2966,20 @@ def _submit_nudge_for(llm_cfg) -> str:
     return _SUBMIT_NUDGE if capabilities.tool_calling else NO_NATIVE_COMPLETION_NUDGE
 
 
+DEFAULT_MAX_TURN_TOKENS = 4_000_000
+
+
+def _default_turn_token_budget() -> int | None:
+    raw = os.environ.get("OPENAI4S_MAX_TURN_TOKENS", "").strip()
+    if not raw:
+        return DEFAULT_MAX_TURN_TOKENS
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return DEFAULT_MAX_TURN_TOKENS
+    return None if parsed <= 0 else parsed
+
+
 class SessionRunner:
     _ORCHESTRATION_CLEANUP_WORKERS = 4
     _ORCHESTRATION_CLEANUP_ADMISSION_TIMEOUT_S = 0.1
@@ -3003,6 +3026,8 @@ class SessionRunner:
         #: its note without being handed the ticket.
         self._turn_scope = threading.local()
         self._lock = threading.Lock()
+        self._review_generations: dict[str, int] = {}
+        self._review_commit_lock = threading.RLock()
         self._project_mutation_condition = threading.Condition(self._lock)
         self._closed = False
         # Reconciler/lease callbacks run on the orchestration control threads.
@@ -3345,11 +3370,791 @@ class SessionRunner:
         observer = getattr(self.hub, "add_event_observer", None)
         if callable(observer):
             observer(self.project_history_autosave.observe)
+        from openscidesk.review.async_review import AsyncReviewCoordinator
+
+        self.async_review = AsyncReviewCoordinator(
+            cfg=self.cfg,
+            store=self.store,
+            emit_for=lambda root_frame_id: self.hub.emitter(root_frame_id),
+            workspace_for=self.active_workspace_for,
+            artifact_reviser=self._run_async_artifact_revision,
+        )
+        self.converging_reviewer_fn: Callable[..., Any] | None = None
+        self._recover_pending_review_publications()
         if start_idle_sweeper:
             self.recovery.start()
             self._share_boot_restore()
             self._recover_stranded_admissions()
             self.project_history_autosave.schedule_all()
+
+    def _review_generation(self, root_frame_id: str) -> int:
+        with self._review_commit_lock:
+            return int(self._review_generations.get(root_frame_id, 0))
+
+    def _bump_review_generation(self, root_frame_id: str) -> int:
+        with self._review_commit_lock:
+            next_gen = int(self._review_generations.get(root_frame_id, 0)) + 1
+            self._review_generations[root_frame_id] = next_gen
+            st = self._existing_state(root_frame_id)
+            if st is not None:
+                st.turn_generation = next_gen
+            return next_gen
+
+    def _active_branch_for_review(self, root_frame_id: str) -> str | None:
+        db_branch = self.store.active_session_branch(root_frame_id)
+        if db_branch:
+            return db_branch
+        st = self._existing_state(root_frame_id)
+        if st is not None:
+            return st.branch_id
+        return None
+
+    def _commit_async_prose_v2(
+        self,
+        root_frame_id: str,
+        *,
+        expected_branch: str | None,
+        expected_generation: int,
+        message: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        with self._review_commit_lock:
+            active_branch = self._active_branch_for_review(root_frame_id)
+            if (
+                self._review_generation(root_frame_id) != expected_generation
+                or active_branch != expected_branch
+            ):
+                return None
+            return self.store.add_message(
+                root_frame_id=root_frame_id,
+                branch_id=message.get("branch_id") or expected_branch,
+                role="assistant",
+                content=str(message.get("content") or ""),
+                frame_id=root_frame_id,
+                metadata=dict(message.get("metadata") or {}),
+            )
+
+    def _recover_pending_review_publications(self) -> int:
+        """Complete live file renames for any committed but interrupted v2 publish."""
+        from openai4s.server.artifacts import _PinnedUploadFile
+
+        recovered = 0
+        for key, raw in self.store.list_settings_with_prefix(
+            "osd.review.publish_journal:"
+        ):
+            try:
+                payload = json.loads(raw)
+                if not isinstance(payload, Mapping):
+                    self.store.delete_setting(key)
+                    continue
+                root_id = str(payload.get("root_frame_id") or "")
+                workspace_raw = str(payload.get("workspace") or "")
+                entries = payload.get("entries") or ()
+                if root_id and self.store.get_frame(root_id) is None:
+                    self.store.delete_setting(key)
+                    continue
+                if not workspace_raw or not isinstance(entries, (list, tuple)):
+                    continue
+                workspace = Path(workspace_raw).resolve()
+                if not workspace.is_dir():
+                    continue
+                all_synced = True
+                for item in entries:
+                    if not isinstance(item, Mapping):
+                        all_synced = False
+                        break
+                    target = Path(str(item.get("target") or "")).resolve(strict=False)
+                    snap = Path(str(item.get("snapshot_path") or "")).resolve(strict=False)
+                    checksum = str(item.get("checksum") or "")
+                    size_bytes = int(item.get("size_bytes") or 0)
+                    if not target.is_relative_to(workspace) or target == workspace:
+                        all_synced = False
+                        break
+                    art_id = item.get("artifact_id")
+                    ver_id = item.get("version_id")
+                    if art_id is not None and ver_id is not None:
+                        art_row = self.store.get_artifact(str(art_id))
+                        if (
+                            art_row is None
+                            or str(art_row.get("latest_version_id") or "") != str(ver_id)
+                        ):
+                            # Another writer already moved or deleted this head; skip replay.
+                            continue
+                    already = False
+                    if target.is_file():
+                        try:
+                            with self.artifacts._open_upload_parent(
+                                workspace, target, create=False
+                            ) as existing_parent:
+                                with _PinnedUploadFile.open_existing(
+                                    existing_parent, target
+                                ) as existing_file:
+                                    if (
+                                        os.fstat(existing_file.fd).st_size == size_bytes
+                                    ):
+                                        existing_file.verified_bytes(
+                                            size_bytes=size_bytes,
+                                            checksum=checksum,
+                                        )
+                                        already = True
+                        except (OSError, ValueError):
+                            already = False
+                    if already:
+                        continue
+                    if not snap.is_file():
+                        all_synced = False
+                        break
+                    data = snap.read_bytes()
+                    if len(data) != size_bytes or hashlib.sha256(data).hexdigest() != checksum:
+                        all_synced = False
+                        break
+                    with self.artifacts._open_upload_parent(
+                        workspace, target, create=True
+                    ) as parent:
+                        part = target.with_name(
+                            f".{target.name}.recover.{uuid.uuid4().hex[:6]}"
+                        )
+                        rf = _PinnedUploadFile.create(parent, part)
+                        try:
+                            rf.write(data)
+                            rf.verified_bytes(size_bytes=size_bytes, checksum=checksum)
+                            self.artifacts._fsync_directory(target.parent, parent)
+                            parent.replace(part, target)
+                            parent.assert_current()
+                            self.artifacts._fsync_directory(target.parent, parent)
+                        except BaseException:
+                            try:
+                                parent.unlink(part, missing_ok=True)
+                            except OSError:
+                                pass
+                            raise
+                        finally:
+                            rf.close()
+                if all_synced:
+                    self.store.delete_setting(key)
+                    recovered += 1
+            except Exception as error:  # noqa: BLE001
+                record_diagnostic(error, surface="review:publish_recovery")
+        return recovered
+
+    def _create_review_kernel(self, st: SessionState, stage: Path) -> Kernel:
+        from openai4s.security.sandbox import KernelReadIsolation, create_kernel_sandbox
+
+        stage_resolved = stage.resolve()
+        base_iso = self._kernel_read_isolation(st, workspace=st.workspace)
+        iso = (
+            KernelReadIsolation(
+                roots=(*base_iso.roots, str(stage_resolved.parent)),
+                allowed_roots=base_iso.allowed_roots,
+            )
+            if base_iso is not None
+            else None
+        )
+        live_kernel = getattr(st, "kernel", None)
+        python_exe = getattr(live_kernel, "python", None) or sys.executable
+        env_root = getattr(live_kernel, "env_root", None)
+        sandbox = create_kernel_sandbox(
+            str(stage_resolved),
+            mode="enforce",
+            allow_raw_network=False,
+            read_isolation=iso,
+        )
+        try:
+            return Kernel(
+                dispatcher=None,
+                cwd=str(stage_resolved),
+                mode="repl",
+                python=python_exe,
+                env_root=env_root,
+                sandbox=sandbox,
+            )
+        except Exception:
+            sandbox.close()
+            raise
+
+    def _run_async_artifact_revision(self, payload: Mapping[str, Any]) -> dict[str, Any] | None:
+        """Run one repair in a disposable enforced kernel and publish atomically."""
+        from openai4s.security.sandbox import boundary_holds
+        from openai4s.server.artifacts import _PinnedUploadFile
+        from openscidesk.review.fast_auditor import build_repair_instructions
+
+        # The writer verifies whole byte streams. Bound the file count and
+        # aggregate bytes independently for each input/output pass.
+        max_files = 64
+        byte_limit = 64 << 20
+
+        def read_file(
+            base: Path, path: Path, remaining: int, checksum: str | None = None
+        ):
+            with artifacts._open_upload_parent(base, path, create=False) as parent:
+                with _PinnedUploadFile.open_existing(parent, path) as source:
+                    size = os.fstat(source.fd).st_size
+                    if size > remaining:
+                        raise ValueError("artifact revision exceeds the byte budget")
+                    data = source.verified_bytes(size_bytes=size, checksum=checksum)
+                    return data, os.fstat(source.fd).st_mtime_ns
+
+        try:
+            root = str(payload["root_frame_id"])
+            st = self._existing_state(root)
+            if st is None or self.executions.current(root) is not None:
+                return None
+            expected_gen = int(
+                payload.get("expected_generation", self._review_generation(root))
+            )
+            expected_branch = payload.get("branch_id", st.branch_id)
+            queue_state = self.executions.snapshot(root)
+            if queue_state["owner"] or queue_state["queued_count"]:
+                return None
+            if (
+                self._review_generation(root) != expected_gen
+                or st.branch_id != expected_branch
+            ):
+                return {"superseded": True}
+            artifacts = self.artifacts
+            with (
+                self._session_execution(
+                    st,
+                    owner="system",
+                    owner_id=f"review-{payload['turn_id']}",
+                    language="python",
+                    reason="async_artifact_revision",
+                    admission_timeout_s=0.1,
+                ) as ticket,
+                st.trusted_capture.capture(),
+            ):
+                workspace = Path(st.workspace).resolve()
+                live_kernel = getattr(st, "kernel", None)
+                if (
+                    (live_kernel is not None and not boundary_holds(live_kernel.sandbox_status))
+                    or self._background_active(st)
+                    or self._existing_state(root) is not st
+                    or payload["project_id"] != st.project_id
+                    or Path(payload["workspace"]).resolve() != workspace
+                ):
+                    return None
+                if (
+                    st.branch_id != expected_branch
+                    or self._review_generation(root) != expected_gen
+                    or ticket.cancellation.is_set()
+                ):
+                    return {"superseded": True}
+                with tempfile.TemporaryDirectory(prefix="osd-review-root-") as tmp_root:
+                    os.chmod(tmp_root, 0o700)
+                    stage = (Path(tmp_root) / "stage").resolve()
+                    stage.mkdir(mode=0o700)
+                    if len(payload["artifacts"]) > max_files:
+                        return None
+                    remaining = byte_limit
+                    baseline = {}
+                    originals = {}
+                    for item in payload["artifacts"]:
+                        if not isinstance(item, Mapping):
+                            return None
+                        aid = item.get("artifact_id") or item.get("id")
+                        vid = item.get("version_id") or item.get("latest_version_id")
+                        row = self.store.get_artifact(aid)
+                        if (
+                            not row
+                            or row["root_frame_id"] != root
+                            or row["latest_version_id"] != vid
+                        ):
+                            return None
+                        _, path, _ = artifacts._exact_artifact_target(row)
+                        name = path.relative_to(workspace)
+                        version = self.store.version_meta(vid)
+                        if (
+                            not version
+                            or not version.get("checksum")
+                            or not version.get("snapshot_path")
+                        ):
+                            return None
+                        data, mtime = read_file(
+                            workspace, path, remaining, version["checksum"]
+                        )
+                        remaining -= len(data)
+                        target = stage / name
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes(data)
+                        baseline[name] = (version["checksum"], mtime)
+                        originals[name] = row
+                    if not originals:
+                        return None
+
+                    messages = [
+                        {
+                            "role": "system",
+                            "content": build_repair_instructions()
+                            + (
+                                "\nFor this file revision, return exactly one fenced python script. "
+                                "Work with relative paths in your current directory, containing copies "
+                                "of the listed files. Edit the copies or create new files. "
+                                "Use Python only, without shell, host tools or network. "
+                                "Print a short summary of actual changes. Preserve source evidence. "
+                                "Never invent data, measurements or citations. If required information "
+                                "is missing, return a brief plain note asking for that input."
+                            ),
+                        },
+                        {
+                            "role": "user",
+                            "content": json.dumps(
+                                {
+                                    "user_request": payload["user_request"],
+                                    "candidate_answer": payload["candidate_answer"],
+                                    "files": [str(name) for name in originals],
+                                    "findings": payload["findings"],
+                                },
+                                ensure_ascii=False,
+                            ),
+                        },
+                    ]
+                    self.enforce_llm_quota(root)
+                    author = _replace_turn_llm(
+                        self._llm_cfg(st),
+                        timeout_s=45,
+                        total_timeout_s=45,
+                        max_retries=0,
+                    )
+                    reply = chat(
+                        messages,
+                        author,
+                        max_tokens=4096,
+                        should_cancel=ticket.cancellation.is_set,
+                    )
+                    self._record_overhead_usage(root, reply.get("usage"))
+                    content = str(reply.get("content") or "").strip()
+                    if self._review_generation(root) != expected_gen or ticket.cancellation.is_set():
+                        return {"superseded": True}
+                    if len(content) > 48_000:
+                        return None
+                    if "```" not in content and "~~~" not in content:
+                        note = content.removeprefix("NEEDS_USER_INPUT:").strip()[:2000]
+                        if note and note != str(payload["candidate_answer"]).strip():
+                            return {"text": note, "artifacts": []}
+                        return None
+                    match = re.fullmatch(
+                        r"```python[ \t]*\r?\n(.*?)\r?\n```", content, re.DOTALL
+                    )
+                    if (
+                        not match
+                        or "```" in match[1]
+                        or self._safety_refusal(st, match[1], "agent")
+                    ):
+                        return None
+                    cell_id = str(uuid.uuid4())
+                    result = self._execute_review_script(
+                        st, ticket, stage, match[1], cell_id
+                    )
+                    if (
+                        result.get("error")
+                        or result.get("interrupted")
+                        or ticket.cancellation.is_set()
+                    ):
+                        if ticket.cancellation.is_set() or self._review_generation(root) != expected_gen:
+                            return {"superseded": True}
+                        return None
+
+                    changes: dict[Path, bytes] = {}
+                    outputs = artifacts.snapshot(stage)
+                    if len(outputs) > max_files:
+                        return None
+                    remaining = byte_limit
+                    for filename in outputs:
+                        path = Path(filename)
+                        name = path.relative_to(stage)
+                        data, _ = read_file(stage, path, remaining)
+                        remaining -= len(data)
+                        if (
+                            hashlib.sha256(data).hexdigest()
+                            != baseline.get(name, (None,))[0]
+                        ):
+                            if name not in originals and os.path.lexists(
+                                workspace / name
+                            ):
+                                return None
+                            changes[name] = data
+                    if not changes:
+                        return None
+
+                    summary = str(result.get("stdout") or "").strip()[:2000]
+                    if not summary:
+                        names_str = ", ".join(str(name) for name in changes)
+                        summary = (
+                            f"已更新文件：{names_str}"
+                            if response_language(payload["user_request"]) == "zh"
+                            else f"Updated files: {names_str}"
+                        )
+
+                    # Atomic two-phase publication:
+                    # Phase 1: pre-allocate version_ids, stage every .part file,
+                    # AND promote immutable snapshots BEFORE touching SQLite.
+                    # Phase 2: commit artifacts, lineage, v2 message, and durable
+                    # publish journal inside one SQLite savepoint.
+                    # Phase 3: atomically rename staged .part files to live paths
+                    # and clear the journal only after all renames succeed.
+                    staged_entries: list[dict[str, Any]] = []
+                    promoted_snaps: list[tuple[Any, Path]] = []
+                    db_committed = False
+                    try:
+                        with artifacts._upload_lock, self._review_commit_lock:
+                            if (
+                                self._review_generation(root) != expected_gen
+                                or self._existing_state(root) is not st
+                                or st.branch_id != expected_branch
+                                or ticket.cancellation.is_set()
+                            ):
+                                return {"superseded": True}
+                            for name, original in originals.items():
+                                cur = self.store.get_artifact(original["artifact_id"])
+                                if (
+                                    not cur
+                                    or cur["latest_version_id"]
+                                    != original["latest_version_id"]
+                                ):
+                                    return None
+                                _, current_mtime = read_file(
+                                    workspace,
+                                    workspace / name,
+                                    byte_limit,
+                                    baseline[name][0],
+                                )
+                                if current_mtime != baseline[name][1]:
+                                    return None
+                            if any(
+                                os.path.lexists(workspace / name)
+                                or self.store.artifact_by_scope_filename(
+                                    str(name),
+                                    root_frame_id=root,
+                                    project_id=st.project_id,
+                                )
+                                is not None
+                                for name in changes.keys() - originals.keys()
+                            ):
+                                return None
+                            if not self.executions.mark_finalizing(
+                                ticket, reason="publish reviewed artifacts"
+                            ):
+                                return {"superseded": True}
+
+                            for name, data in changes.items():
+                                vid = f"v-{uuid.uuid4().hex[:12]}"
+                                orig_row = originals.get(name)
+                                aid = (
+                                    str(orig_row["artifact_id"])
+                                    if orig_row is not None
+                                    else f"a-{uuid.uuid4().hex[:12]}"
+                                )
+                                live_target = workspace / name
+                                safe = re.sub(
+                                    r"[^A-Za-z0-9._-]+",
+                                    "_",
+                                    live_target.name or "artifact",
+                                )
+                                checksum = hashlib.sha256(data).hexdigest()
+                                staged_part = live_target.with_name(
+                                    f".{live_target.name}.{uuid.uuid4().hex[:8]}.part"
+                                )
+                                ctx_entry: dict[str, Any] = {
+                                    "name": name,
+                                    "artifact_id": aid,
+                                    "filename": str(name),
+                                    "content_type": artifacts.guess_content_type(
+                                        str(name)
+                                    ),
+                                    "existing": originals.get(name),
+                                    "expected_previous_version_id": (
+                                        originals[name]["latest_version_id"]
+                                        if name in originals
+                                        else None
+                                    ),
+                                    "expected_previous_updated_at": (
+                                        originals[name]["updated_at"]
+                                        if name in originals
+                                        else None
+                                    ),
+                                    "path": str(live_target),
+                                    "target": live_target,
+                                    "staged_part": staged_part,
+                                    "staged_part_moved": False,
+                                    "staged_file": None,
+                                    "live_parent": None,
+                                    "version_stage": None,
+                                    "version_id": vid,
+                                    "snapshot_path": None,
+                                    "size_bytes": len(data),
+                                    "checksum": checksum,
+                                }
+                                staged_entries.append(ctx_entry)
+                                live_parent = artifacts._open_upload_parent(
+                                    workspace, live_target, create=True
+                                )
+                                ctx_entry["live_parent"] = live_parent
+                                staged_file = _PinnedUploadFile.create(
+                                    live_parent, staged_part
+                                )
+                                ctx_entry["staged_file"] = staged_file
+                                staged_file.write(data)
+                                staged_file.verified_bytes(
+                                    size_bytes=len(data), checksum=checksum
+                                )
+                                artifacts._fsync_directory(
+                                    live_target.parent, live_parent
+                                )
+                                version_stage = artifacts._stage_version_bytes_pinned(
+                                    live_target.name, data
+                                )
+                                ctx_entry["version_stage"] = version_stage
+                                final_snap = version_stage.directory.path / f"{vid}__{safe}"
+                                artifacts._promote_version_stage(
+                                    version_stage,
+                                    final_snap,
+                                    size_bytes=len(data),
+                                    checksum=checksum,
+                                )
+                                promoted_snaps.append((version_stage.directory, final_snap))
+                                ctx_entry["snapshot_path"] = str(final_snap)
+
+                            revision_notice = payload.get("revision_notice")
+                            v1_message_id = payload.get("message_id")
+                            v2_message = None
+                            v2_body = ""
+                            if revision_notice is not None:
+                                notice_str = str(revision_notice).strip()
+                                v2_body = (
+                                    f"> {notice_str}\n\n{summary}"
+                                    if notice_str
+                                    else summary
+                                )
+                                v2_message = {
+                                    "branch_id": expected_branch,
+                                    "content": v2_body,
+                                    "metadata": {
+                                        "review_status": "revising",
+                                        "review_tier": str(payload.get("tier") or "T2"),
+                                        "review_version": "v2",
+                                        "version": "v2",
+                                        "revision_round": 1,
+                                        "revision_notice": notice_str,
+                                        "supersedes_message_id": v1_message_id,
+                                        "v1_message_id": v1_message_id,
+                                        "turn_id": payload["turn_id"],
+                                    },
+                                }
+
+                            journal_key = f"osd.review.publish_journal:{uuid.uuid4().hex[:12]}"
+                            journal_payload = {
+                                "workspace": str(workspace),
+                                "root_frame_id": root,
+                                "entries": [
+                                    {
+                                        "artifact_id": str(e["artifact_id"]),
+                                        "version_id": str(e["version_id"]),
+                                        "target": str(e["target"]),
+                                        "snapshot_path": str(e["snapshot_path"]),
+                                        "checksum": e["checksum"],
+                                        "size_bytes": int(e["size_bytes"]),
+                                    }
+                                    for e in staged_entries
+                                ],
+                            }
+                            committed = self.store.commit_review_revision_bundle(
+                                entries=staged_entries,
+                                source={
+                                    "kind": "async_artifact_revision",
+                                    "turn_id": payload["turn_id"],
+                                    "cell_id": cell_id,
+                                    "generation_id": payload.get("turn_id"),
+                                },
+                                frame_id=root,
+                                root_frame_id=root,
+                                project_id=st.project_id,
+                                producing_cell_id=cell_id,
+                                branch_id=expected_branch,
+                                v2_message=v2_message,
+                                journal_key=journal_key,
+                                journal_payload=journal_payload,
+                            )
+                            db_committed = True
+
+                            try:
+                                for ctx_entry in staged_entries:
+                                    ctx_entry["live_parent"].replace(
+                                        ctx_entry["staged_part"], ctx_entry["target"]
+                                    )
+                                    ctx_entry["staged_part_moved"] = True
+                                    ctx_entry["live_parent"].assert_current()
+                                    artifacts._fsync_directory(
+                                        ctx_entry["target"].parent,
+                                        ctx_entry["live_parent"],
+                                    )
+                            except BaseException as err:
+                                record_diagnostic(
+                                    err, surface="review:publish_live_files"
+                                )
+                                raise
+                            self.store.delete_setting(journal_key)
+
+                            updated = [
+                                {
+                                    key: row[key]
+                                    for key in (
+                                        "filename",
+                                        "artifact_id",
+                                        "version_id",
+                                        "version_number",
+                                    )
+                                }
+                                for row in committed["artifacts"]
+                            ]
+                            msg_row = committed.get("message")
+                            out: dict[str, Any] = {
+                                "text": summary,
+                                "artifacts": updated,
+                            }
+                            if isinstance(msg_row, Mapping) and msg_row.get("message_id"):
+                                out["v2_message_id"] = msg_row["message_id"]
+                                out["v2_body"] = v2_body
+                            return out
+                    finally:
+                        if not db_committed:
+                            for snap_dir, snap_path in reversed(promoted_snaps):
+                                try:
+                                    snap_dir.unlink(snap_path, missing_ok=True)
+                                except OSError:
+                                    pass
+                        for ctx_entry in staged_entries:
+                            if (
+                                not ctx_entry.get("staged_part_moved")
+                                and ctx_entry.get("live_parent") is not None
+                                and ctx_entry.get("staged_part") is not None
+                            ):
+                                try:
+                                    ctx_entry["live_parent"].unlink(
+                                        ctx_entry["staged_part"], missing_ok=True
+                                    )
+                                except OSError:
+                                    pass
+                            vstage = ctx_entry.get("version_stage")
+                            if vstage is not None:
+                                try:
+                                    vstage.directory.unlink(vstage.path, missing_ok=True)
+                                except OSError:
+                                    pass
+                                try:
+                                    vstage.close()
+                                except Exception:
+                                    pass
+                            sf = ctx_entry.get("staged_file")
+                            if sf is not None:
+                                try:
+                                    sf.close()
+                                except OSError:
+                                    pass
+                            lp = ctx_entry.get("live_parent")
+                            if lp is not None:
+                                try:
+                                    lp.close()
+                                except OSError:
+                                    pass
+        except Exception as error:
+            record_diagnostic(error, surface="review:async_artifact_revision")
+            return None
+
+    def _execute_review_script(
+        self, st: SessionState, ticket: Any,
+        stage: Path, script: str, cell_id: str,
+    ) -> dict:
+        from openai4s.security.sandbox import boundary_holds
+
+        stage_resolved = stage.resolve()
+        wrapper = (
+            "import os\n"
+            "prior_cwd = os.getcwd()\n"
+            "try:\n"
+            f"    os.chdir({str(stage_resolved)!r})\n"
+            f"    exec({script!r}, {{'__name__': '__main__'}})\n"
+            "finally:\n"
+            "    os.chdir(prior_cwd)"
+        )
+        cell = f"exec({wrapper!r}, {{}})"
+        kernel = self._create_review_kernel(st, stage_resolved)
+        if (
+            not boundary_holds(getattr(kernel, "sandbox_status", None))
+            or getattr(kernel, "dispatcher", None) is not None
+        ):
+            shutdown = getattr(kernel, "shutdown", None)
+            if callable(shutdown):
+                shutdown()
+            return {"error": "disposable review kernel sandbox is not enforced"}
+
+        done = threading.Event()
+        holder: dict[str, Any] = {}
+
+        def _worker() -> None:
+            try:
+                holder["result"] = kernel.execute(cell, origin="agent", cell_id=cell_id)
+            except BaseException as exc:  # noqa: BLE001
+                holder["error"] = exc
+            finally:
+                done.set()
+
+        thread = threading.Thread(
+            target=_worker, name="osd-review-exec", daemon=True
+        )
+        try:
+            thread.start()
+            deadline = time.monotonic() + 80.0
+            while not done.wait(timeout=0.05):
+                if ticket.cancellation.is_set() or time.monotonic() >= deadline:
+                    interrupt = getattr(kernel, "interrupt", None)
+                    if callable(interrupt):
+                        try:
+                            interrupt()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    return {
+                        "error": (
+                            "cancelled"
+                            if ticket.cancellation.is_set()
+                            else "review repair script timed out"
+                        ),
+                        "interrupted": True,
+                    }
+            if "error" in holder:
+                return {"error": str(holder["error"])}
+            res = holder.get("result")
+            return dict(res) if isinstance(res, Mapping) else {"error": "invalid kernel result"}
+        finally:
+            shutdown = getattr(kernel, "shutdown", None)
+            if callable(shutdown):
+                try:
+                    shutdown()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _capture_new_review_file(
+        self, st: SessionState, target: Path, data: bytes, cell_id: str, source: dict,
+    ) -> dict:
+        from openai4s.server.artifacts import _PinnedUploadFile
+
+        artifacts = self.artifacts
+        with (
+            artifacts._open_upload_parent(st.workspace, target, create=True) as parent,
+            _PinnedUploadFile.create(parent, target) as output,
+        ):
+            try:
+                output.write(data)
+                output.verified_bytes(checksum=hashlib.sha256(data).hexdigest())
+                frozen = artifacts.freeze_capture_snapshot(
+                    str(target.relative_to(st.workspace)), target
+                )
+                return artifacts.register_file(
+                    st, target, cell_id, self.hub.emitter(st.root_frame_id),
+                    source=source, frozen_snapshot=frozen,
+                )
+            except Exception:
+                if os.path.samestat(os.fstat(output.fd), parent.lstat(target)):
+                    parent.unlink(target)
+                raise
 
     def _archive_before_session_deletion(self, root_frame_id: str, reason: str) -> None:
         # Freeze the execution placement before dropping the runtime; the
@@ -4850,6 +5655,9 @@ class SessionRunner:
         if tunnel is not None:
             tunnel.close()
         self.executions.close(reason="daemon_shutdown")
+        async_review = getattr(self, "async_review", None)
+        if async_review is not None:
+            async_review.close(wait=False)
         history_workspaces = {}
         for st in self._session_snapshot():
             history_workspaces[st.root_frame_id] = (
@@ -5316,18 +6124,21 @@ class SessionRunner:
             old.kernels.stop("python", manual=False, reason="branch_activated")
             old.kernels.stop("r", manual=False, reason="branch_activated")
 
-            projection = self.session_domain.publish_activation(
-                root_frame_id,
-                branch_id=branch_id,
-                checkpoint_id=str(prepared["checkpoint_id"]),
-                expected_current_branch_id=old.branch_id,
-            )
-            with self._lock:
-                if self._sessions.get(root_frame_id) is not old:
-                    raise RuntimeError(
-                        "session runtime changed during branch activation"
-                    )
-                self._sessions[root_frame_id] = candidate
+            with self._review_commit_lock:
+                self._bump_review_generation(root_frame_id)
+                projection = self.session_domain.publish_activation(
+                    root_frame_id,
+                    branch_id=branch_id,
+                    checkpoint_id=str(prepared["checkpoint_id"]),
+                    expected_current_branch_id=old.branch_id,
+                )
+                with self._lock:
+                    if self._sessions.get(root_frame_id) is not old:
+                        raise RuntimeError(
+                            "session runtime changed during branch activation"
+                        )
+                    self._sessions[root_frame_id] = candidate
+                candidate.turn_generation = self._bump_review_generation(root_frame_id)
 
             # Provider history is rebuilt only from the inherited branch prefix
             # plus branch-local groups; this does not start a kernel.
@@ -6256,20 +7067,12 @@ class SessionRunner:
         try:
             from openscidesk.prompt_synthesis import build_session_context_addendum
 
-            seed_query = next(
-                (
-                    msg.get("content")
-                    for msg in reversed(restored)
-                    if msg.get("role") == "user" and isinstance(msg.get("content"), str)
-                ),
-                None,
-            )
             osd_addendum = build_session_context_addendum(
                 cfg=self.cfg,
                 store=self.store,
                 project_id=st.project_id,
                 session_id=st.root_frame_id,
-                user_query=seed_query,
+                include_turn_memory=False,
             )
             if osd_addendum:
                 ctx += "\n\n" + osd_addendum
@@ -6409,6 +7212,39 @@ class SessionRunner:
 
         dispatcher.background_kernel_factory = spawn_local_background
 
+    def _measured_sandbox_status(self, st: SessionState) -> dict[str, Any] | None:
+        """Return measured OS-sandbox status for native tools before any kernel boots."""
+        live_kernel = getattr(st, "kernel", None)
+        live_status = getattr(live_kernel, "sandbox_status", None) if live_kernel is not None else None
+        if isinstance(live_status, Mapping):
+            return dict(live_status)
+        kernels = getattr(st, "kernels", None)
+        if kernels is not None and hasattr(kernels, "status"):
+            try:
+                for info in (kernels.status() or {}).values():
+                    sb = info.get("sandbox") if isinstance(info, Mapping) else None
+                    if isinstance(sb, Mapping) and sb.get("backend") is not None:
+                        return dict(sb)
+            except Exception:  # noqa: BLE001
+                pass
+        cached = getattr(st, "_measured_sandbox_status", None)
+        if isinstance(cached, Mapping):
+            return dict(cached)
+        try:
+            from openai4s.security.sandbox import create_kernel_sandbox
+
+            workspace = Path(st.workspace).resolve()
+            workspace.mkdir(parents=True, exist_ok=True)
+            sandbox = create_kernel_sandbox(workspace)
+            try:
+                measured = sandbox.status.to_dict()
+            finally:
+                sandbox.close()
+            st._measured_sandbox_status = dict(measured)
+            return dict(measured)
+        except Exception:  # noqa: BLE001 - fail closed when probe cannot run
+            return None
+
     def _ensure_runtime(self, st: SessionState):
         """Build the session control plane without acquiring a language worker."""
 
@@ -6425,6 +7261,9 @@ class SessionRunner:
             disp.on_step = self._make_step_sink(st)
             disp.on_plan = self._make_plan_sink(st)
             disp.on_env_switch = self._make_env_switch_sink(st)
+            disp.sandbox_status_provider = lambda state=st: (
+                self._measured_sandbox_status(state)
+            )
             disp.install_packages_fn = (
                 lambda pkgs, mode="hot", language="python", restart=False, rid=st.root_frame_id, pid=st.project_id: self.install_packages(
                     pkgs,
@@ -6929,6 +7768,38 @@ class SessionRunner:
         except Exception:  # noqa: BLE001 - freeze is best-effort after the turn
             pass
 
+    @staticmethod
+    def _review_user_request(st: SessionState, user_text: str) -> str:
+        initial = ""
+        for msg in getattr(st, "messages", ()) or ():
+            if (
+                not isinstance(msg, Mapping)
+                or msg.get("role") != "user"
+                or msg.get("_osd_internal_review")
+            ):
+                continue
+            raw = msg.get("content")
+            if isinstance(raw, str) and raw.strip():
+                initial = raw.strip()
+                break
+            if isinstance(raw, list):
+                text_parts = [
+                    str(part.get("text") or "").strip()
+                    for part in raw
+                    if isinstance(part, Mapping) and part.get("type") == "text"
+                ]
+                joined = " ".join(part for part in text_parts if part).strip()
+                if joined:
+                    initial = joined
+                    break
+        cur = str(user_text or "").strip()
+        if not initial or initial == cur or initial in cur:
+            return str(user_text or "")
+        return (
+            f"[Initial session goal]\n{initial[:1200]}\n\n"
+            f"[Current turn request]\n{cur}"
+        )
+
     def _note_auto_budget_delta(
         self, st: SessionState, *, kind: str, cursor: str
     ) -> None:
@@ -6961,17 +7832,18 @@ class SessionRunner:
         # to this exact native invocation so siblings and retries cannot reuse
         # one reservation as execution authority.
         group_id = execution_action_group(ledger_group, call_id)
+        action_sha = canonical_action_fingerprint(
+            kind="tool",
+            name=str(name or ""),
+            arguments=arguments,
+        )
         admission = None
         try:
             admission = self._admit_auto_budget(
                 st,
                 consumer="native_tool",
                 action_group_id=group_id,
-                action_sha256=canonical_action_fingerprint(
-                    kind="tool",
-                    name=str(name or ""),
-                    arguments=arguments,
-                ),
+                action_sha256=action_sha,
             )
         except AutoBudgetDenied as denied:
             self._note_auto_budget_trip(st, denied)
@@ -6979,6 +7851,32 @@ class SessionRunner:
         try:
             result = self._invoke_control_with_artifacts(st, call, emit, invoke)
             self._settle_auto_budget(admission, started=True)
+            if isinstance(result, tuple) and len(result) == 2 and result[1] is True:
+                from openai4s.agent.progress_circuit import fingerprint_native_results
+
+                res_digest = fingerprint_native_results(
+                    [
+                        {
+                            "name": str(name or ""),
+                            "is_error": False,
+                            "content": str(result[0] or ""),
+                        }
+                    ]
+                )
+                delta_sig = f"{action_sha}:{res_digest}"
+                seen = getattr(st, "_seen_budget_tool_digests", None)
+                if not isinstance(seen, set):
+                    seen = set()
+                    st._seen_budget_tool_digests = seen
+                if delta_sig not in seen:
+                    if len(seen) >= 512:
+                        seen.clear()
+                    seen.add(delta_sig)
+                    self._note_auto_budget_delta(
+                        st,
+                        kind="evidence",
+                        cursor=f"tool:{delta_sig[:24]}",
+                    )
             return result
         except Exception:
             self._settle_auto_budget(admission, started=True, unknown=True)
@@ -8954,6 +9852,23 @@ class SessionRunner:
         )
         job.execution_id = ticket.execution_id
         job.execution_owner = ticket.owner.as_dict()
+        job.review_generation = self._bump_review_generation(root_frame_id)
+        active_owner = (self.executions.snapshot(root_frame_id) or {}).get("owner")
+        if (
+            isinstance(active_owner, Mapping)
+            and active_owner.get("execution_id")
+            and active_owner.get("execution_id") != ticket.execution_id
+            and isinstance(active_owner.get("owner"), Mapping)
+            and active_owner["owner"].get("kind") == "system"
+            and active_owner.get("reason") == "async_artifact_revision"
+        ):
+            self.executions.cancel(
+                root_frame_id,
+                execution_id=str(active_owner["execution_id"]),
+                owner="system",
+                owner_id=str(active_owner["owner"].get("id") or ""),
+                reason="superseded_by_newer_turn",
+            )
         with self._lock:
             # prune finished jobs so _jobs (and is_running scans) stay bounded,
             # keeping the most recent finished one per frame for wait_result races
@@ -9036,6 +9951,8 @@ class SessionRunner:
                             task_mode=task_mode,
                             effort=job.effort,
                             service_tier=job.service_tier,
+                            _generation_bumped=True,
+                            _turn_generation=job.review_generation,
                         )
                         result.setdefault("job_id", job.job_id)
                         result.setdefault("execution_id", ticket.execution_id)
@@ -9427,15 +10344,33 @@ class SessionRunner:
             )
             captured_holder.append(captured)
             if captured.artifacts:
+                version_ids = [
+                    str(item.get("version_id") or item.get("artifact_id") or "")
+                    for item in captured.artifacts
+                    if isinstance(item, Mapping)
+                ]
+                cursor_ver = ",".join(v for v in version_ids if v)[:120]
+                if cursor_ver:
+                    self._note_auto_budget_delta(
+                        st,
+                        kind="artifact_version",
+                        cursor=f"artifact:{cursor_ver}",
+                    )
+            visible_captured = [
+                artifact
+                for artifact in captured.artifacts
+                if not _is_internal_plumbing_path(str(artifact.get("filename") or ""))
+            ]
+            if visible_captured:
                 self._emit_artifact_step(
                     st,
                     "Saving "
                     + (
-                        captured.artifacts[0]["filename"]
-                        if len(captured.artifacts) == 1
-                        else f"{len(captured.artifacts)} artifacts"
+                        visible_captured[0]["filename"]
+                        if len(visible_captured) == 1
+                        else f"{len(visible_captured)} artifacts"
                     ),
-                    captured.artifacts,
+                    visible_captured,
                     emit,
                 )
             return captured
@@ -10309,6 +11244,179 @@ class SessionRunner:
     def _review_artifact_excerpt(artifact: dict) -> str | None:
         return ReviewService.artifact_excerpt(artifact)
 
+    def _collect_turn_produced_artifacts(
+        self,
+        *,
+        root_frame_id: str,
+        project_id: str,
+        artifact_versions_before: Mapping[str, Any],
+        capture_observation_cursor: int,
+    ) -> list[dict[str, Any]]:
+        current_artifacts = self.store.list_artifacts({"root_frame_id": root_frame_id})
+        produced_artifacts = [
+            artifact
+            for artifact in current_artifacts
+            if _user_visible_artifact(artifact)
+            and artifact_versions_before.get(
+                artifact.get("artifact_id") or artifact.get("id")
+            )
+            != artifact.get("latest_version_id")
+        ]
+        if self.stage1_trusted_delivery:
+            observations = self.store.artifact_capture_observations_since(
+                capture_observation_cursor,
+                root_frame_id=root_frame_id,
+                project_id=project_id,
+            )
+            candidates = [*produced_artifacts, *observations]
+            produced_artifacts = []
+            seen_version_ids: set[str] = set()
+            for candidate in candidates:
+                if not _user_visible_artifact(candidate):
+                    continue
+                version_id = str(
+                    candidate.get("version_id")
+                    or candidate.get("latest_version_id")
+                    or ""
+                )
+                if not version_id or version_id in seen_version_ids:
+                    continue
+                seen_version_ids.add(version_id)
+                produced_artifacts.append({**candidate, "version_id": version_id})
+        return produced_artifacts
+
+    def _run_converging_turn_review(
+        self,
+        *,
+        st: SessionState,
+        emit: Callable[[dict], None],
+        turn_emit: Callable[[dict], None],
+        root_frame_id: str,
+        project_id: str,
+        turn_id: str,
+        action_ledger: RuntimeActionLedger,
+        user_text: str,
+        review_user_request: str,
+        assistant_visible: list[dict],
+        artifact_versions_before: Mapping[str, Any],
+        capture_observation_cursor: int,
+        cell_count_before: int,
+        step_count_before: int,
+    ) -> dict[str, Any]:
+        """Run unified L0+L2 review with tool-enabled converging repair (up to 5 rounds)."""
+        from openscidesk.review.bridge import measured_author_tokens
+        from openscidesk.review.turn_loop import run_converging_turn_review
+
+        lang = response_language(user_text)
+        workspace = self.active_workspace_for(root_frame_id)
+
+        def get_candidate() -> tuple[str, list[dict[str, Any]], int]:
+            produced = self._collect_turn_produced_artifacts(
+                root_frame_id=root_frame_id,
+                project_id=project_id,
+                artifact_versions_before=artifact_versions_before,
+                capture_observation_cursor=capture_observation_cursor,
+            )
+            completion = self._resolve_turn_completion(st, turn_id)
+            prior_text = "\n\n".join(
+                str(block.get("text") or "") for block in assistant_visible
+            ).strip()
+            comp_text = completion_message(
+                completion,
+                produced,
+                previous_text=prior_text,
+                language=lang,
+                require_fallback=not bool(st.last_model_prose.strip()),
+                trusted_delivery=self.stage1_trusted_delivery,
+            )
+            parts = [p for p in (prior_text, comp_text) if p and p.strip()]
+            candidate_text = "\n\n".join(parts).strip() or str(st.last_model_prose or "").strip()
+            executed_cells = max(
+                0, int(self.store.cell_count(root_frame_id) or 0) - int(cell_count_before)
+            )
+            return candidate_text, produced, executed_cells
+
+        def author_tokens_fn() -> int:
+            return measured_author_tokens(
+                self.store,
+                {
+                    "root_frame_id": root_frame_id,
+                    "branch_id": st.branch_id,
+                    "turn_id": turn_id,
+                },
+            )
+
+        def run_repair_round(
+            next_round: int,
+            max_rounds: int,
+            repair_prompt: str,
+            _actionable: list[dict[str, Any]],
+        ) -> dict[str, Any]:
+            del next_round, max_rounds
+            saved_visible = list(assistant_visible)
+            saved_last_output = getattr(st.dispatcher, "last_output", None)
+            saved_engine_completion = st.last_engine_completion
+            saved_last_prose = st.last_model_prose
+            saved_resolved = st.resolved_completion
+            st.messages.append(
+                {
+                    "role": "user",
+                    "content": repair_prompt,
+                    "_osd_internal_review": True,
+                }
+            )
+            emit({"type": "text_reset", "frame_id": root_frame_id})
+            st.dispatcher.last_output = None
+            st.last_engine_completion = None
+            st.last_model_prose = ""
+            st.resolved_completion = None
+            round_visible: list[dict] = []
+            st.active_action_ledger = action_ledger
+            try:
+                round_reason = self._loop(st, turn_emit, round_visible)
+            except Exception as exc:  # noqa: BLE001 - preserve prior candidate
+                record_diagnostic(exc, surface="review:converging_repair")
+                st.dispatcher.last_output = saved_last_output
+                st.last_engine_completion = saved_engine_completion
+                st.last_model_prose = saved_last_prose
+                st.resolved_completion = saved_resolved
+                assistant_visible[:] = saved_visible
+                return {"ok": False, "stop_reason": "repair_error"}
+            if st.guardian_blocked_reason:
+                return {"ok": False, "blocked": True, "stop_reason": "blocked_by_guardian"}
+            if st.cancel.is_set():
+                return {"ok": False, "cancelled": True, "stop_reason": "cancelled"}
+            if round_reason == "submitted":
+                assistant_visible[:] = round_visible
+                return {"ok": True, "stop_reason": "submitted"}
+            # Repair round stopped without submitting (e.g. max_turns / no_progress):
+            # restore prior valid candidate so we never lose work.
+            st.dispatcher.last_output = saved_last_output
+            st.last_engine_completion = saved_engine_completion
+            st.last_model_prose = saved_last_prose
+            st.resolved_completion = saved_resolved
+            assistant_visible[:] = saved_visible
+            return {"ok": False, "stop_reason": round_reason or "repair_stopped"}
+
+        return run_converging_turn_review(
+            cfg=self.cfg,
+            store=self.store,
+            root_frame_id=root_frame_id,
+            turn_id=turn_id,
+            user_request=review_user_request,
+            language=lang,
+            workspace=Path(workspace) if workspace else None,
+            get_candidate=get_candidate,
+            run_repair_round=run_repair_round,
+            emit=emit,
+            cancel_check=lambda: bool(st.cancel.is_set() or st.guardian_blocked_reason),
+            author_tokens_fn=author_tokens_fn,
+            cell_count_before=cell_count_before,
+            step_count_before=step_count_before,
+            branch_id=st.branch_id,
+            reviewer_fn=self.converging_reviewer_fn,
+        )
+
     def _run_reviewer(
         self,
         st: SessionState,
@@ -10996,6 +12104,7 @@ class SessionRunner:
         final_text: str,
         delivered_at: int,
         language: str,
+        closing_prose: str = "",
         already_streamed: bool = False,
         message_metadata: Mapping[str, Any] | None = None,
         publish: bool = True,
@@ -11020,6 +12129,14 @@ class SessionRunner:
         # rendered as "...gradient.Printed ...". Stored rows are separate and
         # unaffected; only the wire chunk gets the paragraph break.
         separator = _completion_separator(assistant_visible)
+        closing_block = (
+            assistant_visible[-1] if assistant_visible and closing_prose else None
+        )
+        if closing_block and (
+            closing_block.get("persisted") or closing_block["text"] != closing_prose
+        ):
+            closing_block = None
+        content = f"{closing_prose}\n\n{final_text}" if closing_block else final_text
         if self.stage1_trusted_delivery and produced_artifacts:
             try:
                 delivery_service = self.completion_delivery
@@ -11035,7 +12152,8 @@ class SessionRunner:
                 # Artifact-bearing final message.
                 for block in assistant_visible:
                     if (
-                        block.get("persisted")
+                        block is closing_block
+                        or block.get("persisted")
                         or not str(block.get("text") or "").strip()
                     ):
                         continue
@@ -11066,7 +12184,7 @@ class SessionRunner:
                             root_frame_id=root_frame_id,
                             branch_id=st.branch_id,
                             frame_id=root_frame_id,
-                            content=final_text,
+                            content=content,
                             created_at=delivered_at,
                             message_metadata=message_metadata,
                         )
@@ -11097,10 +12215,12 @@ class SessionRunner:
                 }
             delivery_id = str(delivery["delivery_id"])
             message_id = str(delivery["message_id"])
+            if closing_block:
+                assistant_visible.pop()
             assistant_visible.append(
                 {
                     "at": delivered_at,
-                    "text": final_text,
+                    "text": content,
                     "persisted": True,
                     "delivery_id": delivery_id,
                     "message_id": message_id,
@@ -11136,7 +12256,9 @@ class SessionRunner:
                 "delivery_id": delivery_id,
                 "message_id": message_id,
             }
-        assistant_visible.append({"at": delivered_at, "text": final_text})
+        if closing_block:
+            assistant_visible.pop()
+        assistant_visible.append({"at": delivered_at, "text": content})
         if not already_streamed:
             emit(
                 {
@@ -11167,6 +12289,8 @@ class SessionRunner:
         task_mode: str | None = None,
         effort: str | None = None,
         service_tier: str | None = None,
+        _generation_bumped: bool = False,
+        _turn_generation: int | None = None,
     ) -> dict:
         st = self._state(root_frame_id, project_id)
         if frozen_binding:
@@ -11251,6 +12375,15 @@ class SessionRunner:
             st.active_auto_mode_run_id = None
             st.guardian_blocked_reason = None
             st.auto_budget_terminal_reason = None
+            st._seen_budget_tool_digests = set()
+            if _turn_generation is not None:
+                turn_generation = int(_turn_generation)
+                st.turn_generation = turn_generation
+            elif not _generation_bumped:
+                turn_generation = self._bump_review_generation(root_frame_id)
+            else:
+                turn_generation = self._review_generation(root_frame_id)
+                st.turn_generation = turn_generation
             self._bind_execution_to_turn(getattr(execution, "execution_id", ""))
             self.recovery.touch(st)
             # Tool-only and plan turns need the control plane and provider
@@ -11418,6 +12551,7 @@ class SessionRunner:
                 self.cfg.roadmap_features.stage4_review_completion_gate
                 and gate_mode != "off"
             )
+            turn_memory = ""
             try:
                 base_ctx = getattr(st, "_osd_base_system_prompt", None)
                 if (
@@ -11427,6 +12561,7 @@ class SessionRunner:
                 ):
                     from openscidesk.prompt_synthesis import (
                         build_session_context_addendum,
+                        build_turn_memory_addendum,
                     )
 
                     ref_ids = [
@@ -11449,24 +12584,40 @@ class SessionRunner:
                         store=self.store,
                         project_id=st.project_id,
                         session_id=st.root_frame_id,
+                        include_turn_memory=False,
+                    )
+                    stable_sys = (
+                        f"{base_ctx}\n\n{osd_addendum}"
+                        if osd_addendum
+                        else base_ctx
+                    )
+                    if st.messages[0].get("content") != stable_sys:
+                        st.messages[0] = {"role": "system", "content": stable_sys}
+                    turn_memory = build_turn_memory_addendum(
+                        cfg=self.cfg,
+                        store=self.store,
+                        project_id=st.project_id,
+                        session_id=st.root_frame_id,
                         user_query=user_text,
                         artifact_ids=deduped_refs,
-                    )
-                    st.messages[0] = {
-                        "role": "system",
-                        "content": (
-                            f"{base_ctx}\n\n{osd_addendum}"
-                            if osd_addendum
-                            else base_ctx
-                        ),
-                    }
+                    ).strip()
             except Exception:  # noqa: BLE001
                 # The cached system message may belong to a previous actor.
                 if isinstance(base_ctx, str):
                     st.messages[0] = {"role": "system", "content": base_ctx}
             user_message = {"role": "user", "content": content}
             action_ledger.append_user(user_message)
-            st.messages.append(user_message)
+            if turn_memory:
+                if isinstance(content, list):
+                    model_content: Any = [
+                        {"type": "text", "text": turn_memory},
+                        *content,
+                    ]
+                else:
+                    model_content = f"{turn_memory}\n\n{content}" if content else turn_memory
+                st.messages.append({"role": "user", "content": model_content})
+            else:
+                st.messages.append(user_message)
             auto_review = self._auto_review_enabled(root_frame_id)
             artifact_versions_before = {
                 (a.get("artifact_id") or a.get("id")): a.get("latest_version_id")
@@ -11539,9 +12690,12 @@ class SessionRunner:
             # Set once this turn's stopped marker is durable and streamed.
             cancel_identity: dict[str, object] | None = None
             loop_reason: str | None = None
+            turn_completion = None
+            converging_review_result: dict[str, Any] | None = None
             try:
                 st.dispatcher.last_output = None
                 st.last_engine_completion = None
+                st.last_model_prose = ""
                 st.active_action_ledger = action_ledger
                 try:
                     started_auto_run = self.scientific_review.begin_turn_run(
@@ -11569,15 +12723,40 @@ class SessionRunner:
                     # Keep the historical three-argument composition seam so
                     # tests/extensions that replace ``_loop`` remain valid.
                     loop_reason = self._loop(st, turn_emit, assistant_visible)
+                    if (
+                        loop_reason == "submitted"
+                        and not st.plan
+                        and not gate_requested
+                        and not st.guardian_blocked_reason
+                        and not st.cancel.is_set()
+                        and osd_slots_configured(self.store)
+                    ):
+                        converging_review_result = self._run_converging_turn_review(
+                            st=st,
+                            emit=emit,
+                            turn_emit=turn_emit,
+                            root_frame_id=root_frame_id,
+                            project_id=project_id,
+                            turn_id=str(action_ledger.turn_id),
+                            action_ledger=action_ledger,
+                            user_text=user_text,
+                            review_user_request=self._review_user_request(st, user_text),
+                            assistant_visible=assistant_visible,
+                            artifact_versions_before=artifact_versions_before,
+                            capture_observation_cursor=capture_observation_cursor,
+                            cell_count_before=cell_count_before,
+                            step_count_before=step_count_before,
+                        )
                 finally:
                     st.active_action_ledger = None
-                action_ledger.append_terminal(
-                    loop_reason or "unknown",
-                    completion=(
-                        st.last_engine_completion
-                        or getattr(st.dispatcher, "last_output", None)
-                    ),
+                turn_completion = self._resolve_turn_completion(
+                    st, str(action_ledger.turn_id)
                 )
+                action_ledger.append_terminal(
+                    loop_reason or "unknown", completion=turn_completion
+                )
+                if loop_reason in {"wall_time_limit", "token_limit"}:
+                    st.cancel.set()
                 if loop_reason == "max_turns":
                     status = "failed"
                     # A stable, non-exception code: this failure is a product
@@ -11704,49 +12883,53 @@ class SessionRunner:
             # any Stage 1 manifest) is durable, then streamed as provisional.
             candidate_final: dict[str, Any] | None = None
             produced_artifacts: list[dict[str, Any]] = []
+            converging_msg_meta: dict[str, Any] | None = None
+            if (
+                isinstance(converging_review_result, Mapping)
+                and not converging_review_result.get("skipped")
+                and not converging_review_result.get("cancelled")
+                and not converging_review_result.get("blocked")
+            ):
+                converging_msg_meta = {
+                    "turn_id": str(action_ledger.turn_id),
+                    "review_status": converging_review_result["status"],
+                    "review_tier": converging_review_result["tier"],
+                    "review_version": converging_review_result["version"],
+                    "revision_round": converging_review_result["revision_round"],
+                    "stop_reason": converging_review_result["stop_reason"],
+                    **(
+                        {
+                            "reviewed_candidate_sha256": converging_review_result[
+                                "reviewed_candidate_sha256"
+                            ]
+                        }
+                        if converging_review_result.get("reviewed_candidate_sha256")
+                        else {}
+                    ),
+                    **(
+                        {"revision_notice": converging_review_result["revision_notice"]}
+                        if converging_review_result.get("revision_notice")
+                        else {}
+                    ),
+                    "review_findings": list(
+                        converging_review_result.get("findings") or ()
+                    ),
+                    "reviewed_artifacts": list(
+                        converging_review_result.get("reviewed_artifacts") or ()
+                    ),
+                }
             if status == "completed" and loop_reason == "submitted":
-                current_artifacts = self.store.list_artifacts(
-                    {"root_frame_id": root_frame_id}
+                produced_artifacts = self._collect_turn_produced_artifacts(
+                    root_frame_id=root_frame_id,
+                    project_id=project_id,
+                    artifact_versions_before=artifact_versions_before,
+                    capture_observation_cursor=capture_observation_cursor,
                 )
-                produced_artifacts = [
-                    artifact
-                    for artifact in current_artifacts
-                    if artifact_versions_before.get(
-                        artifact.get("artifact_id") or artifact.get("id")
-                    )
-                    != artifact.get("latest_version_id")
-                ]
-                if self.stage1_trusted_delivery:
-                    # Same-head captures do not move latest_version_id. Their
-                    # durable observation cursor is the delivery delta; native
-                    # control tools that create a fresh head remain covered by
-                    # the compatible head comparison above.
-                    observations = self.store.artifact_capture_observations_since(
-                        capture_observation_cursor,
-                        root_frame_id=root_frame_id,
-                        project_id=project_id,
-                    )
-                    candidates = [*produced_artifacts, *observations]
-                    produced_artifacts = []
-                    seen_version_ids: set[str] = set()
-                    for candidate in candidates:
-                        version_id = str(
-                            candidate.get("version_id")
-                            or candidate.get("latest_version_id")
-                            or ""
-                        )
-                        if not version_id or version_id in seen_version_ids:
-                            continue
-                        seen_version_ids.add(version_id)
-                        produced_artifacts.append(
-                            {**candidate, "version_id": version_id}
-                        )
                 prior_text = "\n\n".join(
                     str(block.get("text") or "") for block in assistant_visible
                 ).strip()
                 final_text = completion_message(
-                    st.last_engine_completion
-                    or getattr(st.dispatcher, "last_output", None),
+                    turn_completion,
                     produced_artifacts,
                     previous_text=prior_text,
                     language=response_language(user_text),
@@ -11777,8 +12960,10 @@ class SessionRunner:
                             produced_artifacts=produced_artifacts,
                             assistant_visible=assistant_visible,
                             final_text=final_text,
+                            closing_prose=st.last_model_prose,
                             delivered_at=delivered_at,
                             language=response_language(user_text),
+                            message_metadata=converging_msg_meta,
                         )
                         if not published["ok"]:
                             status = "failed"
@@ -11944,12 +13129,9 @@ class SessionRunner:
                             branch_id=str(st.branch_id or root_frame_id),
                             turn_id=str(action_ledger.turn_id),
                             execution_id=turn_execution_id,
-                            user_request=user_text,
+                            user_request=self._review_user_request(st, user_text),
                             candidate_answer=candidate_answer,
-                            structured_completion=(
-                                st.last_engine_completion
-                                or getattr(st.dispatcher, "last_output", None)
-                            ),
+                            structured_completion=turn_completion,
                             artifact_versions_before=artifact_versions_before,
                             produced_artifacts=produced_artifacts,
                             cell_count_before=cell_count_before,
@@ -12112,6 +13294,16 @@ class SessionRunner:
                 # verdict to these exact reviewed bytes so live and reopen can
                 # never display different content under the same badge.
                 reconcile_text = bool(resolved and promoted_text)
+                if resolved:
+                    self._note_auto_budget_delta(
+                        st,
+                        kind="completion_delivery",
+                        cursor=str(
+                            candidate_delivery_id
+                            or candidate_row.get("message_id")
+                            or turn_execution_id
+                        ),
+                    )
                 emit(
                     {
                         "type": "candidate_resolved",
@@ -12209,12 +13401,16 @@ class SessionRunner:
                     "a fresh continuation is required."
                 )
             elif status == "cancelled":
-                # Whether or not prose streamed. A Web Cell turn always has the
-                # in-progress narration ("... am running it now"), so gating
-                # this on "no prose" left every turn stopped mid-Cell reopening
-                # with only a claim that the cell was still running.
+                # The marker closes both a partial answer and a silent tool turn.
                 cancel_identity = self._close_cancelled_turn(
-                    st, emit, turn_identity, user_text, research_messages
+                    st,
+                    emit,
+                    turn_identity,
+                    user_text,
+                    research_messages,
+                    engine_limit=(
+                        loop_reason if loop_reason in {"wall_time_limit", "token_limit"} else None
+                    ),
                 )
             elif (
                 status == "completed"
@@ -12268,6 +13464,7 @@ class SessionRunner:
                 )
             if (
                 auto_review
+                and converging_review_result is None
                 and status == "completed"
                 and loop_reason == "submitted"
                 and not st.plan
@@ -12279,7 +13476,7 @@ class SessionRunner:
                 self._run_reviewer(
                     st,
                     emit,
-                    user_text=user_text,
+                    user_text=self._review_user_request(st, user_text),
                     assistant_text=assistant_text,
                     artifact_versions_before=artifact_versions_before,
                     cell_count_before=cell_count_before,
@@ -12313,12 +13510,9 @@ class SessionRunner:
                         execution_id=str(
                             getattr(execution, "execution_id", "") or turn_request_id
                         ),
-                        user_request=user_text,
+                        user_request=self._review_user_request(st, user_text),
                         candidate_answer=shadow_text,
-                        structured_completion=(
-                            st.last_engine_completion
-                            or getattr(st.dispatcher, "last_output", None)
-                        ),
+                        structured_completion=turn_completion,
                         artifact_versions_before=artifact_versions_before,
                         cell_count_before=cell_count_before,
                         step_count_before=step_count_before,
@@ -12330,6 +13524,102 @@ class SessionRunner:
                     traceback.print_exc()
             research_snapshot = research_trace.finish(status)
             research_message_id = next(reversed(research_messages), None)
+            if (
+                converging_msg_meta is not None
+                and isinstance(converging_review_result, Mapping)
+                and status == "completed"
+            ):
+                if research_message_id is not None:
+                    try:
+                        self.store.update_message_metadata(
+                            research_message_id, converging_msg_meta
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                converged_receipt = {
+                    "session_id": root_frame_id,
+                    "turn_id": str(action_ledger.turn_id),
+                    "message_id": research_message_id,
+                    "v1_message_id": research_message_id,
+                    "version": converging_review_result["version"],
+                    "tier": converging_review_result["tier"],
+                    "status": converging_review_result["status"],
+                    "stop_reason": converging_review_result["stop_reason"],
+                    "findings": converging_review_result["findings"],
+                    "issues": converging_review_result["findings"],
+                    "reviewed_artifacts": converging_review_result.get(
+                        "reviewed_artifacts", []
+                    ),
+                    **(
+                        {"gate_receipt": converging_review_result["gate_receipt"]}
+                        if "gate_receipt" in converging_review_result
+                        else {}
+                    ),
+                    **(
+                        {"audit_verdict": converging_review_result["audit_verdict"]}
+                        if "audit_verdict" in converging_review_result
+                        else {}
+                    ),
+                    "actionable": converging_review_result["actionable"],
+                    "needs_user_input": converging_review_result["needs_user_input"],
+                    "revision_round": converging_review_result["revision_round"],
+                    "revision_notice": converging_review_result["revision_notice"],
+                    "gates_completion": False,
+                    "reviewed_candidate_sha256": converging_review_result.get(
+                        "reviewed_candidate_sha256"
+                    ),
+                }
+                try:
+                    self.store.set_setting(
+                        f"osd.review.latest:{root_frame_id}",
+                        json.dumps(converged_receipt, ensure_ascii=False),
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    emit(
+                        {
+                            "type": "review_status",
+                            "frame_id": root_frame_id,
+                            "root_frame_id": root_frame_id,
+                            "turn_id": str(action_ledger.turn_id),
+                            "execution_id": turn_execution_id,
+                            "message_id": research_message_id,
+                            "version": converging_review_result["version"],
+                            "tier": converging_review_result["tier"],
+                            "status": converging_review_result["status"],
+                            "findings": converging_review_result["findings"],
+                            "reviewed_artifacts": converging_review_result.get(
+                                "reviewed_artifacts", []
+                            ),
+                            **(
+                                {"gate_receipt": converging_review_result["gate_receipt"]}
+                                if "gate_receipt" in converging_review_result
+                                else {}
+                            ),
+                            **(
+                                {"audit_verdict": converging_review_result["audit_verdict"]}
+                                if "audit_verdict" in converging_review_result
+                                else {}
+                            ),
+                            "actionable": converging_review_result["actionable"],
+                            "needs_user_input": converging_review_result[
+                                "needs_user_input"
+                            ],
+                            "revision_round": converging_review_result[
+                                "revision_round"
+                            ],
+                            "revision_notice": converging_review_result[
+                                "revision_notice"
+                            ],
+                            "stop_reason": converging_review_result["stop_reason"],
+                            "at": converging_review_result.get("at")
+                            or int(time.time() * 1000),
+                            "gates_completion": False,
+                        }
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             if research_snapshot:
                 try:
                     if research_message_id is None:
@@ -12437,7 +13727,105 @@ class SessionRunner:
                 ),
             }
         )
+        if (
+            status == "completed"
+            and loop_reason == "submitted"
+            and not st.plan
+            and not gate_requested
+            and converging_review_result is None
+            and not osd_slots_configured(self.store)
+        ):
+            async_v1_msg_id = (
+                str(candidate_row["message_id"])
+                if candidate_row is not None and candidate_row.get("message_id")
+                else next(reversed(research_messages), None)
+            )
+            async_v1_text = (
+                promoted_text
+                or "\n\n".join(
+                    str(text) for text in research_messages.values() if str(text).strip()
+                )
+                or str(st.last_model_prose or "").strip()
+            )
+            if async_v1_text or produced_artifacts:
+                try:
+                    from openscidesk.review.bridge import measured_author_tokens
+
+                    executed_cells = max(
+                        0, self.store.cell_count(root_frame_id) - cell_count_before
+                    )
+                    async_author_tokens = measured_author_tokens(
+                        self.store,
+                        {
+                            "root_frame_id": root_frame_id,
+                            "branch_id": st.branch_id,
+                            "turn_id": str(action_ledger.turn_id),
+                        },
+                    )
+                    expected_gen = turn_generation
+                    expected_branch = st.branch_id
+                    if (
+                        self._review_generation(root_frame_id) == expected_gen
+                        and expected_branch is not None
+                    ):
+                        self.async_review.schedule(
+                            root_frame_id=root_frame_id,
+                            project_id=project_id,
+                            branch_id=str(expected_branch or root_frame_id),
+                            turn_id=str(action_ledger.turn_id),
+                            message_id=async_v1_msg_id,
+                            user_request=self._review_user_request(st, user_text),
+                            candidate_answer=async_v1_text,
+                            artifacts=produced_artifacts,
+                            executed_cells=executed_cells,
+                            language=response_language(user_text),
+                            expected_generation=expected_gen,
+                            generation_fn=lambda rid=root_frame_id: self._review_generation(rid),
+                            branch_fn=lambda rid=root_frame_id: self._active_branch_for_review(rid),
+                            commit_v2_fn=lambda msg, rid=root_frame_id, br=expected_branch, gen=expected_gen: (
+                                self._commit_async_prose_v2(
+                                    rid,
+                                    expected_branch=br,
+                                    expected_generation=gen,
+                                    message=msg,
+                                )
+                            ),
+                            artifact_reviser=lambda ctx, branch=expected_branch, gen=expected_gen: (
+                                self._run_async_artifact_revision(
+                                    {**ctx, "branch_id": branch, "expected_generation": gen}
+                                )
+                            ),
+                            author_tokens=async_author_tokens,
+                        )
+                except Exception as error:  # noqa: BLE001 - async review must not fail turn
+                    record_diagnostic(error, surface="review:async_schedule")
         return response
+
+    @staticmethod
+    def _resolve_turn_completion(st: SessionState, turn_id: str) -> Any:
+        """Freeze the submitted record once for the ledger, delivery and review."""
+        cached = st.resolved_completion
+        if cached is not None and cached[0] == turn_id:
+            return cached[1]
+        engine = st.last_engine_completion
+        submitted = getattr(st.dispatcher, "last_output", None)
+        completion = engine if engine is not None else submitted
+        if isinstance(submitted, Mapping):
+            completion = dict(submitted)
+            if isinstance(engine, Mapping) and engine != submitted:
+                completion.update(engine)
+                if isinstance(submitted.get("output"), Mapping) and isinstance(
+                    engine.get("output"), Mapping
+                ):
+                    completion["output"] = {**submitted["output"], **engine["output"]}
+                bullets = [
+                    *(submitted.get("completion_bullets") or []),
+                    *(engine.get("completion_bullets") or []),
+                ]
+                if bullets:
+                    completion["completion_bullets"] = list(dict.fromkeys(bullets))
+        st.resolved_completion = (turn_id, completion)
+        return completion
 
     def _close_cancelled_turn(
         self,
@@ -12446,6 +13834,8 @@ class SessionRunner:
         turn_identity: Mapping[str, object],
         user_text: str,
         research_messages: dict[str, str],
+        *,
+        engine_limit: str | None = None,
     ) -> dict[str, object]:
         """Persist and stream the stopped marker that ends a cancelled turn.
 
@@ -12462,10 +13852,33 @@ class SessionRunner:
                 if key in ("request_id", "execution_id")
             },
             "reason": "auto_budget" if st.auto_budget_terminal_reason else "user",
+            **(
+                {"terminal_reason": str(st.auto_budget_terminal_reason)}
+                if st.auto_budget_terminal_reason
+                else {}
+            ),
         }
-        marker = cancellation_marker(
-            str(identity["reason"]), response_language(user_text)
-        )
+        language = response_language(user_text)
+        if engine_limit == "wall_time_limit":
+            identity.update(reason="wall_time_s", terminal_reason="wall_time_limit")
+            marker = (
+                "_已停止：本轮运行达到时间上限。_"
+                if language == "zh"
+                else "_Stopped: this turn reached its time limit._"
+            )
+        elif engine_limit == "token_limit":
+            identity.update(reason="token_limit", terminal_reason="token_limit")
+            marker = (
+                "_已停止：本轮运行达到 Token 上限。_"
+                if language == "zh"
+                else "_Stopped: this turn reached its token limit._"
+            )
+        else:
+            marker = cancellation_marker(
+                str(identity["reason"]),
+                language,
+                terminal_reason=st.auto_budget_terminal_reason,
+            )
         row = self.store.add_message(
             root_frame_id=st.root_frame_id,
             branch_id=st.branch_id,
@@ -12665,6 +14078,7 @@ class SessionRunner:
                 frame_id=st.root_frame_id,
                 root_frame_id=st.root_frame_id,
                 project_id=st.project_id,
+                priority=-1,  # Exclude archives from the paginated Files index.
                 snapshot_path=(
                     str(frozen_context.path) if frozen_context is not None else None
                 ),
@@ -12673,17 +14087,6 @@ class SessionRunner:
             if frozen_context is not None:
                 frozen_context.path.unlink(missing_ok=True)
             raise
-        self.hub.broadcast(
-            st.root_frame_id,
-            {
-                "type": "artifact_created",
-                "root_frame_id": st.root_frame_id,
-                "artifact": {
-                    "id": record["artifact_id"],
-                    **record,
-                },
-            },
-        )
         return record
 
     def _archive_compaction_record(
@@ -12766,6 +14169,12 @@ class SessionRunner:
         if st.explore:
             max_turns = max(max_turns, self.cfg.explore_max_turns or 0)
         llm_cfg = llm_cfg or self._llm_cfg(st)
+        system_prompt = next(
+            (str(m.get("content") or "") for m in st.messages if m.get("role") == "system"),
+            "",
+        )
+        cache_digest = hashlib.sha256(f"{rid}|{system_prompt}".encode()).hexdigest()
+        llm_cfg = _replace_turn_llm(llm_cfg, prompt_cache_key=f"osd-{cache_digest[:24]}")
 
         def add_usage(usage: dict) -> None:
             from openai4s.llm.usage import measured_usage
@@ -12874,12 +14283,12 @@ class SessionRunner:
         if not st.plan:
             model_tools = (
                 (
-                    lambda messages: with_finalize_response(
-                        tool_catalog.specs_for(messages)
+                    lambda messages: with_execute_cell(
+                        with_finalize_response(tool_catalog.specs_for(messages))
                     )
                 )
                 if tool_catalog is not None
-                else with_finalize_response(control_tool_specs())
+                else with_execute_cell(with_finalize_response(control_tool_specs()))
             )
 
         def _llm_quota_gate() -> None:
@@ -12891,16 +14300,59 @@ class SessionRunner:
             # runs on the detached provider thread, where the live one may
             # already be the next turn's.
             context = kwargs.pop("call_context", None) or {}
-            return self._invoke_model_with_auto_budget(
-                st,
-                messages,
-                cfg,
-                chat,
-                run_id=context.get("run_id"),
-                action_group_id=context.get("action_group_id"),
-                extra=context.get("extra"),
-                **kwargs,
-            )
+            effective_cfg = cfg
+            run_state = getattr(st, "_active_run_state", None)
+            meta = getattr(run_state, "metadata", None) if run_state is not None else None
+            if not isinstance(meta, Mapping):
+                meta = {}
+            deadline = meta.get("_engine_deadline_monotonic")
+            if deadline is not None:
+                remaining = float(deadline) - time.monotonic()
+                if remaining <= 0.0:
+                    return {"content": "", "finish_reason": "wall_time_limit"}
+                effective_cfg = _replace_turn_llm(
+                    cfg,
+                    timeout_s=min(float(cfg.timeout_s), max(0.05, remaining)),
+                    total_timeout_s=min(float(cfg.total_timeout_s), max(1.0, remaining)),
+                )
+                probe = kwargs.get("should_cancel")
+                call_state = getattr(probe, "call_state", None)
+                if call_state is not None and hasattr(call_state, "deadline"):
+                    call_state.deadline = min(float(call_state.deadline), float(deadline))
+            remaining_output = meta.get("_engine_remaining_output_tokens")
+            if remaining_output is None:
+                remaining_output = meta.get("_engine_remaining_tokens")
+            if remaining_output is not None:
+                budget_tokens = int(remaining_output)
+                if budget_tokens <= 0:
+                    return {"content": "", "finish_reason": "token_limit"}
+                caps = [budget_tokens]
+                req_max = kwargs.get("max_tokens")
+                if req_max is not None:
+                    caps.append(int(req_max))
+                cfg_max = getattr(cfg, "max_tokens", None)
+                if (
+                    isinstance(cfg_max, int)
+                    and not isinstance(cfg_max, bool)
+                    and cfg_max > 0
+                ):
+                    caps.append(cfg_max)
+                kwargs["max_tokens"] = min(caps)
+            try:
+                return self._invoke_model_with_auto_budget(
+                    st,
+                    messages,
+                    effective_cfg,
+                    chat,
+                    run_id=context.get("run_id"),
+                    action_group_id=context.get("action_group_id"),
+                    extra=context.get("extra"),
+                    **kwargs,
+                )
+            except (LLMDeadlineExceeded, StreamTimeoutError):
+                if deadline is not None and time.monotonic() >= float(deadline):
+                    return {"content": "", "finish_reason": "wall_time_limit"}
+                raise
 
         engine = AgentEngine(
             ChatModel(
@@ -12990,6 +14442,8 @@ class SessionRunner:
                 model_tools(state.messages) if callable(model_tools) else model_tools
             ),
             max_turns=max_turns,
+            max_wall_time_s=max(900.0, self.cfg.auto_mode.budgets.wall_time_s),
+            max_total_tokens=_default_turn_token_budget(),
         )
         from openai4s.agent.ledger import restore_progress_circuit
         from openai4s.agent.progress_circuit import (
@@ -13007,6 +14461,7 @@ class SessionRunner:
             restored_circuit = ProgressCircuit()
         state = RunState(st.messages, max_turns=max_turns)
         attach_progress_circuit(state, restored_circuit)
+        st._active_run_state = state
         try:
             result = engine.run(state)
         except AutoBudgetDenied as denied:
@@ -13022,6 +14477,8 @@ class SessionRunner:
         except Exception:
             events.finish_interrupted()
             raise
+        finally:
+            st._active_run_state = None
         st.last_engine_completion = result.completion
         st.last_model_prose = events.model_prose
         # A `no_progress` stop is projected by `run_message`, next to
@@ -13085,6 +14542,20 @@ class SessionRunner:
             interrupt_grace_s=_WATCHDOG_INTERRUPT_GRACE_S,
             kill_grace_s=_WATCHDOG_KILL_GRACE_S,
         )
+        run_state = getattr(st, "_active_run_state", None)
+        meta = getattr(run_state, "metadata", None) if run_state is not None else None
+        deadline = (
+            meta.get("_engine_deadline_monotonic") if isinstance(meta, Mapping) else None
+        )
+        if deadline is not None:
+            rem = float(deadline) - time.monotonic()
+            if rem <= 0.0:
+                return {"error": "wall_time_limit", "interrupted": True}
+            capped = max(0.01, rem)
+            new_timeout = (
+                min(float(policy.timeout_s), capped) if policy.enabled else capped
+            )
+            policy = replace(policy, timeout_s=new_timeout)
         after_restart = (
             (lambda target: self._run_bootstrap(st, target))
             if language == "python"
@@ -13103,6 +14574,8 @@ class SessionRunner:
         )
 
         def run_cell(kernel):
+            if deadline is not None and time.monotonic() >= float(deadline):
+                return {"error": "wall_time_limit", "interrupted": True}
             binder = getattr(kernel, "bind_action_context", None)
             receipt_binder = getattr(st.dispatcher, "bind_artifact_receipt_scope", None)
             with (
@@ -13128,16 +14601,35 @@ class SessionRunner:
             return result
 
         try:
-            result = execute_with_watchdog(
-                st.kernels,
-                lease,
-                carry_context(run_cell),
-                policy=policy,
-                cancelled=st.cancel.is_set,
-                paused=permission_pending,
-                after_restart=after_restart,
-                thread_name=f"os-cell-{st.root_frame_id}",
-            )
+            if deadline is not None:
+                rem_now = float(deadline) - time.monotonic()
+                if rem_now <= 0.0:
+                    return {"error": "wall_time_limit", "interrupted": True}
+                capped_now = max(0.01, rem_now)
+                policy = replace(
+                    policy,
+                    timeout_s=(
+                        min(float(policy.timeout_s), capped_now)
+                        if policy.enabled
+                        else capped_now
+                    ),
+                )
+            try:
+                result = execute_with_watchdog(
+                    st.kernels,
+                    lease,
+                    carry_context(run_cell),
+                    policy=policy,
+                    cancelled=st.cancel.is_set,
+                    paused=permission_pending,
+                    after_restart=after_restart,
+                    thread_name=f"os-cell-{st.root_frame_id}",
+                    hard_deadline_monotonic=(float(deadline) if deadline is not None else None),
+                )
+            except TimeoutError:
+                if deadline is not None and time.monotonic() >= float(deadline):
+                    return {"error": "wall_time_limit", "interrupted": True}
+                raise
             if language == "python":
                 self.sidecar_manifests.record_result(st.kernels, lease, result)
             return result
@@ -13397,6 +14889,29 @@ class SessionRunner:
                 action_group_id or getattr(st, "active_action_group_id", None)
             ),
         )
+        if executed.executed:
+            if executed.capture.artifacts:
+                version_ids = [
+                    str(item.get("version_id") or item.get("artifact_id") or "")
+                    for item in executed.capture.artifacts
+                    if isinstance(item, Mapping)
+                ]
+                cursor_ver = ",".join(v for v in version_ids if v)[:120]
+                if cursor_ver:
+                    self._note_auto_budget_delta(
+                        st,
+                        kind="artifact_version",
+                        cursor=f"artifact:{cursor_ver}",
+                    )
+            cell_res = executed.result if isinstance(executed.result, Mapping) else {}
+            if not cell_res.get("error"):
+                out_text = str(cell_res.get("stdout") or "") + "|" + str(len(executed.capture.artifacts or ()))
+                out_sig = hashlib.sha256(out_text.encode("utf-8")).hexdigest()[:24]
+                self._note_auto_budget_delta(
+                    st,
+                    kind="evidence",
+                    cursor=f"cell:{executed.cell_id}:{out_sig}",
+                )
         return {
             "result": executed.result,
             "idx": executed.cell_index,
@@ -13432,6 +14947,13 @@ class SessionRunner:
         language. Without them every R Cell's card said "python". A row that
         records ``language`` is read as written; rows without it (0.2.x) are
         read through their producing Cell by the Store."""
+        saved = [
+            artifact
+            for artifact in saved
+            if not _is_internal_plumbing_path(str(artifact.get("filename") or ""))
+        ]
+        if not saved:
+            return
         rid = st.root_frame_id
         files = [a["filename"] for a in saved]
         label = (
@@ -13938,6 +15460,22 @@ class SessionRunner:
         )
         job.execution_id = ticket.execution_id
         job.execution_owner = ticket.owner.as_dict()
+        active_owner = (self.executions.snapshot(root_frame_id) or {}).get("owner")
+        if (
+            isinstance(active_owner, Mapping)
+            and active_owner.get("execution_id")
+            and active_owner.get("execution_id") != ticket.execution_id
+            and isinstance(active_owner.get("owner"), Mapping)
+            and active_owner["owner"].get("kind") == "system"
+            and active_owner.get("reason") == "async_artifact_revision"
+        ):
+            self.executions.cancel(
+                root_frame_id,
+                execution_id=str(active_owner["execution_id"]),
+                owner="system",
+                owner_id=str(active_owner["owner"].get("id") or ""),
+                reason="superseded_by_newer_turn",
+            )
         # Resolved by the ticket, on the submitting thread, while the Store is
         # known to work. The helper used to fall back to the root frame when
         # this was missing, which writes the failure onto the wrong branch
@@ -14232,6 +15770,23 @@ class SessionRunner:
         )
         job.execution_id = ticket.execution_id
         job.execution_owner = ticket.owner.as_dict()
+        job.review_generation = self._bump_review_generation(root_frame_id)
+        active_owner = (self.executions.snapshot(root_frame_id) or {}).get("owner")
+        if (
+            isinstance(active_owner, Mapping)
+            and active_owner.get("execution_id")
+            and active_owner.get("execution_id") != ticket.execution_id
+            and isinstance(active_owner.get("owner"), Mapping)
+            and active_owner["owner"].get("kind") == "system"
+            and active_owner.get("reason") == "async_artifact_revision"
+        ):
+            self.executions.cancel(
+                root_frame_id,
+                execution_id=str(active_owner["execution_id"]),
+                owner="system",
+                owner_id=str(active_owner["owner"].get("id") or ""),
+                reason="superseded_by_newer_turn",
+            )
         with self._lock:
             expired = [
                 job_id
@@ -14493,7 +16048,7 @@ def _ssh_config_aliases() -> list[str]:
 
 
 def _probe_remote_gpu(alias: str) -> dict:
-    """Best-effort ssh nvidia-smi probe → {reachable, gpus, gpu_count}."""
+    """Best-effort ssh reachability + optional nvidia-smi probe -> {reachable, gpus, gpu_count}."""
     import subprocess as _sp
 
     try:
@@ -14505,18 +16060,18 @@ def _probe_remote_gpu(alias: str) -> dict:
                 "-o",
                 "BatchMode=yes",
                 alias,
-                "nvidia-smi --query-gpu=name --format=csv,noheader",
+                "command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name --format=csv,noheader || true",
             ],
             capture_output=True,
             text=True,
             timeout=12,
         )
-        lines = [ln.strip() for ln in out.stdout.splitlines() if ln.strip()]
-        if lines:
+        if out.returncode == 0:
+            lines = [ln.strip() for ln in out.stdout.splitlines() if ln.strip()]
             return {
                 "reachable": True,
                 "gpu_count": len(lines),
-                "gpus": f"{len(lines)}× {lines[0]}",
+                "gpus": f"{len(lines)}× {lines[0]}" if lines else None,
             }
     except Exception:  # noqa: BLE001
         pass
@@ -16754,6 +18309,7 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
 
         def _serve_artifact_bundle(self, artifacts: list[dict], filename: str) -> None:
             """Download a frame/project's current artifact versions as one zip."""
+            artifacts = [artifact for artifact in artifacts if _user_visible_artifact(artifact)]
             tmp = tempfile.NamedTemporaryFile(
                 prefix="openai4s-artifacts-", suffix=".zip", delete=False
             )
@@ -17919,61 +19475,77 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                 newest_first = before_seq is not None or (
                     (q.get("newest_first") or ["0"])[0] in ("1", "true", "yes")
                 )
+                effective_branch = branch_id or store.active_session_branch(fid)
                 msgs = store.list_branch_message_boundaries(
                     fid,
-                    branch_id=(branch_id or store.active_session_branch(fid)),
+                    branch_id=effective_branch,
                     start=start,
                     limit=limit,
                     before_seq=before_seq,
                     newest_first=newest_first,
                 )
-                payload = {
-                    "messages": [
-                        {
-                            "message_id": mm.get("message_id"),
-                            "role": mm["role"],
-                            "content": mm["content"],
-                            "created_at": _iso(mm["created_at"]),
-                            "seq": mm.get("seq"),
-                            "fork_checkpoint_id": mm.get("fork_checkpoint_id"),
-                            # What this message was actually sent with. Reopen
-                            # used to hand the client the raw `@name#v-id`
-                            # text and nothing else, so the composer chip could
-                            # only be guessed at by re-parsing prose -- and a
-                            # cross-session reference could not be reconstructed
-                            # at all, because the text names the source version
-                            # and the model read the local copy.
-                            "artifact_refs": _message_artifact_refs(mm),
-                            # Absent unless the turn failed, so an ordinary
-                            # message is not given a null field to interpret.
-                            **(
-                                {"failure": _message_failure(mm)}
-                                if _message_failure(mm)
-                                else {}
-                            ),
-                            # Absent unless this row is a cancelled turn's
-                            # stopped marker; the same identity the live
-                            # chunk and terminal frame_update carried.
-                            **(
-                                {"cancelled": _message_cancelled(mm)}
-                                if _message_cancelled(mm)
-                                else {}
-                            ),
-                            **(
-                                {"review_status": _message_review_gate(mm)}
-                                if _message_review_gate(mm)
-                                else {}
-                            ),
-                            **_message_candidate_identity(mm),
-                            **(
-                                {"research_trace": research}
-                                if (research := _message_research_trace(mm))
-                                else {}
-                            ),
-                        }
-                        for mm in msgs
-                    ]
+                page_ids = {
+                    str(mm.get("message_id"))
+                    for mm in msgs
+                    if mm.get("message_id")
                 }
+                projected_msgs = []
+                for mm in msgs:
+                    gate = _message_review_gate(mm)
+                    if gate and gate.get("version") == "v2":
+                        v1_id = gate.get("supersedes_message_id") or gate.get(
+                            "v1_message_id"
+                        )
+                        if isinstance(v1_id, str) and v1_id and v1_id not in page_ids:
+                            preview = store.get_message_preview(
+                                fid, v1_id, branch_id=effective_branch
+                            )
+                            if preview:
+                                gate["v1_preview"] = {
+                                    "message_id": preview["message_id"],
+                                    "content": preview["content"],
+                                    "created_at": _iso(preview["created_at"]),
+                                }
+                    row = {
+                        "message_id": mm.get("message_id"),
+                        "role": mm["role"],
+                        "content": mm["content"],
+                        "created_at": _iso(mm["created_at"]),
+                        "seq": mm.get("seq"),
+                        "fork_checkpoint_id": mm.get("fork_checkpoint_id"),
+                        # What this message was actually sent with. Reopen
+                        # used to hand the client the raw `@name#v-id`
+                        # text and nothing else, so the composer chip could
+                        # only be guessed at by re-parsing prose -- and a
+                        # cross-session reference could not be reconstructed
+                        # at all, because the text names the source version
+                        # and the model read the local copy.
+                        "artifact_refs": _message_artifact_refs(mm),
+                        # Absent unless the turn failed, so an ordinary
+                        # message is not given a null field to interpret.
+                        **(
+                            {"failure": _message_failure(mm)}
+                            if _message_failure(mm)
+                            else {}
+                        ),
+                        # Absent unless this row is a cancelled turn's
+                        # stopped marker; the same identity the live
+                        # chunk and terminal frame_update carried.
+                        **(
+                            {"cancelled": _message_cancelled(mm)}
+                            if _message_cancelled(mm)
+                            else {}
+                        ),
+                        **({"review_status": gate} if gate else {}),
+                        **_message_candidate_identity(mm),
+                        **(
+                            {"research_trace": research}
+                            if (research := _message_research_trace(mm))
+                            else {}
+                        ),
+                    }
+                    projected_msgs.append(row)
+                payload = {"messages": projected_msgs}
                 if newest_first:
                     # The cursor for the *next* (older) page, and whether one
                     # exists. Reported rather than inferred from a short page:
@@ -19089,7 +20661,7 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
             if m and method == "GET":
                 fid = m.group(1)
                 arts = store.list_artifacts({"root_frame_id": fid})
-                self._json([_artifact_json(a) for a in arts])
+                self._json([_artifact_json(a) for a in arts if _user_visible_artifact(a)])
                 return
             m = re.fullmatch(r"/projects/([^/]+)/artifacts", sub)
             if m and method == "GET":
@@ -19100,7 +20672,7 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                 arts = self._team_filter_artifacts(
                     store.list_artifacts({"project_id": pid})
                 )
-                self._json([_artifact_json(a) for a in arts])
+                self._json([_artifact_json(a) for a in arts if _user_visible_artifact(a)])
                 return
             m = re.fullmatch(r"/frames/([^/]+)/execution-log", sub)
             if m and method == "GET":
@@ -21233,6 +22805,17 @@ def _project_json(p: dict, *, include_context: bool = True) -> dict:
     return out
 
 
+def _replace_turn_llm(config: LLMConfig, **settings: Any) -> LLMConfig:
+    """Apply request settings without re-resolving the session's destination or key."""
+    updated = replace(config, **settings)
+    # LLMConfig.__post_init__ consults env defaults, including for a key that
+    # session resolution deliberately cleared for a keyless endpoint.
+    updated.api_key = config.api_key
+    updated.base_url = config.base_url
+    updated.model = config.model
+    return updated
+
+
 def _completion_separator(assistant_visible: list) -> str:
     """The paragraph break a completion chunk needs on the live stream.
 
@@ -21312,6 +22895,60 @@ def _message_cancelled(message: dict) -> dict | None:
     return out
 
 
+def _sanitize_review_anchor(raw: Any) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    clean: dict[str, Any] = {}
+    for key, cap in (("kind", 32), ("target", 256), ("column", 128)):
+        val = raw.get(key)
+        if isinstance(val, str) and val:
+            clean[key] = val[:cap]
+    for key in ("index", "row"):
+        val = raw.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            clean[key] = val
+        elif isinstance(val, str) and val:
+            clean[key] = val[:32]
+    return clean or None
+
+
+def _sanitize_review_findings(raw: Any) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
+    str_caps = (
+        ("severity", 16),
+        ("category", 64),
+        ("title", 160),
+        ("claim_ref", 240),
+        ("claim_quote", 300),
+        ("evidence", 600),
+        ("message", 600),
+        ("suggested_fix", 600),
+    )
+    cleaned: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        entry: dict[str, Any] = {}
+        for key, cap in str_caps:
+            val = item.get(key)
+            if isinstance(val, str) and val:
+                entry[key] = val[:cap]
+        needs_input = item.get("needs_user_input")
+        if isinstance(needs_input, bool):
+            entry["needs_user_input"] = needs_input
+        anchor = _sanitize_review_anchor(item.get("anchor"))
+        if anchor is None and isinstance(item.get("anchors"), list) and item["anchors"]:
+            anchor = _sanitize_review_anchor(item["anchors"][0])
+        if anchor is not None:
+            entry["anchor"] = anchor
+        if entry:
+            cleaned.append(entry)
+        if len(cleaned) >= 20:
+            break
+    return cleaned
+
+
 def _message_review_gate(message: dict) -> dict | None:
     """Project the Stage 4 completion-gate stamp from message metadata."""
 
@@ -21323,18 +22960,97 @@ def _message_review_gate(message: dict) -> dict | None:
             return None
     if not isinstance(raw, dict):
         return None
-    status = raw.get("review_status")
+    raw_gate = raw.get("review_status")
+    gate_src = raw_gate if isinstance(raw_gate, dict) else raw
+    status = raw_gate.get("status") if isinstance(raw_gate, dict) else raw_gate
     if status not in {
         "candidate",
         "verified",
         "completed_with_issues",
         "review_unavailable",
+        "pending",
+        "reviewing",
+        "revising",
+        "l0_only",
+        "skipped",
+        "cancelled_superseded",
     }:
         return None
     out: dict = {"status": status, "unverified": status != "verified"}
-    truth = raw.get("user_truth")
+    truth = (
+        gate_src.get("user_truth")
+        if gate_src.get("user_truth") is not None
+        else raw.get("user_truth")
+    )
     if isinstance(truth, str) and truth:
         out["user_truth"] = truth[:240]
+    ver = (
+        gate_src.get("version")
+        or gate_src.get("review_version")
+        or raw.get("version")
+        or raw.get("review_version")
+    )
+    if ver in ("v1", "v2"):
+        out["version"] = ver
+    rr = (
+        gate_src.get("revision_round")
+        if "revision_round" in gate_src
+        else raw.get("revision_round")
+    )
+    if isinstance(rr, int) and not isinstance(rr, bool):
+        out["revision_round"] = rr
+    notice = (
+        gate_src.get("revision_notice")
+        if gate_src.get("revision_notice") is not None
+        else raw.get("revision_notice")
+    )
+    if isinstance(notice, str) and notice:
+        out["revision_notice"] = notice[:500]
+    for key in ("supersedes_message_id", "v1_message_id"):
+        val = gate_src.get(key) if gate_src.get(key) is not None else raw.get(key)
+        if isinstance(val, str) and val:
+            out[key] = val[:256]
+    sha = (
+        gate_src.get("reviewed_candidate_sha256")
+        if gate_src.get("reviewed_candidate_sha256") is not None
+        else raw.get("reviewed_candidate_sha256")
+    )
+    if isinstance(sha, str) and sha:
+        out["reviewed_candidate_sha256"] = sha[:128]
+    anchors = gate_src.get("anchors") if "anchors" in gate_src else raw.get("anchors")
+    if isinstance(anchors, list):
+        clean_anchors = [a[:128] for a in anchors if isinstance(a, str) and a][:32]
+        if clean_anchors:
+            out["anchors"] = clean_anchors
+    tier = (
+        gate_src.get("tier")
+        or gate_src.get("review_tier")
+        or raw.get("tier")
+        or raw.get("review_tier")
+    )
+    if isinstance(tier, str) and tier:
+        out["tier"] = tier[:16]
+    cov = gate_src.get("coverage") if "coverage" in gate_src else raw.get("coverage")
+    if isinstance(cov, dict):
+        out["coverage"] = dict(cov)
+    raw_findings = (
+        gate_src.get("findings")
+        or gate_src.get("review_findings")
+        or raw.get("review_findings")
+        or raw.get("findings")
+    )
+    clean_findings = _sanitize_review_findings(raw_findings)
+    if clean_findings:
+        out["findings"] = clean_findings
+    raw_reviewed = gate_src.get("reviewed_artifacts") or raw.get("reviewed_artifacts")
+    if isinstance(raw_reviewed, list):
+        clean_reviewed = [
+            item.strip()[:256]
+            for item in raw_reviewed
+            if isinstance(item, str) and item.strip()
+        ][:16]
+        if clean_reviewed:
+            out["reviewed_artifacts"] = clean_reviewed
     return out
 
 
@@ -21403,6 +23119,18 @@ def _message_artifact_refs(message: dict) -> list[dict]:
             row["truncated"] = True
         projected.append(row)
     return projected
+
+
+def _is_context_archive(artifact: Mapping[str, Any]) -> bool:
+    return not artifact.get("is_user_upload") and bool(
+        re.fullmatch(
+            r"context-output-[0-9a-f]{16}\.json", str(artifact.get("filename") or "")
+        )
+    )
+
+
+def _user_visible_artifact(artifact: Mapping[str, Any]) -> bool:
+    return not _is_context_archive(artifact)
 
 
 def _artifact_json(a: dict) -> dict:
@@ -21773,6 +23501,14 @@ def build_app_server(cfg: Config | None = None) -> ThreadingHTTPServer:
             traceback.print_exc()
     hub = WSHub()
     runner = SessionRunner(cfg, hub)
+    # The Files index applies its hidden-priority filter before pagination.
+    # Mark older archives too, retaining their artifact and version identities.
+    for artifact in runner.store.list_artifacts({"content_type": "application/json"}):
+        if not _is_context_archive(artifact) or (artifact.get("priority") or 0) < 0:
+            continue
+        version = runner.store.version_meta(artifact["latest_version_id"]) or {}
+        if Path(version.get("path") or "").parent.name == ".openai4s-context":
+            runner.store.set_priority(artifact["artifact_id"], -1)
     # Seed the security-first permission defaults once (idempotent).
     try:
         get_store(cfg.db_path).seed_default_permission_rules()

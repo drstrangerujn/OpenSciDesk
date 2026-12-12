@@ -265,7 +265,7 @@ function auditNode(row: AuditRow): HTMLElement {
 }
 
 function paintFilter(v: AuditViewState): void {
-  v.filterBar.innerHTML = "";
+  v.filterBar.replaceChildren();
   const choices: Array<AuditSubjectKind | null> = [null, ...AUDIT_SUBJECT_KINDS];
   for (const choice of choices) {
     const chosen = v.filter === choice;
@@ -294,8 +294,8 @@ function retryButton(v: AuditViewState): HTMLElement {
 function paint(v: AuditViewState): void {
   if (view !== v) return;
   paintFilter(v);
-  v.list.innerHTML = "";
-  v.foot.innerHTML = "";
+  v.list.replaceChildren();
+  v.foot.replaceChildren();
   v.list.dataset.phase = v.phase;
   v.list.setAttribute("aria-busy", v.phase === "loading" || v.pageInFlight ? "true" : "false");
   if (v.phase === "loading") {
@@ -338,7 +338,7 @@ export async function openAutoModeAudits(): Promise<void> {
   if (download) download.style.display = "none";
   const body = $("#modal-body");
   if (!body) return;
-  body.innerHTML = "";
+  body.replaceChildren();
   const wrap = el("div", "am-audits");
   const filterBar = el("div", "am-filters");
   filterBar.setAttribute("role", "group");

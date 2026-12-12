@@ -34,6 +34,9 @@ FAST_MODELS = (
     "gemini-3.8-flash",
     "gemini-2.5-flash",
     "gpt-mini",
+    "gpt-5-mini",
+    "gpt-5-nano",
+    "gpt-6-luna",
 )
 # An empty reviewer binding means "choose one automatically". The persisted
 # slot stays empty so the user keeps the automatic behaviour across restarts,
@@ -107,7 +110,7 @@ class ModelSlotConfig:
     reviewer_profile_id: str = ""
     review_mode: ReviewMode = "auto_fix"
     reviewer_token_ratio_cap: float = 0.15
-    max_repair_rounds: int = 2
+    max_repair_rounds: int = 5
     short_turn_min_tokens: int = 0
 
     def __post_init__(self) -> None:
@@ -122,9 +125,9 @@ class ModelSlotConfig:
             raise ValueError("reviewer_token_ratio_cap must be in (0, 0.15]")
         if (
             type(self.max_repair_rounds) is not int
-            or not 0 <= self.max_repair_rounds <= 2
+            or not 0 <= self.max_repair_rounds <= 5
         ):
-            raise ValueError("max_repair_rounds must be an integer from 0 to 2")
+            raise ValueError("max_repair_rounds must be an integer from 0 to 5")
         short_min = self.short_turn_min_tokens
         if type(short_min) is not int or (
             short_min != 0 and not 256 <= short_min <= 512
@@ -292,7 +295,42 @@ def _is_fast_model(model: str) -> bool:
     if model in FAST_MODELS:
         return True
     low = model.strip().lower()
-    return any(tok in low for tok in ("-flash", "/flash", "-mini", "haiku", "-lite"))
+    return any(
+        tok in low
+        for tok in (
+            "-flash",
+            "/flash",
+            "-mini",
+            "-nano",
+            "-lite",
+            "-luna",
+            "-spark",
+            "haiku",
+        )
+    )
+
+
+def is_chatgpt_plan_only(
+    profiles: Iterable[ModelProfile] | Mapping[str, ModelProfile],
+) -> bool:
+    """Return True when every usable model belongs to the ChatGPT plan provider."""
+    rows = list(profiles.values() if isinstance(profiles, Mapping) else profiles)
+    available = [profile for profile in rows if profile.available]
+    return bool(available) and all(
+        profile.provider in PLAN_PROVIDERS for profile in available
+    )
+
+
+def effective_max_repair_rounds(
+    slots: ModelSlotConfig,
+    profiles: Iterable[ModelProfile] | Mapping[str, ModelProfile],
+    *,
+    explicit_slots: bool,
+) -> int:
+    """Cap uncustomized ChatGPT-plan-only installs at 2 repair rounds to save quota."""
+    if not explicit_slots and is_chatgpt_plan_only(profiles):
+        return min(slots.max_repair_rounds, 2)
+    return slots.max_repair_rounds
 
 
 def preset_profiles() -> dict[str, ModelProfile]:

@@ -273,7 +273,7 @@ function note(text: string): HTMLElement {
 }
 
 function problemCard(container: HTMLElement, message: string, text: string, url: string, a: ArtifactRow): void {
-  container.innerHTML = "";
+  container.replaceChildren();
   const card = el("div", "renderer-fallback");
   card.appendChild(iconEl("alert-triangle", 18));
   const body = el("div", "renderer-fallback-text", message);
@@ -534,7 +534,7 @@ export function renderNotebookArtifact(container: HTMLElement, a: ArtifactRow, u
   signal.addEventListener(
     "abort",
     () => {
-      container.innerHTML = "";
+      container.replaceChildren();
     },
     { once: true },
   );
@@ -546,7 +546,7 @@ export function renderNotebookArtifact(container: HTMLElement, a: ArtifactRow, u
       if (!container.isConnected || signal.aborted) return;
       const parsed = parseNotebook(text);
       if (!parsed.ok) {
-        container.innerHTML = "";
+        container.replaceChildren();
         problemCard(container, filesT("notebook.problem.invalid"), text, url, a);
         return;
       }
@@ -555,7 +555,7 @@ export function renderNotebookArtifact(container: HTMLElement, a: ArtifactRow, u
     .catch((error: unknown) => {
       if (isArtifactReadAborted(error) || signal.aborted) return;
       if (!container.isConnected) return;
-      container.innerHTML = "";
+      container.replaceChildren();
       const card = el("div", "renderer-fallback");
       card.appendChild(iconEl("alert-triangle", 18));
       const body = el("div", "renderer-fallback-text", readFailureText(error));
@@ -563,7 +563,7 @@ export function renderNotebookArtifact(container: HTMLElement, a: ArtifactRow, u
       card.appendChild(body);
       const again = el("button", "outline-btn small", filesT("viewer.read.retry"));
       again.onclick = () => {
-        container.innerHTML = "";
+        container.replaceChildren();
         retry();
       };
       card.appendChild(again);

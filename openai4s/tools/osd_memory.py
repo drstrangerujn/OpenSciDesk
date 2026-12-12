@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from openai4s import execution_principal
 from openai4s.tools.base import Tool
 from openai4s.tools.contexts import ControlToolContext
 from openscidesk.migration.evidence_memory import (
@@ -15,8 +16,11 @@ from openscidesk.migration.evidence_memory import (
 _ID = {"type": "string", "minLength": 1}
 _REFS = {"type": "array", "items": _ID, "maxItems": 100}
 _TIER = {"type": "string", "enum": list(EVIDENCE_TIERS)}
+_PROFILE_WRITE_ERROR = (
+    "profile memories require explicit user confirmation via the profile settings or admin API"
+)
 _WRITE_FIELDS = {
-    "scope": {"type": "string", "enum": list(MEMORY_SCOPES)},
+    "scope": {"type": "string", "enum": [s for s in MEMORY_SCOPES if s != "profile"]},
     "evidence_tier": _TIER,
     "evidence": {"type": "string"},
     "evidence_refs": _REFS,
@@ -100,7 +104,8 @@ class MemorySupersedeTool(Tool):
 
 
 def _validate_write(arguments):
-    normalized_scope(arguments.get("scope"))
+    if normalized_scope(arguments.get("scope")) == "profile":
+        raise ValueError(_PROFILE_WRITE_ERROR)
     validate_grounding(
         arguments.get("evidence_tier", "observed"),
         arguments.get("evidence_refs"),
@@ -116,6 +121,11 @@ def execute_memory_host(
     args = dict(arguments)
     project = project_id or "default"
     if host_method == MemorySearchTool.host_method:
+        principal = execution_principal.current()
+        allow_profile = (
+            (principal is None and not execution_principal.team_mode_active())
+            or (principal is not None and principal.unrestricted)
+        )
         return {
             "memories": memory.recall_items(
                 args.get("query", ""),
@@ -123,6 +133,7 @@ def execute_memory_host(
                 frame_id=frame_id,
                 artifact_ids=args.get("artifact_ids", ()),
                 limit=args.get("limit", 6),
+                include_profile=allow_profile,
             )
         }
     if host_method == MemoryWriteTool.host_method:
@@ -147,6 +158,8 @@ def execute_memory_host(
         old = memory.get_memory(args["old_id"])
         if old is None or (old["scope"] == "frame" and old["frame_id"] != frame_id):
             raise KeyError("memory not found in this frame")
+        if old["scope"] == "profile":
+            raise ValueError(_PROFILE_WRITE_ERROR)
         return {
             "memory": memory.supersede_memory(
                 args["old_id"],

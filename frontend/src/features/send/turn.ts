@@ -31,7 +31,7 @@ import { flushRender, type LiveStream } from "../messages/stream";
 import { notebookOnTurnDone } from "../notebook/kernel";
 import { hint } from "../sessions/chrome";
 import { enableComposer } from "../sessions/dom";
-import { addMsgActions } from "../messages/list";
+import { addMsgActions, foldLiveTurnProcess } from "../messages/list";
 import { callLane, setCancelHidden } from "./host";
 import { renderPlanCard, showPlanApproval } from "./plan";
 import { closeTurnTicket } from "./ticket";
@@ -93,6 +93,9 @@ export function turnDone(status: string, detail?: unknown): void {
       st.wrap.appendChild(failureMeta(detail));
     }
   }
+  // A finished live turn folds its step cards and narration bubbles at once,
+  // so the stream reads as cleanly as the history that reloads behind it.
+  if (st && PLAN_TURN_FINISHED.includes(status)) foldLiveTurnProcess(st);
   settleLiveResearch(st?.wrap, status, detail);
   const mm = $("#messages");
   if (mm) {

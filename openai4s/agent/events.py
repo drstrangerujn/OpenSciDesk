@@ -27,6 +27,12 @@ class TextDelta:
 
 
 @dataclass(frozen=True)
+class ReasoningDelta:
+    text: str
+    turn: int
+
+
+@dataclass(frozen=True)
 class ReplyReceived:
     reply: ModelReply
     turn: int
@@ -53,6 +59,7 @@ AgentEvent: TypeAlias = (
     RunStarted
     | TurnStarted
     | TextDelta
+    | ReasoningDelta
     | ReplyReceived
     | ActionRouted
     | OutcomeProduced

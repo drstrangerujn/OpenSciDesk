@@ -120,6 +120,7 @@ export function isMobile(): boolean {
 // This copy wrote scrollTop synchronously and was what the jump pill and the
 // scroll listener were bound to, beside the one everything else called.
 export { down, messagesAtBottom, paintJumpPill, updateJumpPill } from "../messages/scroll";
+import { closeOpenResearchSources } from "../messages/research";
 
 export function openModalEl(modal: HTMLElement | null): void {
   if (!modal) return;
@@ -137,8 +138,9 @@ export function clearConversationChrome(): void {
   // cleared (an older history page, a resume tick) must see a stale token
   // rather than paint into the emptied view.
   beginNavigation();
+  closeOpenResearchSources();
   currentId.value = null;
   const messages = $("#messages");
-  if (messages) messages.innerHTML = "";
+  if (messages) messages.replaceChildren();
   setTitle(t("conv.title.default"));
 }

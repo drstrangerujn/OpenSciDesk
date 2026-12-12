@@ -8,7 +8,7 @@
 
 | 文件 | 职责 |
 | --- | --- |
-| `FigureCompare-CuMHZ_lu.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `FigureCompare-Dr1OHzfQ.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
 | `KaTeX_AMS-Regular-BQhdFMY1.woff2` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
 | `KaTeX_AMS-Regular-DMm9YOAa.woff` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
 | `KaTeX_AMS-Regular-DRggAlZN.ttf` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
@@ -69,10 +69,10 @@
 | `KaTeX_Typewriter-Regular-C0xS9mPB.woff` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
 | `KaTeX_Typewriter-Regular-CO6r4hn1.woff2` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
 | `KaTeX_Typewriter-Regular-D3Ib7_Hf.ttf` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
-| `LatexSplitEditor-B_BBJZiB.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
-| `en-Bh9tE073.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
-| `index-BIVa9aRP.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
-| `index-ByOZLrAD.css` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `LatexSplitEditor-DAC5vrge.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `en-BT5gRDOU.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `index-BbvOP6cH.css` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `index-DtvS37Vy.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
 | `mount-B832wkxM.css` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
-| `mount-DPd-Eefv.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
-| `zh-DKece8Xx.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `mount-DxaCn09g.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `zh-BLvBF3FR.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |

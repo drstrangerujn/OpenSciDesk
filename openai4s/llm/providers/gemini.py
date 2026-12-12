@@ -7,6 +7,7 @@ from typing import Any
 from ..messages import _gemini_contents
 from ..models import LLMError
 from ..tooling import _apply_gemini_tools, _assistant_message, _normalized_tool_call
+from ..transport import apply_opencode_headers
 
 
 def _chat_gemini(
@@ -24,7 +25,12 @@ def _chat_gemini(
     parallel_tool_calls=None,
     post_json,
 ) -> dict:
-    url = f"{base.rstrip('/')}/v1beta/models/{model}:generateContent"
+    trimmed = base.rstrip("/")
+    url = (
+        f"{trimmed}/models/{model}:generateContent"
+        if trimmed.endswith("/v1beta")
+        else f"{trimmed}/v1beta/models/{model}:generateContent"
+    )
     system_txt, contents = _gemini_contents(messages, model=model)
     payload: dict[str, Any] = {
         "contents": contents,
@@ -42,6 +48,7 @@ def _chat_gemini(
         "Content-Type": "application/json",
         "x-goog-api-key": cfg.api_key,
     }
+    apply_opencode_headers(base, headers, cfg)
     body = post_json(url, payload, headers, cfg.timeout_s)
     try:
         cand = body["candidates"][0]

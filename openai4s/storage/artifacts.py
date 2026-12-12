@@ -831,6 +831,7 @@ class ArtifactRepository:
         preserve_content_type: bool = False,
         reuse_policy: str = "any",
         reuse_matching_head: bool = False,
+        priority: int = 0,
     ) -> dict:
         """Atomically record or finalize one cell's physical file write.
 
@@ -862,6 +863,7 @@ class ArtifactRepository:
         version_created = True
         observation: dict | None = None
         producer_frame_id = frame_id
+        effective_priority = priority
         with self._lock:
             try:
                 self._connection.execute("SAVEPOINT artifact_record_cell")
@@ -946,6 +948,11 @@ class ArtifactRepository:
                         + " ORDER BY a.created_at DESC,a.rowid DESC LIMIT 1",
                         (filename, resolved_project, *root_args),
                     ).fetchone()
+
+                # An ordinary capture must retain a user's existing priority.
+                # A classified internal capture can hide a previously visible row.
+                if artifact is not None and priority == 0:
+                    effective_priority = artifact["priority"] or 0
 
                 cross_cell_head_reuse = bool(
                     reuse_matching_head
@@ -1059,7 +1066,7 @@ class ArtifactRepository:
                                 filename,
                                 stored_content_type,
                                 0,
-                                0,
+                                effective_priority,
                                 version_id,
                                 now,
                                 now,
@@ -1068,19 +1075,20 @@ class ArtifactRepository:
 
                 if cross_cell_head_reuse:
                     self._connection.execute(
-                        "UPDATE artifacts SET updated_at=? WHERE artifact_id=?",
-                        (now, artifact_id),
+                        "UPDATE artifacts SET updated_at=?,priority=? WHERE artifact_id=?",
+                        (now, effective_priority, artifact_id),
                     )
                 else:
                     self._connection.execute(
                         "UPDATE artifacts SET filename=?,"
                         "content_type=COALESCE(?,content_type),latest_version_id=?,"
-                        "updated_at=? WHERE artifact_id=?",
+                        "updated_at=?,priority=? WHERE artifact_id=?",
                         (
                             stored_filename,
                             stored_content_type,
                             version_id,
                             now,
+                            effective_priority,
                             artifact_id,
                         ),
                     )
@@ -1165,6 +1173,7 @@ class ArtifactRepository:
             "size_bytes": stored_version["size_bytes"],
             "checksum": stored_version["checksum"],
             "created_at": created_at,
+            "priority": effective_priority,
         }
         if reuse_matching_head:
             result.update(
@@ -1678,7 +1687,7 @@ class ArtifactRepository:
         sql = (
             "SELECT a.artifact_id,a.filename,a.content_type,a.is_user_upload,"
             "a.priority,a.latest_version_id,a.root_frame_id,a.project_id,"
-            "a.created_at,v.size_bytes,v.checksum "
+            "a.created_at,v.created_at AS version_created_at,v.size_bytes,v.checksum "
             "FROM artifacts a LEFT JOIN artifact_versions v "
             "ON a.latest_version_id=v.version_id"
         )

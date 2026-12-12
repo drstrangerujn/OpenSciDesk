@@ -3,6 +3,8 @@
 import { LANG, applyStaticI18n, i18nReady, onLanguageChange, setLang, t, type Lang } from "../../i18n";
 import { _titleName, currentId, editingProject } from "../../stores/session";
 import { activeTab } from "../../stores/ui";
+import { asyncReviewEnabled, localProjectFolders } from "../../stores/capabilities";
+import { osd } from "../osd/api";
 import { renderDockTabs } from "../artifacts/ui";
 import { cycleTheme, refreshThemeToggle } from "../theme/theme";
 import { runCircularThemeTransition } from "../motion/install";
@@ -176,6 +178,18 @@ export function bindWorkbench(): Promise<void> {
   watchActivateKeys(document);
   watchDisconnect();
   setLoadSessionsImpl(async () => { await loadSessions(); });
+  if (typeof globalThis.fetch === "function" && typeof osd?.capabilities === "function") {
+    void osd.capabilities()
+      .then((caps) => {
+        const enabled = caps?.local_project_folders_enabled ?? caps?.local_project_folders;
+        if (typeof enabled === "boolean") localProjectFolders.value = enabled;
+        // Absent flag keeps the default-ON delivery-first posture.
+        if (typeof caps?.async_review_enabled === "boolean") {
+          asyncReviewEnabled.value = caps.async_review_enabled;
+        }
+      })
+      .catch(() => undefined);
+  }
 
   document.querySelectorAll(".lang-btn").forEach((b) => {
     (b as HTMLElement).onclick = () => {

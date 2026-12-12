@@ -88,7 +88,7 @@ function ownsRead(owner: ReadOwner): boolean {
     artifactMetadataCacheKey(asArtifact(dockArtifact.value)) === owner.key;
 }
 function readFailure(body: HTMLElement, error: unknown, retry: () => void): void {
-  body.innerHTML = "";
+  body.replaceChildren();
   body.appendChild(el("div", "dock-empty", provenanceT("failed", apiErrorText(error))));
   const button = el("button", "outline-btn small prov-retry", provenanceT("retry"));
   button.onclick = retry;
@@ -225,16 +225,16 @@ async function renderProvEnvironment(body: HTMLElement, a: ArtifactRow): Promise
     }
   } catch (e) {
     if (!current()) return;
-    body.innerHTML = "";
+    body.replaceChildren();
     if (e instanceof ApiError && e.status === 404 && e.code === "environment_snapshot_unavailable") {
       body.appendChild(el("div", "dock-empty", filesT("prov.env.noSnapshot")));
     } else readFailure(body, e, () => {
-      if (current()) { environmentRead = null; body.innerHTML = ""; void renderProvEnvironment(body, target); }
+      if (current()) { environmentRead = null; body.replaceChildren(); void renderProvEnvironment(body, target); }
     });
     return;
   }
   if (!current()) return;
-  body.innerHTML = "";
+  body.replaceChildren();
   const chip = (k: string, val: string) => {
     const c = el("span", "env-chip");
     c.appendChild(el("span", "env-chip-k", k));
@@ -379,12 +379,12 @@ async function renderProvMessages(body: HTMLElement, art: ArtifactRow): Promise<
     msgs = (d && d.messages) || [];
   } catch (e) {
     if (current()) readFailure(body, e, () => {
-      if (current()) { messagesRead = null; body.innerHTML = ""; void renderProvMessages(body, target); }
+      if (current()) { messagesRead = null; body.replaceChildren(); void renderProvMessages(body, target); }
     });
     return;
   }
   if (!current()) return;
-  body.innerHTML = "";
+  body.replaceChildren();
   if (!msgs.length) {
     body.appendChild(el("div", "dock-empty", t("prov.msg.noRecords")));
     return;

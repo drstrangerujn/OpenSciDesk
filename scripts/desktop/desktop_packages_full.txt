@@ -1,0 +1,57 @@
+# OpenSciDesk desktop bundle science + auth package manifest.
+# Keeps all scientific packages from scripts/bundled_packages.txt and adds
+# PyJWT + cryptography so ChatGPT plan OAuth works out of the box.
+
+# --- numeric / dataframe / plotting baseline ---
+numpy            numpy
+pandas           pandas
+scipy            scipy
+matplotlib       matplotlib
+seaborn          seaborn
+plotly           plotly
+pillow           PIL
+sympy            sympy
+statsmodels      statsmodels
+networkx         networkx
+
+# --- machine learning ---
+scikit-learn     sklearn
+umap-learn       umap
+numba            numba
+
+# --- cheminformatics ---
+rdkit            rdkit
+
+# --- single-cell ---
+scanpy[harmony]==1.11.5 scanpy
+scikit-misc==0.5.2 skmisc skip_arch=aarch64
+anndata          anndata
+leidenalg        leidenalg
+igraph           igraph
+pydeseq2==0.5.4 pydeseq2
+
+# --- bio / IO / storage ---
+biopython        Bio
+h5py             h5py
+zarr             zarr
+pyarrow          pyarrow
+openpyxl         openpyxl
+pypdf            pypdf
+pypdfium2        pypdfium2
+
+# --- web / parsing / networking / ChatGPT OAuth ---
+requests         requests
+httpx            httpx
+socksio          socksio
+PySocks          socks
+beautifulsoup4   bs4
+lxml             lxml
+PyJWT>=2.15.1,<3 jwt
+cryptography     cryptography
+
+# --- utilities ---
+tabulate         tabulate
+tqdm             tqdm
+pyyaml           yaml
+python-dateutil  dateutil
+regex            regex

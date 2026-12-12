@@ -8484,6 +8484,20 @@ class AutoModeRepository:
             ("candidate_version_ids_json", "candidate_version_ids", []),
         ):
             result[target] = _load(result.pop(source, None), default)
+        status = result.get("status")
+        terminal_reason = result.get("terminal_reason")
+        budget_reasons = {
+            "loop_detected",
+            "budget_exhausted",
+            "budget_measurement_unavailable",
+            "quota_exceeded",
+        }
+        if status == "paused" and terminal_reason in budget_reasons:
+            result["terminal_state"] = "budget_stopped"
+            result["resumable"] = False
+        else:
+            result["terminal_state"] = status
+            result["resumable"] = status == "paused" and not terminal_reason
         return result
 
     @staticmethod

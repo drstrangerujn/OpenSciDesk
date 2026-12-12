@@ -497,7 +497,7 @@ export function sessionRow(f: SessionLike): HTMLElement {
 export function renderSessions(): void {
   const list = $("#session-list");
   if (!list) return;
-  list.innerHTML = "";
+  list.replaceChildren();
   const frag = document.createDocumentFragment();
   let ss = sessions.value as SessionLike[];
   if (project.value) ss = sessionsInProject(ss, project.value);

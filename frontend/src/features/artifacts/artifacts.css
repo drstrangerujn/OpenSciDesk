@@ -172,3 +172,23 @@
   height: auto;
   border-radius: var(--radius, 8px);
 }
+
+/* Plumbing receipts & job logs: an opt-in, quiet checkbox in the Files
+   toolbar. Default off keeps science-*.json, context-output-*.json, and
+   hpc job stdout/stderr logs out of every listing. */
+.files-internal-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-inline-start: auto;
+  font-size: 12px;
+  color: var(--text-400, #6c6a64);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.files-internal-toggle input {
+  accent-color: var(--accent, #a9583e);
+  margin: 0;
+}
+.files-internal-toggle:hover { color: var(--text-000, inherit); }

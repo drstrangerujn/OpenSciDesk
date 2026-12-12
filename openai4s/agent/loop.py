@@ -22,6 +22,7 @@ from openai4s.agent.cell_record import DelegatedCellRecorder
 from openai4s.agent.delegation import _child_context_budget
 from openai4s.agent.engine import AgentEngine
 from openai4s.agent.events import ReplyReceived
+from openai4s.agent.execute_cell import with_execute_cell
 from openai4s.agent.finalize import with_finalize_response
 from openai4s.agent.ledger import RuntimeActionLedger, new_turn_id
 from openai4s.agent.models import KernelEnvSpec
@@ -1182,7 +1183,7 @@ class Agent:
                 tool_catalog.get(getattr(spec, "name", "")), _reachable=reachable
             )
         ]
-        return with_finalize_response(visible)
+        return with_execute_cell(with_finalize_response(visible))
 
     def _tool_offered(
         self, tool: Any, *, _reachable: dict[str, bool] | None = None

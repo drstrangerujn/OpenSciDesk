@@ -155,7 +155,11 @@ describe("version-specific tabs", () => {
       children: Node[] = []; className = ""; textContent = ""; title = "";
       classList = { add: (name: string) => { this.className += " " + name; } };
       onclick: ((event: { stopPropagation(): void }) => void) | null = null;
-      set innerHTML(_value: string) { this.children = []; }
+      set innerHTML(_value: string) { this.children = []; }      replaceChildren(...nodes: unknown[]): void {
+        this.innerHTML = "";
+        for (const node of nodes) this.appendChild(node as never);
+      }
+
       appendChild(child: Node) { this.children.push(child); return child; }
     }
     const bar = new Node();
@@ -186,7 +190,11 @@ it("a failed session read shows Retry instead of an empty grid (AUDIT A26)", asy
     children: Node[] = []; className = ""; textContent = ""; title = ""; src = "";
     dataset: Record<string, string> = {};
     onclick?: () => unknown;
-    set innerHTML(_value: string) { this.children = []; }
+    set innerHTML(_value: string) { this.children = []; }    replaceChildren(...nodes: unknown[]): void {
+      this.innerHTML = "";
+      for (const node of nodes) this.appendChild(node as never);
+    }
+
     appendChild(child: Node) { this.children.push(child); return child; }
     setAttribute() {}
   }
@@ -235,7 +243,11 @@ it("the Files grid says Loading, not empty, while the project index read is in f
   const { translate } = await import("./api");
   class Node {
     children: Node[] = []; className = ""; textContent = "";
-    set innerHTML(_value: string) { this.children = []; }
+    set innerHTML(_value: string) { this.children = []; }    replaceChildren(...nodes: unknown[]): void {
+      this.innerHTML = "";
+      for (const node of nodes) this.appendChild(node as never);
+    }
+
     appendChild(child: Node) { this.children.push(child); return child; }
     setAttribute() {}
   }

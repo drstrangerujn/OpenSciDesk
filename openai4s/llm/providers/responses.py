@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 from typing import Any
 
 from ..chatgpt_plan import (
@@ -11,18 +13,86 @@ from ..chatgpt_plan import (
     PlanAccessError,
     authorized_plan_model,
     clear_plan_catalog,
+    plan_catalog_meta,
 )
 from ..messages import _responses_input
-from ..models import LLMError
+from ..models import LLMError, TransportError
 from ..tooling import _apply_responses_tools, _assistant_message, _normalized_tool_call
-from ..transport import _BROWSER_UA
+from ..transport import _BROWSER_UA, apply_opencode_headers, bind_call_context
 from ..usage import RawUsage
+from .openai import _official_openai_host
 
 
 _PLAN_FAILURES = {
     "subscription_sharing_usage_limit_exceeded": "plan_usage_limit",
     "subscription_sharing_usage_unavailable": "plan_usage_unavailable",
 }
+
+_CJK_RUN_RE = re.compile(
+    "[\u1100-\u11ff\u3000-\u303f\u3040-\u30ff\u3100-\u312f\u3130-\u318f"
+    "\u31a0-\u31bf\u3400-\u4dbf\u4e00-\u9fff\ua960-\ua97f\uac00-\ud7af"
+    "\ud7b0-\ud7ff\uf900-\ufaff\uff00-\uffef\U00020000-\U0003ffff]+"
+)
+
+
+def _count_stream_chars(text: str) -> tuple[int, int]:
+    cjk = sum(match.end() - match.start() for match in _CJK_RUN_RE.finditer(text))
+    return cjk, len(text) - cjk
+
+
+def _stream_tokens(cjk: int, other: int) -> int:
+    return cjk + ((other + 3) // 4)
+
+
+def _trim_delta_to_budget(
+    text: str, cur_cjk: int, cur_other: int, cap: int
+) -> tuple[str, int, int, bool]:
+    """Fit as much of ``text`` within ``cap`` output tokens as possible."""
+    if not text:
+        return "", cur_cjk, cur_other, False
+    d_cjk, d_other = _count_stream_chars(text)
+    next_cjk, next_other = cur_cjk + d_cjk, cur_other + d_other
+    if _stream_tokens(next_cjk, next_other) <= cap:
+        return text, next_cjk, next_other, False
+    out_chars: list[str] = []
+    cjk, other = cur_cjk, cur_other
+    for ch in text:
+        step_cjk = 1 if _CJK_RUN_RE.match(ch) else 0
+        step_other = 0 if step_cjk else 1
+        if _stream_tokens(cjk + step_cjk, other + step_other) > cap:
+            return "".join(out_chars), cjk, other, True
+        out_chars.append(ch)
+        cjk += step_cjk
+        other += step_other
+    return "".join(out_chars), cjk, other, False
+
+
+def _summary_refused(error: TransportError) -> bool:
+    if error.status != 400 or error.output_committed:
+        return False
+    try:
+        body = json.loads(error.body or "")
+    except (ValueError, TypeError):
+        body = error.body
+    detail = body.get("error", body) if isinstance(body, dict) else body
+    if isinstance(detail, dict):
+        param = str(detail.get("param") or "").strip().lower()
+        if param in ("reasoning.summary", "summary"):
+            return True
+        if param and param != "reasoning":
+            return False
+        detail = detail.get("message") or detail.get("detail")
+    if not isinstance(detail, str):
+        return False
+    subject = r"(?:reasoning[. ]summar(?:y|ies)|summary)"
+    return bool(
+        re.search(
+            rf"(?:unsupported|unknown|unrecognized) (?:parameter[:\s]+)?[`'\"]?{subject}\b"
+            rf"|\b{subject}\b.{{0,48}}(?:not supported|unsupported)",
+            detail,
+            re.IGNORECASE,
+        )
+    )
 
 
 def _chat_responses(
@@ -34,6 +104,7 @@ def _chat_responses(
     temperature,
     stop,
     on_delta=None,
+    on_reasoning=None,
     *,
     post_sse,
     tools=None,
@@ -81,10 +152,38 @@ def _chat_responses(
         payload["reasoning"] = {"effort": effort}
         if max_tokens is not None:
             payload["max_output_tokens"] = max_tokens
-    elif getattr(cfg, "reasoning_effort", None):
-        # A plan turn carries an effort only when the session explicitly chose
-        # one; otherwise the subscription's own default governs the turn.
-        payload["reasoning"] = {"effort": cfg.reasoning_effort}
+    else:
+        # ChatGPT Plan Responses API forbids `max_output_tokens` on the wire; when
+        # `max_tokens` is positive, _chat_responses enforces it client-side by
+        # aborting SSE streams at the output budget and flagging hidden-reasoning overruns.
+        if getattr(cfg, "reasoning_effort", None):
+            # A plan turn carries an effort only when the session explicitly chose
+            # one; otherwise the subscription's own default governs the turn.
+            payload["reasoning"] = {"effort": cfg.reasoning_effort}
+        elif getattr(cfg, "review_profile_id", None):
+            # Independent reviewer calls on a ChatGPT subscription prefer a low
+            # reasoning effort when the catalog advertises support, saving
+            # subscription quota without risking HTTP 400 on fixed-effort models.
+            meta = plan_catalog_meta(token).get(model, {})
+            supported = {
+                str(item.get("effort") or "").strip().lower()
+                for item in (meta.get("supported_reasoning_levels") or ())
+                if isinstance(item, dict)
+            }
+            for preferred in ("low", "minimal", "medium"):
+                if preferred in supported:
+                    payload["reasoning"] = {"effort": preferred}
+                    break
+    official = _official_openai_host(base, allow_chatgpt=True)
+    if getattr(cfg, "prompt_cache_key", None) and (plan or official):
+        payload["prompt_cache_key"] = cfg.prompt_cache_key
+    if (
+        not getattr(cfg, "review_profile_id", None)
+        and (plan or official or "reasoning" in payload)
+    ) and os.environ.get(
+        "OPENAI4S_LLM_REASONING_SUMMARY", "auto"
+    ).strip().lower() not in ("0", "false", "no", "off"):
+        payload.setdefault("reasoning", {})["summary"] = "auto"
     service_tier = getattr(cfg, "service_tier", None)
     if service_tier:
         payload["service_tier"] = service_tier
@@ -100,7 +199,22 @@ def _chat_responses(
     }
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    if not plan:
+        apply_opencode_headers(base, headers, cfg)
     text_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    plan_output_cap = (
+        max_tokens
+        if (
+            plan
+            and isinstance(max_tokens, int)
+            and not isinstance(max_tokens, bool)
+            and max_tokens > 0
+        )
+        else None
+    )
+    stream_cjk = 0
+    stream_other = 0
     state: dict[str, Any] = {
         "usage": {},
         "error": None,
@@ -108,6 +222,7 @@ def _chat_responses(
         "completed_output": None,
         "response": None,
         "terminal": False,
+        "output_budget_capped": False,
     }
 
     def remember_item(index: Any, item: dict) -> None:
@@ -117,26 +232,123 @@ def _chat_responses(
             key = len(state["output"])
         state["output"][key] = item
 
+    received_event = False
+
     def _on_event(evt: dict) -> bool | None:
+        nonlocal received_event, stream_cjk, stream_other
+        if state["output_budget_capped"]:
+            return True
+        received_event = True
         t = evt.get("type")
         if t == "response.output_text.delta":
             d = evt.get("delta") or ""
             if d:
-                text_parts.append(d)
-                if on_delta:
-                    try:
-                        on_delta(d)
-                    except LLMError:
-                        raise
-                    except Exception:  # noqa: BLE001 - a UI callback must not kill the stream
-                        pass
+                if plan_output_cap is not None:
+                    d, stream_cjk, stream_other, exceeded = _trim_delta_to_budget(
+                        d, stream_cjk, stream_other, plan_output_cap
+                    )
+                else:
+                    exceeded = False
+                if d:
+                    text_parts.append(d)
+                    if on_delta:
+                        try:
+                            on_delta(d)
+                        except LLMError:
+                            raise
+                        except Exception:  # noqa: BLE001 - a UI callback must not kill the stream
+                            pass
+                if exceeded:
+                    state["output_budget_capped"] = True
+                    state["terminal"] = True
+                    return True
+        elif t in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
+            d = evt.get("delta") or ""
+            if d:
+                if plan_output_cap is not None:
+                    d, stream_cjk, stream_other, exceeded = _trim_delta_to_budget(
+                        d, stream_cjk, stream_other, plan_output_cap
+                    )
+                else:
+                    exceeded = False
+                if d:
+                    reasoning_parts.append(d)
+                    if on_reasoning:
+                        try:
+                            on_reasoning(d)
+                        except LLMError:
+                            raise
+                        except Exception:  # noqa: BLE001 - a UI callback must not kill the stream
+                            pass
+                if exceeded:
+                    state["output_budget_capped"] = True
+                    state["terminal"] = True
+                    return True
         elif t in ("response.output_item.added", "response.output_item.done"):
             item = evt.get("item") or {}
-            remember_item(evt.get("output_index"), item)
+            index = evt.get("output_index")
+            try:
+                key = int(index)
+            except (TypeError, ValueError):
+                key = len(state["output"])
+            existing = state["output"].get(key)
+            if plan_output_cap is not None:
+                itype = item.get("type")
+                if itype in ("function_call", "custom_tool_call"):
+                    arg_field = "input" if itype == "custom_tool_call" else "arguments"
+                    prev_len = (
+                        len(str(existing.get(arg_field) or ""))
+                        if isinstance(existing, dict)
+                        else 0
+                    )
+                    full_val = str(item.get(arg_field) or "")
+                    if len(full_val) > prev_len:
+                        d_cjk, d_other = _count_stream_chars(full_val[prev_len:])
+                        if (
+                            _stream_tokens(stream_cjk + d_cjk, stream_other + d_other)
+                            > plan_output_cap
+                        ):
+                            state["output_budget_capped"] = True
+                            state["terminal"] = True
+                            return True
+                        stream_cjk += d_cjk
+                        stream_other += d_other
+                elif itype == "reasoning" and not reasoning_parts:
+                    for part in item.get("summary") or ():
+                        if isinstance(part, dict) and part.get("text"):
+                            r_text, stream_cjk, stream_other, exceeded = (
+                                _trim_delta_to_budget(
+                                    str(part["text"]),
+                                    stream_cjk,
+                                    stream_other,
+                                    plan_output_cap,
+                                )
+                            )
+                            if r_text:
+                                reasoning_parts.append(r_text)
+                            if exceeded:
+                                state["output_budget_capped"] = True
+                                state["terminal"] = True
+                                return True
+            remember_item(index, item)
             if item.get("type") == "message" and not text_parts:
                 for part in item.get("content") or []:
                     if part.get("text"):
-                        text_parts.append(part["text"])
+                        part_text = str(part["text"])
+                        if plan_output_cap is not None:
+                            part_text, stream_cjk, stream_other, exceeded = (
+                                _trim_delta_to_budget(
+                                    part_text, stream_cjk, stream_other, plan_output_cap
+                                )
+                            )
+                        else:
+                            exceeded = False
+                        if part_text:
+                            text_parts.append(part_text)
+                        if exceeded:
+                            state["output_budget_capped"] = True
+                            state["terminal"] = True
+                            return True
         elif t in {
             "response.function_call_arguments.delta",
             "response.custom_tool_call_input.delta",
@@ -158,13 +370,22 @@ def _chat_responses(
                     field: "",
                 },
             )
-            item[field] = (item.get(field) or "") + (evt.get("delta") or "")
+            chunk = evt.get("delta") or ""
+            if plan_output_cap is not None and chunk:
+                d_cjk, d_other = _count_stream_chars(chunk)
+                if _stream_tokens(stream_cjk + d_cjk, stream_other + d_other) > plan_output_cap:
+                    state["output_budget_capped"] = True
+                    state["terminal"] = True
+                    return True
+                stream_cjk += d_cjk
+                stream_other += d_other
+            item[field] = (item.get(field) or "") + chunk
         elif t in {
             "response.function_call_arguments.done",
             "response.custom_tool_call_input.done",
         }:
             custom = t == "response.custom_tool_call_input.done"
-            field = "input" if custom else "arguments"
+            arg_field = "input" if custom else "arguments"
             index = evt.get("output_index")
             try:
                 key = int(index)
@@ -173,15 +394,23 @@ def _chat_responses(
             item = state["output"].setdefault(
                 key, {"type": "custom_tool_call" if custom else "function_call"}
             )
-            for field, source in (
+            if plan_output_cap is not None and not item.get(arg_field) and evt.get(arg_field):
+                d_cjk, d_other = _count_stream_chars(str(evt[arg_field]))
+                if _stream_tokens(stream_cjk + d_cjk, stream_other + d_other) > plan_output_cap:
+                    state["output_budget_capped"] = True
+                    state["terminal"] = True
+                    return True
+                stream_cjk += d_cjk
+                stream_other += d_other
+            for target_field, source in (
                 ("id", "item_id"),
                 ("call_id", "call_id"),
                 ("name", "name"),
                 ("namespace", "namespace"),
-                (field, field),
+                (arg_field, arg_field),
             ):
                 if evt.get(source) is not None:
-                    item[field] = evt[source]
+                    item[target_field] = evt[source]
         elif t == "response.completed":
             response = evt.get("response") or {}
             state["response"] = response
@@ -226,7 +455,22 @@ def _chat_responses(
     # Idle timeout stays distinct from the logical call's shared total deadline.
     timeout = cfg.timeout_s
     try:
-        post_sse(url, payload, headers, timeout, _on_event)
+        try:
+            post_sse(url, payload, headers, timeout, _on_event)
+        except TransportError as error:
+            if (
+                "summary" not in payload.get("reasoning", {})
+                or received_event
+                or not _summary_refused(error)
+            ):
+                raise
+            fallback = dict(payload)
+            reasoning = dict(fallback.pop("reasoning"))
+            del reasoning["summary"]
+            if reasoning:
+                fallback["reasoning"] = reasoning
+            retry = bind_call_context(post_sse, max_attempts=1)
+            retry(url, fallback, headers, timeout, _on_event)
         if plan and state["error"] in _PLAN_FAILURES.values():
             raise PlanAccessError(state["error"])
         if state["error"]:
@@ -256,7 +500,22 @@ def _chat_responses(
                 continue
             for part in item.get("content") or ():
                 if part.get("text"):
-                    text_parts.append(part["text"])
+                    part_text = str(part["text"])
+                    if plan_output_cap is not None:
+                        part_text, stream_cjk, stream_other, exceeded = (
+                            _trim_delta_to_budget(
+                                part_text, stream_cjk, stream_other, plan_output_cap
+                            )
+                        )
+                        if part_text:
+                            text_parts.append(part_text)
+                        if exceeded:
+                            state["output_budget_capped"] = True
+                            break
+                    else:
+                        text_parts.append(part["text"])
+            if state["output_budget_capped"]:
+                break
     calls: list[dict] = []
     for ordinal, item in enumerate(
         item
@@ -289,15 +548,68 @@ def _chat_responses(
                 provider_meta=provider_meta,
             )
         )
+    if not reasoning_parts:
+        for item in output:
+            if item.get("type") != "reasoning":
+                continue
+            for part in item.get("summary") or ():
+                if isinstance(part, dict) and part.get("text"):
+                    part_text = str(part["text"])
+                    if plan_output_cap is not None:
+                        part_text, stream_cjk, stream_other, exceeded = (
+                            _trim_delta_to_budget(
+                                part_text, stream_cjk, stream_other, plan_output_cap
+                            )
+                        )
+                        if part_text:
+                            reasoning_parts.append(part_text)
+                        if exceeded:
+                            state["output_budget_capped"] = True
+                            break
+                    else:
+                        reasoning_parts.append(part_text)
+            if state["output_budget_capped"]:
+                break
     content = "".join(text_parts)
     response = state["response"] or {}
     provider_finish = response.get("status") or "completed"
+    if plan_output_cap is not None and not state["output_budget_capped"]:
+        tot_cjk, tot_other = _count_stream_chars(content)
+        if reasoning_parts:
+            r_cjk, r_other = _count_stream_chars("".join(reasoning_parts))
+            tot_cjk += r_cjk
+            tot_other += r_other
+        for call in calls:
+            raw_arg = call.get("raw_arguments")
+            if not isinstance(raw_arg, str) or not raw_arg:
+                raw_arg = json.dumps(call.get("arguments") or "", ensure_ascii=False)
+            c_cjk, c_other = _count_stream_chars(raw_arg)
+            tot_cjk += c_cjk
+            tot_other += c_other
+        if _stream_tokens(tot_cjk, tot_other) > plan_output_cap:
+            state["output_budget_capped"] = True
+            content, _, _, _ = _trim_delta_to_budget(content, 0, 0, plan_output_cap)
+    finish_reason = "tool_calls" if calls else "stop"
+    if state["output_budget_capped"]:
+        calls = []
+        finish_reason = "token_limit"
+        provider_finish = "max_output_tokens"
+    elif plan_output_cap is not None and not getattr(cfg, "review_profile_id", None):
+        usage_map = state["usage"]
+        measured_out = (
+            usage_map.get("output_tokens", usage_map.get("completion_tokens"))
+            if isinstance(usage_map, dict)
+            else None
+        )
+        if type(measured_out) is int and measured_out > plan_output_cap:
+            calls = []
+            finish_reason = "token_limit"
     wire_state = {"responses_output": output}
     return {
         "content": content,
-        "reasoning": None,
+        "reasoning": "".join(reasoning_parts) or None,
         "usage": state["usage"],
-        "finish_reason": "tool_calls" if calls else "stop",
+        "finish_reason": finish_reason,
         "provider_finish_reason": provider_finish,
         "tool_calls": calls,
         "assistant_message": _assistant_message(content, calls, wire_state),

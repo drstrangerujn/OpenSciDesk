@@ -97,7 +97,11 @@ describe("composer comment list (AUDIT A47)", () => {
     set innerHTML(_value: string) {
       for (const child of this.children) child.parent = null;
       this.children = [];
+    }    replaceChildren(...nodes: unknown[]): void {
+      this.innerHTML = "";
+      for (const node of nodes) this.appendChild(node as never);
     }
+
     appendChild(child: FakeEl): FakeEl { child.parent = this; this.children.push(child); return child; }
     insertBefore(child: FakeEl, next: FakeEl): FakeEl {
       child.parent = this;

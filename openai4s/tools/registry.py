@@ -346,6 +346,8 @@ def _catalog_tool(name: str, catalog: Any = None) -> Tool | None:
 # indented, with an optional info string. The action protocol itself only honors
 # backtick `python` / `tool` blocks; recognizing tildes and longer outer fences
 # prevents a triple-backtick example nested inside them from becoming an action.
+FENCE_LINE_BREAKS = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
+_FENCE_LINE_BREAK_CHARS = "".join(FENCE_LINE_BREAKS)
 _FENCE_RE = re.compile(r"^[ \t]*(?P<fence>`{3,}|~{3,})(?P<info>[^\n]*?)[ \t]*$")
 
 
@@ -369,7 +371,7 @@ class FencedBlock:
 
 def parse_fence_delimiter(line: str) -> tuple[str, int, str] | None:
     """Return `(character, run length, normalized info)` for a fence line."""
-    m = _FENCE_RE.match(line.rstrip("\r\n"))
+    m = _FENCE_RE.match(line.rstrip(_FENCE_LINE_BREAK_CHARS))
     if not m:
         return None
     fence = m.group("fence")

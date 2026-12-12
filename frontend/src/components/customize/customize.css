@@ -312,8 +312,27 @@ html:lang(zh) #cust .cust-sub {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 8px 12px;
   padding: 6px 0;
+}
+#cust .prof-group-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+#cust .prof-group-confirm {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 4px 0 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--danger-line, var(--osd-rule, #e2e6ee));
+  border-radius: 8px;
+  font-size: 13px;
 }
 #cust .prof-group-meta {
   min-inline-size: 0;

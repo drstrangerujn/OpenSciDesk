@@ -11,6 +11,12 @@ artifactEditors.onChange = () => { artifactDraftRevision.value += 1; };
 /** How the Files dock obtained the current project listing. */
 export type FilesIndexMode = "idle" | "index" | "error";
 
+/**
+ * Internal plumbing receipts (`science-*.json`, `context-output-*.json`) and
+ * HPC job logs are kept out of every listing until the reader asks for them.
+ */
+export const showInternalArtifacts = signal(false);
+
 /** Filename substring. Bound into the artifact-index `q` query. */
 export const filesQuery = signal("");
 /** Content-type substring. Bound into `content_type`. */

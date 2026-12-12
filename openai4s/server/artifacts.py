@@ -22,7 +22,10 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterator, Protocol
 
-from openai4s.artifact_paths import ignored_artifact_path
+from openai4s.artifact_paths import (
+    ignored_artifact_path,
+    is_internal_plumbing_artifact as _is_internal_plumbing_path,
+)
 from openai4s.artifact_restore import (
     ArtifactRestoreDenied,
     ArtifactRestoreRefused,
@@ -3434,6 +3437,7 @@ class ArtifactManager:
     ) -> dict | None:
         """Persist one produced file as a versioned artifact and notify the UI."""
         relative = str(path.relative_to(session.workspace))
+        priority = -1 if _is_internal_plumbing_path(relative) else 0
         frozen = frozen_snapshot
         if frozen is not None:
             size = frozen.size_bytes
@@ -3475,6 +3479,7 @@ class ArtifactManager:
             "input_version_ids": input_version_ids,
             "preserve_filename": True,
             "preserve_content_type": True,
+            "priority": priority,
         }
         if frozen is not None:
             record_fields.update(
@@ -3488,6 +3493,7 @@ class ArtifactManager:
                 frozen.path.unlink(missing_ok=True)
             raise
         display_filename = record.get("filename") or relative
+        priority = record.get("priority", priority)
         if frozen is None:
             self.write_version_snapshot(
                 record["version_id"], display_filename, src_path=path
@@ -3513,6 +3519,7 @@ class ArtifactManager:
                     "artifact_id": record["artifact_id"],
                     "version_id": record["version_id"],
                     "filename": display_filename,
+                    "priority": priority,
                     "content_type": record.get("content_type"),
                     "size_bytes": size,
                     "project_id": session.project_id,
@@ -3530,6 +3537,7 @@ class ArtifactManager:
             "version_id": record["version_id"],
             "version_number": version_number,
             "filename": display_filename,
+            "priority": priority,
             "content_type": record.get("content_type"),
             "size_bytes": size,
             "checksum": checksum,

@@ -10,7 +10,9 @@ import { asArtifactList, fetchArtifactText } from "../artifacts/api";
 import { artUrl, artifactTabKey } from "../artifacts/cache";
 import type { ArtifactRow } from "../artifacts/types";
 import { OPEN_RICH_DOC_EVENT, setActiveTab } from "../artifacts/ui";
-import { osd, type Anchor, type ReviewReceipt, type Scope, type ScienceExport, type ScienceExportInclude } from "./api";
+import { osd, type Anchor, type Finding, type GateReceipt, type ReviewReceipt, type Scope, type ScienceExport, type ScienceExportInclude } from "./api";
+import { isInternalPlumbingFilename } from "../artifacts/files-index";
+import { showInternalArtifacts } from "../artifacts/state";
 import { DocxViewerEditor, focusAnchor } from "./DocxViewerEditor";
 import { LineagePane } from "./LineagePane";
 import { PdfPageViewer } from "./PdfPageViewer";
@@ -83,9 +85,54 @@ function InspectorSession({ scope }: { scope: Scope }) {
       : null;
   const latest = useRead((signal) => osd.review.sessionLatest(scope.session_id!, signal), reviewKey);
   useEffect(() => { if (latest.data) setReview(latest.data); }, [latest.data]);
-  const files = scope.session_id && artifactsFrameId.value === scope.session_id ? asArtifactList(artifacts.value) : [];
+  // Internal plumbing receipts and job logs stay out of the Docs picker and
+  // the Review file helper until the reader turns them on in the Files dock.
+  const sessionFiles = scope.session_id && artifactsFrameId.value === scope.session_id ? asArtifactList(artifacts.value) : [];
+  const files = sessionFiles.filter((row) =>
+    isInternalPlumbingFilename(row.filename)
+      ? showInternalArtifacts.value
+      : (row.priority || 0) >= 0);
   const selected = dockArtifact.value as ArtifactRow | null;
   const selectedInSession = selected && scope.session_id && selected.root_frame_id === scope.session_id ? selected : undefined;
+
+  // The WS review lane pings `osd:review-updated`; refresh the record from the
+  // payload at once and top it up from the persisted receipt in the background.
+  useEffect(() => {
+    const sessionId = scope.session_id;
+    if (!sessionId) return;
+    const onReviewUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<Record<string, unknown>>).detail;
+      const record = detail && typeof detail === "object" ? detail : {};
+      const fid = typeof record.session_id === "string" ? record.session_id
+        : typeof record.root_frame_id === "string" ? record.root_frame_id : "";
+      if (fid !== sessionId) return;
+      const findings = Array.isArray(record.findings)
+        ? record.findings
+        : Array.isArray(record.review_findings)
+          ? record.review_findings
+          : undefined;
+      const status = typeof record.status === "string" ? record.status : undefined;
+      if (status || findings || record.gate_receipt || record.reviewed_artifacts) {
+        setReview((current) => ({
+          ...(current ?? {}),
+          session_id: sessionId,
+          ...(status != null ? { status } : {}),
+          ...(findings ? { findings: findings as Finding[] } : {}),
+          ...(Array.isArray(record.reviewed_artifacts) ? { reviewed_artifacts: record.reviewed_artifacts as string[] } : {}),
+          ...(record.gate_receipt ? { gate_receipt: record.gate_receipt as GateReceipt } : {}),
+        } as ReviewReceipt));
+      }
+      const controller = new AbortController();
+      void osd.review.sessionLatest(sessionId, controller.signal).then(
+        (receipt) => { if (!controller.signal.aborted) setReview(receipt); },
+        () => { /* an unreviewed or re-scoped session keeps the partial state */ },
+      );
+    };
+    window.addEventListener("osd:review-updated", onReviewUpdated);
+    return () => {
+      window.removeEventListener("osd:review-updated", onReviewUpdated);
+    };
+  }, [scope.session_id]);
 
   useEffect(() => {
     const openRichDoc = (event: Event) => {

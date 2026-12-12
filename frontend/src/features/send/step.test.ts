@@ -68,6 +68,10 @@ class El {
   get firstChild(): El | null {
     return this.children[0] ?? null;
   }
+  replaceChildren(...nodes: El[]): void {
+    this.children = [...nodes];
+    for (const node of nodes) node.parent = this;
+  }
   get isConnected(): boolean {
     let node: El = this;
     while (node.parent) node = node.parent;
@@ -200,13 +204,16 @@ describe("a collapsed step card builds its body on first expand", () => {
     expect(body.querySelector(".oc-out")!.textContent).toBe("the updated output");
   });
 
-  it("a card that opens itself builds at once, and the window contract stays eager", () => {
+  it("a finished artifact card stays collapsed in history, and the window contract stays eager", () => {
     const host = new El("div");
+    // A completed artifact no longer opens itself (nor the right dock).
     const artifact = renderStoredStep(
       { step_id: "h-3", kind: "artifact", status: "done", output: { artifacts: [{ filename: "a.csv" }] } },
       host as never,
     ) as unknown as El;
-    expect(artifact.classes.has("open")).toBe(true);
+    expect(artifact.classes.has("open")).toBe(false);
+    expect(artifact.querySelector(".s-body")!.children).toHaveLength(0);
+    artifact.querySelector(".s-head")!.onclick!();
     expect(artifact.querySelector(".s-body")!.children).toHaveLength(1);
     // tests/browser_p1_controls.mjs reads a fresh buildStepCard's body unopened.
     const eager = buildStepCard({ step_id: "w-1", status: "done", ...CODE });
@@ -244,7 +251,78 @@ describe("opening a session whose turn is still running", () => {
   });
 });
 
+describe("review step card renders structured content for every verdict", () => {
+  const openReview = (output: Record<string, unknown>): El =>
+    open(
+      buildStepCard({ step_id: "rv-1", kind: "review", status: "done", output }),
+    ) as unknown as El;
+
+  it("a pass with no findings says so instead of an empty shell", async () => {
+    await setLang("zh");
+    const card = openReview({ verdict: "pass", findings: [] });
+    expect(card.textContent).toContain("核验通过");
+    expect(card.textContent).toContain("未发现实质问题");
+  });
+
+  it("an incomplete verdict explains the missing evidence", async () => {
+    await setLang("zh");
+    const card = openReview({ verdict: "incomplete", findings: [] });
+    expect(card.textContent).toContain("证据不足，未完成核验");
+  });
+
+  it("a finding shows severity, category, location, evidence and suggested fix", async () => {
+    await setLang("en");
+    const card = openReview({
+      verdict: "issues",
+      findings: [{
+        severity: "high",
+        category: "citation",
+        title: "Unverified claim",
+        anchor: { kind: "pdf_page", index: 3 },
+        evidence: "The table says 42%, the text says 58%.",
+        suggested_fix: "Align the text with the table.",
+      }],
+    });
+    const row = card.querySelector(".review-issue")!;
+    expect(row.querySelector(".review-severity")!.textContent).toBe("high");
+    expect(row.querySelector(".review-category")!.textContent).toBe("citation");
+    expect(row.querySelector(".review-location")!.textContent).toBe("p. 3");
+    expect(row.querySelector(".review-evidence")!.textContent).toContain("42%");
+    expect(row.querySelector(".review-fix")!.textContent).toContain("Suggested fix");
+  });
+
+  it("accepts the legacy `issues` payload key", () => {
+    const card = openReview({ verdict: "issues", issues: [{ severity: "high" }] });
+    expect(card.querySelector(".review-issue")).not.toBeNull();
+    expect(card.querySelector(".review-issue-head")!.querySelector("strong")!.textContent)
+      .toBe("Review finding");
+  });
+});
+
 describe("artifact step card", () => {
+  it("shows filename chips with a download link and an inline placeholder warning", () => {
+    const handle = buildStepCard({
+      step_id: "s-2",
+      kind: "artifact",
+      status: "done",
+      output: {
+        artifacts: [
+          { filename: "fig.png", artifact_id: "a-1" },
+          { filename: "todo.csv", artifact_id: "a-2", placeholder: true },
+        ],
+      },
+    });
+    const card = handle.card as unknown as El;
+    const chips = card.querySelectorAll(".s-file-chip");
+    expect(chips).toHaveLength(2);
+    expect(chips[0]!.querySelector(".s-fn.clk")!.textContent).toBe("fig.png");
+    expect(chips[0]!.querySelector(".s-fn-dl")).not.toBeNull();
+    expect(chips[1]!.querySelector(".s-fn-warn")).not.toBeNull();
+    // The old JSON-style rows are gone.
+    expect(card.querySelector(".s-k")).toBeNull();
+    expect(card.querySelector(".s-env-tag")!.textContent).toBe("python");
+  });
+
   it("reports a viewer that fails to open instead of leaving the rejection unhandled", async () => {
     viewer.open.mockReturnValue(Promise.reject(new Error("version lookup failed")));
     const handle = buildStepCard({

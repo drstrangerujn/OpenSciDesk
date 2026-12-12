@@ -57,7 +57,11 @@ class FakeEl {
   }
   set innerHTML(_value: string) {
     this.children = [];
+  }  replaceChildren(...nodes: unknown[]): void {
+    this.innerHTML = "";
+    for (const node of nodes) this.appendChild(node as never);
   }
+
   set textContent(value: string) {
     this.text = String(value);
   }

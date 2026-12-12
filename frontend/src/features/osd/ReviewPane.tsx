@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { ApiError, apiErrorText } from "../artifacts/api";
 import { historyContent } from "../../stores/session";
-import { osd, type Anchor, type Finding, type GateReceipt, type ReviewReceipt, type Scope } from "./api";
+import { osd, type Anchor, type AsyncReviewRunResult, type Finding, type GateReceipt, type ReviewReceipt, type Scope } from "./api";
+import { AsyncReviewPill } from "./DualSlotBar";
 import { plainCopy } from "./plain-copy";
 import { Feedback, Section, useAction } from "./ui";
 import { ViolationList } from "./ReviewStyleTab";
@@ -151,6 +152,34 @@ export function ReviewPane({ scope, result, onResult, onJump, files, visible, re
   const latestAssistant = [...messages].reverse().find((row) => row.role === "assistant" && typeof row.content === "string")?.content;
   const source = result?.candidate_text ?? (candidate || (typeof latestAssistant === "string" ? latestAssistant : undefined));
   const findings = mergeReviewFindings(result);
+  const auditVerdict = result?.audit?.verdict ?? (result?.audit_verdict && result.audit_verdict !== "skipped" ? result.audit_verdict : undefined);
+  const asyncRun = useAction<AsyncReviewRunResult>();
+  const runLatestAsync = async () => {
+    if (!sessionId) return;
+    const rows = history?.fid === scope.session_id ? history?.messages ?? [] : [];
+    const latest = [...rows].reverse().find((row) => row.role === "assistant") as
+      | { message_id?: unknown }
+      | undefined;
+    // The sync run settles with a full receipt: paint the verdict, findings
+    // and gate at once instead of waiting for the next sessionLatest poll.
+    const receipt = await asyncRun.run(() => osd.review.run({
+      session_id: sessionId,
+      project_id: scope.project_id,
+      ...(latest?.message_id ? { message_id: String(latest.message_id) } : {}),
+    }));
+    if (!receipt) return;
+    latestRead.current?.abort();
+    justReviewed.current = sessionId;
+    onResult(receipt as unknown as ReviewReceipt);
+    if (!receipt.gate_receipt) {
+      // The run skipped the deterministic gate; the persisted receipt may
+      // still carry one from an earlier tier. Best effort only.
+      try {
+        const full = await osd.review.sessionLatest(sessionId);
+        onResult(full);
+      } catch { /* keep the run receipt */ }
+    }
+  };
   const jump = (anchor: Anchor) => {
     if (anchor.kind === "csv_cell") {
       window.dispatchEvent(new CustomEvent("osd:reveal-locator", { detail: resolveAnchor?.(anchor) ?? anchor }));
@@ -160,9 +189,45 @@ export function ReviewPane({ scope, result, onResult, onJump, files, visible, re
 
   return <div class="osd" aria-live={visible ? "polite" : undefined}>
     <div class="osd-actions"><h2>{plainCopy("osd.review.record")}</h2><Status result={result} /></div>
+    {!!result?.reviewed_artifacts?.length && <div class="osd-reviewed-artifacts">
+      <span class="osd-reviewed-artifacts-label">{plainCopy("osd.review.reviewedArtifacts")}</span>
+      <ul class="osd-reviewed-artifacts-list">
+        {result.reviewed_artifacts.map((path) => <li key={path}><code>{path}</code></li>)}
+      </ul>
+    </div>}
+    <Section title={plainCopy("osd.asyncReview.section")}>
+      <div class="osd-actions">
+        <AsyncReviewPill />
+        <button type="button" disabled={asyncRun.busy || !sessionId} onClick={() => { void runLatestAsync(); }}>
+          {plainCopy("osd.asyncReview.runLatest")}
+        </button>
+      </div>
+      {!sessionId && <p class="osd-muted">{plainCopy("osd.asyncReview.needsSession")}</p>}
+      <Feedback busy={asyncRun.busy} error={asyncRun.error} />
+      {asyncRun.data && <p class="osd-muted" role="status">
+        {asyncRun.data.revision_notice || plainCopy("osd.asyncReview.started")}
+        {asyncRun.data.tier ? ` · ${String(asyncRun.data.tier)}` : ""}
+      </p>}
+    </Section>
     {result?.reviewer_same_identity && (result.audit?.reviewer_calls ?? 0) > 0 && <p class="osd-muted">{plainCopy("osd.review.sameIdentity")}</p>}
     <Feedback error={latestError} />
-    <Section title={plainCopy("osd.review.manualSection")}>
+    {result?.stop_reason && <p class="osd-muted">{plainCopy("osd.review.stopReason")} <code>{result.stop_reason}</code>
+      {result.repair_rounds != null && plainCopy("osd.review.repairRounds", result.repair_rounds)}</p>}
+    {result?.candidate_text && result.repair_rounds ? <details>
+      <summary>{plainCopy("osd.review.revisedTitle")}</summary><p class="osd-preline">{result.candidate_text}</p>
+    </details> : null}
+    <GateChecks gate={result?.gate_receipt} jump={jump} />
+    <Section title={plainCopy("osd.review.independentSection")}>
+      {auditVerdict && <p class="osd-muted">{plainCopy("osd.review.verdict", auditVerdict)}</p>}
+      {typeof result?.budget?.max_tokens === "number" && <p class="osd-muted">
+        {plainCopy("osd.review.usage", Number(result.budget.tokens_used ?? 0), result.budget.max_tokens)}
+      </p>}
+      {result?.reviewed_candidate_sha256 && <code class="osd-hash">{result.reviewed_candidate_sha256}</code>}
+      {findings.length ? findings.map((finding, index) => <FindingCard key={index} finding={finding} jump={jump} />)
+        : <p class="osd-muted">{auditVerdict === "pass" ? plainCopy("osd.review.noneFound") : plainCopy("osd.review.noFindings")}</p>}
+    </Section>
+    <details class="osd-manual-review-fold">
+      <summary>{plainCopy("osd.review.manualSection")}</summary>
       <form onSubmit={async (event) => {
         event.preventDefault();
         const declared = paths.split("\n").map((path) => path.trim()).filter(Boolean);
@@ -194,21 +259,6 @@ export function ReviewPane({ scope, result, onResult, onJump, files, visible, re
         {!!paths.trim() && !(scope.project_id && scope.session_id) && <p class="osd-muted">{plainCopy("osd.review.needsProject")}</p>}
       </form>
       <Feedback busy={check.busy} error={check.error} />
-      {result?.stop_reason && <p class="osd-muted">{plainCopy("osd.review.stopReason")} <code>{result.stop_reason}</code>
-        {result.repair_rounds != null && plainCopy("osd.review.repairRounds", result.repair_rounds)}</p>}
-      {result?.candidate_text && result.repair_rounds ? <details>
-        <summary>{plainCopy("osd.review.revisedTitle")}</summary><p class="osd-preline">{result.candidate_text}</p>
-      </details> : null}
-    </Section>
-    <GateChecks gate={result?.gate_receipt} jump={jump} />
-    <Section title={plainCopy("osd.review.independentSection")}>
-      {result?.audit?.verdict && <p class="osd-muted">{plainCopy("osd.review.verdict", result.audit.verdict)}</p>}
-      {typeof result?.budget?.max_tokens === "number" && <p class="osd-muted">
-        {plainCopy("osd.review.usage", Number(result.budget.tokens_used ?? 0), result.budget.max_tokens)}
-      </p>}
-      {result?.reviewed_candidate_sha256 && <code class="osd-hash">{result.reviewed_candidate_sha256}</code>}
-      {findings.length ? findings.map((finding, index) => <FindingCard key={index} finding={finding} jump={jump} />)
-        : <p class="osd-muted">{result?.audit?.verdict === "pass" ? plainCopy("osd.review.noneFound") : plainCopy("osd.review.noFindings")}</p>}
-    </Section>
+    </details>
   </div>;
 }

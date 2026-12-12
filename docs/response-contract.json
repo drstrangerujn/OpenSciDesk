@@ -1867,6 +1867,18 @@
         404
       ]
     },
+    "/osd/capabilities": {
+      "content_types": [
+        "application/json"
+      ],
+      "kinds": [
+        "json"
+      ],
+      "statuses": [
+        200,
+        404
+      ]
+    },
     "/osd/health": {
       "content_types": [
         "application/json"

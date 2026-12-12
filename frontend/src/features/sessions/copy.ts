@@ -29,6 +29,7 @@ export const projectFilesCopy = copyLookup({
     error: "Could not read this path: {0}",
     retry: "Retry",
     projectOpenFailed: "Could not open {0}. Your current conversation is still open.",
+    localDisabled: "Local folder access is unavailable on this deployment; projects work without a source folder.",
   },
   zh: {
     folder: "项目文件夹（可选）",
@@ -56,6 +57,7 @@ export const projectFilesCopy = copyLookup({
     error: "无法读取此路径：{0}",
     retry: "重试",
     projectOpenFailed: "无法打开 {0}，已保留当前会话。",
+    localDisabled: "当前部署无法访问本机文件夹；项目无需源文件夹即可使用。",
   },
 });
 

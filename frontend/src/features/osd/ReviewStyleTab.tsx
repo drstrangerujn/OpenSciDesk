@@ -42,7 +42,7 @@ export function ReviewStyleTab({ expert = true }: { expert?: boolean } = {}) {
   const config = slots.data?.slots;
   const mode = draft ?? config?.review_mode ?? "auto_fix";
   const cap = capDraft ?? config?.reviewer_token_ratio_cap ?? 0.15;
-  const rounds = roundsDraft ?? config?.max_repair_rounds ?? 2;
+  const rounds = roundsDraft ?? config?.max_repair_rounds ?? 5;
   const shortMin = shortMinDraft ?? config?.short_turn_min_tokens ?? 0;
   const slotDirty = Boolean(
     config && (
@@ -148,7 +148,10 @@ export function ReviewStyleTab({ expert = true }: { expert?: boolean } = {}) {
               >
                 <option value="0">{plainCopy("osd.style.roundsReport")}</option>
                 <option value="1">{plainCopy("osd.style.roundsOne")}</option>
-                <option value="2">{plainCopy("osd.style.roundsDefault")}</option>
+                <option value="2">{plainCopy("osd.style.roundsTwo")}</option>
+                <option value="3">{plainCopy("osd.style.roundsThree")}</option>
+                <option value="4">{plainCopy("osd.style.roundsFour")}</option>
+                <option value="5">{plainCopy("osd.style.roundsDefault")}</option>
               </select>
             </label>
             <label>

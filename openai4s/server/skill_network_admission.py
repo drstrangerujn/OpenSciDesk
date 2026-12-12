@@ -282,24 +282,27 @@ class frame_scope:
 
 
 def host_only_declared_domains(frame_id: str | None = None) -> tuple[str, ...] | None:
-    """Union of declared host_only destinations, or None if none are bound.
+    """Union of declared host_only HTTP destinations, or None if none constrain URLs.
 
-    ``None`` means no extra constraint. An empty tuple means a host_only Skill
-    is bound with no destinations, so every host is undeclared.
+    ``None`` means no extra URL-domain narrowing beyond the Host egress
+    allowlist. Skills such as ``remote-compute-ssh`` or MCP/model-endpoint
+    skills declare ``mode: host_only`` with ``domains: []`` to require an
+    enforced raw-socket-free kernel sandbox while communicating over dedicated
+    Host RPC channels rather than HTTP URLs; an empty ``domains`` list does not
+    block unrelated Host HTTP tools like PubMed or documentation fetches.
     """
 
     key = str(frame_id or _CURRENT_FRAME.get() or "").strip()
     bindings = bindings_for(key) if key else bindings_for(_CURRENT_FRAME.get())
     declared: list[str] = []
-    found = False
     for binding in bindings:
         if binding.capability.mode != "host_only":
             continue
         if binding.capability.declaration != "declared":
             continue
-        found = True
-        declared.extend(binding.capability.domains)
-    if not found:
+        if binding.capability.domains:
+            declared.extend(binding.capability.domains)
+    if not declared:
         return None
     return tuple(sorted(set(declared)))
 
@@ -488,7 +491,7 @@ def _admit_shell_domains(
 
     declared = host_only_declared_domains_from(host_only)
     for host in command_domains:
-        if not domain_in_declared(host, declared):
+        if declared and not domain_in_declared(host, declared):
             return _deny(
                 sink=SHELL_SINK,
                 reason=(
@@ -520,6 +523,7 @@ def _admit_host_fetch(
         for item in bindings
         if item.capability.mode == "host_only"
         and item.capability.declaration == "declared"
+        and item.capability.domains
     ]
     if not host_only:
         return _allow(sink=HOST_FETCH_SINK, bindings=bindings, sandbox=None)

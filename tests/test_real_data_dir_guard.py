@@ -11,10 +11,12 @@ able to prove itself against the real directory.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
 from pathlib import Path
+from textwrap import dedent
 
 import pytest
 
@@ -30,6 +32,105 @@ def stand_in_real_dir(real_data_dir_guard, tmp_path, monkeypatch) -> Path:
 
 def test_the_guard_covers_this_machines_default_data_dir(real_data_dir_guard) -> None:
     assert (Path.home() / ".openai4s").resolve() in real_data_dir_guard.roots
+    assert (Path.home() / ".openscidesk").resolve() in real_data_dir_guard.roots
+
+
+@pytest.mark.parametrize("workers", [0, 2])
+@pytest.mark.parametrize("startup", ["clean", "inherited", "nested"])
+def test_the_guard_captures_and_refuses_exported_data_dirs(
+    tmp_path: Path, workers: int, startup: str
+) -> None:
+    fake_home = (tmp_path / "home").resolve()
+    fake_home.mkdir()
+    exported_o4s = (tmp_path / "exported-o4s").resolve()
+    exported_osd = (tmp_path / "exported-osd").resolve()
+    inherited_root = (tmp_path / "inherited").resolve()
+    previous_floor = (tmp_path / "previous-suite-floor").resolve()
+    roots = [fake_home / ".openai4s", fake_home / ".openscidesk", exported_osd]
+    if startup != "clean":
+        roots.append(inherited_root)
+    if startup != "nested":
+        roots.append(exported_o4s)
+    writable = [str(previous_floor)] if startup == "nested" else []
+
+    probe = tmp_path / "test_osd_guard_probe.py"
+    probe.write_text(
+        dedent(f"""\
+            import os
+            from pathlib import Path
+            from tempfile import TemporaryDirectory
+
+            import pytest
+
+            from openai4s.config import Config
+            from openai4s.store import Store
+
+            ROOTS = {{Path(root) for root in {list(map(str, roots))!r}}}
+            COLLECTION_DIR = Path(os.environ['OPENAI4S_DATA_DIR'])
+            CONTROLLER_FLOOR = os.environ.get('_OPENAI4S_TEST_SUITE_FLOOR')
+            assert 'OPENSCIDESK_DATA_DIR' not in os.environ
+
+            def test_probe(real_data_dir_guard, tmp_path):
+                assert set(real_data_dir_guard.roots) == ROOTS
+                for root in ROOTS:
+                    with pytest.raises(RuntimeError, match='real data dir'):
+                        Store(root / 'openai4s.db')
+                    with pytest.raises(RuntimeError, match='real data dir'):
+                        Config(data_dir=root).ensure_dirs()
+                    assert not root.exists()
+                assert len(real_data_dir_guard.drain()) == 2 * len(ROOTS)
+
+                Store(tmp_path / 'openai4s.db').close()
+                assert CONTROLLER_FLOOR is not None
+                scratch_dirs = {{COLLECTION_DIR, Path(CONTROLLER_FLOOR)}}
+                scratch_dirs.update(map(Path, {writable!r}))
+                for scratch in scratch_dirs:
+                    with TemporaryDirectory(dir=scratch) as db_dir:
+                        Store(Path(db_dir) / 'openai4s.db').close()
+                assert real_data_dir_guard.drain() == []
+            """),
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    env["HOME"] = str(fake_home)
+    env["OPENAI4S_DATA_DIR"] = str(exported_o4s)
+    env["OPENSCIDESK_DATA_DIR"] = str(exported_osd)
+    env.pop("_OPENAI4S_TEST_REAL_DATA_DIRS", None)
+    env.pop("_OPENAI4S_TEST_SUITE_FLOOR", None)
+    env.pop("PYTEST_XDIST_WORKER", None)
+    if startup != "clean":
+        env["_OPENAI4S_TEST_REAL_DATA_DIRS"] = json.dumps([str(inherited_root)])
+    if startup == "nested":
+        previous_floor.mkdir()
+        env["OPENAI4S_DATA_DIR"] = str(previous_floor)
+        env["_OPENAI4S_TEST_SUITE_FLOOR"] = str(previous_floor)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parent)
+    env.pop("OPENAI4S_CAPTURE_SCHEMAS", None)
+    env.pop("PYTEST_ADDOPTS", None)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "conftest",
+            "-o",
+            "addopts=",
+            "-q",
+            "-n",
+            str(workers),
+            "--dist=each",
+            str(probe),
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert all(not root.exists() for root in roots)
 
 
 def test_a_store_there_is_refused_before_it_touches_disk(
@@ -125,8 +226,12 @@ def test_a_swallowed_refusal_in_the_last_fixture_teardown_fails_pytest(
     env = dict(os.environ)
     # Load the real suite fixtures without collecting any other test module.
     env["PYTHONPATH"] = str(Path(__file__).resolve().parent)
-    # A nested run must not publish over the outer schema capture's shares.
+    # A nested run must not publish over the outer schema capture's shares or
+    # inherit the outer controller's serialized data-dir roots.
     env.pop("OPENAI4S_CAPTURE_SCHEMAS", None)
+    env.pop("_OPENAI4S_TEST_REAL_DATA_DIRS", None)
+    env.pop("PYTEST_ADDOPTS", None)
+    env.pop("PYTEST_XDIST_WORKER", None)
     result = subprocess.run(
         [
             sys.executable,
@@ -134,6 +239,8 @@ def test_a_swallowed_refusal_in_the_last_fixture_teardown_fails_pytest(
             "pytest",
             "-p",
             "conftest",
+            "-o",
+            "addopts=",  # Keep the summary when TMPDIR is inside the repo.
             "-q",
             "-n",
             str(workers),

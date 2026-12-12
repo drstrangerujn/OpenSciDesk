@@ -9,6 +9,7 @@ from openai4s.server.contract import RouteSpec
 from openscidesk import PRODUCT_NAME, __version__
 
 HEALTH_ROUTE = RouteSpec("osd.health", "GET", "/osd/health", mutates=False)
+CAPABILITIES_ROUTE = RouteSpec("osd.capabilities", "GET", "/osd/capabilities", mutates=False)
 UPDATE_STATUS_ROUTE = RouteSpec("osd.updates.status", "GET", "/osd/updates/status", mutates=False)
 UPDATE_APPLY_ROUTE = RouteSpec("osd.updates.apply", "POST", "/osd/updates/apply", mutates=True)
 
@@ -47,6 +48,28 @@ def handle(
                 "telemetry_disabled": True,
                 "cookie_max_age_days": 30,
                 "pubmed_enabled": True,
+            },
+            200,
+        )
+        return True
+    if CAPABILITIES_ROUTE.match(method, sub) is not None:
+        from openai4s.project_folders import ProjectFolderError, require_local_project_folders
+        from openai4s.security.sandbox import _sandbox_mode
+        from openscidesk.review.async_review import get_async_review_config
+
+        try:
+            require_local_project_folders(cfg)
+            local_folders = True
+        except (ProjectFolderError, Exception):
+            local_folders = False
+        async_cfg = get_async_review_config(store)
+        handler._json(
+            {
+                "ok": True,
+                "local_project_folders": local_folders,
+                "local_project_folders_enabled": local_folders,
+                "sandbox_mode": _sandbox_mode(None),
+                "async_review_enabled": bool(async_cfg.get("enabled", True)),
             },
             200,
         )

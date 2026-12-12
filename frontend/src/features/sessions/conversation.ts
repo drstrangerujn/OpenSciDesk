@@ -113,7 +113,7 @@ export async function newSession(projectId?: string, options?: NewSessionOptions
 
 /**
  * F-10 owns `openConversation`: this lane's copy painted its first page
- * with a synchronous forEach and a bare `messages.innerHTML = ""`, which
+ * with a synchronous forEach and a bare `messages.replaceChildren()`, which
  * is the 640-message stall F-10 exists to remove. Both copies existed and
  * both were reachable -- `window.openConversation` was F-10's, while
  * `binds.openConversation` (dashboard, sidebar, project-open, routing) was

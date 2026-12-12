@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from html import escape
 from pathlib import Path
 from typing import Any, Iterable, Mapping
+
+from openai4s import execution_principal
 
 _RUNBOOKS_SETTING_KEY = "osd.compute.runbooks"
 _KNOWLEDGE_DB = "osd_knowledge.db"
@@ -15,7 +18,7 @@ _SCIENTIFIC_PARTNER_PROTOCOL = """\
 # Scientific Collaborator Workflow & Action Contracts (OpenSciDesk)
 1. **Silent Context Grounding & Same-Project Continuity (Read-Only First Action)**: Before asking background questions or writing code, inspect current workspace files, project summary, recalled memory, and compute runbooks. When a new conversation in the current project continues prior work or references earlier analyses, call `memory_search` and `archive_search` / `archive_read` first to retrieve recorded context, prior sessions, code, and decisions within this project instead of asking the user to repeat them.
 2. **Upfront Feasibility Gate**: Before long pipelines or multi-section reports, verify that sample sizes, resolution, metadata, and target compute/database routes support the claim. If evidence is insufficient or an environment/host is unreachable, stop immediately, state the concrete bottleneck, and propose degraded fallback options instead of fabricating weak analyses.
-3. **Write-on-Confirm Discipline**: Only after explicit user confirmation of a permanent redline, environment quirk, or preference rule, persist it (`memory_write` for project/profile/artifact facts with `[stated]`/`[observed]`, `compute_runbook_update` for remote hosts, `update_writing_profile` for writing rules). Never treat passive assistant output as confirmed user intent, and never duplicate file contents into memory.
+3. **Write-on-Confirm Discipline**: Only after explicit user confirmation of a permanent redline, environment quirk, or preference rule, persist it (`memory_write` for project/frame/artifact facts with `[stated]`/`[observed]`, `compute_runbook_update` for remote hosts, `update_writing_profile` for writing rules). Researcher profile entries require confirmation through profile settings or the admin API. Never treat passive assistant output as confirmed user intent, and never duplicate file contents into memory.
 4. **Structured Branch Decisions (`ask_user` Sole Call)**: Never ask open-ended "should I proceed?" prose questions. At a genuine scientific fork, call `ask_user` ALONE (never bundled with other tool calls in the same turn) with concrete options, placing the strongest choice first with `(Recommended)` and brief rationale, then wait for the user reply.
 5. **Scripted Wide Tables & Receipt-Backed `{{artifact:ID}}` Citations**: Never eyeball truncated previews or wide tables (`>5` columns); write Python/R scripts indexing exact column names. Always re-read saved artifact files before citing numbers, and cite only verified IDs/version IDs from execution receipts via `{{artifact:ID}}`.
 6. **Lab-Notebook Prose, BLUF & Signpost Headers**: Lead sections with quantitative conclusions and effect sizes (BLUF), use conclusion-bearing signpost headers over empty labels, write cohesive argument prose over bullet dumps, declare any sampling or protocol `deviations`, omit self-congratulatory verification filler or engineering jargon, and verify primary claims against fetched source excerpts.
@@ -138,6 +141,24 @@ def _render_domain_pack(
     )
 
 
+def _render_memory_block(
+    tag: str, rows: Iterable[tuple[str, str]], max_chars: int
+) -> str:
+    from openscidesk.migration.evidence_memory import escaped_excerpt
+
+    opening, closing = f"<{tag}>\n", f"\n</{tag}>"
+    remaining = max_chars - len(opening) - len(closing)
+    lines: list[str] = []
+    for label, body in rows:
+        budget = remaining - len(label) - bool(lines)
+        if budget <= 0:
+            break
+        line = label + escaped_excerpt(" ".join(body.split()), budget)
+        remaining -= len(line) + bool(lines)
+        lines.append(line)
+    return opening + "\n".join(lines) + closing if lines else ""
+
+
 def build_turn_memory_context(
     *,
     cfg: Any,
@@ -175,14 +196,47 @@ def build_turn_memory_context(
                 summary = label + escaped_excerpt(detail, budget) + end
     if not (Path(data_dir) / _KNOWLEDGE_DB).is_file():
         return summary
-    recall = EvidenceMemory(data_dir).recall_for_turn(
+    memory = EvidenceMemory(data_dir)
+    principal = execution_principal.current()
+    allow_profile = (
+        (principal is None and not execution_principal.team_mode_active())
+        or (principal is not None and principal.unrestricted)
+    )
+    parts = [summary] if summary else []
+    remaining = max_chars - len(summary) - bool(summary)
+    profile_rows = (
+        [row for row in memory.list_memories(scope="profile") if not row.get("project_id")]
+        if allow_profile
+        else []
+    )
+    profile = _render_memory_block(
+        "researcher_profile",
+        (("- ", row["body"]) for row in profile_rows),
+        min(remaining, max(80, min(600, max_chars // 3))),
+    )
+    if profile:
+        parts.append(profile)
+        remaining -= len(profile) + 1
+    evidence_rows = memory.recall_items(
         user_query or "",
         project_id=project_id,
         frame_id=session_id,
         artifact_ids=artifact_ids,
-        max_chars=max_chars - len(summary) - (1 if summary else 0),
+        limit=6,
+        max_body_chars=max(0, remaining) + 1,
+        include_profile=False,
+    )[:6]
+    recall = _render_memory_block(
+        "memory_recall",
+        (
+            (f"[{row['scope']}] [{row['evidence_tier']}] {escape(row['age'])} — ", row["body"])
+            for row in evidence_rows
+        ),
+        remaining,
     )
-    return "\n".join(part for part in (summary, recall) if part)
+    if recall:
+        parts.append(recall)
+    return "\n".join(parts)
 
 
 def _session_specialist_prompt(store: Any, session_id: str | None) -> str:
@@ -263,7 +317,7 @@ def _writing_profile_prompt(store: Any) -> str:
         return ""
 
 
-def build_session_context_addendum(
+def build_turn_memory_addendum(
     *,
     cfg: Any,
     store: Any,
@@ -273,7 +327,30 @@ def build_session_context_addendum(
     artifact_ids: Iterable[str] = (),
     max_chars: int = 2000,
 ) -> str:
-    """Synthesize Domain Pack rules, active specialist, runbooks, writing profile, and memory."""
+    """Return dynamic per-turn project summary and recalled evidence memories."""
+    return build_turn_memory_context(
+        cfg=cfg,
+        store=store,
+        project_id=project_id,
+        session_id=session_id,
+        user_query=user_query,
+        artifact_ids=artifact_ids,
+        max_chars=max_chars,
+    )
+
+
+def build_session_context_addendum(
+    *,
+    cfg: Any,
+    store: Any,
+    project_id: str | None = None,
+    session_id: str | None = None,
+    user_query: str | None = None,
+    artifact_ids: Iterable[str] = (),
+    max_chars: int = 2000,
+    include_turn_memory: bool = True,
+) -> str:
+    """Synthesize Domain Pack rules, active specialist, runbooks, writing profile, and optional memory."""
     parts: list[str] = []
     pack_prompt = _render_domain_pack(cfg, store, project_id, session_id).strip()
     if pack_prompt:
@@ -288,15 +365,16 @@ def build_session_context_addendum(
     writing = _writing_profile_prompt(store).strip()
     if writing:
         parts.append(writing)
-    memory = build_turn_memory_context(
-        cfg=cfg,
-        store=store,
-        project_id=project_id,
-        session_id=session_id,
-        user_query=user_query,
-        artifact_ids=artifact_ids,
-        max_chars=max_chars,
-    )
-    if memory:
-        parts.append(memory)
+    if include_turn_memory:
+        memory = build_turn_memory_context(
+            cfg=cfg,
+            store=store,
+            project_id=project_id,
+            session_id=session_id,
+            user_query=user_query,
+            artifact_ids=artifact_ids,
+            max_chars=max_chars,
+        )
+        if memory:
+            parts.append(memory)
     return "\n\n".join(parts)

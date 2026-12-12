@@ -84,6 +84,7 @@ from openai4s.tools.progress import (
 )
 from openai4s.tools.read_text_file import ReadTextFileTool
 from openai4s.tools.registry import (
+    FENCE_LINE_BREAKS,
     MAX_TOOL_CALLS_PER_TURN,
     MAX_TOOL_OBS_CHARS,
     REGISTRY,
@@ -232,6 +233,7 @@ __all__ = [
     "scan_fenced_blocks",
     "strip_fenced_blocks",
     "finalize_tool_batch",
+    "FENCE_LINE_BREAKS",
     "MAX_TOOL_CALLS_PER_TURN",
     "MAX_TOOL_OBS_CHARS",
     "control_tool_specs",

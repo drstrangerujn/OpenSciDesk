@@ -13,11 +13,11 @@ REVIEW_RIGOR_PROFILES: dict[str, dict[str, str]] = {
     "brutal_peer_review": {
         "id": "brutal_peer_review",
         "label_zh": "严格同行审阅（默认）",
-        "label_en": "Adversarial Peer Review (Default)",
-        "description_zh": "重点核查因果推断、统计方法、混杂控制与遗漏结果。",
+        "label_en": "Rigorous Peer Review (Default)",
+        "description_zh": "实事求是核查代码逻辑、统计口径、因果边界与负面结果，无硬伤即通过，不吹毛求疵。",
         "description_en": (
-            "Adversarial critique attacking causal overclaiming, statistical/pseudoreplication "
-            "flaws, uncontrolled confounders, evidence-tier inflation, and hidden negative results."
+            "Rigorous, evidence-grounded critique checking code logic, statistical/cohort rigor, "
+            "causal scope, and omitted negative results — passes sound work without nitpicking."
         ),
     },
     "standard": {

@@ -60,7 +60,7 @@ function renderLegacyFailure(
   url: string,
   error?: unknown,
 ): void {
-  container.innerHTML = "";
+  container.replaceChildren();
   const card = el("div", "renderer-fallback");
   const text = el(
     "div",
@@ -71,7 +71,7 @@ function renderLegacyFailure(
   card.appendChild(text);
   const retry = el("button", "outline-btn small", filesT("viewer.read.retry"));
   retry.onclick = () => {
-    container.innerHTML = "";
+    container.replaceChildren();
     renderLegacyTable(container, a, url);
   };
   card.appendChild(retry);
@@ -165,7 +165,7 @@ function pageDiagnostics(host: HTMLElement, columns: string[], rows: unknown[][]
   const chart = el("div");
   host.appendChild(chart);
   const draw = () => {
-    chart.innerHTML = "";
+    chart.replaceChildren();
     const values = numeric[Number(select.value) || 0]?.values ?? [];
     const min = Math.min(...values), max = Math.max(...values);
     const bins = new Array<number>(min === max ? 1 : 12).fill(0);
@@ -271,7 +271,7 @@ export function renderWorkbenchTable(
   };
   const paintSheets = (available?: TableMetadata["sheets"]) => {
     if (!enhanced || !available || available.length < 2) return;
-    tabs.innerHTML = "";
+    tabs.replaceChildren();
     available.slice(0, 200).forEach((sheet) => {
       const button = el("button", "outline-btn small", sheet.name);
       button.dataset.sheetId = sheet.sheet_id;
@@ -285,9 +285,9 @@ export function renderWorkbenchTable(
         state.dir = "asc";
         shown = null;
         latest = undefined;
-        hold.innerHTML = "";
-        diagnostics.innerHTML = "";
-        zonesHost.innerHTML = "";
+        hold.replaceChildren();
+        diagnostics.replaceChildren();
+        zonesHost.replaceChildren();
         paintSheets(available);
         void load();
       };
@@ -356,7 +356,7 @@ export function renderWorkbenchTable(
       rows.length ? Math.min(offset + rows.length, total) : 0,
     );
     if (enhanced) meta.appendChild(el("span", "renderer-note", " · " + summary(payload)));
-    hold.innerHTML = "";
+    hold.replaceChildren();
     const table = el("table", "sheet");
     const head = el("tr");
     (payload.columns || []).forEach((name) => {
@@ -384,14 +384,14 @@ export function renderWorkbenchTable(
     hold.appendChild(table);
     if (targetRow != null) table.querySelector?.("[data-locator-active]")?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
     if (enhanced) {
-      diagnostics.innerHTML = "";
+      diagnostics.replaceChildren();
       pageDiagnostics(diagnostics, payload.columns || [], rows);
       latest = payload;
     }
     paging(false);
 
     const versionId = resolvedTableVersionId(a, payload.version_id);
-    zonesHost.innerHTML = "";
+    zonesHost.replaceChildren();
     if (usingPreview || !plan.schema && !plan.distribution && !plan.export) return;
 
     const exportHref = plan.export && payload.sample_scope !== "sampled" ? exportHrefFromState(a.id, versionId, state) : null;
@@ -420,7 +420,7 @@ export function renderWorkbenchTable(
       }
     }
     if (gen !== request || !container.isConnected) return;
-    zonesHost.innerHTML = "";
+    zonesHost.replaceChildren();
     renderTableZones(zonesHost, profile, posture, zoneOpts, profileError);
   };
   filter.onchange = () => {
