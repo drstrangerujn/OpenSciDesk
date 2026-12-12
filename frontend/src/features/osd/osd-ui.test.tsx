@@ -1197,10 +1197,27 @@ describe("connector settings", () => {
     await act(() => button("测试连接", sshPanel).click());
     expect(requests.some((r) => r.url === "/api/v1/osd/compute/ssh-hosts/test" && r.body?.alias === "lab-srv")).toBe(true);
 
+    // Wait for test probe state to settle, then edit existing managed server connection
+    await vi.waitFor(() => expect(button("编辑连接", sshPanel).disabled).toBe(false));
+    await act(() => button("编辑连接", sshPanel).click());
+    expect(sshPanel.textContent).toContain("编辑服务器连接信息");
+    const editAliasInput = sshPanel.querySelector<HTMLInputElement>("#osd-ssh-alias")!;
+    expect(editAliasInput.readOnly).toBe(true);
+    await act(() => fill(sshPanel.querySelector<HTMLInputElement>("#osd-ssh-hostname")!, "203.0.113.11"));
+    await act(() => submit(sshPanel.querySelector("form")!));
+    await vi.waitFor(() =>
+      expect(
+        requests.some(
+          (r) => r.url === "/api/v1/osd/compute/ssh-hosts" && r.body?.alias === "lab-srv" && r.body?.hostname === "203.0.113.11",
+        ),
+      ).toBe(true),
+    );
+
     const localPacks = root.querySelector("#osd-local-packages")!;
     const singleCellCard = [...localPacks.querySelectorAll(".osd-pack-card")].find((node) =>
       node.textContent?.includes("单细胞与转录组"),
     )!;
+    expect(singleCellCard.textContent).toContain("约 280 MB");
     await act(() => button("一键安装", singleCellCard).click());
     await vi.waitFor(() =>
       expect(
@@ -1208,7 +1225,7 @@ describe("connector settings", () => {
           (r) =>
             r.url === "/api/v1/kernel/install" &&
             Array.isArray(r.body?.packages) &&
-            r.body.packages.includes("scanpy"),
+            r.body.packages.some((item: unknown) => typeof item === "string" && item.startsWith("scanpy")),
         ),
       ).toBe(true),
     );
@@ -1217,5 +1234,87 @@ describe("connector settings", () => {
     await vi.waitFor(() =>
       expect(requests.some((r) => r.method === "DELETE" && r.url.includes("alias=lab-srv"))).toBe(true),
     );
+  });
+
+  it("surfaces kernel restart warnings/errors and syncs custom identity_file SSH key status", async () => {
+    currentId.value = "sess-pkg-1";
+    const requests: Array<{ url: string; method: string }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const method = init?.method ?? "GET";
+        requests.push({ url: input, method });
+        if (input.startsWith("/api/v1/osd/compute/ssh-key")) {
+          if (input.includes("identity_file=")) {
+            return Response.json({
+              has_key: false,
+              custom_identity_file: "~/.ssh/custom_ed25519",
+              missing_public_key: true,
+            });
+          }
+          return Response.json({ has_key: false });
+        }
+        if (input === "/api/v1/osd/compute/ssh-hosts") {
+          return Response.json({ hosts: [], runbooks: [] });
+        }
+        if (input === "/api/v1/frames/sess-pkg-1/kernel/install" && method === "POST") {
+          return Response.json({
+            ok: true,
+            installed: ["rdkit", "biopython"],
+            restarted: false,
+            restart_error: "sandbox restart failed",
+          });
+        }
+        if (input === "/api/v1/compute/local/hostinfo") {
+          return Response.json({ python: "3.13.18", cpu_count: 8, ram_gb: 16 });
+        }
+        if (input === "/api/v1/compute/gpu") {
+          return Response.json({ available: false });
+        }
+        if (input.includes("/environments")) {
+          return Response.json({
+            environments: [
+              {
+                language: "python",
+                packages: [
+                  { name: "scikit-learn", installed: true },
+                  { name: "plotly", installed: true },
+                  { name: "networkx", installed: true },
+                ],
+              },
+            ],
+          });
+        }
+        return Response.json({ ok: true });
+      }),
+    );
+
+    await act(() => {
+      openCust("compute");
+      render(<Customize />, root);
+    });
+
+    const localPacks = root.querySelector("#osd-local-packages")!;
+    await vi.waitFor(() => expect(localPacks.textContent).toContain("安装扩展包后会自动重启当前会话的 Python 内核"));
+    const mlCard = [...localPacks.querySelectorAll(".osd-pack-card")].find((node) =>
+      node.textContent?.includes("机器学习与交互图"),
+    )!;
+    await vi.waitFor(() => expect(mlCard.textContent).toContain("已安装"));
+
+    const chemCard = [...localPacks.querySelectorAll(".osd-pack-card")].find((node) =>
+      node.textContent?.includes("药物化学与序列分析"),
+    )!;
+    await act(() => button("一键安装", chemCard).click());
+    await vi.waitFor(() => expect(chemCard.textContent).toContain("未能自动重启"));
+    expect(chemCard.textContent).toContain("重试安装");
+
+    const sshPanel = root.querySelector("#osd-ssh-runbook")!;
+    await act(() => button("+ 添加服务器", sshPanel).click());
+    const idInput = sshPanel.querySelector<HTMLInputElement>("#osd-ssh-identity")!;
+    await act(() => fill(idInput, "~/.ssh/custom_ed25519"));
+    await vi.waitFor(() =>
+      expect(requests.some((r) => r.url.includes("/compute/ssh-key?identity_file="))).toBe(true),
+    );
+    await vi.waitFor(() => expect(sshPanel.textContent).toContain("没有找到对应的 .pub 公钥文件"));
   });
 });

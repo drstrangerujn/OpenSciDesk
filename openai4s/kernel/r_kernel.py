@@ -90,7 +90,7 @@ def spawn_r_kernel(
     if not rs:
         raise RuntimeError(
             "no R interpreter available: build the prebuilt 'r' environment "
-            "(openai4s setup) or install R so Rscript is on PATH"
+            "(openscidesk setup) or install R so Rscript is on PATH"
         )
     env_root = None
     env_name = None

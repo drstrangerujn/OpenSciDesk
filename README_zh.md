@@ -13,7 +13,7 @@ OpenSciDesk 是一个可本机或私有服务器自部署的科研工作台，�
 - **持久 Python / R 内核 + 操作系统级沙箱 + Conda 环境隔离**：多步分析跨单元格保留内存变量，每次产出的文件自动版本化记录；底层通过系统沙箱（macOS Seatbelt / Linux 与 WSL2 `bubblewrap`）把分析代码关进安全沙箱，只能写当前工作区，读取不到你的 API Key、登录凭据和系统文件；界面内可直接管理 Conda 环境和补装科研包。
 - **62 个免密钥学术数据源 + 搜索池 + 自定义 MCP 中心**：内置覆盖文献预印本、基因组调控与变异、单细胞与肿瘤多组学、蛋白结构与通路、药化代谢与临床试验、开放科学仓库共 6 大类 62 个学术连接器（可按类或单个自由开关，“打开才接、关掉不调”）；支持 Tavily / Exa / Parallel / Brave 多 Key 搜索池与免密钥学术回退；支持可视化增删 `stdio` / HTTP 第三方 MCP、探测工具开关与 `.mcp.json` 导入导出。
 - **双槽独立审校（REV-01 至 REV-07）**：结果交付前先过确定性校验规则，再由独立配置的审校模型交叉复查、对照原始数据切片核验并自动修复，避免同一个模型“既写又审”。
-- **不破坏引用的论文写作与安全复现分享**：改写 `.docx` 正文时不损坏 Zotero 引用域，改完在 Word 里仍可直接刷新和换文献样式；自带分栏 LaTeX 编辑器；可将单个研究会话导出为标准 **`.science.zip`（RO-Crate 1.1）** 复现包发给合作者，只含代码、Notebook、图表产物和审校凭据，绝对不夹带 API 密钥或其他项目隐私。
+- **不破坏引用的论文写作与安全复现分享**：改写 `.docx` 正文时不损坏 Zotero 引用域，改完在 Word 里仍可直接刷新和换文献样式；自带分栏 LaTeX 编辑器；可将单个研究会话导出为标准 **`.science.zip`（RO-Crate 1.1）** 复现包发给合作者，仅包含该会话的代码、Notebook、图表产物和审校记录，不打包 API 密钥、访问令牌或其他项目文件。
 - **多模型统一接入、课题独立记忆与 52 周活动热力图**：一个工作台同时管 OpenAI、DeepSeek、GLM、任意兼容中转站（拉取模型列表后可勾选批量添加、折叠收纳）、本地 Ollama，并可在网页 **设置 → 模型与账号** 一键点击 **使用 ChatGPT 账号登录**（保留 `openscidesk chatgpt-plan login` 命令回退）；仅有个人 ChatGPT 订阅时，审校会自动优先选用轻量级模型档与低推理强度，并在未自定义轮次时默认按 2 轮收敛以节省额度；同课题跨对话共享记忆、不同课题默认隔离；首页带 3D 项目文件夹卡片与全宽 52 周科研活动热力图；另支持 SSH 远程集群（`nohup` / `at` / `Slurm` 与大文件留远端策略）、10 个 BioNeMo NIM 结构生物模型，以及一键导入历史 Claude Science 归档。
 
 | 交互式科研画布 | 科研连接器与模型配置 |
@@ -28,11 +28,11 @@ OpenSciDesk 是一个可本机或私有服务器自部署的科研工作台，�
 
 ### 方式一：独立桌面应用安装包（推荐普通个人电脑）
 
-可直接在 [GitHub Releases](https://github.com/drstrangerujn/OpenSciDesk/releases/latest) 下载预构建安装包（版本更新记录见 [CHANGELOG.md](CHANGELOG.md)）。桌面端安装包默认采用**轻量化精简封装**，内置独立 Python 3.13、`PyJWT[crypto]`（ChatGPT OAuth 依赖）与轻量文档解析工具，安装快、体积小；需要在本机跑专业生信/统计/单细胞/药物化学时，可在 **设置 → 计算与服务器** 一键按需安装对应扩展包（如需离线全量科研栈构建可设 `BUNDLE_PROFILE=full`），也可直接在界面添加自己的远程 Linux 服务器运行大任务：
+可直接在 [GitHub Releases](https://github.com/drstrangerujn/OpenSciDesk/releases/latest) 下载预构建安装包（版本更新记录见 [CHANGELOG.md](CHANGELOG.md)）。桌面端安装包默认采用**轻量化精简封装**，内置独立 Python 3.13、`PyJWT[crypto]`（ChatGPT OAuth 依赖）与轻量文档解析工具，安装后即可运行 Python 代码；需要在本机跑统计、单细胞、机器学习或药物化学时，可在 **设置 → 计算与服务器** 按需安装扩展包（如需离线全量科研栈构建可设 `BUNDLE_PROFILE=full`），也可直接在界面添加自己的远程 Linux 服务器运行大任务。如需 R 内核，请先在本机安装 R 或 `micromamba` 后执行 `openscidesk setup`：
 
-- **macOS（`OpenSciDesk-<version>-macos-arm64.dmg`）**：原生 Swift/AppKit + `WKWebView` 桌面应用（`OpenSciDesk.app`），内置 Seatbelt 沙箱与系统浏览器 OAuth 跳转。将 `OpenSciDesk.app` 拖入 **Applications（应用程序）**；本地自签名首开如遇 Gatekeeper 拦截，右键 **打开**（或系统设置 → 隐私与安全性 → **仍要打开**），进入应用后在 **设置 → 模型与账号** 一键登录 ChatGPT 即可使用。
-- **Windows（`OpenSciDesk-<version>-windows-x86_64-setup.exe`）**：标准 Windows 一键安装程序（`.exe`），安装原生 `.NET 8` + `WebView2` 桌面应用（`OpenSciDesk.exe`，自动创建桌面与开始菜单图标及系统卸载入口），并随包内置极简 Ubuntu 24.04 + `bubblewrap` + `openssh-client` WSL2 运行环境；全程无 `.cmd` 黑框、无需去商店手装 Ubuntu，未开启 WSL2 时也可在桌面窗口内一键启用。（备选绿色压缩包构建脚本：`scripts/desktop/build_windows_app.sh`。）
-- **Linux（`OpenSciDesk-<version>-linux-x86_64.tar.gz`）**：绿色可重定位压缩包（直接运行 `./OpenSciDesk`，可选执行 `./install.sh` 写入应用菜单）。
+- **macOS（`OpenSciDesk-<version>-macos-arm64.dmg`）**：统一架构的 Rust + `WKWebView` 原生桌面应用（`OpenSciDesk.app`），内置 Seatbelt 沙箱与系统浏览器 OAuth 跳转。将 `OpenSciDesk.app` 拖入 **Applications（应用程序）**；由于当前为本地自签名版本，首次打开需按 macOS Gatekeeper 提示右键 **打开**（或在系统设置 → 隐私与安全性中点 **仍要打开**），进入后在 **设置 → 模型与账号** 登录 ChatGPT 或配置 API 密钥即可。
+- **Windows（`OpenSciDesk-<version>-windows-x86_64-setup.exe`）**：标准 Windows 安装程序（`.exe`），部署原生 Rust + `Microsoft Edge WebView2` 桌面应用（`OpenSciDesk.exe`，无需 `.NET 8` 运行时，自动创建桌面与开始菜单图标及系统卸载入口），随包内置极简 Ubuntu 24.04 + `bubblewrap` + `openssh-client` WSL2 运行环境，无需去商店手装 Ubuntu。若电脑此前从未启用过 WSL2，可在启动页一键点击开启并按系统提示重启一次；未签名安装包首次运行如遇 SmartScreen 拦截，点「更多信息 → 仍要运行」即可。（备选绿色压缩包构建脚本：`scripts/desktop/build_windows_app.sh`。）
+- **Linux（`OpenSciDesk-<version>-linux-x86_64.tar.gz`）**：绿色可重定位压缩包，配备无 GTK 依赖的轻量 Rust 启动器（直接运行 `./OpenSciDesk`，可选执行 `./install.sh` 写入应用菜单）。
 
 如需从源码自行打包桌面端：
 
@@ -196,7 +196,7 @@ OpenSciDesk 严格区分**程序代码**和**个人数据**：
 | 使用场景 | 正确做法 |
 | --- | --- |
 | **自己换电脑或迁移服务器** | 先停掉服务，直接打包复制整个 `~/.openscidesk/` 目录到新机器，设置 `OPENSCIDESK_DATA_DIR` 指向它即可接续使用（若项目绑定的外部绝对路径或本机 Conda 环境路径有变化，在新机器重新关联一下即可）。 |
-| **把研究结果分享给同事或合作者** | **不要直接把 `~/.openscidesk/` 或 `openai4s.db` 打包发给别人**——因为 `openai4s.db` 里保存着你的 API 密钥，目录里还有 `access-token` 和授权凭据。正确做法是在会话中导出 **`.science.zip`（RO-Crate 1.1 复现包）**，里面只包含这个会话的代码、Notebook、图表产物和审校凭据，绝对不会夹带密钥或其他私人项目。 |
+| **把研究结果分享给同事或合作者** | **不要直接把 `~/.openscidesk/` 或 `openai4s.db` 打包发给别人**——因为 `openai4s.db` 里保存着你的 API 密钥，目录里还有 `access-token` 和授权凭据。正确做法是在会话中导出 **`.science.zip`（RO-Crate 1.1 复现包）**，其中仅包含该会话的代码、Notebook、图表产物和审校记录，不打包密钥、登录令牌或其他私人项目。 |
 
 ---
 

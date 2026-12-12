@@ -16060,7 +16060,10 @@ def _probe_remote_gpu(alias: str) -> dict:
                 "-o",
                 "BatchMode=yes",
                 alias,
-                "command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name --format=csv,noheader || true",
+                "printf '__OSD_GPU_BEGIN__\\n'; "
+                "command -v nvidia-smi >/dev/null 2>&1 "
+                "&& nvidia-smi --query-gpu=name --format=csv,noheader || true; "
+                "printf '__OSD_GPU_END__\\n'",
             ],
             capture_output=True,
             text=True,
@@ -16068,6 +16071,13 @@ def _probe_remote_gpu(alias: str) -> dict:
         )
         if out.returncode == 0:
             lines = [ln.strip() for ln in out.stdout.splitlines() if ln.strip()]
+            try:
+                start = lines.index("__OSD_GPU_BEGIN__") + 1
+                end = lines.index("__OSD_GPU_END__", start)
+            except ValueError:
+                pass  # Compatibility with plain command output.
+            else:
+                lines = lines[start:end]
             return {
                 "reachable": True,
                 "gpu_count": len(lines),
@@ -16097,14 +16107,15 @@ def _remote_compute_info(data_dir: Path) -> dict:
             probe["_ts"] = now
             _REMOTE_COMPUTE_CACHE[alias] = probe
         caps = h.get("capabilities") or {}
+        reachable = probe.get("reachable", False)
         hosts.append(
             {
                 "alias": alias,
                 "label": h.get("label") or alias,
                 "provider": f"ssh:{alias}",
-                "gpus": probe.get("gpus") or h.get("gpus"),
-                "gpu_count": probe.get("gpu_count") or h.get("gpu_count", 0),
-                "reachable": probe.get("reachable", False),
+                "gpus": probe.get("gpus") if reachable else h.get("gpus"),
+                "gpu_count": (probe if reachable else h).get("gpu_count", 0),
+                "reachable": reachable,
                 "capabilities": [
                     {
                         "name": c,

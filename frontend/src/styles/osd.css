@@ -1707,6 +1707,16 @@ button.osd-host-card[aria-pressed="true"] {
 .osd-pack-card > p {
   font-size: var(--osd-fs-xs);
 }
+.osd-pack-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.osd-field > input[readonly] {
+  background: var(--osd-canvas);
+  color: var(--osd-muted);
+}
 .osd-local-custom {
   display: grid;
   gap: 8px;

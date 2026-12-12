@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
@@ -285,6 +287,12 @@ def _projection(
     }
 
 
+def slim_runtime_enabled() -> bool:
+    return os.environ.get("OPENSCIDESK_SLIM_RUNTIME", "").strip().lower() in (
+        "1", "true", "yes", "on"
+    )
+
+
 def standard_profile_readiness(
     *,
     enabled: bool,
@@ -297,7 +305,8 @@ def standard_profile_readiness(
     When the rollout flag is off this returns immediately: it does not read the
     manifests or discover environments.  Callers may inject discovery and
     scanning for deterministic tests, but production uses the existing local
-    environment discovery and package metadata scanner.
+    environment discovery and package metadata scanner. Slim desktop launches
+    can fall back to the bundled Python runtime with optional R support.
     """
 
     if enabled is not True:
@@ -307,16 +316,57 @@ def standard_profile_readiness(
             reason="feature_disabled",
         )
 
+    slim = discover is None and scan_packages is None and slim_runtime_enabled()
     try:
         requirements = load_standard_profile_requirements(specs_dir)
+        requirements_digest = _requirements_digest(requirements)
     except Exception:  # noqa: BLE001 - project a stable, path-free failure
         return _projection(
             enabled=True,
             state=UNAVAILABLE,
             reason="manifest_unavailable",
         )
-    requirements_digest = _requirements_digest(requirements)
 
+    full = _full_profile_readiness(
+        requirements, requirements_digest, discover, scan_packages
+    )
+    if not slim or full["state"] == READY:
+        return full
+    if not (Path(sys.executable).is_file() and os.access(sys.executable, os.X_OK)):
+        return _projection(
+            enabled=True,
+            state=UNAVAILABLE,
+            reason="python_runtime_unavailable",
+            requirements_digest=requirements_digest,
+        )
+
+    try:
+        from openai4s.kernel.r_kernel import resolve_r_interpreter
+
+        r_path = resolve_r_interpreter()
+    except Exception:  # noqa: BLE001 - optional R may be unavailable
+        r_path = None
+    return _projection(
+        enabled=True,
+        state=READY,
+        reason=None,
+        requirements_digest=requirements_digest,
+        results=[
+            _EnvironmentResult("python", READY, True, (), ()),
+            _EnvironmentResult(
+                "r", READY, bool(r_path), (), (),
+                issue=None if r_path else "optional_r_not_installed",
+            ),
+        ],
+    )
+
+
+def _full_profile_readiness(
+    requirements: dict[str, tuple[str, ...]],
+    requirements_digest: str,
+    discover: Callable[[], list[environments.Environment]] | None,
+    scan_packages: Callable[..., set[str]] | None,
+) -> dict[str, object]:
     if discover is None:
         try:
             managed_layout_safe = environments.standard_generation_layout_is_safe()

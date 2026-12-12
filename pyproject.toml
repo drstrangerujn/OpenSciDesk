@@ -1,6 +1,6 @@
 [project]
 name = "openscidesk"
-version = "0.3.0"
+version = "0.4.0"
 description = "A self-hosted scientific research workbench with persistent Python/R kernels, interactive artifact canvas, 62 scientific connectors, and dual-slot review."
 readme = { file = "README.md", content-type = "text/markdown" }
 license = "MIT"

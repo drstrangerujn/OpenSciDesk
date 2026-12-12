@@ -81,6 +81,7 @@ def test_product_default_ignores_old_codex_credentials(tmp_path, monkeypatch):
     auth_file.write_text('{"tokens":{"access_token":"old-test-credential"}}')
     monkeypatch.setenv("OPENAI4S_CODEX_AUTH_PATH", str(auth_file))
     for name in (*_LAUNCH_DEFAULTS, "OPENAI4S_LLM_PROVIDER", "OPENAI4S_LLM_MODEL"):
+        monkeypatch.setenv(name, "")
         monkeypatch.delenv(name, raising=False)
     _apply_product_llm_defaults()
     assert os.environ["OPENAI4S_LLM_PROVIDER"] == "chatgpt"

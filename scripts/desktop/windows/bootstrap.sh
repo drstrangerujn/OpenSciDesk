@@ -280,7 +280,7 @@ prepare)
     exit 1
   fi
   apt-get update
-  DEBIAN_FRONTEND=noninteractive apt-get install -y bubblewrap
+  DEBIAN_FRONTEND=noninteractive apt-get install -y bubblewrap openssh-client
   ;;
 
 preflight)

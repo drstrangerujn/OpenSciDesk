@@ -8,8 +8,10 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +26,11 @@ _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f\"'\t]")
 _MANAGED_BEGIN = "# >>> OpenSciDesk managed: "
 _MANAGED_END = "# <<< OpenSciDesk managed: "
 _KEY_CANDIDATES = ("id_ed25519", "id_ecdsa", "id_rsa")
+_PUBKEY_TYPE_RE = re.compile(
+    r"(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)"
+    r"|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)"
+)
+_PUBKEY_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f']")
 
 
 def ssh_dir_path(ssh_dir: Path | str | None = None) -> Path:
@@ -99,40 +106,46 @@ def _ensure_ssh_dir(path: Path) -> Path:
 
 
 def _strip_managed_blocks(text: str) -> str:
+    stripped, _ = _remove_managed_block(text, None)
+    return stripped
+
+
+def _remove_managed_block(text: str, alias: str | None) -> tuple[str, bool]:
+    """Validate all managed blocks before returning the requested edit."""
     kept: list[str] = []
     in_alias: str | None = None
-    for line in text.splitlines():
-        if in_alias is not None:
-            if line.strip() == f"{_MANAGED_END}{in_alias}":
-                in_alias = None
-            continue
-        if line.startswith(_MANAGED_BEGIN):
-            in_alias = line[len(_MANAGED_BEGIN) :].strip()
-            continue
-        kept.append(line)
-    return "\n".join(kept) + ("\n" if kept else "")
-
-
-def _remove_managed_block(text: str, alias: str) -> tuple[str, bool]:
-    begin_marker = f"{_MANAGED_BEGIN}{alias}"
-    end_marker = f"{_MANAGED_END}{alias}"
-    lines = text.splitlines()
-    out: list[str] = []
-    skipping = False
+    removing = False
     removed = False
-    for line in lines:
-        if not skipping and line.strip() == begin_marker:
-            skipping = True
-            removed = True
+    for line in text.splitlines():
+        marker = line.strip()
+        if marker.startswith(_MANAGED_BEGIN):
+            if in_alias is not None:
+                raise ValueError(
+                    f"Unclosed OpenSciDesk SSH config block for '{in_alias}'."
+                )
+            in_alias = marker[len(_MANAGED_BEGIN) :].strip()
+            removing = alias is None or in_alias == alias
+            removed |= removing
+            if not removing:
+                kept.append(line)
             continue
-        if skipping:
-            if line.strip() == end_marker:
-                skipping = False
+        if marker.startswith(_MANAGED_END):
+            if in_alias is None or marker != f"{_MANAGED_END}{in_alias}":
+                raise ValueError(
+                    f"Mismatched OpenSciDesk SSH config end marker: {marker}"
+                )
+            if not removing:
+                kept.append(line)
+            in_alias = None
+            removing = False
             continue
-        out.append(line)
-    while out and not out[-1].strip():
-        out.pop()
-    new_text = ("\n".join(out) + "\n") if out else ""
+        if not removing:
+            kept.append(line)
+    if in_alias is not None:
+        raise ValueError(f"Unclosed OpenSciDesk SSH config block for '{in_alias}'.")
+    while kept and not kept[-1].strip():
+        kept.pop()
+    new_text = ("\n".join(kept) + "\n") if kept else ""
     return new_text, removed
 
 
@@ -149,46 +162,53 @@ def managed_aliases(ssh_dir: Path | str | None = None) -> set[str]:
     return aliases
 
 
-def _atomic_write_config(config_path: Path, content: str) -> None:
-    _ensure_ssh_dir(config_path.parent)
+@contextmanager
+def _ssh_config_lock(ssh_root: Path):
+    with (ssh_root / ".openscidesk-ssh.lock").open("a+b") as lock:
+        if os.name == "posix":
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield
+
+
+def _atomic_write_config(config_path: Path, content: bytes) -> None:
     fd, tmp_name = tempfile.mkstemp(
         prefix=".config-", suffix=".tmp", dir=str(config_path.parent)
     )
     tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+        with os.fdopen(fd, "wb") as handle:
             handle.write(content)
         _chmod_best_effort(tmp_path, 0o600)
         os.replace(tmp_path, config_path)
-        _chmod_best_effort(config_path, 0o600)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
 
 
-def _pubkey_fingerprint(pub_path: Path, pub_line: str) -> str:
-    parts = pub_line.split()
-    if len(parts) >= 2:
-        try:
-            blob = base64.b64decode(parts[1].encode("ascii"), validate=True)
-            digest = base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
-            return f"SHA256:{digest}"
-        except Exception:  # noqa: BLE001
-            pass
-    keygen = shutil.which("ssh-keygen")
-    if keygen:
-        proc = subprocess.run(
-            [keygen, "-lf", str(pub_path)],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=5,
+def _read_public_key(pub_path: Path) -> tuple[str, str] | None:
+    try:
+        if not stat.S_ISREG(pub_path.lstat().st_mode):
+            return None
+        line = pub_path.read_bytes().decode("utf-8")
+        # Allow one conventional line terminator and reject embedded newlines.
+        line = (
+            line.removesuffix("\r\n") if line.endswith("\r\n") else line.removesuffix("\n")
         )
-        if proc.returncode == 0:
-            tokens = proc.stdout.strip().split()
-            if len(tokens) >= 2:
-                return tokens[1]
-    return ""
+        if _PUBKEY_CONTROL_RE.search(line) or len(line.splitlines()) != 1:
+            return None
+        line = line.strip()
+        parts = line.split()
+        if len(parts) < 2 or not _PUBKEY_TYPE_RE.fullmatch(parts[0]):
+            return None
+        if not line.startswith(parts[0] + " "):
+            return None
+        blob = base64.b64decode(parts[1], validate=True)
+    except (OSError, ValueError):
+        return None
+    digest = base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
+    return line, f"SHA256:{digest}"
 
 
 def _install_command(pub_line: str) -> str:
@@ -201,87 +221,96 @@ def _install_command(pub_line: str) -> str:
     )
 
 
-def _find_public_key(ssh_root: Path) -> Path | None:
-    for stem in _KEY_CANDIDATES:
-        pub = ssh_root / f"{stem}.pub"
-        if pub.is_file():
-            return pub
-    return None
-
-
 def read_or_create_ssh_key(
-    ssh_dir: Path | str | None = None, *, create: bool = False
+    ssh_dir: Path | str | None = None,
+    *,
+    create: bool = False,
+    identity_file: str | None = None,
 ) -> dict[str, Any]:
     ssh_root = ssh_dir_path(ssh_dir)
     ssh_available = shutil.which("ssh") is not None
     keygen_bin = shutil.which("ssh-keygen")
     keygen_available = keygen_bin is not None
 
-    pub_path = _find_public_key(ssh_root)
-    if pub_path is None and create:
-        if not keygen_bin:
-            raise RuntimeError("ssh-keygen is not installed in this environment")
-        _ensure_ssh_dir(ssh_root)
-        priv_path = ssh_root / "id_ed25519"
-        pub_path = ssh_root / "id_ed25519.pub"
-        if not priv_path.exists():
-            proc = subprocess.run(
-                [keygen_bin, "-t", "ed25519", "-N", "", "-C", "openscidesk", "-f", str(priv_path)],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=15,
-            )
-            if proc.returncode != 0:
-                detail = (proc.stderr or proc.stdout).strip() or "ssh-keygen failed"
-                raise RuntimeError(detail)
-        elif not pub_path.exists():
-            proc = subprocess.run(
-                [keygen_bin, "-y", "-f", str(priv_path)],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=10,
-            )
-            if proc.returncode != 0 or not proc.stdout.strip():
-                raise RuntimeError("Could not derive public key from existing private key")
-            pub_path.write_text(proc.stdout.strip() + "\n", encoding="utf-8")
-        if priv_path.exists():
-            _chmod_best_effort(priv_path, 0o600)
-        if pub_path.exists():
-            _chmod_best_effort(pub_path, 0o644)
-
-    if pub_path is None or not pub_path.is_file():
-        return {
-            "has_key": False,
-            "key_path": None,
-            "public_key": None,
-            "fingerprint": None,
-            "install_command": None,
-            "ssh_available": ssh_available,
-            "keygen_available": keygen_available,
-        }
-
-    pub_line = " ".join(pub_path.read_text("utf-8", errors="replace").strip().splitlines())
-    if not pub_line:
-        return {
-            "has_key": False,
-            "key_path": None,
-            "public_key": None,
-            "fingerprint": None,
-            "install_command": None,
-            "ssh_available": ssh_available,
-            "keygen_available": keygen_available,
-        }
-    return {
-        "has_key": True,
-        "key_path": str(pub_path.with_suffix("")),
-        "public_key": pub_line,
-        "fingerprint": _pubkey_fingerprint(pub_path, pub_line),
-        "install_command": _install_command(pub_line),
+    result: dict[str, Any] = {
+        "has_key": False,
+        "key_path": None,
+        "public_key": None,
+        "fingerprint": None,
+        "install_command": None,
         "ssh_available": ssh_available,
         "keygen_available": keygen_available,
     }
+    clean_identity = validate_identity_file(identity_file)
+    if clean_identity:
+        identity = ssh_root / Path(clean_identity).expanduser()
+        pub_paths = [Path(f"{identity}.pub")]
+        result.update(custom_identity_file=str(identity), missing_public_key=True)
+    else:
+        pub_paths = [ssh_root / f"{stem}.pub" for stem in _KEY_CANDIDATES]
+
+    for pub_path in pub_paths:
+        if key := _read_public_key(pub_path):
+            break
+    else:
+        if not create or clean_identity:
+            return result
+        pub_path = pub_paths[0]
+        # An invalid existing file is never overwritten by key generation.
+        if pub_path.exists() or pub_path.is_symlink():
+            return result
+        if not keygen_bin:
+            raise RuntimeError("ssh-keygen is not installed in this environment")
+        _ensure_ssh_dir(ssh_root)
+        _create_default_ssh_key(keygen_bin, pub_path)
+        key = _read_public_key(pub_path)
+        if key is None:
+            return result
+
+    pub_line, fingerprint = key
+    result.update(
+        has_key=True,
+        key_path=str(pub_path.with_suffix("")),
+        public_key=pub_line,
+        fingerprint=fingerprint,
+        install_command=_install_command(pub_line),
+    )
+    if clean_identity:
+        result["missing_public_key"] = False
+    return result
+
+
+def _create_default_ssh_key(keygen_bin: str, pub_path: Path) -> None:
+    priv_path = pub_path.with_suffix("")
+    if not priv_path.exists():
+        proc = subprocess.run(
+            [
+                keygen_bin, "-t", "ed25519", "-N", "", "-C", "openscidesk",
+                "-f", str(priv_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip() or "ssh-keygen failed"
+            raise RuntimeError(detail)
+    else:
+        proc = subprocess.run(
+            [keygen_bin, "-y", "-f", str(priv_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            raise RuntimeError("Could not derive public key from existing private key")
+        pub_path.write_text(proc.stdout.strip() + "\n", encoding="utf-8")
+    if priv_path.exists():
+        _chmod_best_effort(priv_path, 0o600)
+    if pub_path.is_file():
+        _chmod_best_effort(pub_path, 0o644)
 
 
 def upsert_ssh_host(
@@ -301,27 +330,6 @@ def upsert_ssh_host(
     clean_identity = validate_identity_file(identity_file)
     clean_jump = validate_proxy_jump(proxy_jump)
 
-    ssh_root = _ensure_ssh_dir(ssh_dir_path(ssh_dir))
-    config_path = ssh_root / "config"
-    existing_text = config_path.read_text("utf-8", errors="replace") if config_path.is_file() else ""
-
-    stripped_unmanaged = _strip_managed_blocks(existing_text)
-    if stripped_unmanaged.strip():
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=str(ssh_root), delete=False
-        ) as tmp:
-            tmp.write(stripped_unmanaged)
-            probe_cfg = Path(tmp.name)
-        try:
-            unmanaged = {row["alias"] for row in discover_ssh_hosts(probe_cfg)}
-        finally:
-            probe_cfg.unlink(missing_ok=True)
-        if clean_alias in unmanaged:
-            raise ValueError(
-                f"SSH server '{clean_alias}' already exists in manual ~/.ssh/config; choose a different name."
-            )
-
-    cleaned_text, _ = _remove_managed_block(existing_text, clean_alias)
     block_lines = [
         f"{_MANAGED_BEGIN}{clean_alias}",
         f"Host {clean_alias}",
@@ -330,6 +338,8 @@ def upsert_ssh_host(
         f"  Port {clean_port}",
     ]
     if clean_identity:
+        if " " in clean_identity:
+            clean_identity = f'"{clean_identity}"'
         block_lines.append(f"  IdentityFile {clean_identity}")
     if clean_jump:
         block_lines.append(f"  ProxyJump {clean_jump}")
@@ -340,8 +350,40 @@ def upsert_ssh_host(
             f"{_MANAGED_END}{clean_alias}",
         ]
     )
-    prefix = (cleaned_text.rstrip() + "\n\n") if cleaned_text.strip() else ""
-    _atomic_write_config(config_path, prefix + "\n".join(block_lines) + "\n")
+    ssh_root = _ensure_ssh_dir(ssh_dir_path(ssh_dir))
+    config_path = ssh_root / "config"
+    with _ssh_config_lock(ssh_root):
+        try:
+            original = config_path.read_bytes()
+        except FileNotFoundError:
+            original = None
+        existing_text = (original or b"").decode("utf-8", errors="surrogateescape")
+
+        stripped_unmanaged = _strip_managed_blocks(existing_text)
+        if stripped_unmanaged.strip():
+            with tempfile.NamedTemporaryFile(dir=ssh_root, delete=False) as tmp:
+                probe_cfg = Path(tmp.name)
+                tmp.write(stripped_unmanaged.encode("utf-8", errors="surrogateescape"))
+            try:
+                unmanaged = {
+                    row["alias"].lower() for row in discover_ssh_hosts(probe_cfg)
+                }
+            finally:
+                probe_cfg.unlink(missing_ok=True)
+            if clean_alias.lower() in unmanaged:
+                raise ValueError(
+                    f"SSH server '{clean_alias}' already exists in manual "
+                    "~/.ssh/config; choose a different name."
+                )
+
+        cleaned_text, _ = _remove_managed_block(existing_text, clean_alias)
+        prefix = (cleaned_text.rstrip() + "\n\n") if cleaned_text.strip() else ""
+        content = prefix + "\n".join(block_lines) + "\n"
+        if original is not None:
+            _atomic_write_config(ssh_root / "config.openscidesk.bak", original)
+        _atomic_write_config(
+            config_path, content.encode("utf-8", errors="surrogateescape")
+        )
 
     return {
         "alias": clean_alias,
@@ -356,15 +398,24 @@ def upsert_ssh_host(
 
 def remove_managed_ssh_host(alias: Any, *, ssh_dir: Path | str | None = None) -> bool:
     clean_alias = validate_alias(alias)
-    config_path = ssh_dir_path(ssh_dir) / "config"
-    if not config_path.is_file():
+    ssh_root = ssh_dir_path(ssh_dir)
+    if not ssh_root.is_dir():
         return False
-    existing_text = config_path.read_text("utf-8", errors="replace")
-    new_text, removed = _remove_managed_block(existing_text, clean_alias)
-    if not removed:
-        return False
-    _atomic_write_config(config_path, new_text)
-    return True
+    config_path = ssh_root / "config"
+    with _ssh_config_lock(ssh_root):
+        try:
+            original = config_path.read_bytes()
+        except FileNotFoundError:
+            return False
+        existing_text = original.decode("utf-8", errors="surrogateescape")
+        new_text, removed = _remove_managed_block(existing_text, clean_alias)
+        if removed:
+            _ensure_ssh_dir(ssh_root)
+            _atomic_write_config(ssh_root / "config.openscidesk.bak", original)
+            _atomic_write_config(
+                config_path, new_text.encode("utf-8", errors="surrogateescape")
+            )
+        return removed
 
 
 _PROBE_SCRIPT = """

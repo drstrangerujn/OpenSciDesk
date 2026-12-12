@@ -301,7 +301,16 @@ def _seatbelt_workspace_read_rules(
     if paths is None:
         return []
     workspace_path, roots, allowed_roots = paths
-    exceptions = (workspace_path, *allowed_roots)
+    _, runtime_roots = _masked_data_dir_isolation(workspace_path, runtime_only=True)
+    runtime_exceptions = tuple(
+        path
+        for path in map(Path, runtime_roots)
+        if any(root in path.parents for root in roots)
+        and not any(
+            allowed == path or allowed in path.parents for allowed in allowed_roots
+        )
+    )
+    exceptions = (workspace_path, *allowed_roots, *runtime_exceptions)
     rules = [
         "(deny file-read* "
         + " ".join(
@@ -367,7 +376,7 @@ def _instance_secret_entries(data_dir: Path) -> list[tuple[str, str]]:
     # OAuth credentials and local update/back-up state are daemon-private.
     # Team kernels already mask the entire data directory and selectively
     # reopen the owner's enabled Skill sidecars. Keep those grants separate.
-    for name in ("chatgpt-plan", "backups", "updates"):
+    for name in ("chatgpt-plan", "backups", "updates", "logs", ".ssh"):
         entries.append(("subpath", str(data_dir / name)))
     # The worker-bootstrap signing secret and its replay fence -- siblings of
     # the DB, exactly like `access-token` above, and missed for the same
@@ -414,7 +423,9 @@ def _instance_data_dirs() -> tuple[Path, ...]:
     return tuple(deduped)
 
 
+_DESKTOP_RUNTIME_SUBDIRS = ("app", "pysite")
 _MASKED_DATA_DIR_ALLOWED_SUBDIRS = (
+    *_DESKTOP_RUNTIME_SUBDIRS,
     "conda",
     "environments",
     "user-skills",
@@ -427,6 +438,8 @@ _MASKED_DATA_DIR_ALLOWED_SUBDIRS = (
 
 def _masked_data_dir_isolation(
     workspace: str | os.PathLike[str],
+    *,
+    runtime_only: bool = False,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Mask whole instance data directories while keeping runtime/skill subtrees."""
 
@@ -444,30 +457,33 @@ def _masked_data_dir_isolation(
             continue
         masked = [existing for existing in masked if candidate not in existing.parents]
         masked.append(candidate)
+    if not masked:
+        return (), ()
+    subdirs = (
+        _DESKTOP_RUNTIME_SUBDIRS if runtime_only else _MASKED_DATA_DIR_ALLOWED_SUBDIRS
+    )
+    candidates = [root / name for root in masked for name in subdirs]
+    candidates.extend((Path(sys.prefix), Path(__file__).resolve().parents[2]))
+    if userbase := os.environ.get("PYTHONUSERBASE"):
+        candidates.append(Path(userbase))
     allowed: list[Path] = []
-    for root in masked:
-        for name in _MASKED_DATA_DIR_ALLOWED_SUBDIRS:
-            sub = root / name
-            if not sub.is_dir():
-                continue
-            if sub == ws or sub in ws.parents or ws in sub.parents:
-                continue
-            if sub not in allowed and not any(p in sub.parents for p in allowed):
-                allowed.append(sub)
+    for candidate in candidates:
         try:
-            py_prefix = Path(sys.prefix).expanduser().resolve(strict=False)
-        except OSError:
-            py_prefix = Path(sys.prefix)
-        if (
-            py_prefix.is_dir()
-            and root in py_prefix.parents
-            and py_prefix != ws
-            and py_prefix not in ws.parents
-            and ws not in py_prefix.parents
-            and py_prefix not in allowed
-            and not any(p in py_prefix.parents for p in allowed)
+            path = candidate.expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if path == ws or path in ws.parents or ws in path.parents or not path.is_dir():
+            continue
+        root = next((root for root in masked if root in path.parents), None)
+        if root is None:
+            continue
+        if any(
+            _path_is_or_under(str(path), secret)
+            for _, secret in _instance_secret_entries(root)
         ):
-            allowed.append(py_prefix)
+            continue
+        if not any(parent == path or parent in path.parents for parent in allowed):
+            allowed.append(path)
     return tuple(str(path) for path in masked), tuple(str(path) for path in allowed)
 
 

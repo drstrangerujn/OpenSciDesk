@@ -20,6 +20,7 @@ _LAUNCH_DEFAULTS = {
     "OPENSCIDESK_CLI_NAME": "openscidesk",
     "OPENSCIDESK_LOCAL_NO_AUTH": "1",
     "OPENSCIDESK_REVIEW_SLOTS": "1",
+    "OPENSCIDESK_SLIM_RUNTIME": "1",
     "OPENAI4S_STAGE1_TRUSTED_DELIVERY": "1",
     "OPENAI4S_STAGE2_AUTO_RUN_STORAGE": "1",
     "OPENAI4S_STAGE3_SCIENTIFIC_REVIEW_SHADOW": "0",
@@ -193,7 +194,7 @@ def _doctor(argv: list[str]) -> int:
         for row in (result.get("checks") or [])
         if row.get("status") == doctor.FAIL
     }
-    if args.osd_only and failing <= {"runtime", "model"} and summary["telemetry_disabled"]:
+    if args.osd_only and failing <= {"model"} and summary["telemetry_disabled"]:
         return 0 if slot_status["ok"] else 1
     if args.osd_only and result["status"] != doctor.FAIL:
         return 0 if slot_status["ok"] else 1

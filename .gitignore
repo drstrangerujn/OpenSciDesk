@@ -58,3 +58,4 @@ paper/
 # Worktrees & SDD scratch
 .worktrees/
 .superpowers/
+scripts/desktop/desktop-rs/target/

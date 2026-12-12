@@ -93,6 +93,8 @@ for _name in (
     # in fixtures that planted only dist/).
     "OPENAI4S_WEBUI",
     "OPENAI4S_WEBUI_NEXT",
+    "OPENSCIDESK_SLIM_RUNTIME",
+    "OPENSCIDESK_REVIEW_SLOTS",
 ):
     os.environ.pop(_name, None)
 
@@ -372,6 +374,8 @@ def isolated_openai4s_home(tmp_path, monkeypatch):
     ):
         monkeypatch.delenv(native, raising=False)
     monkeypatch.delenv("OPENSCIDESK_DATA_DIR", raising=False)
+    monkeypatch.delenv("OPENSCIDESK_SLIM_RUNTIME", raising=False)
+    monkeypatch.delenv("OPENSCIDESK_REVIEW_SLOTS", raising=False)
     monkeypatch.setenv("OPENAI4S_DATA_DIR", str(tmp_path / "openai4s-data"))
     monkeypatch.setenv("OPENAI4S_LLM_PROVIDER", "deepseek")
     monkeypatch.setenv("OPENAI4S_DEEPSEEK_API_KEY", "test-key")

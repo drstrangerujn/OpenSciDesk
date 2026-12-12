@@ -115,6 +115,8 @@ Section "OpenSciDesk" SecMain
 
   !cd "payload"
   SetOutPath "$INSTDIR\payload"
+  Delete "$INSTDIR\payload\OpenSciDesk-*-linux-*.tar.gz"
+  Delete "$INSTDIR\payload\OpenSciDesk-*-linux-*.tar.gz.sha256"
   SetCompress auto
   File "OpenSciDesk-${VERSION}-linux-x86_64.tar.gz.sha256"
   SetCompress off

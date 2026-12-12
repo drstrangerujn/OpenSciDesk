@@ -201,7 +201,7 @@ def add_host(
     *,
     label: str | None = None,
     gpus: str | None = None,
-    gpu_count: int = 0,
+    gpu_count: int | None = None,
     data_dir: Path | None = None,
 ) -> dict:
     """Register (or update basic info of) a remote host by ssh alias. Preserves
@@ -214,10 +214,11 @@ def add_host(
             "capabilities": {},
         }
         h.update(alias=alias, label=label or h.get("label") or alias)
-        if gpus is not None:
+        if gpu_count is not None:
+            h["gpu_count"] = int(gpu_count)
             h["gpus"] = gpus
-        if gpu_count:
-            h["gpu_count"] = gpu_count
+        elif gpus is not None:
+            h["gpus"] = gpus
         h.setdefault("capabilities", {})
         data["hosts"][alias] = h
         if not data.get("default_host"):

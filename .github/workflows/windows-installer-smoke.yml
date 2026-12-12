@@ -9,7 +9,7 @@ permissions:
 jobs:
   windows-installer-smoke:
     name: Build, install, WebView2 smoke, and uninstall on Windows
-    timeout-minutes: 20
+    timeout-minutes: 15
     runs-on: windows-2025
     defaults:
       run:
@@ -19,9 +19,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-dotnet@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          dotnet-version: "8.0.x"
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: scripts/desktop/desktop-rs
 
       - uses: actions/setup-python@v5
         with:
@@ -49,6 +53,16 @@ jobs:
         run: |
           STUB_PAYLOAD=1 bash scripts/desktop/build_windows_installer.sh
 
+      - name: Upload built OpenSciDesk.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: openscidesk-win-exe
+          path: |
+            .build/desktop-windows-installer/publish/OpenSciDesk.exe
+            .build/desktop-windows-installer/publish/OpenSciDesk.exe.sha256
+          if-no-files-found: error
+          retention-days: 5
+
       - name: Verify installer silent install, WebView2 desktop launch, and silent uninstall
         run: |
           $ErrorActionPreference = 'Stop'
@@ -74,8 +88,23 @@ jobs:
           Write-Host "Installed registry entry: DisplayName=$($reg.DisplayName) DisplayVersion=$($reg.DisplayVersion) InstallLocation=$($reg.InstallLocation)"
 
           $smokeJson = Join-Path $env:TEMP "openscidesk-win-smoke.json"
+          $smokeLog = [System.IO.Path]::ChangeExtension($smokeJson, ".log")
           if (Test-Path $smokeJson) { Remove-Item -Force $smokeJson }
-          $appProc = Start-Process -Wait -PassThru -FilePath $appExe -ArgumentList "--smoke-test", $smokeJson
+          if (Test-Path $smokeLog) { Remove-Item -Force $smokeLog }
+          $appProc = Start-Process -PassThru -FilePath $appExe -ArgumentList "--smoke-test", $smokeJson
+          if (-not $appProc.WaitForExit(90000)) {
+            try { Stop-Process -Id $appProc.Id -Force -ErrorAction SilentlyContinue } catch {}
+            if (Test-Path -LiteralPath $smokeLog) {
+              Write-Host "Smoke trace log:`n$(Get-Content -Raw -LiteralPath $smokeLog)"
+            }
+            if (Test-Path -LiteralPath $smokeJson) {
+              Write-Host "Partial smoke output:`n$(Get-Content -Raw -LiteralPath $smokeJson)"
+            }
+            throw "OpenSciDesk.exe --smoke-test timed out after 90s"
+          }
+          if (Test-Path -LiteralPath $smokeLog) {
+            Write-Host "Smoke trace log:`n$(Get-Content -Raw -LiteralPath $smokeLog)"
+          }
           if (-not (Test-Path -LiteralPath $smokeJson)) { throw "Smoke output file not created (exit $($appProc.ExitCode))" }
           $smokeText = Get-Content -Raw -LiteralPath $smokeJson
           Write-Host "Smoke output:`n$smokeText"

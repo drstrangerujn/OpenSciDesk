@@ -23,30 +23,39 @@ const PACKAGE_PRESETS = [
     id: "stats",
     titleKey: "compute.pack.stats.title",
     descKey: "compute.pack.stats.desc",
+    sizeKey: "compute.pack.stats.size",
     packages: ["numpy", "pandas", "scipy", "matplotlib", "seaborn", "statsmodels"],
+    checkNames: ["numpy", "pandas", "scipy", "matplotlib", "seaborn", "statsmodels"],
   },
   {
     id: "singlecell",
     titleKey: "compute.pack.singlecell.title",
     descKey: "compute.pack.singlecell.desc",
-    packages: ["scanpy", "anndata", "leidenalg", "igraph", "pydeseq2", "umap-learn"],
+    sizeKey: "compute.pack.singlecell.size",
+    packages: ["scanpy[harmony]==1.11.5", "anndata", "leidenalg", "igraph", "pydeseq2==0.5.4", "umap-learn"],
+    checkNames: ["scanpy", "anndata", "leidenalg", "igraph", "pydeseq2", "umap-learn"],
   },
   {
     id: "ml",
     titleKey: "compute.pack.ml.title",
     descKey: "compute.pack.ml.desc",
+    sizeKey: "compute.pack.ml.size",
     packages: ["scikit-learn", "plotly", "networkx"],
+    checkNames: ["scikit-learn", "plotly", "networkx"],
   },
   {
     id: "chem",
     titleKey: "compute.pack.chem.title",
     descKey: "compute.pack.chem.desc",
+    sizeKey: "compute.pack.chem.size",
     packages: ["rdkit", "biopython"],
+    checkNames: ["rdkit", "biopython"],
   },
 ] as const;
 
 function normalizePkgName(name: string): string {
-  return name.trim().toLowerCase().replace(/[-_.]+/g, "-");
+  const base = name.trim().split(/[<>=!~;\[]/, 1)[0] ?? "";
+  return base.toLowerCase().replace(/[-_.]+/g, "-");
 }
 
 export function ComputeTab({ expert = true }: { expert?: boolean } = {}) {
@@ -59,6 +68,7 @@ export function ComputeTab({ expert = true }: { expert?: boolean } = {}) {
   const [jobs, setJobs] = useState<Record<string, unknown>[]>([]);
   const [pkg, setPkg] = useState("");
   const [installingTag, setInstallingTag] = useState<string | null>(null);
+  const [packErrors, setPackErrors] = useState<Record<string, string>>({});
   const [jobKind, setJobKind] = useState("bash");
   const [jobCmd, setJobCmd] = useState("");
   const [jobBusy, setJobBusy] = useState(false);
@@ -154,6 +164,12 @@ export function ComputeTab({ expert = true }: { expert?: boolean } = {}) {
   const installPackages = async (pkgs: string[], tag: string) => {
     if (!pkgs.length || installingTag) return;
     setInstallingTag(tag);
+    setPackErrors((prev) => {
+      if (!(tag in prev)) return prev;
+      const next = { ...prev };
+      delete next[tag];
+      return next;
+    });
     try {
       const r = currentId.value
         ? await api(`/frames/${currentId.value}/kernel/install`, {
@@ -164,26 +180,36 @@ export function ComputeTab({ expert = true }: { expert?: boolean } = {}) {
             method: "POST",
             body: JSON.stringify({ packages: pkgs }),
           });
-      hint(
-        r.ok
-          ? t(
-              "step.env.installed",
-              asList(r.installed).join("、") +
-                (r.restarted ? t("cust.compute.kernelRestarted") : ""),
-            )
-          : t(
-              "toast.compute.installFailed",
-              (asList(r.failed)[0] as { error?: string } | undefined)?.error ||
-                t("toast.compute.installSeeLogs"),
-            ),
-      );
-      if (r.ok) {
+      if (!r.ok) {
+        const failDetail =
+          (asList(r.failed)[0] as { error?: string } | undefined)?.error ||
+          asString(r.error) ||
+          t("toast.compute.installSeeLogs");
+        const msg = t("toast.compute.installFailed", failDetail);
+        hint(msg, true);
+        setPackErrors((prev) => ({ ...prev, [tag]: msg }));
+      } else if (r.restart_error) {
+        const restartMsg = plainCopy("compute.local.restartFailed", String(r.restart_error));
+        hint(restartMsg, true);
+        setPackErrors((prev) => ({ ...prev, [tag]: restartMsg }));
+        dropEnvSnapshots();
+        if (tag === "custom") setPkg("");
+      } else {
+        hint(
+          t(
+            "step.env.installed",
+            asList(r.installed).join("、") +
+              (r.restarted ? t("cust.compute.kernelRestarted") : ""),
+          ),
+        );
         dropEnvSnapshots();
         if (tag === "custom") setPkg("");
       }
       refreshCustTab("compute");
     } catch (e) {
-      hint(t("toast.compute.installFailed", apiErrorText(e)), true);
+      const msg = t("toast.compute.installFailed", apiErrorText(e));
+      hint(msg, true);
+      setPackErrors((prev) => ({ ...prev, [tag]: msg }));
     } finally {
       setInstallingTag(null);
     }
@@ -217,6 +243,9 @@ export function ComputeTab({ expert = true }: { expert?: boolean } = {}) {
           )}
         </div>
         <p class="osd-muted">{plainCopy("compute.local.desc")}</p>
+        {currentId.value && (
+          <p class="osd-muted">{plainCopy("compute.local.restartWarn")}</p>
+        )}
 
         {summaryParts.length > 0 && (
           <div class="osd-local-summary">
@@ -228,21 +257,30 @@ export function ComputeTab({ expert = true }: { expert?: boolean } = {}) {
 
         <div class="osd-pack-grid">
           {PACKAGE_PRESETS.map((preset) => {
-            const allInstalled = preset.packages.every((name) =>
+            const allInstalled = preset.checkNames.every((name) =>
               installedSet.has(normalizePkgName(name)),
             );
             const busy = installingTag === preset.id;
+            const packErr = packErrors[preset.id];
             return (
               <article key={preset.id} class="osd-pack-card">
                 <header class="osd-row-between">
                   <strong>{plainCopy(preset.titleKey)}</strong>
-                  {allInstalled && (
-                    <span class="osd-badge" data-tone="verified">
-                      {plainCopy("compute.local.installed")}
-                    </span>
-                  )}
+                  <div class="osd-pack-badges">
+                    <span class="osd-badge">{plainCopy(preset.sizeKey)}</span>
+                    {allInstalled && (
+                      <span class="osd-badge" data-tone="verified">
+                        {plainCopy("compute.local.installed")}
+                      </span>
+                    )}
+                  </div>
                 </header>
                 <p class="osd-muted">{plainCopy(preset.descKey)}</p>
+                {packErr && (
+                  <p class="osd-field-error osd-preline" role="alert">
+                    {packErr}
+                  </p>
+                )}
                 <footer>
                   <button
                     type="button"
@@ -252,9 +290,11 @@ export function ComputeTab({ expert = true }: { expert?: boolean } = {}) {
                   >
                     {busy
                       ? plainCopy("compute.local.installing")
-                      : allInstalled
-                        ? plainCopy("compute.local.installed")
-                        : plainCopy("compute.local.installPack")}
+                      : packErr
+                        ? plainCopy("compute.local.retryPack")
+                        : allInstalled
+                          ? plainCopy("compute.local.installed")
+                          : plainCopy("compute.local.installPack")}
                   </button>
                 </footer>
               </article>
@@ -289,6 +329,11 @@ export function ComputeTab({ expert = true }: { expert?: boolean } = {}) {
               {installingTag === "custom" ? t("cust.compute.installingBtn") : t("cust.compute.installBtn")}
             </button>
           </div>
+          {packErrors.custom && (
+            <p class="osd-field-error osd-preline" role="alert">
+              {packErrors.custom}
+            </p>
+          )}
         </form>
 
         {readiness && readiness.enabled && readiness.state !== "ready" ? (

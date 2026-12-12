@@ -144,6 +144,7 @@ rsync -a --include '/openai4s/server/webui/dist/***' \
   --exclude '*.db' --exclude '.DS_Store' --exclude 'tests' --exclude 'readme-gifs-hd' \
   --exclude '.claude' --exclude 'AGENTS.md' \
   --exclude 'docs/progress' --exclude 'docs/plans' --exclude 'scripts/export_public_release.py' \
+  --exclude 'desktop-rs/target' \
   "$REPO_ROOT/openscidesk" "$REPO_ROOT/openai4s" \
   "$REPO_ROOT/openai4s_compute_provider" "$REPO_ROOT/openai4s_worker_runtime" \
   "$REPO_ROOT/envs" "$REPO_ROOT/skills" "$REPO_ROOT/workflows" \
@@ -177,15 +178,30 @@ APPDIR="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
 export PYTHONPATH="$APPDIR/src${PYTHONPATH:+:$PYTHONPATH}"
 DATA_DIR="${OPENAI4S_DATA_DIR:-${OPENSCIDESK_DATA_DIR:-$HOME/.openscidesk}}"
 export OPENAI4S_DATA_DIR="$DATA_DIR"
+export OPENSCIDESK_SLIM_RUNTIME="${OPENSCIDESK_SLIM_RUNTIME:-1}"
 export PYTHONUSERBASE="${PYTHONUSERBASE:-$DATA_DIR/pysite}"
 export PATH="$APPDIR/runtime/bin:$PATH"
 exec "$APPDIR/runtime/bin/python3" -P -m openscidesk "$@"
 CLI
 chmod +x "$APPDIR/bin/$APP_NAME_LOWER"
 
-# 5) launcher
-echo "-- [5/10] writing OpenSciDesk launcher --"
-cat > "$APPDIR/$APP_NAME" <<'LAUNCHER'
+# 5) launcher (unified Rust shell for native Linux builds; shell fallback for cross-builds)
+echo "-- [5/10] building OpenSciDesk launcher --"
+RUST_DESKTOP_DIR="$REPO_ROOT/scripts/desktop/desktop-rs"
+export PATH="${HOME:+$HOME/.cargo/bin:}$PATH"
+if [ "$CROSS" = 0 ] && [ -f "$RUST_DESKTOP_DIR/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
+  CARGO_TARGET="$BUILD/cargo-target"
+  mkdir -p "$CARGO_TARGET"
+  RUST_REMAP="--remap-path-prefix=$HOME=/builder --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$REPO_ROOT=/src"
+  OPENSCIDESK_VERSION="$VERSION" \
+  RUSTFLAGS="$RUST_REMAP${RUSTFLAGS:+ $RUSTFLAGS}" \
+  cargo build --release \
+    --manifest-path "$RUST_DESKTOP_DIR/Cargo.toml" \
+    --target-dir "$CARGO_TARGET"
+  cp "$CARGO_TARGET/release/$APP_NAME" "$APPDIR/$APP_NAME"
+  chmod +x "$APPDIR/$APP_NAME"
+else
+  cat > "$APPDIR/$APP_NAME" <<'LAUNCHER'
 #!/bin/bash
 set -e
 SOURCE="${BASH_SOURCE[0]}"
@@ -201,6 +217,7 @@ SRC="$APPDIR/src"
 export PYTHONPATH="$SRC${PYTHONPATH:+:$PYTHONPATH}"
 DATA_DIR="${OPENAI4S_DATA_DIR:-${OPENSCIDESK_DATA_DIR:-$HOME/.openscidesk}}"
 export OPENAI4S_DATA_DIR="$DATA_DIR"
+export OPENSCIDESK_SLIM_RUNTIME="${OPENSCIDESK_SLIM_RUNTIME:-1}"
 export OPENAI4S_HOST="${OPENAI4S_HOST:-127.0.0.1}"
 export OPENAI4S_PORT="${OPENAI4S_PORT:-8760}"
 export MPLBACKEND="Agg"
@@ -251,7 +268,8 @@ fi
 
 exec "$PY" -u -P -m openscidesk serve --no-browser >>"$DATA_DIR/logs/app.out" 2>&1
 LAUNCHER
-chmod +x "$APPDIR/$APP_NAME"
+  chmod +x "$APPDIR/$APP_NAME"
+fi
 
 # 6) desktop entry + install/uninstall
 echo "-- [6/10] writing desktop entry, install.sh and uninstall.sh --"

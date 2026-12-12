@@ -285,6 +285,7 @@ export type SshHost = {
   user?: string;
   port?: number;
   proxy_jump?: string;
+  identity_file?: string;
   status?: string;
   managed?: boolean;
   registered?: boolean;
@@ -298,6 +299,8 @@ export type SshKeyInfo = {
   public_key?: string | null;
   fingerprint?: string | null;
   install_command?: string | null;
+  custom_identity_file?: string | null;
+  missing_public_key?: boolean;
   ssh_available?: boolean;
   keygen_available?: boolean;
 };
@@ -535,7 +538,8 @@ export const osd = {
   },
   compute: {
     localHost: (signal?: AbortSignal) => get<LocalHostInfo>("/compute/local-host", signal),
-    sshKey: (signal?: AbortSignal) => get<SshKeyInfo>("/compute/ssh-key", signal),
+    sshKey: (signal?: AbortSignal, identityFile?: string) =>
+      get<SshKeyInfo>("/compute/ssh-key", signal, identityFile ? { identity_file: identityFile } : undefined),
     createSshKey: () => send<SshKeyInfo>("/compute/ssh-key", {}),
     sshHosts: (signal?: AbortSignal) => get<{ hosts: SshHost[]; runbooks?: Runbook[] }>("/compute/ssh-hosts", signal),
     addSshHost: (body: SshHostUpsertInput) =>

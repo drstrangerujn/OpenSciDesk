@@ -74,7 +74,7 @@ def test_upsert_and_remove_managed_ssh_host_preserves_manual_entries(tmp_path):
 
     with pytest.raises(ValueError, match="manual ~/.ssh/config"):
         ssh_setup.upsert_ssh_host(
-            alias="manual-hpc",
+            alias="Manual-HPC",
             hostname="203.0.113.10",
             user="alice",
             ssh_dir=ssh_dir,
@@ -96,8 +96,12 @@ def test_upsert_and_remove_managed_ssh_host_preserves_manual_entries(tmp_path):
     assert "Host manual-hpc" in text
     assert "# >>> OpenSciDesk managed: lab-gpu" in text
     assert "ProxyJump bastion.example" in text
+    backup = ssh_dir / "config.openscidesk.bak"
+    assert backup.read_text("utf-8").startswith("Host manual-hpc")
+    assert "lab-gpu" not in backup.read_text("utf-8")
     if os.name == "posix":
         assert (manual.stat().st_mode & 0o777) == 0o600
+        assert (backup.stat().st_mode & 0o777) == 0o600
 
     # Updating an existing managed host replaces its block cleanly without duplicating it.
     ssh_setup.upsert_ssh_host(
@@ -115,6 +119,7 @@ def test_upsert_and_remove_managed_ssh_host_preserves_manual_entries(tmp_path):
     # Manual entries cannot be removed through remove_managed_ssh_host.
     assert ssh_setup.remove_managed_ssh_host("manual-hpc", ssh_dir=ssh_dir) is False
     assert ssh_setup.remove_managed_ssh_host("lab-gpu", ssh_dir=ssh_dir) is True
+    assert backup.read_text("utf-8") == updated_text
     final_text = manual.read_text("utf-8")
     assert "Host manual-hpc" in final_text
     assert "lab-gpu" not in final_text

@@ -113,6 +113,19 @@ def list_runbooks(store: Store) -> list[dict]:
     return [row for _, row in sorted(_runbooks(store).items())]
 
 
+def delete_runbook(store: Store, provider: str) -> bool:
+    """Delete the saved runbook for an SSH provider if it exists."""
+    _validate_provider(provider)
+    with store._lock, store._conn:
+        store._conn.execute("BEGIN IMMEDIATE")
+        books = _runbooks(store)
+        if provider not in books:
+            return False
+        del books[provider]
+        store.set_setting(_SETTING, json.dumps(books, ensure_ascii=False))
+    return True
+
+
 def _defaults(provider: str) -> dict:
     return {
         "provider": provider,

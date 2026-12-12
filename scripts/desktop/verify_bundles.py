@@ -152,10 +152,21 @@ def verify_linux(tarball: Path) -> None:
                 raise BundleCheckError(f"missing or non-executable: {req}")
         if openscidesk_version(src) != version:
             raise BundleCheckError("openscidesk.__version__ mismatch")
+        file_out = subprocess.run(
+            ["file", "-b", str(launcher)], capture_output=True, text=True,
+        ).stdout
+        scripts = [cli, appdir / "install.sh"]
+        if "ELF" in file_out:
+            if re.search(rb"/(?:root|Users)/[ -~]*", launcher.read_bytes()):
+                raise BundleCheckError("ELF launcher embeds a build machine home path")
+        elif "shell script" in file_out:
+            scripts.append(launcher)
+        else:
+            raise BundleCheckError(f"unexpected Linux launcher type: {file_out.strip()}")
         check_osd_sources(src)
         check_python_scripts(appdir / "runtime")
         check_bytecode([appdir / "runtime" / "lib", src])
-        check_no_secrets(appdir, src, [launcher, cli, appdir / "install.sh"])
+        check_no_secrets(appdir, src, scripts)
         verify_runtime(runtime_py, src, cli, version, arch)
     print(f"[OK] Linux bundle verified: {tarball.name}")
 
@@ -250,6 +261,18 @@ def _macos_app_from_target(target: Path) -> Iterator[Path]:
             subprocess.run(["hdiutil", "detach", "-force", mount], check=False, capture_output=True)
 
 
+def _check_macos_library_paths(binary: Path) -> None:
+    result = subprocess.run(["otool", "-L", str(binary)], capture_output=True, text=True)
+    if result.returncode:
+        raise BundleCheckError(f"otool -L failed for {binary}: {result.stderr.strip()}")
+    for line in result.stdout.splitlines():
+        if not line.startswith((" ", "\t")):
+            continue
+        path = line.strip().split(" (", 1)[0]
+        if path.startswith(("/Users/", "/root/", "/opt/homebrew/", "/usr/local/")):
+            raise BundleCheckError(f"{binary} links to a build machine library: {path}")
+
+
 def verify_macos(target: Path) -> None:
     match = re.match(
         r"^OpenSciDesk-(?P<version>[^-]+)-macos-(?P<arch>arm64|x86_64)\.dmg$",
@@ -259,9 +282,10 @@ def verify_macos(target: Path) -> None:
     with _macos_app_from_target(target) as app:
         contents = app / "Contents"
         launcher = contents / "MacOS" / "OpenSciDesk"
-        runtime_py = contents / "Resources" / "runtime" / "bin" / "python3"
+        runtime = contents / "Resources" / "runtime"
+        runtime_py = runtime / "bin" / "python3"
         src = contents / "Resources" / "src"
-        cli = contents / "Resources" / "runtime" / "bin" / "openscidesk"
+        cli = runtime / "bin" / "openscidesk"
         icns = contents / "Resources" / "app.icns"
         plist_path = contents / "Info.plist"
         for req in (launcher, runtime_py, cli, icns, plist_path):
@@ -282,13 +306,18 @@ def verify_macos(target: Path) -> None:
         if "Mach-O" not in file_res.stdout:
             raise BundleCheckError(f"launcher is not a Mach-O executable: {file_res.stdout}")
 
+        _check_macos_library_paths(launcher)
+        for path in sorted(runtime.rglob("*")):
+            if path.suffix in {".dylib", ".so"} and path.is_file():
+                _check_macos_library_paths(path)
+
         sign_res = subprocess.run(["codesign", "--verify", "--deep", str(app)], capture_output=True, text=True)
         if sign_res.returncode != 0:
             raise BundleCheckError(f"codesign verify failed: {sign_res.stderr}")
 
         check_osd_sources(src)
-        check_python_scripts(contents / "Resources" / "runtime")
-        check_bytecode([contents / "Resources" / "runtime" / "lib", src])
+        check_python_scripts(runtime)
+        check_bytecode([runtime / "lib", src])
         check_no_secrets(app, src, [cli])
         verify_runtime(runtime_py, src, cli, version, expected_arch)
     print(f"[OK] macOS bundle verified: {target.name}")

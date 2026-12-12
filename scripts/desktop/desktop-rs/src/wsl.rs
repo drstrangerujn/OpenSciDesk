@@ -1,0 +1,1226 @@
+//! WSL2 backend support.
+//!
+//! Parsing, classification and argument building are pure and compiled on all
+//! platforms so they are unit-tested on Linux; the orchestration that shells
+//! out to `wsl.exe` is Windows-only.
+
+use serde::Serialize;
+use std::net::Ipv4Addr;
+
+/// Name of the dedicated distribution imported from the shipped rootfs.
+pub const DEDICATED_DISTRO: &str = "OpenSciDesk";
+/// Exit code of `bootstrap.sh preflight` meaning "run `prepare` as root".
+pub const PREFLIGHT_NEEDS_PREPARE: i32 = 10;
+
+/// Outcome of probing the local WSL installation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WslProbeKind {
+    Ready,
+    NeedsRootfsImport,
+    WslMissingOrDisabled,
+    VirtualizationDisabled,
+    Wsl1Only,
+    Error,
+}
+
+impl WslProbeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WslProbeKind::Ready => "ready",
+            WslProbeKind::NeedsRootfsImport => "needs_rootfs_import",
+            WslProbeKind::WslMissingOrDisabled => "wsl_missing_or_disabled",
+            WslProbeKind::VirtualizationDisabled => "virtualization_disabled",
+            WslProbeKind::Wsl1Only => "wsl1_only",
+            WslProbeKind::Error => "error",
+        }
+    }
+
+    /// Whether the "Enable WSL2" action may fix this state.
+    pub fn offers_enable(self) -> bool {
+        matches!(
+            self,
+            WslProbeKind::WslMissingOrDisabled
+                | WslProbeKind::VirtualizationDisabled
+                | WslProbeKind::Wsl1Only
+        )
+    }
+}
+
+/// One row of `wsl.exe --list --verbose`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WslDistroInfo {
+    pub name: String,
+    pub state: String,
+    pub version: u8,
+    pub is_default: bool,
+}
+
+/// Full probe result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WslProbeResult {
+    pub kind: WslProbeKind,
+    pub distros: Vec<WslDistroInfo>,
+    pub target: Option<WslDistroInfo>,
+    pub detail: String,
+}
+
+/// Result of the elevated `wsl --install --no-distribution`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WslEnableOutcome {
+    Success,
+    RebootRequired,
+}
+
+fn decode_utf16le(bytes: &[u8]) -> String {
+    let units = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+    char::decode_utf16(units)
+        .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect()
+}
+
+fn looks_like_utf16le(bytes: &[u8]) -> bool {
+    let pairs = bytes.len() / 2;
+    if pairs == 0 {
+        return false;
+    }
+    let odd_zeros = bytes.chunks_exact(2).filter(|p| p[1] == 0).count();
+    let even_zeros = bytes.chunks_exact(2).filter(|p| p[0] == 0).count();
+    odd_zeros * 4 >= pairs && odd_zeros > even_zeros
+}
+
+/// Decode `wsl.exe` output: UTF-16LE with BOM, BOM-less UTF-16LE (detected
+/// heuristically) or UTF-8. NULs, BOMs and carriage returns are removed.
+pub fn clean_wsl_output(bytes: &[u8]) -> String {
+    let text = if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        decode_utf16le(rest)
+    } else if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        String::from_utf8_lossy(rest).into_owned()
+    } else if looks_like_utf16le(bytes) {
+        decode_utf16le(bytes)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    text.chars()
+        .filter(|c| !matches!(c, '\0' | '\u{feff}' | '\r'))
+        .collect()
+}
+
+fn is_helper_distro(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ["docker-desktop", "rancher-desktop", "podman-machine"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
+/// Parse `wsl.exe --list --verbose` output, skipping the (possibly localized)
+/// header and container-engine helper distributions.
+pub fn parse_distros(output: &str) -> Vec<WslDistroInfo> {
+    let mut distros = Vec::new();
+    for raw in output.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (is_default, body) = match trimmed.strip_prefix('*') {
+            Some(rest) => (true, rest.trim()),
+            None => (false, trimmed),
+        };
+        let columns: Vec<&str> = body
+            .split("  ")
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .collect();
+        let (name, state, version) = if columns.len() >= 3 {
+            (
+                columns[0].to_string(),
+                columns[1].to_string(),
+                columns[columns.len() - 1],
+            )
+        } else {
+            let tokens: Vec<&str> = body.split_whitespace().collect();
+            if tokens.len() < 3 {
+                continue;
+            }
+            let n = tokens.len();
+            (tokens[..n - 2].join(" "), tokens[n - 2].to_string(), tokens[n - 1])
+        };
+        let Ok(version) = version.parse::<u8>() else {
+            continue; // header row
+        };
+        if name.is_empty() || is_helper_distro(&name) {
+            continue;
+        }
+        distros.push(WslDistroInfo {
+            name,
+            state,
+            version,
+            is_default,
+        });
+    }
+    distros
+}
+
+const VIRTUALIZATION_HINTS: &[&str] = &[
+    "hcs_e_hyperv_not_installed",
+    "0x80370102",
+    "virtual machine platform",
+    "enable virtualization",
+    "virtualization is enabled",
+    "virtualization in the bios",
+    "wsl2 is not supported",
+    "wsl 2 is not supported",
+];
+
+const MISSING_HINTS: &[&str] = &[
+    "wsl_e_wsl_optional_component_required",
+    "0x8007019e",
+    "is not installed",
+    "not been enabled",
+    "is not enabled",
+];
+
+/// Classify the probe outputs. `wsl_available` is false when `wsl.exe` could
+/// not be started at all.
+pub fn classify_probe(
+    wsl_available: bool,
+    status_text: &str,
+    list_ok: bool,
+    list_text: &str,
+    distros: &[WslDistroInfo],
+    target: &str,
+) -> WslProbeKind {
+    if !wsl_available {
+        return WslProbeKind::WslMissingOrDisabled;
+    }
+    let text = format!("{status_text}\n{list_text}").to_lowercase();
+    if VIRTUALIZATION_HINTS.iter().any(|h| text.contains(h)) {
+        return WslProbeKind::VirtualizationDisabled;
+    }
+    if let Some(distro) = distros.iter().find(|d| d.name.eq_ignore_ascii_case(target)) {
+        return if distro.version >= 2 {
+            WslProbeKind::Ready
+        } else {
+            WslProbeKind::Wsl1Only
+        };
+    }
+    if MISSING_HINTS.iter().any(|h| text.contains(h)) {
+        return WslProbeKind::WslMissingOrDisabled;
+    }
+    if list_ok || text.contains("no installed distributions") {
+        return WslProbeKind::NeedsRootfsImport;
+    }
+    WslProbeKind::Error
+}
+
+/// True when `.wslconfig` disables localhost forwarding (and mirrored
+/// networking, which ignores that key, is not enabled).
+pub fn is_localhost_forwarding_disabled(wslconfig_content: &str) -> bool {
+    let mut in_wsl2 = false;
+    let mut forwarding_disabled = false;
+    let mut mirrored = false;
+    for raw in wslconfig_content.lines() {
+        let line = raw.trim().trim_start_matches('\u{feff}').trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') {
+            let section = line.trim_start_matches('[').trim_end_matches(']').trim();
+            in_wsl2 = section.eq_ignore_ascii_case("wsl2");
+            continue;
+        }
+        if !in_wsl2 {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value
+            .split(['#', ';'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"')
+            .to_ascii_lowercase();
+        let key = key.trim();
+        if key.eq_ignore_ascii_case("localhostForwarding") {
+            forwarding_disabled = matches!(value.as_str(), "false" | "0" | "no" | "off");
+        } else if key.eq_ignore_ascii_case("networkingMode") {
+            mirrored = value == "mirrored";
+        }
+    }
+    forwarding_disabled && !mirrored
+}
+
+/// First non-loopback, non-link-local IPv4 address in `output` (works for
+/// `hostname -I` and `ip -4 addr` output).
+pub fn extract_first_non_loopback_ipv4(output: &str) -> Option<String> {
+    output
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter_map(|token| token.split('/').next())
+        .filter_map(|token| token.parse::<Ipv4Addr>().ok())
+        .find(|ip| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() && !ip.is_broadcast())
+        .map(|ip| ip.to_string())
+}
+
+/// True for a valid POSIX environment variable name.
+pub fn is_valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c == '_' || c.is_ascii_alphabetic())
+        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+/// Parse a user-provided list of variable names to pass through to WSL
+/// (separated by commas, semicolons or whitespace).
+pub fn parse_passthrough_names(spec: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for name in spec.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        let name = name.trim();
+        if is_valid_env_name(name) && !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+/// Merge an existing `NO_PROXY` value with the loopback hosts the launcher
+/// always needs to bypass.
+pub fn merge_no_proxy(existing: Option<&str>) -> String {
+    let mut entries: Vec<String> = vec!["127.0.0.1".into(), "localhost".into(), "::1".into()];
+    for entry in existing.unwrap_or("").split(',') {
+        let entry = entry.trim();
+        if !entry.is_empty() && !entries.iter().any(|e| e.eq_ignore_ascii_case(entry)) {
+            entries.push(entry.to_string());
+        }
+    }
+    entries.join(",")
+}
+
+/// Collect optional WSL environment overrides from Windows-side variables
+/// without hardcoding any regional endpoints.
+pub fn collect_extra_wsl_env_with(lookup: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut upsert = |key: &str, val: &str| {
+        if let Some(slot) = out.iter_mut().find(|(k, _)| k == key) {
+            slot.1 = val.to_string();
+        } else {
+            out.push((key.to_string(), val.to_string()));
+        }
+    };
+
+    if let Some(pypi) = crate::config::env_first_with(&["OPENSCIDESK_WSL_PYPI_INDEX"], &lookup) {
+        if pypi.eq_ignore_ascii_case("off") {
+            upsert("OPENAI4S_PYPI_INDEX_URL", "off");
+        } else {
+            upsert("OPENAI4S_PYPI_INDEX_URL", &pypi);
+            upsert("PIP_INDEX_URL", &pypi);
+            upsert("UV_DEFAULT_INDEX", &pypi);
+        }
+    }
+    if let Some(conda) = crate::config::env_first_with(&["OPENSCIDESK_WSL_CONDA_MIRROR"], &lookup) {
+        upsert("OPENAI4S_CONDA_MIRROR", &conda);
+    }
+    if let Some(fake_ip) = crate::config::env_first_with(&["OPENSCIDESK_WSL_FAKE_IP_DNS"], &lookup) {
+        upsert("OPENAI4S_FAKE_IP_DNS_MODE", &fake_ip);
+    }
+    if let Some(proxy) = crate::config::env_first_with(&["OPENSCIDESK_WSL_PROXY"], &lookup) {
+        for var in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            upsert(var, &proxy);
+        }
+    }
+    if let Some(spec) = crate::config::env_first_with(&["OPENSCIDESK_WSL_PASSTHROUGH"], &lookup) {
+        for name in parse_passthrough_names(&spec) {
+            if let Some(val) = lookup(&name) {
+                upsert(&name, &val);
+            }
+        }
+    }
+    out
+}
+
+/// Environment forwarded into every `bootstrap.sh` invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootstrapEnv {
+    pub host: String,
+    pub port: u16,
+    /// Value for `OPENSCIDESK_SLIM_RUNTIME` (`"1"` unless the user overrode it).
+    pub slim_runtime: String,
+    /// Linux-side data directory, when configured.
+    pub wsl_data_dir: Option<String>,
+    /// Value for `NO_PROXY` / `no_proxy`.
+    pub no_proxy: String,
+    /// User-configured pass-through variables.
+    pub extra_env: Vec<(String, String)>,
+}
+
+const RESERVED_ENV: &[&str] = &[
+    "OPENAI4S_HOST",
+    "OPENAI4S_PORT",
+    "OPENSCIDESK_SLIM_RUNTIME",
+    "OPENAI4S_DATA_DIR",
+    "OPENSCIDESK_DATA_DIR",
+    "NO_PROXY",
+    "no_proxy",
+];
+
+/// Build `wsl.exe` arguments:
+/// `-d <distro> [-u <user>] --exec env K=V... sh <bootstrap_linux> <args...>`.
+pub fn build_bootstrap_args(
+    distro: &str,
+    user: Option<&str>,
+    bootstrap_linux: &str,
+    env: &BootstrapEnv,
+    args: &[String],
+) -> Vec<String> {
+    let mut out = vec!["-d".to_string(), distro.to_string()];
+    if let Some(user) = user.filter(|u| !u.is_empty()) {
+        out.push("-u".into());
+        out.push(user.to_string());
+    }
+    out.push("--exec".into());
+    out.push("env".into());
+    out.push(format!("OPENAI4S_HOST={}", env.host));
+    out.push(format!("OPENAI4S_PORT={}", env.port));
+    out.push(format!("OPENSCIDESK_SLIM_RUNTIME={}", env.slim_runtime));
+    if let Some(dir) = env.wsl_data_dir.as_deref().filter(|d| !d.is_empty()) {
+        out.push(format!("OPENAI4S_DATA_DIR={dir}"));
+        out.push(format!("OPENSCIDESK_DATA_DIR={dir}"));
+    }
+    out.push(format!("NO_PROXY={}", env.no_proxy));
+    out.push(format!("no_proxy={}", env.no_proxy));
+    for (key, value) in &env.extra_env {
+        if is_valid_env_name(key) && !RESERVED_ENV.contains(&key.as_str()) {
+            out.push(format!("{key}={value}"));
+        }
+    }
+    out.push("sh".into());
+    out.push(bootstrap_linux.to_string());
+    out.extend(args.iter().cloned());
+    out
+}
+
+#[cfg(target_os = "windows")]
+pub use runtime::*;
+
+#[cfg(target_os = "windows")]
+mod runtime {
+    use super::*;
+    use crate::config::{self, Config};
+    use crate::logging::Logger;
+    use crate::manifest::{self, PackageFacts};
+    use crate::process_util::{hidden_command, run_with_timeout, wait_timeout, CmdOutput};
+    use crate::url_policy;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Stdio};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(25);
+    const SHORT_TIMEOUT: Duration = Duration::from_secs(60);
+    const LONG_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+    const HEALTH_DEADLINE: Duration = Duration::from_secs(60);
+    const ERROR_SUCCESS_REBOOT_REQUIRED: u32 = 3010;
+
+    /// Progress notifications emitted while starting the backend.
+    #[derive(Debug, Clone)]
+    pub enum Progress {
+        Status(String, u8),
+        Log(String),
+    }
+
+    /// Startup failure with an optional WSL classification for the UI.
+    #[derive(Debug, Clone)]
+    pub struct BackendError {
+        pub kind: Option<WslProbeKind>,
+        pub message: String,
+    }
+
+    impl BackendError {
+        fn new(message: impl Into<String>) -> Self {
+            Self { kind: None, message: message.into() }
+        }
+        fn with_kind(kind: WslProbeKind, message: impl Into<String>) -> Self {
+            Self { kind: Some(kind), message: message.into() }
+        }
+    }
+
+    struct RunState {
+        bootstrap_linux: String,
+        env: BootstrapEnv,
+    }
+
+    /// Orchestrates the Linux payload inside a WSL2 distribution.
+    pub struct WslBackend {
+        app_dir: PathBuf,
+        facts: PackageFacts,
+        config: Config,
+        distro: String,
+        user: Option<String>,
+        logger: Logger,
+        serve_child: Mutex<Option<Child>>,
+        state: Mutex<Option<RunState>>,
+    }
+
+    fn wsl_text(out: &CmdOutput) -> String {
+        let mut text = clean_wsl_output(&out.stdout);
+        let err = clean_wsl_output(&out.stderr);
+        if !err.trim().is_empty() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&err);
+        }
+        text.trim().to_string()
+    }
+
+    fn tail(text: &str, max_lines: usize) -> String {
+        let lines: Vec<&str> = text.lines().collect();
+        let start = lines.len().saturating_sub(max_lines);
+        lines[start..].join("\n")
+    }
+
+    fn run_wsl_args(args: &[&str], timeout: Duration) -> Result<CmdOutput, String> {
+        let mut cmd = hidden_command("wsl.exe");
+        cmd.args(args);
+        run_with_timeout(&mut cmd, timeout).map_err(|e| format!("cannot run wsl.exe: {e}"))
+    }
+
+    /// Probe WSL availability (`--status`, `--list --verbose`) for `distro`.
+    pub fn probe_wsl(distro: &str) -> WslProbeResult {
+        let status = match run_wsl_args(&["--status"], PROBE_TIMEOUT) {
+            Ok(out) => out,
+            Err(e) => {
+                return WslProbeResult {
+                    kind: WslProbeKind::WslMissingOrDisabled,
+                    distros: Vec::new(),
+                    target: None,
+                    detail: e,
+                }
+            }
+        };
+        let list = run_wsl_args(&["--list", "--verbose"], PROBE_TIMEOUT).unwrap_or_default();
+        let status_text = wsl_text(&status);
+        let list_text = wsl_text(&list);
+        let distros = parse_distros(&list_text);
+        let mut kind = classify_probe(true, &status_text, list.success(), &list_text, &distros, distro);
+        if status.timed_out && list.timed_out {
+            kind = WslProbeKind::Error;
+        }
+        let target = distros
+            .iter()
+            .find(|d| d.name.eq_ignore_ascii_case(distro))
+            .cloned();
+        WslProbeResult {
+            kind,
+            distros,
+            target,
+            detail: tail(&format!("{status_text}\n{list_text}"), 40),
+        }
+    }
+
+    impl WslBackend {
+        pub fn new(config: Config, facts: PackageFacts, logger: Logger) -> Self {
+            let distro = config::env_first(&["OPENSCIDESK_WSL_DISTRO"])
+                .unwrap_or_else(|| DEDICATED_DISTRO.to_string());
+            let user = config::env_first(&["OPENSCIDESK_WSL_USER"]);
+            Self {
+                app_dir: config.app_dir.clone(),
+                facts,
+                config,
+                distro,
+                user,
+                logger,
+                serve_child: Mutex::new(None),
+                state: Mutex::new(None),
+            }
+        }
+
+        fn run_wsl(&self, args: &[String], timeout: Duration) -> Result<CmdOutput, String> {
+            let mut cmd = hidden_command("wsl.exe");
+            cmd.args(args);
+            run_with_timeout(&mut cmd, timeout).map_err(|e| format!("cannot run wsl.exe: {e}"))
+        }
+
+        fn run_wsl_str(&self, args: &[&str], timeout: Duration) -> Result<CmdOutput, String> {
+            run_wsl_args(args, timeout)
+        }
+
+        /// Probe WSL availability and the target distribution.
+        pub fn probe(&self) -> WslProbeResult {
+            probe_wsl(&self.distro)
+        }
+
+        fn store_dir(&self) -> PathBuf {
+            self.config.data_dir.join("wsl").join(&self.distro)
+        }
+
+        /// Import the dedicated distribution after verifying the rootfs digest.
+        pub fn ensure_dedicated_distro(
+            &self,
+            progress: &dyn Fn(Progress),
+        ) -> Result<(), BackendError> {
+            if !self.distro.eq_ignore_ascii_case(DEDICATED_DISTRO) {
+                return Err(BackendError::with_kind(
+                    WslProbeKind::NeedsRootfsImport,
+                    format!("WSL distribution '{}' is not installed.", self.distro),
+                ));
+            }
+            let (Some(rootfs), Some(digest)) =
+                (self.facts.rootfs_path.as_ref(), self.facts.rootfs_digest.as_ref())
+            else {
+                return Err(BackendError::with_kind(
+                    WslProbeKind::NeedsRootfsImport,
+                    "The OpenSciDesk Linux image is missing from this installation.",
+                ));
+            };
+            progress(Progress::Status("Verifying Linux image…".into(), 15));
+            manifest::verify_file_sha256(rootfs, digest).map_err(BackendError::new)?;
+            progress(Progress::Log(format!("rootfs digest OK: {digest}")));
+
+            let store = self.store_dir();
+            std::fs::create_dir_all(&store)
+                .map_err(|e| BackendError::new(format!("cannot create {}: {e}", store.display())))?;
+            progress(Progress::Status("Importing Linux environment (first run)…".into(), 25));
+            let args = vec![
+                "--import".to_string(),
+                self.distro.clone(),
+                store.to_string_lossy().into_owned(),
+                rootfs.to_string_lossy().into_owned(),
+                "--version".to_string(),
+                "2".to_string(),
+            ];
+            let out = self.run_wsl(&args, LONG_TIMEOUT).map_err(BackendError::new)?;
+            let text = wsl_text(&out);
+            self.logger.log(&format!("wsl --import: {text}"));
+            if !out.success() {
+                let kind = classify_probe(true, &text, false, "", &[], &self.distro);
+                let kind = if kind.offers_enable() { Some(kind) } else { None };
+                return Err(BackendError {
+                    kind,
+                    message: format!("Importing the Linux environment failed:\n{}", tail(&text, 20)),
+                });
+            }
+            Ok(())
+        }
+
+        fn bootstrap_windows_path(&self) -> Result<PathBuf, BackendError> {
+            if let Some(custom) = config::env_first(&["OPENSCIDESK_WSL_BOOTSTRAP"]) {
+                return Ok(PathBuf::from(custom));
+            }
+            [self.app_dir.join("wsl").join("bootstrap.sh"), self.app_dir.join("bootstrap.sh")]
+                .into_iter()
+                .find(|p| p.is_file())
+                .ok_or_else(|| BackendError::new("bootstrap.sh is missing from this installation."))
+        }
+
+        fn wslpath(&self, path: &Path) -> Result<String, BackendError> {
+            let mut args = vec!["-d".to_string(), self.distro.clone()];
+            if let Some(user) = &self.user {
+                args.push("-u".into());
+                args.push(user.clone());
+            }
+            args.extend(["--exec".into(), "wslpath".into(), "-a".into()]);
+            args.push(path.to_string_lossy().into_owned());
+            let out = self.run_wsl(&args, SHORT_TIMEOUT).map_err(BackendError::new)?;
+            let text = clean_wsl_output(&out.stdout).trim().to_string();
+            if !out.success() || text.is_empty() {
+                return Err(BackendError::new(format!(
+                    "wslpath failed for {}: {}",
+                    path.display(),
+                    wsl_text(&out)
+                )));
+            }
+            Ok(text.lines().next().unwrap_or("").trim().to_string())
+        }
+
+        fn wsl_ipv4(&self) -> Option<String> {
+            let args: Vec<String> = ["-d", &self.distro, "--exec", "hostname", "-I"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            let out = self.run_wsl(&args, SHORT_TIMEOUT).ok()?;
+            extract_first_non_loopback_ipv4(&clean_wsl_output(&out.stdout)).or_else(|| {
+                let args: Vec<String> = ["-d", &self.distro, "--exec", "ip", "-4", "addr"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                let out = self.run_wsl(&args, SHORT_TIMEOUT).ok()?;
+                extract_first_non_loopback_ipv4(&clean_wsl_output(&out.stdout))
+            })
+        }
+
+        fn bootstrap(
+            &self,
+            state: &RunState,
+            as_root: bool,
+            args: &[&str],
+            timeout: Duration,
+        ) -> Result<CmdOutput, BackendError> {
+            let user = if as_root { Some("root") } else { self.user.as_deref() };
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let full = build_bootstrap_args(&self.distro, user, &state.bootstrap_linux, &state.env, &args);
+            let out = self.run_wsl(&full, timeout).map_err(BackendError::new)?;
+            self.logger.log(&format!(
+                "bootstrap {} -> {:?}{}\n{}",
+                args.join(" "),
+                out.code,
+                if out.timed_out { " (timed out)" } else { "" },
+                tail(&wsl_text(&out), 40)
+            ));
+            Ok(out)
+        }
+
+        fn build_env(&self, bind_host: &str, port: u16) -> BootstrapEnv {
+            let extra_env = collect_extra_wsl_env_with(|name| std::env::var(name).ok());
+            BootstrapEnv {
+                host: bind_host.to_string(),
+                port,
+                slim_runtime: config::slim_runtime_value(),
+                wsl_data_dir: config::env_first(&["OPENSCIDESK_WSL_DATA_DIR"]),
+                no_proxy: merge_no_proxy(config::env_first(&["NO_PROXY", "no_proxy"]).as_deref()),
+                extra_env,
+            }
+        }
+
+        fn wslconfig_disables_forwarding(&self) -> bool {
+            config::env_first(&["USERPROFILE"])
+                .map(|home| PathBuf::from(home).join(".wslconfig"))
+                .and_then(|path| std::fs::read(path).ok())
+                .map(|bytes| is_localhost_forwarding_disabled(&clean_wsl_output(&bytes)))
+                .unwrap_or(false)
+        }
+
+        /// Full startup sequence; returns the URL the WebView should load.
+        pub fn ensure_running_and_get_url(
+            &self,
+            progress: &dyn Fn(Progress),
+        ) -> Result<String, BackendError> {
+            progress(Progress::Status("Checking WSL…".into(), 5));
+            let probe = self.probe();
+            progress(Progress::Log(format!("WSL probe: {}", probe.kind.as_str())));
+            self.logger.log(&format!("WSL probe: {:?}\n{}", probe.kind, probe.detail));
+            match probe.kind {
+                WslProbeKind::Ready => {}
+                WslProbeKind::NeedsRootfsImport => self.ensure_dedicated_distro(progress)?,
+                WslProbeKind::Wsl1Only => {
+                    progress(Progress::Status("Converting distribution to WSL2…".into(), 15));
+                    let out = self
+                        .run_wsl_str(&["--set-version", &self.distro, "2"], LONG_TIMEOUT)
+                        .map_err(BackendError::new)?;
+                    if !out.success() {
+                        return Err(BackendError::with_kind(
+                            WslProbeKind::Wsl1Only,
+                            format!("WSL2 is required.\n{}", tail(&wsl_text(&out), 12)),
+                        ));
+                    }
+                }
+                kind => {
+                    let message = match kind {
+                        WslProbeKind::WslMissingOrDisabled => {
+                            "WSL2 is not installed or not enabled on this PC.".to_string()
+                        }
+                        WslProbeKind::VirtualizationDisabled => {
+                            "Hardware virtualization or the Virtual Machine Platform is disabled.".to_string()
+                        }
+                        _ => format!("WSL could not be queried.\n{}", tail(&probe.detail, 12)),
+                    };
+                    return Err(BackendError::with_kind(kind, message));
+                }
+            }
+
+            let nat_ip = if self.wslconfig_disables_forwarding() {
+                progress(Progress::Status("Resolving WSL network address…".into(), 30));
+                let ip = self.wsl_ipv4().ok_or_else(|| {
+                    BackendError::new("localhostForwarding is disabled and the WSL IPv4 address could not be resolved.")
+                })?;
+                progress(Progress::Log(format!("localhost forwarding disabled; using {ip}")));
+                Some(ip)
+            } else {
+                None
+            };
+            let bind_host = if nat_ip.is_some() { "0.0.0.0".to_string() } else { self.config.bind_host.clone() };
+            let connect_host = nat_ip.clone().unwrap_or_else(|| self.config.client_host.clone());
+
+            progress(Progress::Status("Preparing Linux environment…".into(), 35));
+            let bootstrap_win = self.bootstrap_windows_path()?;
+            let bootstrap_linux = self.wslpath(&bootstrap_win)?;
+            let payload_linux = self.wslpath(&self.facts.payload_path)?;
+            let port = config::allocate_loopback_port(self.config.preferred_port);
+            let state = RunState { bootstrap_linux, env: self.build_env(&bind_host, port) };
+
+            let mut pre = self.bootstrap(&state, false, &["preflight", "x86_64"], SHORT_TIMEOUT * 2)?;
+            if pre.code == Some(PREFLIGHT_NEEDS_PREPARE) {
+                progress(Progress::Status("Installing Linux prerequisites…".into(), 42));
+                let prep = self.bootstrap(&state, true, &["prepare"], LONG_TIMEOUT)?;
+                if !prep.success() {
+                    return Err(BackendError::new(format!(
+                        "Preparing the Linux environment failed:\n{}",
+                        tail(&wsl_text(&prep), 20)
+                    )));
+                }
+                pre = self.bootstrap(&state, false, &["preflight", "x86_64"], SHORT_TIMEOUT * 2)?;
+            }
+            if !pre.success() {
+                return Err(BackendError::new(format!(
+                    "Linux environment check failed:\n{}",
+                    tail(&wsl_text(&pre), 20)
+                )));
+            }
+
+            progress(Progress::Status(format!("Installing OpenSciDesk {}…", self.facts.version), 55));
+            let install = self.bootstrap(
+                &state,
+                false,
+                &["install", &payload_linux, &self.facts.payload_digest, &self.facts.bundle_dir],
+                LONG_TIMEOUT,
+            )?;
+            if !install.success() {
+                return Err(BackendError::new(format!(
+                    "Installing the OpenSciDesk payload failed:\n{}",
+                    tail(&wsl_text(&install), 20)
+                )));
+            }
+
+            let bundle = self.facts.bundle_dir.clone();
+            progress(Progress::Status("Starting OpenSciDesk server…".into(), 70));
+            let status = self.bootstrap(&state, false, &["cli", &bundle, "status"], SHORT_TIMEOUT)?;
+            let mut health_target = (connect_host.clone(), port);
+            let mut already_running = false;
+            if status.success() {
+                let url_out = self.bootstrap(&state, false, &["cli", &bundle, "url"], SHORT_TIMEOUT)?;
+                if let Some(parts) = url_policy::extract_http_url(&clean_wsl_output(&url_out.stdout))
+                    .and_then(|u| url_policy::split_http_url(&u))
+                {
+                    health_target.1 = parts.port;
+                    already_running = config::probe_http_health(&connect_host, parts.port);
+                }
+            }
+            if !already_running {
+                health_target.1 = port;
+                self.spawn_serve(&state, &bind_host, port)?;
+            }
+
+            progress(Progress::Status("Waiting for OpenSciDesk to respond…".into(), 82));
+            let deadline = Instant::now() + HEALTH_DEADLINE;
+            loop {
+                if config::probe_http_health(&health_target.0, health_target.1) {
+                    break;
+                }
+                if let Some(child) = self.serve_child.lock().unwrap().as_mut() {
+                    if let Ok(Some(exit)) = child.try_wait() {
+                        if !exit.success() {
+                            return Err(BackendError::new(format!(
+                                "The OpenSciDesk server exited early ({exit}). See the logs for details."
+                            )));
+                        }
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return Err(BackendError::new(format!(
+                        "OpenSciDesk did not answer on {}:{} within 60 seconds.",
+                        health_target.0, health_target.1
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+
+            let url_out = self.bootstrap(&state, false, &["cli", &bundle, "url"], SHORT_TIMEOUT)?;
+            let reported = url_policy::extract_http_url(&clean_wsl_output(&url_out.stdout));
+            let fallback = format!("http://{}:{}/", url_policy::url_host(&health_target.0), health_target.1);
+            let mut url = reported.unwrap_or(fallback);
+            if let Some(parts) = url_policy::split_http_url(&url) {
+                let needs_rewrite = nat_ip.is_some()
+                    || matches!(parts.host.as_str(), "0.0.0.0" | "::");
+                if needs_rewrite {
+                    url = url_policy::rewrite_url_host(&url, &health_target.0).unwrap_or(url);
+                }
+            }
+            *self.state.lock().unwrap() = Some(state);
+            progress(Progress::Status("Opening OpenSciDesk…".into(), 100));
+            self.logger.log(&format!("backend ready at {url}"));
+            Ok(url)
+        }
+
+        fn spawn_serve(&self, state: &RunState, bind_host: &str, port: u16) -> Result<(), BackendError> {
+            let port_text = port.to_string();
+            let args: Vec<String> = ["serve", &self.facts.bundle_dir, bind_host, &port_text]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            let full = build_bootstrap_args(&self.distro, self.user.as_deref(), &state.bootstrap_linux, &state.env, &args);
+            let log_path = self.config.logs_dir().join("wsl-serve.log");
+            let _ = std::fs::create_dir_all(self.config.logs_dir());
+            let (stdout, stderr) = match std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+                Ok(file) => match file.try_clone() {
+                    Ok(clone) => (Stdio::from(file), Stdio::from(clone)),
+                    Err(_) => (Stdio::from(file), Stdio::null()),
+                },
+                Err(_) => (Stdio::null(), Stdio::null()),
+            };
+            let child = hidden_command("wsl.exe")
+                .args(&full)
+                .stdin(Stdio::null())
+                .stdout(stdout)
+                .stderr(stderr)
+                .spawn()
+                .map_err(|e| BackendError::new(format!("cannot start the server: {e}")))?;
+            self.logger.log(&format!("spawned serve on {bind_host}:{port} (pid {})", child.id()));
+            *self.serve_child.lock().unwrap() = Some(child);
+            Ok(())
+        }
+
+        /// Stop the server (`cli <bundle> stop`) and reap the serve process.
+        pub fn stop_server(&self) {
+            if let Some(state) = self.state.lock().unwrap().as_ref() {
+                let bundle = self.facts.bundle_dir.clone();
+                let _ = self.bootstrap(state, false, &["cli", &bundle, "stop"], Duration::from_secs(30));
+            }
+            if let Some(mut child) = self.serve_child.lock().unwrap().take() {
+                if wait_timeout(&mut child, Duration::from_secs(3)).is_none() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+    }
+
+    /// Run `wsl.exe --install --no-distribution` elevated (UAC) and wait.
+    pub fn enable_wsl2_elevated() -> Result<WslEnableOutcome, String> {
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+        use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        fn wide(text: &str) -> Vec<u16> {
+            text.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+        let verb = wide("runas");
+        let file = wide("wsl.exe");
+        let params = wide("--install --no-distribution");
+        unsafe {
+            let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+            info.fMask = SEE_MASK_NOCLOSEPROCESS;
+            info.lpVerb = verb.as_ptr();
+            info.lpFile = file.as_ptr();
+            info.lpParameters = params.as_ptr();
+            info.nShow = SW_SHOWNORMAL;
+            if ShellExecuteExW(&mut info) == 0 {
+                let code = GetLastError();
+                return Err(if code == 1223 {
+                    "The administrator prompt was cancelled.".to_string()
+                } else {
+                    format!("Could not start the WSL installer (error {code}).")
+                });
+            }
+            if info.hProcess.is_null() {
+                return Err("The WSL installer did not return a process handle.".into());
+            }
+            let wait = WaitForSingleObject(info.hProcess, INFINITE);
+            let mut exit_code = 0u32;
+            let got = GetExitCodeProcess(info.hProcess, &mut exit_code);
+            CloseHandle(info.hProcess);
+            if wait != WAIT_OBJECT_0 || got == 0 {
+                return Err("Waiting for the WSL installer failed.".into());
+            }
+            match exit_code {
+                0 => Ok(WslEnableOutcome::Success),
+                ERROR_SUCCESS_REBOOT_REQUIRED => Ok(WslEnableOutcome::RebootRequired),
+                code => Err(format!("The WSL installer failed with exit code {code} (0x{code:08X}).")),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn utf16le(text: &str, bom: bool) -> Vec<u8> {
+        let mut out = if bom { vec![0xFF, 0xFE] } else { Vec::new() };
+        for unit in text.encode_utf16() {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out
+    }
+
+    const LIST: &str = "  NAME                   STATE           VERSION\r\n\
+* Ubuntu-22.04           Running         2\r\n\
+  docker-desktop         Stopped         2\r\n\
+  docker-desktop-data    Stopped         2\r\n\
+  OpenSciDesk            Stopped         2\r\n\
+  Legacy                 Stopped         1\r\n";
+
+    #[test]
+    fn cleans_utf16_with_and_without_bom_and_utf8() {
+        let expected = "  NAME  STATE\nUbuntu 2\n";
+        let raw = "  NAME  STATE\r\nUbuntu 2\r\n";
+        assert_eq!(clean_wsl_output(&utf16le(raw, true)), expected);
+        assert_eq!(clean_wsl_output(&utf16le(raw, false)), expected);
+        assert_eq!(clean_wsl_output(raw.as_bytes()), expected);
+        assert_eq!(clean_wsl_output(b"\xEF\xBB\xBFhi\0\r\n"), "hi\n");
+        assert_eq!(clean_wsl_output(&utf16le("版本 2\n", true)), "版本 2\n");
+        assert_eq!(clean_wsl_output(b""), "");
+        assert_eq!(clean_wsl_output("中文输出".as_bytes()), "中文输出");
+    }
+
+    #[test]
+    fn parses_distros_and_filters_helpers() {
+        let distros = parse_distros(&clean_wsl_output(&utf16le(LIST, true)));
+        let names: Vec<&str> = distros.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["Ubuntu-22.04", "OpenSciDesk", "Legacy"]);
+        assert!(distros[0].is_default);
+        assert_eq!(distros[0].state, "Running");
+        assert_eq!(distros[0].version, 2);
+        assert!(!distros[1].is_default);
+        assert_eq!(distros[2].version, 1);
+    }
+
+    #[test]
+    fn parses_single_space_and_localized_headers() {
+        let text = "NAME STATUS VERSION\n* Debian Running 2\nrancher-desktop Stopped 2\npodman-machine-default Running 2\n";
+        let distros = parse_distros(text);
+        assert_eq!(distros.len(), 1);
+        assert_eq!(distros[0].name, "Debian");
+        assert!(distros[0].is_default);
+        assert!(parse_distros("  名称  状态  版本\n").is_empty());
+    }
+
+    #[test]
+    fn classifies_probe_states() {
+        let distros = parse_distros(LIST);
+        assert_eq!(
+            classify_probe(true, "Default Version: 2", true, LIST, &distros, "OpenSciDesk"),
+            WslProbeKind::Ready
+        );
+        assert_eq!(
+            classify_probe(true, "", true, LIST, &distros, "openscidesk"),
+            WslProbeKind::Ready
+        );
+        assert_eq!(
+            classify_probe(true, "", true, LIST, &distros, "Legacy"),
+            WslProbeKind::Wsl1Only
+        );
+        assert_eq!(
+            classify_probe(true, "", true, LIST, &distros, "Missing"),
+            WslProbeKind::NeedsRootfsImport
+        );
+        assert_eq!(
+            classify_probe(
+                true,
+                "Default Version: 2",
+                false,
+                "Windows Subsystem for Linux has no installed distributions.\nUse 'wsl.exe --install' to install.",
+                &[],
+                "OpenSciDesk"
+            ),
+            WslProbeKind::NeedsRootfsImport
+        );
+        assert_eq!(
+            classify_probe(false, "", false, "", &[], "OpenSciDesk"),
+            WslProbeKind::WslMissingOrDisabled
+        );
+        assert_eq!(
+            classify_probe(
+                true,
+                "The Windows Subsystem for Linux is not installed. You can install by running 'wsl.exe --install'.",
+                false,
+                "",
+                &[],
+                "OpenSciDesk"
+            ),
+            WslProbeKind::WslMissingOrDisabled
+        );
+        assert_eq!(
+            classify_probe(
+                true,
+                "WSL2 is not supported with your current machine configuration. Please enable the \"Virtual Machine Platform\" optional component.",
+                false,
+                "",
+                &[],
+                "OpenSciDesk"
+            ),
+            WslProbeKind::VirtualizationDisabled
+        );
+        assert_eq!(
+            classify_probe(
+                true,
+                "Default Version: 2\nWSL1 is not supported with your current machine configuration.",
+                true,
+                LIST,
+                &distros,
+                "OpenSciDesk"
+            ),
+            WslProbeKind::Ready
+        );
+        assert_eq!(
+            classify_probe(true, "garbage", false, "garbage", &[], "OpenSciDesk"),
+            WslProbeKind::Error
+        );
+        assert!(WslProbeKind::WslMissingOrDisabled.offers_enable());
+        assert!(!WslProbeKind::Ready.offers_enable());
+        assert_eq!(serde_json::to_string(&WslProbeKind::Wsl1Only).unwrap(), "\"wsl1_only\"");
+    }
+
+    #[test]
+    fn wslconfig_localhost_forwarding() {
+        assert!(is_localhost_forwarding_disabled("[wsl2]\nlocalhostForwarding=false\n"));
+        assert!(is_localhost_forwarding_disabled(
+            "\u{feff}[WSL2]\r\nmemory=8GB\r\nLocalhostForwarding = off # NAT only\r\n"
+        ));
+        assert!(is_localhost_forwarding_disabled("[wsl2]\nlocalhostForwarding=\"0\"\n"));
+        assert!(!is_localhost_forwarding_disabled("[wsl2]\nlocalhostForwarding=true\n"));
+        assert!(!is_localhost_forwarding_disabled(
+            "[wsl2]\nlocalhostForwarding=false\nnetworkingMode=mirrored\n"
+        ));
+        assert!(!is_localhost_forwarding_disabled(
+            "[experimental]\nlocalhostForwarding=false\n"
+        ));
+        assert!(!is_localhost_forwarding_disabled("# [wsl2]\n;localhostForwarding=false\n"));
+        assert!(!is_localhost_forwarding_disabled(""));
+        assert!(is_localhost_forwarding_disabled(
+            "[wsl2]\nnetworkingMode=NAT\nlocalhostForwarding=no\n"
+        ));
+    }
+
+    #[test]
+    fn extracts_ipv4() {
+        assert_eq!(
+            extract_first_non_loopback_ipv4("127.0.0.1 172.24.10.3 10.0.0.2 \n").as_deref(),
+            Some("172.24.10.3")
+        );
+        let ip_addr = "1: lo: <LOOPBACK>\n    inet 127.0.0.1/8 scope host lo\n2: eth0:\n    inet 172.20.1.5/20 brd 172.20.15.255 scope global eth0\n";
+        assert_eq!(extract_first_non_loopback_ipv4(ip_addr).as_deref(), Some("172.20.1.5"));
+        assert_eq!(extract_first_non_loopback_ipv4("127.0.0.53 169.254.1.1 fe80::1"), None);
+        assert_eq!(extract_first_non_loopback_ipv4(""), None);
+    }
+
+    #[test]
+    fn env_names_and_no_proxy() {
+        assert!(is_valid_env_name("HTTP_PROXY"));
+        assert!(is_valid_env_name("_x1"));
+        assert!(!is_valid_env_name("1X"));
+        assert!(!is_valid_env_name("A-B"));
+        assert!(!is_valid_env_name(""));
+        assert_eq!(
+            parse_passthrough_names("HTTP_PROXY, https_proxy;BAD-NAME  HTTP_PROXY"),
+            ["HTTP_PROXY", "https_proxy"]
+        );
+        assert_eq!(merge_no_proxy(None), "127.0.0.1,localhost,::1");
+        assert_eq!(
+            merge_no_proxy(Some("LOCALHOST, corp.local,,10.0.0.0/8")),
+            "127.0.0.1,localhost,::1,corp.local,10.0.0.0/8"
+        );
+    }
+
+    #[test]
+    fn bootstrap_args_forward_env() {
+        let env = BootstrapEnv {
+            host: "127.0.0.1".into(),
+            port: 8761,
+            slim_runtime: "1".into(),
+            wsl_data_dir: Some("/home/u/.openscidesk".into()),
+            no_proxy: merge_no_proxy(None),
+            extra_env: vec![
+                ("HTTPS_PROXY".into(), "http://proxy:3128".into()),
+                ("OPENAI4S_PORT".into(), "1".into()),
+                ("bad-name".into(), "x".into()),
+            ],
+        };
+        let args = build_bootstrap_args(
+            "OpenSciDesk",
+            Some("root"),
+            "/mnt/c/App/wsl/bootstrap.sh",
+            &env,
+            &["preflight".to_string(), "x86_64".to_string()],
+        );
+        assert_eq!(
+            args,
+            [
+                "-d",
+                "OpenSciDesk",
+                "-u",
+                "root",
+                "--exec",
+                "env",
+                "OPENAI4S_HOST=127.0.0.1",
+                "OPENAI4S_PORT=8761",
+                "OPENSCIDESK_SLIM_RUNTIME=1",
+                "OPENAI4S_DATA_DIR=/home/u/.openscidesk",
+                "OPENSCIDESK_DATA_DIR=/home/u/.openscidesk",
+                "NO_PROXY=127.0.0.1,localhost,::1",
+                "no_proxy=127.0.0.1,localhost,::1",
+                "HTTPS_PROXY=http://proxy:3128",
+                "sh",
+                "/mnt/c/App/wsl/bootstrap.sh",
+                "preflight",
+                "x86_64",
+            ]
+        );
+    }
+
+    #[test]
+    fn bootstrap_args_minimal() {
+        let env = BootstrapEnv {
+            host: "0.0.0.0".into(),
+            port: 8760,
+            slim_runtime: "0".into(),
+            wsl_data_dir: None,
+            no_proxy: "127.0.0.1".into(),
+            extra_env: Vec::new(),
+        };
+        let args = build_bootstrap_args("D", None, "/b.sh", &env, &[]);
+        assert_eq!(&args[..3], ["-d", "D", "--exec"]);
+        assert!(args.contains(&"OPENSCIDESK_SLIM_RUNTIME=0".to_string()));
+        assert!(!args.iter().any(|a| a.starts_with("OPENAI4S_DATA_DIR")));
+        assert_eq!(args.last().unwrap(), "/b.sh");
+    }
+
+    #[test]
+    fn collects_optional_wsl_env_without_duplicates() {
+        use std::collections::HashMap;
+        let map: HashMap<&str, &str> = [
+            ("OPENSCIDESK_WSL_PYPI_INDEX", "https://example.org/simple"),
+            ("OPENSCIDESK_WSL_CONDA_MIRROR", "https://example.org/conda"),
+            ("OPENSCIDESK_WSL_FAKE_IP_DNS", "off"),
+            ("OPENSCIDESK_WSL_PROXY", "http://127.0.0.1:7890"),
+            ("OPENSCIDESK_WSL_PASSTHROUGH", "HTTPS_PROXY, CUSTOM_VAR"),
+            ("HTTPS_PROXY", "http://127.0.0.1:9999"),
+            ("CUSTOM_VAR", "val123"),
+        ]
+        .into_iter()
+        .collect();
+        let got = collect_extra_wsl_env_with(|k| map.get(k).map(|v| v.to_string()));
+        assert!(got.contains(&("OPENAI4S_PYPI_INDEX_URL".into(), "https://example.org/simple".into())));
+        assert!(got.contains(&("PIP_INDEX_URL".into(), "https://example.org/simple".into())));
+        assert!(got.contains(&("UV_DEFAULT_INDEX".into(), "https://example.org/simple".into())));
+        assert!(got.contains(&("OPENAI4S_CONDA_MIRROR".into(), "https://example.org/conda".into())));
+        assert!(got.contains(&("OPENAI4S_FAKE_IP_DNS_MODE".into(), "off".into())));
+        assert!(got.contains(&("HTTP_PROXY".into(), "http://127.0.0.1:7890".into())));
+        assert!(got.contains(&("HTTPS_PROXY".into(), "http://127.0.0.1:9999".into())));
+        assert_eq!(
+            got.iter().filter(|(k, _)| k == "HTTPS_PROXY").count(),
+            1,
+            "duplicate HTTPS_PROXY keys emitted: {got:?}"
+        );
+        assert!(got.contains(&("CUSTOM_VAR".into(), "val123".into())));
+
+        let off_map: HashMap<&str, &str> = [("OPENSCIDESK_WSL_PYPI_INDEX", "OFF")]
+            .into_iter()
+            .collect();
+        let off_got = collect_extra_wsl_env_with(|k| off_map.get(k).map(|v| v.to_string()));
+        assert_eq!(
+            off_got,
+            vec![("OPENAI4S_PYPI_INDEX_URL".into(), "off".into())]
+        );
+    }
+}

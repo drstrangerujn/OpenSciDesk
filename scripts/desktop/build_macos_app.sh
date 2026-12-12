@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # OpenSciDesk · build a self-contained macOS .app + .dmg desktop application.
 #
-# Packages a native Swift/AppKit + WKWebView macOS shell (`OpenSciDesk.app`),
+# Packages a native Rust (tao + wry/WKWebView) macOS shell (`OpenSciDesk.app`),
 # an embedded relocatable CPython 3.13 + science + PyJWT/cryptography stack,
 # and the complete OpenSciDesk + OpenAI4S source tree.
 #
@@ -122,6 +122,7 @@ rsync -a --include '/openai4s/server/webui/dist/***' \
   --exclude '*.db' --exclude '.DS_Store' --exclude 'tests' --exclude 'readme-gifs-hd' \
   --exclude '.claude' --exclude 'AGENTS.md' \
   --exclude 'docs/progress' --exclude 'docs/plans' --exclude 'scripts/export_public_release.py' \
+  --exclude 'desktop-rs/target' \
   "$REPO_ROOT/openscidesk" "$REPO_ROOT/openai4s" \
   "$REPO_ROOT/openai4s_compute_provider" "$REPO_ROOT/openai4s_worker_runtime" \
   "$REPO_ROOT/envs" "$REPO_ROOT/skills" "$REPO_ROOT/workflows" \
@@ -154,23 +155,35 @@ RES="$(cd -P "$BIN/../.." && pwd)"
 export PYTHONPATH="$RES/src${PYTHONPATH:+:$PYTHONPATH}"
 DATA_DIR="${OPENAI4S_DATA_DIR:-${OPENSCIDESK_DATA_DIR:-$HOME/.openscidesk}}"
 export OPENAI4S_DATA_DIR="$DATA_DIR"
+export OPENSCIDESK_SLIM_RUNTIME="${OPENSCIDESK_SLIM_RUNTIME:-1}"
 export PYTHONUSERBASE="${PYTHONUSERBASE:-$DATA_DIR/pysite}"
 export PATH="$BIN:$PATH"
 exec "$BIN/python3" -P -m openscidesk "$@"
 CLI
 chmod +x "$RUNTIME/bin/$APP_NAME_LOWER"
 
-# 5) compile native Swift macOS desktop shell
-echo "-- [5/10] compiling native macOS desktop app shell --"
-SWIFT_SRC="$REPO_ROOT/scripts/desktop/macos/OpenSciDeskApp.swift"
-if [ ! -f "$SWIFT_SRC" ]; then
-  echo "error: missing $SWIFT_SRC" >&2
+# 5) compile unified Rust macOS desktop shell
+echo "-- [5/10] compiling Rust macOS desktop app shell --"
+RUST_DESKTOP_DIR="$REPO_ROOT/scripts/desktop/desktop-rs"
+if [ ! -f "$RUST_DESKTOP_DIR/Cargo.toml" ]; then
+  echo "error: missing $RUST_DESKTOP_DIR/Cargo.toml" >&2
   exit 1
 fi
-swiftc -O \
-  -file-prefix-map "$REPO_ROOT=." \
-  -debug-prefix-map "$REPO_ROOT=." \
-  -framework Cocoa -framework WebKit "$SWIFT_SRC" -o "$CONTENTS/MacOS/$APP_NAME"
+export PATH="${HOME:+$HOME/.cargo/bin:}$PATH"
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "error: cargo is required to build OpenSciDesk.app" >&2
+  exit 1
+fi
+CARGO_TARGET="$BUILD/cargo-target"
+mkdir -p "$CARGO_TARGET"
+RUST_REMAP="--remap-path-prefix=$HOME=/builder --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$REPO_ROOT=/src"
+OPENSCIDESK_VERSION="$VERSION" \
+RUSTFLAGS="$RUST_REMAP${RUSTFLAGS:+ $RUSTFLAGS}" \
+cargo build --release \
+  --manifest-path "$RUST_DESKTOP_DIR/Cargo.toml" \
+  --target-dir "$CARGO_TARGET"
+cp "$CARGO_TARGET/release/$APP_NAME" "$CONTENTS/MacOS/$APP_NAME"
+strip -x "$CONTENTS/MacOS/$APP_NAME" 2>/dev/null || true
 chmod +x "$CONTENTS/MacOS/$APP_NAME"
 
 # 6) Info.plist + PkgInfo
@@ -215,6 +228,7 @@ for s in 16 32 128 256 512; do
   sips -z $d $d "$ICON_SRC" --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
 done
 iconutil -c icns "$ICONSET" -o "$RES/app.icns"
+sips -z 64 64 "$ICON_SRC" --out "$RES/OpenSciDesk.png" >/dev/null
 
 # 8) precompile unchecked-hash bytecode before signing
 echo "-- [8/10] precompiling bytecode --"

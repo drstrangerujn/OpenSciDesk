@@ -159,6 +159,7 @@ export function SshRunbook({ editable = true }: { editable?: boolean }) {
   const [selectedAlias, setSelectedAlias] = useState<string>();
   const [advancedAlias, setAdvancedAlias] = useState<string | null>(null);
   const [showAdd, setShowAdd] = useState(false);
+  const [editingAlias, setEditingAlias] = useState<string | null>(null);
 
   const [aliasInput, setAliasInput] = useState("");
   const [hostInput, setHostInput] = useState("");
@@ -187,29 +188,41 @@ export function SshRunbook({ editable = true }: { editable?: boolean }) {
   const [testResults, setTestResults] = useState<Record<string, SshTestResult>>({});
 
   useEffect(() => {
-    if (!showAdd || keyInfo !== null) return;
+    if (!showAdd) return;
     let cancelled = false;
-    setKeyBusy(true);
-    setKeyError(null);
-    void osd.compute.sshKey().then(
-      (res) => {
-        if (!cancelled) setKeyInfo(res);
-      },
-      (err) => {
-        if (!cancelled) setKeyError(err instanceof Error ? err.message : String(err));
-      },
-    ).finally(() => {
-      if (!cancelled) setKeyBusy(false);
-    });
+    const customId = identityInput.trim();
+    const fetchKey = () => {
+      setKeyBusy(true);
+      setKeyError(null);
+      void osd.compute.sshKey(undefined, customId || undefined).then(
+        (res) => {
+          if (!cancelled) setKeyInfo(res);
+        },
+        (err) => {
+          if (!cancelled) setKeyError(err instanceof Error ? err.message : String(err));
+        },
+      ).finally(() => {
+        if (!cancelled) setKeyBusy(false);
+      });
+    };
+    if (!customId) {
+      fetchKey();
+      return () => {
+        cancelled = true;
+      };
+    }
+    const timer = setTimeout(fetchKey, 250);
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
-  }, [showAdd]);
+  }, [showAdd, identityInput]);
 
   const activeSelected = selectedAlias ?? (rows[0] ? providerId(rows[0].alias) : hosts.data?.runbooks?.[0]?.provider ?? "");
   const activeRunbookHost = rows.find((row) => providerId(row.alias) === activeSelected);
 
   const resetAddForm = () => {
+    setEditingAlias(null);
     setAliasInput("");
     setHostInput("");
     setUserInput("");
@@ -220,6 +233,21 @@ export function SshRunbook({ editable = true }: { editable?: boolean }) {
     setSubmitted(false);
     setAddError(null);
     setAddStatus(null);
+  };
+
+  const startEditHost = (host: SshHost) => {
+    setEditingAlias(host.alias);
+    setAliasInput(host.alias);
+    setHostInput(host.hostname ?? "");
+    setUserInput(host.user ?? "ubuntu");
+    setPortInput(String(host.port ?? 22));
+    setJumpInput(host.proxy_jump ?? "");
+    setIdentityInput(host.identity_file ?? "");
+    setTouched({});
+    setSubmitted(false);
+    setAddError(null);
+    setAddStatus(null);
+    setShowAdd(true);
   };
 
   const handleCopy = async (tag: string, value: string | null | undefined) => {
@@ -384,8 +412,13 @@ export function SshRunbook({ editable = true }: { editable?: boolean }) {
           aria-expanded={showAdd ? "true" : "false"}
           aria-controls="osd-ssh-add-panel"
           onClick={() => {
-            setShowAdd((prev) => !prev);
-            setAddError(null);
+            if (showAdd) {
+              resetAddForm();
+              setShowAdd(false);
+            } else {
+              resetAddForm();
+              setShowAdd(true);
+            }
           }}
         >
           {showAdd ? plainCopy("osd.compute.cancel") : plainCopy("osd.compute.addServer")}
@@ -396,7 +429,9 @@ export function SshRunbook({ editable = true }: { editable?: boolean }) {
 
       {showAdd && (
         <div id="osd-ssh-add-panel" class="osd-card osd-server-form-card">
-          <h4 id="osd-ssh-add-title">{plainCopy("osd.compute.addServerTitle")}</h4>
+          <h4 id="osd-ssh-add-title">
+            {editingAlias ? plainCopy("osd.compute.editServerTitle") : plainCopy("osd.compute.addServerTitle")}
+          </h4>
           <form
             aria-labelledby="osd-ssh-add-title"
             class="osd-server-form"
@@ -418,6 +453,7 @@ export function SshRunbook({ editable = true }: { editable?: boolean }) {
                   name="alias"
                   type="text"
                   required
+                  readOnly={editingAlias !== null}
                   autocorrect="off"
                   autocapitalize="none"
                   spellcheck={false}
@@ -583,7 +619,7 @@ export function SshRunbook({ editable = true }: { editable?: boolean }) {
                       {plainCopy("osd.compute.copyPubKey")}
                     </button>
                   </div>
-                ) : (
+                ) : keyInfo?.missing_public_key ? null : (
                   <button
                     type="button"
                     class="outline-btn small"
@@ -596,7 +632,12 @@ export function SshRunbook({ editable = true }: { editable?: boolean }) {
               </div>
 
               {keyError && <p class="osd-field-error" role="alert">{keyError}</p>}
-              {!keyError && !keyInfo?.has_key && !keyBusy && (
+              {!keyError && !keyInfo?.has_key && !keyBusy && keyInfo?.missing_public_key && (
+                <p class="osd-muted">
+                  {plainCopy("osd.compute.customKeyMissingPub", keyInfo.custom_identity_file ?? identityInput.trim())}
+                </p>
+              )}
+              {!keyError && !keyInfo?.has_key && !keyBusy && !keyInfo?.missing_public_key && (
                 <p class="osd-muted">{plainCopy("osd.compute.sshKeyMissing")}</p>
               )}
               {keyInfo?.has_key && (
@@ -713,6 +754,16 @@ export function SshRunbook({ editable = true }: { editable?: boolean }) {
                   >
                     {testingAlias === host.alias ? plainCopy("osd.compute.testing") : plainCopy("osd.compute.testBtn")}
                   </button>
+                  {host.managed && (
+                    <button
+                      type="button"
+                      class="outline-btn small"
+                      disabled={testingAlias === host.alias || removingAlias === host.alias}
+                      onClick={() => startEditHost(host)}
+                    >
+                      {plainCopy("osd.compute.editBtn")}
+                    </button>
+                  )}
                   <button
                     type="button"
                     class="outline-btn small"

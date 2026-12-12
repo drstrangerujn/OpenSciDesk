@@ -35,12 +35,15 @@ capable of stepping on a system interpreter.
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import shutil
 import signal
+import site
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import threading
 import time
@@ -85,6 +88,9 @@ OPTIONAL_PACKAGES: list[dict] = [
     {"name": "logomaker", "import": "logomaker", "note": "sequence logos"},
     {"name": "anndata", "import": "anndata", "note": "single-cell containers"},
     {"name": "scanpy", "import": "scanpy", "note": "single-cell RNA-seq"},
+    {"name": "leidenalg", "import": "leidenalg", "note": "Leiden clustering"},
+    {"name": "igraph", "import": "igraph", "note": "graph analysis"},
+    {"name": "pydeseq2", "import": "pydeseq2", "note": "differential expression"},
     {"name": "umap-learn", "import": "umap", "note": "UMAP embedding"},
     {"name": "rdkit", "import": "rdkit", "note": "cheminformatics"},
     {"name": "numba", "import": "numba", "note": "JIT acceleration"},
@@ -112,15 +118,46 @@ STATUS: dict = {
 _LOCK = threading.Lock()
 
 
+def _ensure_user_site_on_path() -> None:
+    """Make desktop packages visible even if the user site was missing at startup."""
+    userbase = os.environ.get("PYTHONUSERBASE")
+    if not userbase:
+        return
+    try:
+        base = Path(userbase).expanduser().resolve()
+        cached_base = site.getuserbase()
+        cached_site = site.getusersitepackages()
+        user_site = None
+        if cached_site and cached_base and Path(cached_base).resolve() == base:
+            user_site = Path(cached_site).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return
+    if user_site is None:
+        # site caches paths from interpreter startup. Derive the path for the
+        # current override using the platform's user install scheme.
+        user_site = Path(
+            sysconfig.get_path(
+                "purelib",
+                scheme=sysconfig.get_preferred_scheme("user"),
+                vars={"userbase": str(base)},
+            )
+        )
+    with _LOCK:
+        if user_site.is_dir() and str(user_site) not in sys.path:
+            sys.path.append(str(user_site))
+    importlib.invalidate_caches()
+
+
 def _importable(import_name: str) -> bool:
     try:
         return _importutil.find_spec(import_name) is not None
-    except (ImportError, ValueError, ModuleNotFoundError):
+    except Exception:  # noqa: BLE001 - a broken finder must not break the report
         return False
 
 
 def missing_core() -> list[tuple[str, str]]:
     """CORE packages that are not importable in the current interpreter."""
+    _ensure_user_site_on_path()
     return [(pip, imp) for pip, imp in CORE_PACKAGES if not _importable(imp)]
 
 
@@ -175,6 +212,8 @@ def _pip_install(
     except Exception as e:  # noqa: BLE001
         return False, str(e)
     log = (proc.stdout or "") + (proc.stderr or "")
+    if proc.returncode == 0:
+        _ensure_user_site_on_path()
     return proc.returncode == 0, log[-4000:]
 
 
@@ -298,7 +337,8 @@ def ensure_core(background: bool = True) -> dict:
 
 
 def installed_report() -> list[dict]:
-    """Version report for the CORE + any importable OPTIONAL packages."""
+    """Report availability and versions for the core and optional catalog."""
+    _ensure_user_site_on_path()
     out: list[dict] = []
     seen = set()
     for pip, imp in CORE_PACKAGES:
@@ -333,7 +373,7 @@ def _version(import_name: str) -> str | None:
     try:
         from importlib.metadata import PackageNotFoundError, version
 
-        # map a couple of import names whose dist name differs
+        # Map preset imports to their distribution names.
         dist = {
             "sklearn": "scikit-learn",
             "Bio": "biopython",
@@ -341,6 +381,10 @@ def _version(import_name: str) -> str | None:
             "yaml": "pyyaml",
             "bs4": "beautifulsoup4",
             "dateutil": "python-dateutil",
+            "umap": "umap-learn",
+            "igraph": "igraph",
+            "leidenalg": "leidenalg",
+            "pydeseq2": "pydeseq2",
         }.get(import_name, import_name)
         try:
             return version(dist)

@@ -114,12 +114,16 @@ def test_authenticated_gateway_health_and_lazy_route(monkeypatch):
 
 
 @pytest.mark.parametrize("command", ["serve", "run"])
-def test_cli_launch_defaults_respect_explicit_overrides(monkeypatch, command):
+@pytest.mark.parametrize("slim_override", [None, "0"])
+def test_cli_launch_defaults_respect_explicit_overrides(
+    monkeypatch, command, slim_override
+):
     import importlib
     runtime = importlib.import_module('openai4s.cli.main')
     from openscidesk.cli import main
 
     launch_defaults = {
+        "OPENSCIDESK_SLIM_RUNTIME": "1" if slim_override is None else slim_override,
         "OPENAI4S_STAGE1_TRUSTED_DELIVERY": "1",
         "OPENAI4S_STAGE2_AUTO_RUN_STORAGE": "1",
         "OPENAI4S_STAGE3_SCIENTIFIC_REVIEW_SHADOW": "0",
@@ -133,6 +137,8 @@ def test_cli_launch_defaults_respect_explicit_overrides(monkeypatch, command):
     }
     for name in launch_defaults:
         monkeypatch.delenv(name, raising=False)
+    if slim_override is not None:
+        monkeypatch.setenv("OPENSCIDESK_SLIM_RUNTIME", slim_override)
     monkeypatch.delenv("OPENSCIDESK_REVIEW_SLOTS", raising=False)
     monkeypatch.setenv("OPENAI4S_STAGE10_SCIENTIFIC_CONNECTORS", "0")
     monkeypatch.setenv("OPENAI4S_RESULT_REVIEW_MODE", "review_only")

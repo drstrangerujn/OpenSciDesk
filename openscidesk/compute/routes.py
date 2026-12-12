@@ -7,6 +7,7 @@ import platform
 import re
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 from openai4s.egress import EgressBlocked
@@ -18,6 +19,7 @@ from .bionemo_nim import BioNemoNimClient, NimError, catalog
 from .host_runbook import (
     _save_runbook,
     compute_details,
+    delete_runbook,
     discover_ssh_hosts,
     list_runbooks,
 )
@@ -32,6 +34,7 @@ from .ssh_setup import (
 
 _KEY = "NVIDIA_API_KEY"
 _SCOPE = "bionemo"
+_SSH_HOST_WRITE_LOCK = threading.Lock()
 _ROUTES = {
     ("GET", "/local-host"),
     ("GET", "/ssh-key"),
@@ -70,6 +73,14 @@ def _status(key: str, source: str | None) -> dict:
         "masked": "********" if key else None,
         "source": source,
     }
+
+
+def _clear_ssh_probe_cache(alias: str) -> None:
+    try:
+        from openai4s.server import gateway
+    except ImportError:
+        return
+    gateway._REMOTE_COMPUTE_CACHE.pop(alias, None)
 
 
 def _ssh_hosts(store, cfg=None) -> dict:
@@ -310,27 +321,36 @@ def handle(handler, method, rest, query, cfg, store, runner) -> bool:
         if rest == "/local-host":
             result = _local_host(cfg, runner)
         elif rest == "/ssh-key":
-            result = read_or_create_ssh_key(create=(method == "POST"))
+            identity_file = (
+                (query.get("identity_file") or [None])[0] if method == "GET" else None
+            )
+            result = read_or_create_ssh_key(
+                create=(method == "POST"),
+                identity_file=identity_file,
+            )
         elif rest == "/ssh-hosts" and method == "GET":
             result = _ssh_hosts(store, cfg)
         elif rest == "/ssh-hosts" and method == "POST":
             body = handler._body()
-            entry = upsert_ssh_host(
-                alias=body.get("alias"),
-                hostname=body.get("hostname"),
-                user=body.get("user"),
-                port=body.get("port", 22),
-                identity_file=body.get("identity_file", ""),
-                proxy_jump=body.get("proxy_jump", ""),
-            )
-            test_result = None
-            if body.get("test", True):
-                test_result = test_ssh_host(
-                    entry["alias"],
-                    data_dir=Path(cfg.data_dir),
-                    store=store,
+            with _SSH_HOST_WRITE_LOCK:
+                entry = upsert_ssh_host(
+                    alias=body.get("alias"),
+                    hostname=body.get("hostname"),
+                    user=body.get("user"),
+                    port=body.get("port", 22),
+                    identity_file=body.get("identity_file", ""),
+                    proxy_jump=body.get("proxy_jump", ""),
                 )
-            hosts_payload = _ssh_hosts(store, cfg)
+                alias = entry["alias"]
+                try:
+                    test_result = (
+                        test_ssh_host(alias, data_dir=Path(cfg.data_dir), store=store)
+                        if body.get("test", True)
+                        else None
+                    )
+                finally:
+                    _clear_ssh_probe_cache(alias)
+                hosts_payload = _ssh_hosts(store, cfg)
             result = {
                 "ok": True,
                 "host": entry,
@@ -345,26 +365,34 @@ def handle(handler, method, rest, query, cfg, store, runner) -> bool:
             if not raw_alias:
                 raw_alias = handler._body().get("alias")
             alias = validate_alias(raw_alias)
-            removed_cfg = remove_managed_ssh_host(alias)
-            removed_reg = registry.remove_host(alias, Path(cfg.data_dir))
-            hosts_payload = _ssh_hosts(store, cfg)
+            # A probe writes the registry and runbook. Wait for in-flight
+            # probes before removing those records.
+            with _SSH_HOST_WRITE_LOCK:
+                removed_cfg = remove_managed_ssh_host(alias)
+                removed_reg = registry.remove_host(alias, Path(cfg.data_dir))
+                removed_runbook = delete_runbook(store, f"ssh:{alias}")
+                _clear_ssh_probe_cache(alias)
+                hosts_payload = _ssh_hosts(store, cfg)
             result = {
                 "ok": True,
                 "alias": alias,
                 "removed_config": removed_cfg,
                 "removed_registry": removed_reg,
+                "removed_runbook": removed_runbook,
                 "hosts": hosts_payload["hosts"],
                 "runbooks": hosts_payload["runbooks"],
             }
         elif rest == "/ssh-hosts/test":
             body = handler._body()
             alias = validate_alias(body.get("alias"))
-            probe = test_ssh_host(
-                alias,
-                data_dir=Path(cfg.data_dir),
-                store=store,
-            )
-            hosts_payload = _ssh_hosts(store, cfg)
+            with _SSH_HOST_WRITE_LOCK:
+                try:
+                    probe = test_ssh_host(
+                        alias, data_dir=Path(cfg.data_dir), store=store
+                    )
+                finally:
+                    _clear_ssh_probe_cache(alias)
+                hosts_payload = _ssh_hosts(store, cfg)
             result = {
                 **probe,
                 "hosts": hosts_payload["hosts"],

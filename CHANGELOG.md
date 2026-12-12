@@ -4,6 +4,26 @@ All notable changes to OpenSciDesk are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-12
+
+### Added
+- **Unified Rust Desktop Shell (`scripts/desktop/desktop-rs`)**:
+  - Replaced platform-specific GUI/launcher wrappers (`.NET 8` WinForms/WebView2 C# app on Windows, Swift `WKWebView` app on macOS, and shell launcher on Linux) with a unified Rust application (`OpenSciDesk`) built on `tao`, `wry`, `muda`, and `tray-icon` (macOS/Windows) plus a lightweight zero-GTK Rust process launcher on Linux.
+  - Eliminated the `.NET 8` runtime dependency from the Windows Setup EXE (significantly reducing Windows installer size while keeping WebView2, single-instance focus, tray controls, elevated WSL2 enablement with proper exit-code/reboot handling, exact versioned payload selection, and pre-import SHA-256 rootfs verification).
+- **Slim Desktop Runtime Mode (`OPENSCIDESK_SLIM_RUNTIME`)**:
+  - Added an explicit slim desktop readiness mode so out-of-the-box slim installers can execute Python cells immediately while resolving R and optional scientific packages on demand; `openscidesk doctor --osd-only` now enforces kernel runtime checks consistently with execution admission gates.
+- **UI Improvements in `Settings -> Compute & Servers`**:
+  - Added connection editing for managed SSH servers, custom `IdentityFile` public-key sync, estimated download sizes on optional local package packs, retry buttons on failed installs, and clear surfacing of session kernel restart warnings or errors.
+
+### Fixed
+- **Sandboxed App & User-Site Visibility (`bubblewrap` / `preinstall`)**:
+  - Kept `~/.openscidesk/app` and `~/.openscidesk/pysite` (`PYTHONUSERBASE`) read-only accessible inside the `bubblewrap` mount namespace while keeping databases, tokens, logs, and SSH credentials strictly masked; ensured dynamically created user site-packages are added to `sys.path` and reflected accurately across all four optional UI package presets (`leidenalg`, `igraph`, `pydeseq2`, `scikit-learn`, `rdkit`, etc.).
+- **SSH Config Safety & Remote Host Lifecycle**:
+  - Guarded `~/.ssh/config` writes with file locking, `.bak` backups, malformed-block protection, case-insensitive alias collision checks, whitespace quoting for `IdentityFile`, and strict `.pub` format validation.
+  - Deleting a remote server now removes its persisted runbook and clears cached GPU probe state so deleted servers do not reappear; CPU-only re-probes now clear stale GPU counts cleanly and ignore SSH login banners.
+- **Installer & Release Safety**:
+  - Windows NSIS upgrades now prune older payload archives before unpacking new ones, `bootstrap.sh prepare` installs both `bubblewrap` and `openssh-client`, macOS bundle verification checks `otool -L` linkage across bundled binaries, and `export_public_release.py` rejects unsafe output targets (`/`, `$HOME`, source repo root).
+
 ## [0.3.0] - 2026-12-12
 
 ### Added

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # OpenSciDesk · build the Windows NSIS setup installer (.exe) wrapping:
-#   - native WinForms + WebView2 GUI shell (OpenSciDesk.exe)
+#   - native Rust + WebView2 GUI shell (OpenSciDesk.exe)
 #   - offline Ubuntu 24.04 + bubblewrap WSL2 rootfs (openscidesk-wsl-rootfs-x86_64.tar.gz)
 #   - verified OpenSciDesk Linux payload (OpenSciDesk-<version>-linux-x86_64.tar.gz)
 #
 # Usage:
-#   PAYLOAD=/path/to/OpenSciDesk-0.3.0-linux-x86_64.tar.gz \
+#   PAYLOAD=/abs/path/to/OpenSciDesk-0.4.0-linux-x86_64.tar.gz \
+#   PREBUILT_WIN_EXE=/abs/path/to/OpenSciDesk.exe \
 #     bash scripts/desktop/build_windows_installer.sh
 set -euo pipefail
 
@@ -14,6 +15,7 @@ REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}"
 BUILD="${BUILD:-$REPO_ROOT/.build/desktop-windows-installer}"
 DIST="${DIST:-$REPO_ROOT/dist}"
 WIN_APP_SRC="$REPO_ROOT/scripts/desktop/windows-app"
+RUST_DESKTOP_SRC="$REPO_ROOT/scripts/desktop/desktop-rs"
 WIN_LEGACY_SRC="$REPO_ROOT/scripts/desktop/windows"
 
 PYTHON_BIN="$(command -v python3 || command -v python || true)"
@@ -59,10 +61,8 @@ esac
 OUT_EXE="$DIST/$APP_NAME-$VERSION-windows-$WINARCH-setup.exe"
 STAGE="$BUILD/stage"
 PUBLISH_DIR="$BUILD/publish"
-OBJ_DIR="$BUILD/obj"
-OUT_DIR="$BUILD/out"
+CARGO_TARGET="$BUILD/cargo-target"
 ICO_PATH="$BUILD/OpenSciDesk.ico"
-DOTNET_IMAGE="${DOTNET_IMAGE:-mcr.microsoft.com/dotnet/sdk:8.0}"
 
 echo "== OpenSciDesk Windows NSIS Installer Packaging =="
 echo "  repo    : $REPO_ROOT"
@@ -98,56 +98,79 @@ else
   "$PYTHON_BIN" "$WIN_LEGACY_SRC/make_ico.py" "$(native_path "$REPO_ROOT/assets/app-icon-1024.png")" "$(native_path "$ICO_PATH")"
 fi
 
-# 2) Build OpenSciDesk.exe (native .NET 8 WinForms + WebView2 desktop shell)
-echo "-- [2/6] building OpenSciDesk.exe ($RID) --"
-rm -rf "$PUBLISH_DIR" "$OBJ_DIR" "$OUT_DIR"
-mkdir -p "$PUBLISH_DIR" "$OBJ_DIR" "$OUT_DIR"
+# 2) Build or verify OpenSciDesk.exe (native Rust + WebView2 desktop shell)
+echo "-- [2/6] resolving OpenSciDesk.exe ($RID) --"
+rm -rf "$PUBLISH_DIR"
+mkdir -p "$PUBLISH_DIR" "$CARGO_TARGET"
 
-has_local_windesktop() {
-  command -v dotnet >/dev/null 2>&1 || return 1
-  local line ver base sdk_dir
-  line="$(dotnet --list-sdks 2>/dev/null | grep '^8\.' | head -n 1 || true)"
-  [ -n "$line" ] || return 1
-  ver="${line%% *}"
-  base="$(printf '%s\n' "$line" | sed -n 's/.*\[\(.*\)\].*/\1/p')"
-  [ -n "$ver" ] && [ -n "$base" ] || return 1
-  if command -v cygpath >/dev/null 2>&1; then
-    base="$(cygpath -u "$base")"
-  fi
-  sdk_dir="$base/$ver"
-  [ -d "$sdk_dir/Sdks/Microsoft.NET.Sdk.WindowsDesktop" ]
-}
-
-if has_local_windesktop; then
-  MSYS_NO_PATHCONV=1 dotnet publish "$(native_path "$WIN_APP_SRC/OpenSciDesk.Windows.csproj")" \
-    -c Release -r "$RID" --self-contained true \
-    -p:OpenSciDeskIconPath="$(native_path "$ICO_PATH")" \
-    -p:OpenSciDeskVersion="$VERSION" \
-    -p:DebugType=None -p:DebugSymbols=false \
-    -p:BaseIntermediateOutputPath="$(native_path "$OBJ_DIR")/" \
-    -p:BaseOutputPath="$(native_path "$OUT_DIR")/" \
-    -o "$(native_path "$PUBLISH_DIR")/"
-else
-  REL_BUILD="${BUILD#"$REPO_ROOT"/}"
-  if [ "$REL_BUILD" = "$BUILD" ]; then
-    echo "error: when building via Docker, BUILD must be inside REPO_ROOT ($REPO_ROOT)" >&2
+if [ -n "${PREBUILT_WIN_EXE:-}" ]; then
+  if [ ! -f "$PREBUILT_WIN_EXE" ]; then
+    echo "error: PREBUILT_WIN_EXE does not exist: $PREBUILT_WIN_EXE" >&2
     exit 1
   fi
-  docker run --rm \
-    -v "$REPO_ROOT:/work" \
-    -w /work \
-    "$DOTNET_IMAGE" \
-    dotnet publish scripts/desktop/windows-app/OpenSciDesk.Windows.csproj \
-      -c Release -r "$RID" --self-contained true \
-      -p:OpenSciDeskIconPath="/work/$REL_BUILD/OpenSciDesk.ico" \
-      -p:OpenSciDeskVersion="$VERSION" \
-      -p:DebugType=None -p:DebugSymbols=false \
-      -p:BaseIntermediateOutputPath="/work/$REL_BUILD/obj/" \
-      -p:BaseOutputPath="/work/$REL_BUILD/out/" \
-      -o "/work/$REL_BUILD/publish/"
+  echo "   using prebuilt Windows shell: $PREBUILT_WIN_EXE"
+  if [ -f "$PREBUILT_WIN_EXE.sha256" ]; then
+    expected_sha="$(awk '{print $1}' "$PREBUILT_WIN_EXE.sha256" | head -n 1)"
+    if command -v sha256sum >/dev/null 2>&1; then
+      actual_sha="$(sha256sum "$PREBUILT_WIN_EXE" | awk '{print $1}')"
+    else
+      actual_sha="$(shasum -a 256 "$PREBUILT_WIN_EXE" | awk '{print $1}')"
+    fi
+    if [ -n "$expected_sha" ] && [ "$expected_sha" != "$actual_sha" ]; then
+      echo "error: sha256 mismatch for $PREBUILT_WIN_EXE ($actual_sha != $expected_sha)" >&2
+      exit 1
+    fi
+  fi
+  cp "$PREBUILT_WIN_EXE" "$PUBLISH_DIR/OpenSciDesk.exe"
+else
+  HOST_UNAME="$(uname -s || true)"
+  case "$HOST_UNAME" in
+    MINGW*|MSYS*|CYGWIN*|Windows_NT)
+      export PATH="${HOME:+$HOME/.cargo/bin:}$PATH"
+      if ! command -v cargo >/dev/null 2>&1; then
+        echo "error: cargo toolchain is required to compile OpenSciDesk.exe on Windows" >&2
+        exit 1
+      fi
+      export OPENSCIDESK_ICON_PATH="$(native_path "$ICO_PATH")"
+      export OPENSCIDESK_VERSION="$VERSION"
+      CARGO_HOME_EFF="${CARGO_HOME:-${USERPROFILE:+$USERPROFILE/.cargo}}"
+      [ -z "$CARGO_HOME_EFF" ] && [ -n "${HOME:-}" ] && CARGO_HOME_EFF="$HOME/.cargo"
+      REMAP_FLAGS="--remap-path-prefix=$(native_path "$REPO_ROOT")=/src"
+      if [ -n "${HOME:-}" ]; then
+        REMAP_FLAGS="$REMAP_FLAGS --remap-path-prefix=$(native_path "$HOME")=/builder"
+      fi
+      if [ -n "${USERPROFILE:-}" ] && [ "${USERPROFILE:-}" != "${HOME:-}" ]; then
+        REMAP_FLAGS="$REMAP_FLAGS --remap-path-prefix=$(native_path "$USERPROFILE")=/builder"
+      fi
+      if [ -n "$CARGO_HOME_EFF" ]; then
+        REMAP_FLAGS="$REMAP_FLAGS --remap-path-prefix=$(native_path "$CARGO_HOME_EFF")=/cargo"
+      fi
+      if command -v cygpath >/dev/null 2>&1; then
+        REMAP_FLAGS="$REMAP_FLAGS --remap-path-prefix=$(cygpath -w "$REPO_ROOT")=/src"
+        [ -n "${HOME:-}" ] && REMAP_FLAGS="$REMAP_FLAGS --remap-path-prefix=$(cygpath -w "$HOME")=/builder"
+        [ -n "${USERPROFILE:-}" ] && [ "${USERPROFILE:-}" != "${HOME:-}" ] && REMAP_FLAGS="$REMAP_FLAGS --remap-path-prefix=$(cygpath -w "$USERPROFILE")=/builder"
+        [ -n "$CARGO_HOME_EFF" ] && REMAP_FLAGS="$REMAP_FLAGS --remap-path-prefix=$(cygpath -w "$CARGO_HOME_EFF")=/cargo"
+      fi
+      export RUSTFLAGS="$REMAP_FLAGS${RUSTFLAGS:+ $RUSTFLAGS}"
+      MSYS_NO_PATHCONV=1 cargo build --release \
+        --manifest-path "$(native_path "$RUST_DESKTOP_SRC/Cargo.toml")" \
+        --target x86_64-pc-windows-msvc \
+        --target-dir "$(native_path "$CARGO_TARGET")"
+      BUILT_EXE="$CARGO_TARGET/x86_64-pc-windows-msvc/release/OpenSciDesk.exe"
+      if [ ! -f "$BUILT_EXE" ]; then
+        BUILT_EXE="$CARGO_TARGET/release/OpenSciDesk.exe"
+      fi
+      cp "$BUILT_EXE" "$PUBLISH_DIR/OpenSciDesk.exe"
+      ;;
+    *)
+      echo "error: cross-compiling OpenSciDesk.exe on $HOST_UNAME is unsupported without PREBUILT_WIN_EXE=/abs/path/to/OpenSciDesk.exe" >&2
+      exit 1
+      ;;
+  esac
 fi
 
 test -f "$PUBLISH_DIR/OpenSciDesk.exe"
+sha256_file "$PUBLISH_DIR/OpenSciDesk.exe"
 
 # 3) Resolve Linux payload + minimal WSL2 rootfs
 echo "-- [3/6] resolving WSL2 rootfs and Linux payload --"
