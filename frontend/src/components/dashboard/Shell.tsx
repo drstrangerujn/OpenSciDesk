@@ -1,4 +1,5 @@
 import { NotificationBell } from "../attention/NotificationBell";
+import { lazy, Suspense } from "preact/compat";
 import { useEffect } from "preact/hooks";
 import { HistoryLoadStatus } from "../../features/messages/components";
 import { finishArtifactsBoot } from "../../features/artifacts/boot";
@@ -8,7 +9,6 @@ import { projectFilesCopy } from "../../features/sessions/copy";
 import { browseProjectFolder } from "../../features/sessions/project-files";
 import { localProjectFolders } from "../../stores/capabilities";
 import { dashProjectView, setDashProjectView } from "../../features/sessions/dashboard-folders";
-import { DashActivity } from "./DashActivity";
 import { DashRunStrip } from "./DashRunStrip";
 import { useSideNavActive } from "./sideNavActive";
 import { dashT } from "./copy";
@@ -17,21 +17,21 @@ import { EffortSelect, ModelSelect } from "./ModelSelect";
 import { DualSlotBar } from "../../features/osd/DualSlotBar";
 import { OsdInspector, OsdInspectorToolbar } from "../../features/osd/OsdInspector";
 import { osdOverlay, WorkbenchOverlays } from "../../features/osd/WorkbenchOverlays";
-import { installWorkbenchMotion } from "../../features/motion/install";
-import { ReadingRingMenu } from "../../features/motion/ReadingRingMenu";
+import { customizeExpertMode } from "../../features/customize/state";
 import "./dashboard.css";
 import "../../styles/osd.css";
-import "../../styles/motion.css";
-import "../../styles/palettes.css";
+
+// Bundle split: the activity heatmap and its charts load on first Expert use.
+const DashActivity = lazy(() => import("./DashActivity").then((m) => ({ default: m.DashActivity })));
 
 export function Shell() {
   const navActive = useSideNavActive();
   const navClass = (id: string) => "side-nav-item" + (navActive === id ? " active" : "");
   const navCurrent = (id: string) => (navActive === id ? "true" : undefined);
   const viewMode = dashProjectView.value;
+  const expert = customizeExpertMode.value;
   useEffect(() => {
     void finishArtifactsBoot(bindWorkbench());
-    return installWorkbenchMotion();
   }, []);
   // The first view waits for the locale chunks. Painting the dashboard in the
   // meantime put a deep link on the wrong screen for the whole wait, so a path
@@ -57,20 +57,10 @@ export function Shell() {
           <div class="dash-brand">
             <div class="wordmark">
               <span class="wm-title">OpenSciDesk</span>
-              <span class="wm-beta">Beta</span>
             </div>
-            <span id="dash-running-count" class="running-count hidden" />
           </div>
           <div class="dash-actions">
             <NotificationBell />
-            <div class="lang-seg" role="group" aria-label="Language / 语言">
-              <button class="lang-btn" data-lang="zh" type="button">
-                中文
-              </button>
-              <button class="lang-btn" data-lang="en" type="button">
-                EN
-              </button>
-            </div>
             <button
               id="dash-theme"
               class="icon-ghost lg"
@@ -102,11 +92,13 @@ export function Shell() {
                 <span class="ic" data-icon="plus" data-icon-size="16" />
                 <span data-i18n="palette.action.newProject">New project</span>
               </button>
-              <button id="dash-import-operon" class="outline-btn" type="button" aria-haspopup="dialog"
-                onClick={() => { osdOverlay.value = "import"; }}>
-                <span class="ic" data-icon="download" data-icon-size="16" />
-                <span><DashText k="dash.hero.importHistory" /></span>
-              </button>
+              {expert ? (
+                <button id="dash-import-operon" class="outline-btn" type="button" aria-haspopup="dialog"
+                  onClick={() => { osdOverlay.value = "import"; }}>
+                  <span class="ic" data-icon="download" data-icon-size="16" />
+                  <span><DashText k="dash.hero.importHistory" /></span>
+                </button>
+              ) : null}
               <button id="dash-import-session" class="outline-btn" type="button">
                 <span class="ic" data-icon="cloud-upload" data-icon-size="16" />
                 <span data-i18n="sessionPackage.import">Import session</span>
@@ -121,7 +113,6 @@ export function Shell() {
           </div>
         </section>
         <DashRunStrip />
-        <section id="dash-running" class="dash-running hidden" />
         <div class="dash-grid">
           <section class="dash-col">
             <div class="col-title">
@@ -174,7 +165,7 @@ export function Shell() {
             <div id="dash-sessions" class="dash-card" />
           </section>
         </div>
-        <DashActivity />
+        <Suspense fallback={null}>{expert ? <DashActivity /> : null}</Suspense>
       </div>
 
       <div id="workspace" class="workspace hidden">
@@ -224,11 +215,13 @@ export function Shell() {
               <span class="ic" data-icon="files" data-icon-size="16" />
               <span data-i18n="ws.nav.files">Files</span>
             </button>
-            <button id="osd-archive-btn" class={navClass("archive")} aria-current={navCurrent("archive")} aria-haspopup="dialog"
-              onClick={() => { osdOverlay.value = "archive"; }}>
-              <span class="ic" data-icon="book" data-icon-size="16" />
-              <span><DashText k="dash.nav.archive" /></span>
-            </button>
+            {expert ? (
+              <button id="osd-archive-btn" class={navClass("archive")} aria-current={navCurrent("archive")} aria-haspopup="dialog"
+                onClick={() => { osdOverlay.value = "archive"; }}>
+                <span class="ic" data-icon="book" data-icon-size="16" />
+                <span><DashText k="dash.nav.archive" /></span>
+              </button>
+            ) : null}
             <button id="osd-jobs-btn" class={navClass("jobs")} aria-current={navCurrent("jobs")} aria-haspopup="dialog"
               onClick={() => { osdOverlay.value = "jobs"; }}>
               <span class="ic" data-icon="server" data-icon-size="16" />
@@ -236,35 +229,6 @@ export function Shell() {
             </button>
           </nav>
           <div id="session-list" class="session-list" />
-          <div class="side-foot">
-            <button
-              id="settings-gear"
-              class="icon-ghost"
-              data-i18n-title="common.settings"
-              title="设置"
-              data-icon="settings"
-              data-icon-size="20"
-              type="button"
-            />
-            <button
-              id="ws-theme"
-              class="icon-ghost"
-              data-i18n-title="theme.toggle"
-              title="主题"
-              data-icon="moon"
-              data-icon-size="20"
-              aria-label="Theme"
-              type="button"
-            />
-            <div class="lang-seg" role="group" aria-label="Language / 语言">
-              <button class="lang-btn" data-lang="zh" type="button">
-                中文
-              </button>
-              <button class="lang-btn" data-lang="en" type="button">
-                EN
-              </button>
-            </div>
-          </div>
         </aside>
 
         <main id="main">
@@ -351,7 +315,6 @@ export function Shell() {
                   最新
                 </span>
               </button>
-              <ReadingRingMenu />
               <div class="notebook">
                 <div class="nb-tray">
                   <div class="nb-head">
@@ -419,7 +382,7 @@ export function Shell() {
                       />
                       <div class="nb-model">
                         <ModelSelect />
-                        <EffortSelect />
+                        {expert ? <EffortSelect /> : null}
                       </div>
                       <button
                         id="send-btn"

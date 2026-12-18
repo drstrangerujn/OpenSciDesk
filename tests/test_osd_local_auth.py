@@ -86,6 +86,19 @@ def test_direct_local_browser_auto_signs_in_only_without_proxy_or_password(
         assert "openai4s url" not in body
         assert "action=/auth/local-login" in body
 
+        # Subresource / iframe fetch must NOT auto-sign in on loopback
+        status, _, _ = _req(
+            port,
+            "GET",
+            "/",
+            headers={
+                "Host": f"127.0.0.1:{port}",
+                "Accept": "text/html,application/xhtml+xml,*/*",
+                "Sec-Fetch-Dest": "iframe",
+            },
+        )
+        assert status == 401
+
         # API script without cookie must still be 401 JSON
         status, _, raw_api = _req(
             port,

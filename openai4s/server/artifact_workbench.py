@@ -20,6 +20,14 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
+from openai4s.server.preview_engine import (
+    BoundedDiff,
+    PreviewCache,
+    PreviewKey,
+    PreviewResult,
+    TableMaterializationCache,
+)
+
 KETCHER_VERSION = "3.7.0"
 KETCHER_VENDOR = Path(__file__).resolve().parent / "webui" / "vendor" / "ketcher"
 _LOCATOR_FIELDS = {
@@ -497,9 +505,55 @@ def read_parquet_rows(path: Path) -> list[list[str]]:
     return rows
 
 
-def unified_diff(old: str, new: str, *, from_label: str, to_label: str) -> str:
-    import difflib
+#: Rendered diffs use the prefix/suffix-trimmed O(n) renderer. The byte, line
+#: and output caps sit above the historical guards (8 MiB / 50k lines per
+#: version) so a diff that passed those guards is never summarised here; only
+#: a NUL-bearing (binary) input falls back to the compact JSON summary.
+_WORKBENCH_DIFF = BoundedDiff(
+    max_bytes=MAX_WORKBENCH_DIFF_BYTES_PER_VERSION + (1 << 20),
+    max_lines=MAX_WORKBENCH_DIFF_LINES_PER_VERSION,
+    max_out=4 * MAX_WORKBENCH_DIFF_BYTES_PER_VERSION,
+    context=3,
+)
+#: Bounded LRU of rendered workbench diff payloads, keyed by version pair.
+_DIFF_CACHE = PreviewCache(max_entries=256, max_bytes=32 << 20)
+#: Bounded cache of materialized workbench tables, keyed by
+#: ``(f"ver:{version_id}", sheet selection, parse bounds)``.
+WORKBENCH_TABLE_CACHE = TableMaterializationCache(
+    max_entries=32, max_bytes=64 << 20, query_cache_entries=128
+)
 
+
+def _table_parse_bounds() -> tuple[int, ...]:
+    """Bounds a cached parse was produced under.
+
+    Tests (and operators) may retighten these caps between requests; a cached
+    table parsed under different bounds is a different parse.
+    """
+
+    return (
+        MAX_WORKBENCH_ARTIFACT_BYTES,
+        MAX_WORKBENCH_TABLE_ROWS,
+        MAX_WORKBENCH_TABLE_COLUMNS,
+        MAX_WORKBENCH_TABLE_CELLS,
+        MAX_WORKBENCH_PARQUET_ROW_GROUPS,
+        MAX_WORKBENCH_PARQUET_DECODED_BYTES,
+    )
+
+
+def _table_entry_size(entry) -> int:
+    """Rough resident size of one ``_table_rows`` result."""
+
+    _resolved, _name, rows, _checksum, _info = entry
+    size = 256
+    for row in rows:
+        size += 56 + 8 * len(row)
+        for cell in row:
+            size += len(str(cell)) + 41
+    return size
+
+
+def unified_diff(old: str, new: str, *, from_label: str, to_label: str) -> str:
     def line_count(text: str) -> int:
         if not text:
             return 0
@@ -531,14 +585,16 @@ def unified_diff(old: str, new: str, *, from_label: str, to_label: str) -> str:
             "diff input exceeds "
             f"{MAX_WORKBENCH_DIFF_LINES_PER_VERSION} lines per version"
         )
-    return "".join(
-        difflib.unified_diff(
-            old.splitlines(keepends=True),
-            new.splitlines(keepends=True),
-            fromfile=from_label,
-            tofile=to_label,
-        )
+    payload, _content_type = _WORKBENCH_DIFF.unified(
+        old.encode("utf-8", "replace"),
+        new.encode("utf-8", "replace"),
+        str(from_label),
+        str(to_label),
     )
+    if not payload:
+        # Identical inputs render as an empty diff, exactly as difflib did.
+        return ""
+    return payload.decode("utf-8", "replace")
 
 
 def parse_molfile(text: str) -> dict[str, Any] | None:
@@ -1213,9 +1269,29 @@ class ArtifactWorkbenchService:
         sheet: str | None = None,
     ) -> dict[str, Any]:
         artifact = self._artifact(artifact_id)
-        resolved, name, rows, _checksum, info = self._table_rows(
-            artifact, version_id, _selected_sheet(sheet, filters)
-        )
+        selection = _selected_sheet(sheet, filters)
+        # The resolved version is knowable without re-reading the snapshot:
+        # an explicit id is enforced to resolve to itself, and the default is
+        # the artifact's current latest. Immutable snapshots make the parse
+        # reusable, so repeat pages/sorts/filters skip the decode entirely.
+        requested = str(version_id or "")
+        resolved_hint = requested or str(artifact.get("latest_version_id") or "")
+        cacheable = bool(resolved_hint)
+        if cacheable:
+            entry = WORKBENCH_TABLE_CACHE.parsed_entry(
+                (
+                    f"ver:{resolved_hint}",
+                    str(selection or "0"),
+                    _table_parse_bounds(),
+                ),
+                lambda: self._table_rows(artifact, version_id, selection),
+                measure=_table_entry_size,
+            )
+            resolved, name, rows, _checksum, info = entry
+        else:
+            resolved, name, rows, _checksum, info = self._table_rows(
+                artifact, version_id, selection
+            )
         result = query_table(
             rows,
             sort=sort,
@@ -1363,6 +1439,22 @@ class ArtifactWorkbenchService:
         newest = versions[0]["version_id"]
         left_id = from_version or oldest
         right_id = to_version or newest
+        # Both sides are immutable snapshots, so a rendered pair is reusable.
+        # The current read caps are part of the key: a caller (or test) that
+        # retightens them must observe the tightened refusal, not a cache hit.
+        key = PreviewKey(
+            "workbench-diff",
+            f"{left_id}|{right_id}",
+            0,
+            0,
+            (
+                MAX_WORKBENCH_DIFF_BYTES_PER_VERSION,
+                MAX_WORKBENCH_DIFF_LINES_PER_VERSION,
+            ),
+        )
+        cached = _DIFF_CACHE.get(key)
+        if cached is not None:
+            return json.loads(cached.body.decode("utf-8"))
         left = self._bytes(
             artifact,
             left_id,
@@ -1373,7 +1465,7 @@ class ArtifactWorkbenchService:
             right_id,
             max_bytes=MAX_WORKBENCH_DIFF_BYTES_PER_VERSION,
         ).decode("utf-8", "replace")
-        return {
+        result = {
             "artifact_id": artifact_id,
             "from_version_id": left_id,
             "to_version_id": right_id,
@@ -1382,14 +1474,36 @@ class ArtifactWorkbenchService:
                 left, right, from_label=str(left_id), to_label=str(right_id)
             ),
         }
+        encoded = json.dumps(result, ensure_ascii=False).encode("utf-8")
+        _DIFF_CACHE.put(key, PreviewResult(encoded, "application/json", key.etag()))
+        return result
 
     def save_structure(
-        self, artifact_id: str, *, content: str, fmt: str = "mol"
+        self,
+        artifact_id: str,
+        *,
+        content: str,
+        fmt: str = "mol",
+        expected_version_id: str | None = None,
     ) -> dict[str, Any]:
         artifact = self._artifact(artifact_id)
         text = str(content or "")
         summary = structure_summary(text, artifact.get("filename") or f"struct.{fmt}")
         current_id = artifact.get("latest_version_id")
+        if expected_version_id is not None:
+            expected = str(expected_version_id).strip()
+            if not expected:
+                raise WorkbenchError(
+                    400,
+                    "expected_version_id must be a nonempty string",
+                    "invalid_query",
+                )
+            if expected != current_id:
+                raise WorkbenchError(
+                    409,
+                    "artifact changed before structure save",
+                    "artifact_conflict",
+                )
         current = self.store.version_meta(current_id) if current_id else None
         digest = checksum_text(text)
         if current and current.get("checksum") == digest:
@@ -1435,20 +1549,28 @@ class ArtifactWorkbenchService:
             "structure": summary,
         }
 
-    def pdf_text(self, artifact_id: str) -> dict[str, Any]:
+    def pdf_text(
+        self, artifact_id: str, *, version_id: str | None = None
+    ) -> dict[str, Any]:
         artifact = self._artifact(artifact_id)
-        pages = extract_pdf_text(self._bytes(artifact))
+        resolved_version_id, snapshot = self._version_snapshot(artifact, version_id)
+        pages = extract_pdf_text(_bounded_snapshot_bytes(snapshot))
         return {
             "artifact_id": artifact_id,
-            "version_id": artifact.get("latest_version_id"),
+            "version_id": resolved_version_id,
             "pages": pages,
         }
 
-    def html_outline(self, artifact_id: str) -> dict[str, Any]:
+    def html_outline(
+        self, artifact_id: str, *, version_id: str | None = None
+    ) -> dict[str, Any]:
         artifact = self._artifact(artifact_id)
-        outline = html_outline(self._bytes(artifact).decode("utf-8", "replace"))
+        resolved_version_id, snapshot = self._version_snapshot(artifact, version_id)
+        outline = html_outline(
+            _bounded_snapshot_bytes(snapshot).decode("utf-8", "replace")
+        )
         return {
             "artifact_id": artifact_id,
-            "version_id": artifact.get("latest_version_id"),
+            "version_id": resolved_version_id,
             "elements": outline,
         }

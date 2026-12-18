@@ -177,4 +177,38 @@ describe("confirmed capture attribution", () => {
       expect(cell.output_artifacts).toEqual([{ filename: "plot.png", artifact_id: "a", version_id: "v1", url: "/api/v1/artifacts/versions/v1" }]);
     }
   });
+
+  it("routes live artifact_created updates through ViewerHost instead of calling renderViewer()", async () => {
+    resetStoreFields();
+    const { setRenderViewerImpl } = await import("./ui");
+    const { getViewerHost, destroyAllViewerHosts, PRIMARY_PANE, viewerSnapshot } = await import("./viewer-session");
+    const { createMemoryDomAdapter } = await import("./viewer-core/viewer_host.mjs");
+    const renderSpy = vi.fn();
+    setRenderViewerImpl(renderSpy);
+    const dom = createMemoryDomAdapter();
+    const container = dom.createContainer("dock");
+    let updates = 0;
+    const host = getViewerHost(PRIMARY_PANE, container, () => ({
+      id: "image",
+      mount() {},
+      update() { updates += 1; },
+    }), { dom })!;
+    try {
+      await host.open({ artifactId: "fig-1", tabKey: "fig-1", versionId: "v1", rendererId: "image" });
+      dockArtifact.value = { id: "fig-1", filename: "fig.png", version_id: "v1" };
+      activeTab.value = "fig-1";
+      artifactCreatedSideEffects({
+        type: "artifact_created",
+        artifact: { id: "fig-1", filename: "fig.png", version_id: "v2" },
+      });
+      await host.whenIdle();
+      expect(renderSpy).not.toHaveBeenCalled();
+      expect(updates).toBe(1);
+      expect(viewerSnapshot(PRIMARY_PANE)?.committedTarget?.versionId).toBe("v2");
+    } finally {
+      setRenderViewerImpl(null);
+      destroyAllViewerHosts();
+      resetStoreFields();
+    }
+  });
 });

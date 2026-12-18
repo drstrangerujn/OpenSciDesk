@@ -537,6 +537,37 @@ html:lang(zh) .d-row .d-meta { font-size: 13px; line-height: 1.5; }
 .osd-latex-split { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 10px; align-items: start; }
 .osd-latex-split textarea { font: 12px/1.6 var(--mono, monospace); }
 .osd-math-block { display: block; overflow: auto; padding-block: 6px; text-align: center; }
+.osd-latex-actions { align-items: end; }
+.osd-latex-conflict { display: grid; gap: 6px; margin-block: 8px; }
+.osd-latex-conflict p { margin: 0; }
+.osd-latex-preview { min-height: 18rem; }
+.osd-latex-block { cursor: pointer; border-inline-start: 2px solid transparent; padding-inline: 6px; scroll-margin-block: 8px; }
+.osd-latex-block:hover { border-color: var(--osd-rule); }
+.osd-latex-block + .osd-latex-block { margin-top: 8px; }
+.osd-latex-block[data-active-block="true"] { border-inline-start-color: var(--osd-cobalt); background: var(--osd-cobalt-wash); }
+.osd-latex-number { color: var(--osd-muted); font-variant-numeric: tabular-nums; }
+.osd-latex-title-block { text-align: center; margin-bottom: 1.2em; }
+.osd-latex-title-block h2 { margin: 0 0 0.4em; }
+.osd-latex-byline { margin: 0; color: var(--osd-muted); }
+.osd-latex-equation { display: flex; align-items: center; gap: 8px; overflow-x: auto; }
+.osd-latex-equation > .osd-math-block { flex: 1 1 auto; }
+.osd-latex-eq-numbers { display: inline-flex; gap: 6px; flex: none; color: var(--osd-muted); font: 400 13px var(--osd-display); }
+.osd-latex-figure, .osd-latex-table { display: grid; gap: 6px; justify-items: center; margin: 10px 0; }
+.osd-latex-figure-img, .osd-pdf-page-img { display: block; max-width: 100%; height: auto; border: 1px solid var(--osd-rule); border-radius: 4px; background: #fff; }
+.osd-latex-table table { width: 100%; border-collapse: collapse; font-size: 0.95em; }
+.osd-latex-table th, .osd-latex-table td { padding: 5px 8px; border-bottom: 1px solid var(--osd-rule); text-align: left; }
+.osd-latex-figure figcaption, .osd-latex-table figcaption { text-align: center; color: var(--osd-muted); font-size: 0.9em; }
+.osd-latex-code { margin: 0; padding: 10px 12px; overflow: auto; border: 1px solid var(--osd-rule); border-radius: 6px; background: var(--osd-canvas); font: 12px/1.6 var(--mono, monospace); white-space: pre; }
+.osd-latex-diagnostics { display: grid; gap: 4px; margin-block: 8px; }
+.osd-latex-diagnostic { justify-self: start; display: flex; gap: 8px; text-align: left; white-space: normal; }
+.osd-latex-diagnostic[data-severity="error"] { border-color: var(--osd-amber); color: var(--osd-amber); }
+.osd-latex-pdf-result { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block: 8px; }
+.osd-pdf-page-img { width: 100%; margin-block: 8px 12px; }
+.osd-finding-linked:focus-visible { border-color: var(--osd-cobalt); outline: 2px solid var(--osd-cobalt); outline-offset: 2px; }
+.osd-docx-diff { padding: 6px 8px; border: 1px solid var(--osd-rule); border-radius: 6px; background: var(--osd-canvas); font-size: 13px; line-height: 1.6; }
+.osd-docx-diff p { margin: 4px 0 0; white-space: pre-wrap; }
+.osd-docx-diff del { color: var(--osd-amber); background: var(--osd-amber-wash); text-decoration: line-through; }
+.osd-docx-diff ins { color: var(--osd-teal); background: var(--osd-teal-wash); text-decoration: none; }
 
 @media (max-width: 600px) {
   .osd-popover { inset-inline-start: auto; inset-inline-end: 0; }

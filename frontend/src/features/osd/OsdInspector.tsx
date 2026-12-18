@@ -13,14 +13,24 @@ import { OPEN_RICH_DOC_EVENT, setActiveTab } from "../artifacts/ui";
 import { osd, type Anchor, type Finding, type GateReceipt, type ReviewReceipt, type Scope, type ScienceExport, type ScienceExportInclude } from "./api";
 import { isInternalPlumbingFilename } from "../artifacts/files-index";
 import { showInternalArtifacts } from "../artifacts/state";
-import { DocxViewerEditor, focusAnchor } from "./DocxViewerEditor";
-import { LineagePane } from "./LineagePane";
-import { PdfPageViewer } from "./PdfPageViewer";
 import { plainCopy } from "./plain-copy";
-import { ReviewPane } from "./ReviewPane";
 import { Feedback, Section, useAction, useRead, workspaceScope } from "./ui";
 
+// Bundle split: the heavy panes and document viewers load on first use,
+// mirroring LatexSplitEditor. `focusAnchor` is inlined below (D6) so this
+// module does not statically reach DocxViewerEditor at all and the editor
+// really is a separate chunk.
 const LatexSplitEditor = lazy(() => import("./LatexSplitEditor").then((module) => ({ default: module.LatexSplitEditor })));
+const ReviewPane = lazy(() => import("./ReviewPane").then((module) => ({ default: module.ReviewPane })));
+const LineagePane = lazy(() => import("./LineagePane").then((module) => ({ default: module.LineagePane })));
+const DocxViewerEditor = lazy(() => import("./DocxViewerEditor").then((module) => ({ default: module.DocxViewerEditor })));
+const PdfPageViewer = lazy(() => import("./PdfPageViewer").then((module) => ({ default: module.PdfPageViewer })));
+
+/** Focus and scroll a located anchor, as DocxViewerEditor.focusAnchor does. */
+function focusAnchor(target: HTMLElement | null | undefined) {
+  target?.focus({ preventScroll: true });
+  target?.scrollIntoView?.({ block: "nearest" });
+}
 
 const MODES = [
   ["notebook", "dock-notebook"],
@@ -97,6 +107,10 @@ function InspectorSession({ scope }: { scope: Scope }) {
 
   // The WS review lane pings `osd:review-updated`; refresh the record from the
   // payload at once and top it up from the persisted receipt in the background.
+  // D7: one controller spans the events — each ping aborts the previous
+  // top-up so a slow earlier response can never overwrite a newer state, and
+  // unmount (or a session change) aborts whatever is still in flight.
+  const reviewTopUp = useRef<AbortController | undefined>(undefined);
   useEffect(() => {
     const sessionId = scope.session_id;
     if (!sessionId) return;
@@ -122,7 +136,9 @@ function InspectorSession({ scope }: { scope: Scope }) {
           ...(record.gate_receipt ? { gate_receipt: record.gate_receipt as GateReceipt } : {}),
         } as ReviewReceipt));
       }
+      reviewTopUp.current?.abort();
       const controller = new AbortController();
+      reviewTopUp.current = controller;
       void osd.review.sessionLatest(sessionId, controller.signal).then(
         (receipt) => { if (!controller.signal.aborted) setReview(receipt); },
         () => { /* an unreviewed or re-scoped session keeps the partial state */ },
@@ -131,6 +147,8 @@ function InspectorSession({ scope }: { scope: Scope }) {
     window.addEventListener("osd:review-updated", onReviewUpdated);
     return () => {
       window.removeEventListener("osd:review-updated", onReviewUpdated);
+      reviewTopUp.current?.abort();
+      reviewTopUp.current = undefined;
     };
   }, [scope.session_id]);
 
@@ -148,7 +166,18 @@ function InspectorSession({ scope }: { scope: Scope }) {
   }, []);
 
   function jump(anchor: Anchor, source?: string) {
-    if (anchor.kind === "csv_cell") return;
+    const locatorKinds = new Set(["csv_cell", "image", "figure", "table", "chart", "matrix", "mol"]);
+    if (locatorKinds.has(anchor.kind)) {
+      // ReviewPane already dispatches csv_cell with resolveAnchor; other
+      // artifact locators are revealed by the Files/Viewer islands.
+      if (anchor.kind !== "csv_cell") {
+        const file = !anchor.artifact_id ? candidateFile(files, anchor.target) : undefined;
+        window.dispatchEvent(new CustomEvent("osd:reveal-locator", {
+          detail: file ? { ...anchor, artifact_id: file.artifact_id ?? file.id } : anchor,
+        }));
+      }
+      return;
+    }
     const type = anchor.kind === "docx_paragraph" ? "docx" : anchor.kind === "pdf_page" ? "pdf" : "markdown";
     setSelection({
       type, path: anchor.target, source, anchor,
@@ -163,14 +192,18 @@ function InspectorSession({ scope }: { scope: Scope }) {
         selection={selection} choose={setSelection} review={review} />}
     </div>
     <div id="dock-osd-review" class={`dock-pane${tab === "osd-review" ? "" : " hidden"}`}>
-      {shouldMount("osd-review") && <ReviewPane scope={scope} result={review} onResult={setReview}
-        onJump={jump} resolveAnchor={(anchor) => {
-          const file = !anchor.artifact_id && candidateFile(files, anchor.target);
-          return file ? { ...anchor, artifact_id: file.artifact_id ?? file.id } : anchor;
-        }} files={files.map((row) => row.filename ?? "").filter(Boolean)} visible={opened && tab === "osd-review"} />}
+      {shouldMount("osd-review") && <Suspense fallback={<Feedback busy />}>
+        <ReviewPane scope={scope} result={review} onResult={setReview}
+          onJump={jump} skipInitialFetch resolveAnchor={(anchor) => {
+            const file = !anchor.artifact_id && candidateFile(files, anchor.target);
+            return file ? { ...anchor, artifact_id: file.artifact_id ?? file.id } : anchor;
+          }} files={files.map((row) => row.filename ?? "").filter(Boolean)} visible={opened && tab === "osd-review"} />
+      </Suspense>}
     </div>
     <div id="dock-osd-lineage" class={`dock-pane${tab === "osd-lineage" ? "" : " hidden"}`}>
-      {shouldMount("osd-lineage") && <LineagePane scope={scope} files={files} selected={selectedInSession} />}
+      {shouldMount("osd-lineage") && <Suspense fallback={<Feedback busy />}>
+        <LineagePane scope={scope} files={files} selected={selectedInSession} />
+      </Suspense>}
     </div>
     <AsideDrawer scope={scope} visible={opened} />
   </>;
@@ -192,7 +225,10 @@ function RichViewer({ scope, files, selected, selection, choose, review }: {
     ? { session_id: file.root_frame_id, project_id: file.project_id ?? undefined }
     : scope;
   const doc = active ? { ...fileScope, path: active.path, artifact_id: file?.id, version_id: file?.version_id ?? file?.latest_version_id ?? undefined } : undefined;
-  const viewerKey = doc ? JSON.stringify(doc) : "";
+  // D5: `version_id` stays in the props (the viewer reads that exact version)
+  // but is excluded from the key — an incoming agent version must not remount
+  // the open editor and wipe edits that are not saved yet.
+  const viewerKey = active ? JSON.stringify({ ...fileScope, path: active.path, artifact_id: file?.id }) : "";
   const [draft, setDraft] = useState<{ key: string; value: string }>();
   const path = draft?.key === viewerKey ? draft.value : active?.path ?? "";
   const type = documentType(path);
@@ -224,16 +260,20 @@ function RichViewer({ scope, files, selected, selection, choose, review }: {
     </form>
     {active && doc && <div class="osd-document">
       <h3>{active.path}</h3>
-      {active.type === "docx" && <DocxViewerEditor key={viewerKey} document={doc} index={active.anchor?.index} jump={active.jump} />}
-      {active.type === "pdf" && <PdfPageViewer key={viewerKey} document={doc} page={active.anchor?.index} jump={active.jump} />}
-      {active.type === "latex" && <SourceViewer key={viewerKey} selection={active} />}
-      {active.type === "markdown" && <SourceViewer key={viewerKey} selection={active} />}
+      {active.type === "docx" && <Suspense fallback={<Feedback busy />}>
+        <DocxViewerEditor key={viewerKey} document={doc} index={active.anchor?.index} jump={active.jump} />
+      </Suspense>}
+      {active.type === "pdf" && <Suspense fallback={<Feedback busy />}>
+        <PdfPageViewer key={viewerKey} document={doc} page={active.anchor?.index} jump={active.jump} />
+      </Suspense>}
+      {active.type === "latex" && <SourceViewer key={viewerKey} selection={active} scope={scope} files={files} />}
+      {active.type === "markdown" && <SourceViewer key={viewerKey} selection={active} scope={scope} files={files} />}
     </div>}
     <ScienceExportButton scope={scope} review={review} />
   </div>;
 }
 
-function SourceViewer({ selection }: { selection: Selection }) {
+function SourceViewer({ selection, scope, files }: { selection: Selection; scope: Scope; files: ArtifactRow[] }) {
   const file = selection.file;
   const read = useRead((signal) => fetchArtifactText(artUrl(file!), { signal, maxBytes: 500_000 }), file ? artifactTabKey(file) : null);
   const source = selection.source ?? read.data;
@@ -250,7 +290,8 @@ function SourceViewer({ selection }: { selection: Selection }) {
   });
   if (read.busy || read.error) return <Feedback busy={read.busy} error={read.error} retry={read.error ? read.reload : undefined} />;
   if (selection.type === "latex") return <Suspense fallback={<Feedback busy />}>
-    <LatexSplitEditor filename={selection.path} initial={source} />
+    <LatexSplitEditor filename={selection.path} initial={source}
+      artifact={selection.file} sessionId={scope.session_id} files={files} />
   </Suspense>;
   if (source == null) return <p class="osd-muted">{plainCopy("osd.docs.notFound")}</p>;
   if (anchor == null) return <div ref={shellRef} class="osd-reading-shell">

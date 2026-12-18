@@ -6,6 +6,7 @@ import { artifactCreatedSideEffects } from "./events";
 import { loadArtifacts, setRenderConversationArtifactsImpl, setRenderFilesGridImpl } from "./load";
 import { renderSheet } from "./sheet";
 import {
+  bindDockDropZone,
   consumeArtifactDeepLink,
   dockClose,
   dockToggle,
@@ -69,6 +70,7 @@ export async function finishArtifactsBoot(
 ): Promise<void> {
   if (typeof document === "undefined") return;
   bindFilesButton();
+  bindDockDropZone();
   mountFilesPanel();
   await initialView;
   await consumeArtifactDeepLink();

@@ -49,26 +49,51 @@ export function apiErrorText(e: unknown): string {
   return err && err.requestId ? `${msg} [${err.requestId}]` : msg;
 }
 
+export const API_TIMEOUT_MS = 20_000;
+
 /**
  * app.js:111-118. `p` must be an internal same-origin API path.
+ * A caller-provided signal owns cancellation; otherwise requests get a default
+ * 20 s timeout so a stalled daemon cannot leave the UI waiting forever.
  */
 export async function api(p: string, o: RequestInit = {}): Promise<unknown> {
   if (typeof p !== "string" || p[0] !== "/" || p[1] === "/") {
     throw new Error("invalid api path");
   }
-  const r = await artifactsFetch(API + p, {
-    headers: { "content-type": "application/json" },
-    ...o,
-  });
-  const text = await r.text();
-  let j: unknown = null;
-  try {
-    j = text ? JSON.parse(text) : null;
-  } catch {
-    j = text;
+  let signal = o.signal;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  if (!signal) {
+    if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+      try {
+        signal = AbortSignal.timeout(API_TIMEOUT_MS);
+      } catch {
+        signal = undefined;
+      }
+    }
+    if (!signal) {
+      const controller = new AbortController();
+      timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
+      signal = controller.signal;
+    }
   }
-  if (!r.ok) throw new ApiError(j, r.status);
-  return j;
+  try {
+    const r = await artifactsFetch(API + p, {
+      headers: { "content-type": "application/json" },
+      ...o,
+      ...(signal ? { signal } : {}),
+    });
+    const text = await r.text();
+    let j: unknown = null;
+    try {
+      j = text ? JSON.parse(text) : null;
+    } catch {
+      j = text;
+    }
+    if (!r.ok) throw new ApiError(j, r.status);
+    return j;
+  } finally {
+    if (timer != null) clearTimeout(timer);
+  }
 }
 
 export function asArtifactList(value: unknown): ArtifactRow[] {
@@ -423,7 +448,8 @@ async function readArtifactText(
   options: ArtifactReadOptions,
   prefix: boolean,
   binary = false,
-): Promise<{ text: string; bytes: number; truncated: boolean; raw?: Uint8Array }> {
+  blobType: string | null = null,
+): Promise<{ text: string; bytes: number; truncated: boolean; raw?: Uint8Array; parts?: Uint8Array[] }> {
   const requestedMax = options.maxBytes;
   const maxBytes =
     requestedMax != null && Number.isFinite(requestedMax) && requestedMax > 0
@@ -503,6 +529,9 @@ async function readArtifactText(
               { maxBytes, bytes: raw.byteLength },
             );
           }
+          if (blobType != null) {
+            return { text: "", bytes: raw.byteLength, truncated: false, parts: [raw] };
+          }
           return { text: "", bytes: raw.byteLength, truncated: false, raw };
         }
         const text = await response.text();
@@ -539,7 +568,11 @@ async function readArtifactText(
         }
         const { done, value } = step;
         if (done) {
-          if (binary) return { text: "", bytes, truncated: false, raw: concatBytes(parts, bytes) };
+          if (binary) {
+            return blobType != null
+              ? { text: "", bytes, truncated: false, parts }
+              : { text: "", bytes, truncated: false, raw: concatBytes(parts, bytes) };
+          }
           break;
         }
         if (!value || !value.byteLength) continue;
@@ -624,6 +657,21 @@ export function readArtifactBytes(
   options: ArtifactReadOptions = {},
 ): Promise<Uint8Array> {
   return readArtifactText(url, options, false, true).then((read) => read.raw ?? new Uint8Array());
+}
+
+/**
+ * Strict blob: same budget and streaming rules as readArtifactBytes, but the
+ * chunk list becomes a Blob directly with no intermediate concatenated copy.
+ */
+export function readArtifactBlob(
+  url: string,
+  type: string,
+  options: ArtifactReadOptions = {},
+): Promise<Blob> {
+  return readArtifactText(url, options, false, true, type).then((read) => {
+    const parts = read.parts ?? (read.raw ? [read.raw] : []);
+    return new Blob(parts as BlobPart[], { type });
+  });
 }
 
 const previewObjectUrls = new Map<Element, Set<string>>();

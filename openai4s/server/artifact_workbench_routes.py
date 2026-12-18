@@ -166,21 +166,31 @@ def handle(self: Any, method: str, sub: str, q: dict, runner: Any) -> bool:
         matched = _STRUCTURE.match(method, sub)
         if matched:
             body = self._body()
+            expected = body.get("expected_version_id")
+            if "expected_version_id" in body and (
+                not isinstance(expected, str) or not expected.strip()
+            ):
+                raise errors.GatewayError(
+                    400, "expected_version_id must be a nonempty string"
+                )
             self._json(
                 runner.save_artifact_structure(
                     matched.group(1),
                     content=str(body.get("content") or ""),
                     fmt=str(body.get("format") or "mol"),
+                    expected_version_id=expected,
                 )
             )
             return True
         matched = _PDF_TEXT.match(method, sub)
         if matched:
-            self._json(service.pdf_text(matched.group(1)))
+            vid = (q.get("version_id") or q.get("version") or [None])[0]
+            self._json(service.pdf_text(matched.group(1), version_id=vid))
             return True
         matched = _HTML_OUTLINE.match(method, sub)
         if matched:
-            self._json(service.html_outline(matched.group(1)))
+            vid = (q.get("version_id") or q.get("version") or [None])[0]
+            self._json(service.html_outline(matched.group(1), version_id=vid))
             return True
     except WorkbenchError as error:
         _fail(self, error)

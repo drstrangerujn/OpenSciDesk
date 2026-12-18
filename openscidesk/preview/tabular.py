@@ -23,6 +23,50 @@ _TEXT_BYTES = 16 * 1024 * 1024
 _WELL = re.compile(r"([A-P])0*([1-9]|1[0-9]|2[0-4])$", re.I)
 
 
+def _table_cache():
+    """The shared bounded parse cache (owned by ``preview.routes``).
+
+    Imported lazily so this module stays importable standalone; by the time
+    any preview renders, ``openscidesk.preview.routes`` is fully loaded.
+    """
+
+    from . import routes
+
+    return routes.TABLE_CACHE
+
+
+def _stat_source_key(path) -> tuple[str, int, int] | None:
+    """Stable identity for a parsed table, safe for descriptor paths.
+
+    ``/proc/self/fd/<n>`` names a transient descriptor; ``stat`` resolves to
+    the underlying file's ``(st_dev, st_ino)`` so the cache can never serve
+    one file's rows under a recycled descriptor number.
+    """
+
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return None
+    return ("pstat:%x:%x" % (st.st_dev, st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+
+
+def _entry_size(entry) -> int:
+    """Rough resident size of one ``(meta, rows, plate)`` parse cache entry."""
+
+    _meta, rows, _plate = entry
+    size = 256
+    for row in rows:
+        size += 56 + 8 * len(row)
+        for cell in row:
+            size += len(cell) + 41
+    return size
+
+
+def _read_entry(path, *, filename, sheet, sheet_id):
+    meta, rows = read_table(path, filename=filename, sheet=sheet, sheet_id=sheet_id)
+    return meta, rows, _plate(rows)
+
+
 def _bad(message, status=400):
     return wb.WorkbenchError(status, message, "invalid_table")
 
@@ -412,12 +456,32 @@ def table_meta(path, **kwargs):
 
 
 def inspect_table(path, **kwargs):
-    meta, rows = read_table(
-        path,
-        filename=kwargs.get("filename"),
-        sheet=kwargs.get("sheet"),
-        sheet_id=kwargs.get("sheet_id"),
+    # ``_cache_key`` arrives from the preview routes (verified artifact/path
+    # identity); direct callers fall back to the file's stat identity. The
+    # parse is cached per (source, sheet); every JSON key below is unchanged.
+    cache_key = kwargs.pop("_cache_key", None)
+    if cache_key is None:
+        cache_key = _stat_source_key(path)
+    sheet = kwargs.get("sheet")
+    sheet_id = kwargs.get("sheet_id")
+    loader = lambda: _read_entry(  # noqa: E731 - closure over the exact kwargs
+        path, filename=kwargs.get("filename"), sheet=sheet, sheet_id=sheet_id
     )
+    if cache_key is None:
+        # An identity the cache cannot trust (unstat-able path): parse once.
+        meta, rows, plate = loader()
+    else:
+        selection = sheet_id if sheet_id not in (None, "") else sheet
+        meta, rows, plate = _table_cache().parsed_entry(
+            (
+                str(cache_key[0]),
+                "" if selection is None else str(selection),
+                cache_key[1],
+                cache_key[2] if len(cache_key) > 2 else 0,
+            ),
+            loader,
+            measure=_entry_size,
+        )
     page = wb.query_table(
         rows,
         sort=str(kwargs.get("sort") or ""),
@@ -427,4 +491,4 @@ def inspect_table(path, **kwargs):
         offset=int(kwargs.get("offset", 0)),
         limit=int(kwargs.get("limit", 50)),
     )
-    return bounded_payload({**meta, **page, "plate": _plate(rows)})
+    return bounded_payload({**meta, **page, "plate": plate})

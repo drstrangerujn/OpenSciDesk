@@ -1,7 +1,7 @@
 /**
  * Customize tab state machine. Port of app.js:11122-11131.
  *
- * Ten visible tabs. `agents` is a hidden alias of `specialists` (same renderer
+ * Eleven visible tabs. `agents` is a hidden alias of `specialists` (same renderer
  * in the original dispatch table). `openCust()` with no argument lands on general.
  */
 
@@ -16,6 +16,7 @@ export const CUST_TABS = [
   "memory",
   "models",
   "review",
+  "diagnostics",
 ] as const;
 
 export type CustTab = (typeof CUST_TABS)[number];
@@ -24,16 +25,17 @@ export const SIMPLE_CUST_TABS: readonly CustTab[] = [
   "general",
   "models",
   "compute",
-  "review",
-  "connectors",
+  "permissions",
 ];
 
 export const EXPERT_ONLY_TABS: readonly CustTab[] = [
-  "memory",
+  "connectors",
+  "review",
   "skills",
-  "network",
-  "permissions",
   "specialists",
+  "memory",
+  "network",
+  "diagnostics",
 ];
 
 export function isExpertOnlyTab(tab: CustTab): boolean {
@@ -55,6 +57,7 @@ export const CUST_TAB_I18N: Record<CustTab, string> = {
   memory: "cust.memory.title",
   models: "cust.tab.models",
   review: "cust.tab.review",
+  diagnostics: "cust.diagnostics.title",
 };
 
 const TAB_SET: ReadonlySet<string> = new Set(CUST_TABS);

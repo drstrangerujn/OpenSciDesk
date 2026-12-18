@@ -2,8 +2,9 @@
 //! Python runtime and opens the default browser when a display is present.
 
 use crate::config::{self, Config};
-use crate::logging::Logger;
-use crate::process_util::{run_with_timeout, send_sigterm, wait_timeout};
+use crate::health::{self, HealthIdentity, HealthProbeResult, ProgressDeadline};
+use crate::logging::{self, Logger};
+use crate::process_util::{run_with_timeout, send_sigterm, spawn_managed};
 use crate::url_policy;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const HEALTH_DEADLINE: Duration = Duration::from_secs(35);
+const HEALTH_HARD_DEADLINE: Duration = Duration::from_secs(300);
 const CLI_TIMEOUT: Duration = Duration::from_secs(20);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
@@ -84,6 +86,7 @@ impl Runtime {
             .env("OPENAI4S_PORT", self.port.to_string())
             .env(config::SLIM_RUNTIME_ENV, config::slim_runtime_value())
             .env("PYTHONUSERBASE", data.join("pysite"))
+            .env("PYTHONPYCACHEPREFIX", data.join("pycache"))
             .env("MPLBACKEND", "Agg")
             .current_dir(data);
         cmd
@@ -110,7 +113,10 @@ impl Runtime {
 }
 
 fn present_url(url: &str, no_browser: bool, logger: &Logger) {
-    logger.log(&format!("OpenSciDesk is available at {url}"));
+    logger.log(&format!(
+        "OpenSciDesk is available at {}",
+        logging::redact_url(url)
+    ));
     eprintln!("OpenSciDesk is available at {url}");
     if no_browser || !config::has_graphical_display() {
         println!("{url}");
@@ -170,18 +176,48 @@ pub fn run() -> i32 {
         eprintln!("OpenSciDesk: cannot create {}: {err}", config.logs_dir().display());
         return 1;
     }
+    logging::rotate_logs(&config.logs_dir());
     let logger = Logger::new(&config.logs_dir(), "launcher.log");
     let mut runtime = Runtime { python, src, port: config.preferred_port, config };
+    let _ = std::fs::create_dir_all(runtime.config.data_dir.join("pycache"));
 
-    // Reuse an instance that is already serving.
-    if runtime.cli("status").is_some_and(|out| out.success()) {
-        let url = runtime.resolve_url();
-        present_url(&url, opts.no_browser, &logger);
+    let version = config::app_version(&runtime.config.app_dir);
+    let nonce = health::generate_nonce();
+    let expected = HealthIdentity::expected(version, Some(&nonce));
+
+    // Reuse an instance that is already serving on the remembered port.
+    match health::classify_identity(
+        &runtime.config.client_host,
+        runtime.config.preferred_port,
+        &expected,
+    ) {
+        HealthProbeResult::Healthy(_) => {
+            config::save_last_port(&runtime.config.data_dir, runtime.config.preferred_port);
+            let url = runtime.resolve_url();
+            present_url(&url, opts.no_browser, &logger);
+            return 0;
+        }
+        HealthProbeResult::VersionMismatch(_) => {
+            logger.log("stopping stale server with mismatched version/nonce");
+            let _ = runtime.cli("stop");
+        }
+        HealthProbeResult::Foreign | HealthProbeResult::Unreachable => {}
+    }
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    {
+        let shutdown = shutdown.clone();
+        if let Err(err) = ctrlc::set_handler(move || shutdown.store(true, Ordering::SeqCst)) {
+            logger.log(&format!("cannot install signal handler: {err}"));
+        }
+    }
+    if shutdown.load(Ordering::SeqCst) {
         return 0;
     }
 
     runtime.port = config::allocate_loopback_port(runtime.config.preferred_port);
     let log_path = runtime.config.logs_dir().join("app.out");
+    let _ = logging::rotate_if_larger(&log_path, logging::MAX_LOG_BYTES);
     let log_file = match std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
         Ok(file) => file,
         Err(err) => {
@@ -201,10 +237,10 @@ pub fn run() -> i32 {
     cmd.args(["-u", "-P", "-m", "openscidesk", "serve", "--no-browser", "--host"])
         .arg(&runtime.config.bind_host)
         .args(["--port", &port_text])
-        .stdin(Stdio::null())
+        .env("OPENSCIDESK_LAUNCH_NONCE", &nonce)
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(stderr_file));
-    let mut child = match cmd.spawn() {
+    let mut child = match spawn_managed(&mut cmd) {
         Ok(child) => child,
         Err(err) => {
             eprintln!("OpenSciDesk: cannot start server: {err}");
@@ -218,16 +254,10 @@ pub fn run() -> i32 {
         runtime.port
     ));
 
-    let shutdown = Arc::new(AtomicBool::new(false));
-    {
-        let shutdown = shutdown.clone();
-        if let Err(err) = ctrlc::set_handler(move || shutdown.store(true, Ordering::SeqCst)) {
-            logger.log(&format!("cannot install signal handler: {err}"));
-        }
-    }
-
-    let deadline = Instant::now() + HEALTH_DEADLINE;
+    let start = Instant::now();
+    let mut deadline = ProgressDeadline::new(HEALTH_DEADLINE, HEALTH_HARD_DEADLINE);
     let mut ready = false;
+    let mut slow_notice = false;
     while !shutdown.load(Ordering::SeqCst) {
         if let Ok(Some(status)) = child.try_wait() {
             eprintln!(
@@ -236,16 +266,23 @@ pub fn run() -> i32 {
             );
             return exit_code_for(status, false).max(1);
         }
-        if config::probe_http_health(&runtime.config.client_host, runtime.port) {
+        if health::probe_identity(&runtime.config.client_host, runtime.port, &expected) {
             ready = true;
             break;
         }
-        if Instant::now() >= deadline {
+        if !slow_notice && start.elapsed() >= Duration::from_secs(10) {
+            slow_notice = true;
+            logger.log("First launch can take a minute…");
+        }
+        let log_size = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+        if deadline.expired(Instant::now(), log_size) {
             break;
         }
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(health::poll_interval(start.elapsed()));
     }
     if ready {
+        config::save_last_port(&runtime.config.data_dir, runtime.port);
+        crate::startup_trace::mark("server_ready");
         let url = runtime.resolve_url();
         present_url(&url, opts.no_browser, &logger);
     } else if !shutdown.load(Ordering::SeqCst) {
@@ -274,12 +311,13 @@ pub fn run() -> i32 {
             match term_sent_at {
                 None => {
                     eprintln!("OpenSciDesk: stopping server…");
+                    child.close_lifeline();
                     send_sigterm(child.id());
                     term_sent_at = Some(Instant::now());
                 }
                 Some(at) if at.elapsed() >= SHUTDOWN_GRACE => {
                     let _ = child.kill();
-                    let status = wait_timeout(&mut child, Duration::from_secs(5));
+                    let status = child.wait_timeout(Duration::from_secs(5));
                     return status.map(|s| exit_code_for(s, true)).unwrap_or(1);
                 }
                 Some(_) => {}

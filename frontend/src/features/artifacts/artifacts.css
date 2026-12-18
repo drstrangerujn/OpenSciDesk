@@ -192,3 +192,83 @@
   margin: 0;
 }
 .files-internal-toggle:hover { color: var(--text-000, inherit); }
+
+/* MatrixPreview keeps the previous embedding visible while a color/obs
+   refresh is in flight; this quiet badge marks the background read. */
+.renderer-refreshing {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 4px 0;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-200, #f1efe9);
+  color: var(--text-400, #6c6a64);
+  font-size: 11px;
+  line-height: 1.5;
+  pointer-events: none;
+}
+
+.viewer-pending-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  margin: 6px 12px 0;
+  border-radius: 8px;
+  border: 1px solid var(--border, #e6dfd8);
+  background: var(--warn-bg, #f7ecd2);
+  color: var(--warn-text, #8a5b08);
+  font-size: 12px;
+}
+.viewer-pending-pill .viewer-pending-msg {
+  flex: 1;
+}
+
+.viewer-split-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+  min-height: 0;
+}
+.viewer-split-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-inline-start: 1px solid var(--border, #e6dfd8);
+  padding-inline-start: 10px;
+}
+.viewer-split-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 0 8px;
+  border-bottom: 1px solid var(--border, #e6dfd8);
+}
+.viewer-split-select {
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+  font-size: 12px;
+  height: 28px;
+  border-radius: 6px;
+  border: 1px solid var(--border, #e6dfd8);
+  background: var(--bg, #faf9f5);
+  color: inherit;
+  padding: 0 6px;
+}
+
+.local-preview-badge {
+  display: inline-block;
+  margin: 6px 0 10px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--bg-200, #efe9de);
+  color: var(--text-400, #6c6a64);
+  font-size: 12px;
+}
+
+#rightdock.osd-drop-hover {
+  outline: 2px dashed var(--accent-fill, #cc785c);
+  outline-offset: -4px;
+}

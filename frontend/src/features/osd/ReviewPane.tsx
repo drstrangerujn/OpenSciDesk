@@ -21,8 +21,20 @@ function FindingCard({ finding, jump }: { finding: Finding; jump: (anchor: Ancho
   const anchor = anchors[0];
   const claim = finding.claim_quote ?? finding.claim_ref;
   const evidence = finding.evidence ?? finding.message;
+  const onKeyDown = anchor
+    ? (event: KeyboardEvent) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      const target = event.target;
+      if (target instanceof Element && target !== event.currentTarget && target.closest(".osd-anchor-link")) return;
+      event.preventDefault();
+      jump(anchor);
+    }
+    : undefined;
   return <article class={`osd-finding${anchor ? " osd-finding-linked" : ""}`}
-    onClick={anchor ? () => jump(anchor) : undefined}>
+    tabIndex={anchor ? 0 : undefined}
+    role={anchor ? "button" : undefined}
+    onClick={anchor ? () => jump(anchor) : undefined}
+    onKeyDown={onKeyDown}>
     <div class="osd-actions">
       <span class="osd-badge" data-tone={finding.severity === "high" || finding.severity === "medium" ? "candidate" : undefined}>
         {severityLabel(finding.severity)}
@@ -115,10 +127,11 @@ function Status({ result }: { result?: ReviewReceipt }) {
   return <span class="osd-badge" data-tone="candidate">{plainCopy("osd.review.status.awaiting")}</span>;
 }
 
-export function ReviewPane({ scope, result, onResult, onJump, files, visible, resolveAnchor }: {
+export function ReviewPane({ scope, result, onResult, onJump, files, visible, resolveAnchor, skipInitialFetch }: {
   scope: Scope; result?: ReviewReceipt; onResult: (result: ReviewReceipt) => void;
   onJump: (anchor: Anchor, source?: string) => void; files: string[]; visible: boolean;
   resolveAnchor?: (anchor: Anchor) => Anchor;
+  skipInitialFetch?: boolean;
 }) {
   const [candidate, setCandidate] = useState("");
   const [paths, setPaths] = useState("");
@@ -130,7 +143,7 @@ export function ReviewPane({ scope, result, onResult, onJump, files, visible, re
   const justReviewed = useRef<string>();
   const sessionId = scope.session_id;
   useEffect(() => {
-    if (!visible || !sessionId) return;
+    if (!visible || !sessionId || skipInitialFetch) return;
     setLatestError("");
     if (justReviewed.current === sessionId) {
       justReviewed.current = undefined;
@@ -146,7 +159,7 @@ export function ReviewPane({ scope, result, onResult, onJump, files, visible, re
       }
     });
     return () => controller.abort();
-  }, [sessionId, visible]);
+  }, [sessionId, visible, skipInitialFetch]);
   const history = historyContent.value;
   const messages = history?.fid === scope.session_id ? history?.messages ?? [] : [];
   const latestAssistant = [...messages].reverse().find((row) => row.role === "assistant" && typeof row.content === "string")?.content;

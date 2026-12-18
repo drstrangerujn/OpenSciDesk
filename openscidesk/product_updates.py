@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import ast
-import fcntl
 import json
 import tempfile
 import os
@@ -14,6 +13,11 @@ import subprocess
 from threading import RLock
 import time
 from typing import Any
+
+try:  # POSIX-only; the Windows desktop bundle imports this module too.
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
 
 from openai4s.server import team_policy
 from openscidesk import __version__
@@ -84,6 +88,11 @@ def _base() -> dict:
 
 
 def status(cfg: Any, *, refresh: bool = False) -> dict:
+    if fcntl is None:
+        # No advisory locks (Windows): the update flow cannot be made safe
+        # there, so report the unconfigured baseline instead of crashing the
+        # status route that renders on every Settings page.
+        return _base()
     with _LOCK:
         cache_key = (str(CONFIG_PATH), str(cfg.data_dir), __version__)
         if not refresh and _CACHE.get('key') == cache_key and time.monotonic() - _CACHE['time'] < 10:
@@ -149,7 +158,7 @@ def _finished_request(folder: Path, *, locked: bool = False) -> bool:
             return False
         if receipt.stat().st_mtime_ns < request.stat().st_mtime_ns:
             return False
-        if locked:
+        if locked or fcntl is None:
             return True
         with (folder / 'product-update.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -179,6 +188,11 @@ def _require_idle(data_dir: Path) -> None:
 
 
 def apply(cfg: Any) -> dict:
+    if fcntl is None:
+        # The whole apply flow is serialised by an flock; without POSIX locks
+        # two concurrent applies could both pass the idle check. Refuse
+        # rather than approximate the lock.
+        raise UpdateError('update_service_unavailable')
     with _LOCK:
         folder = Path(cfg.data_dir) / 'updates'
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)

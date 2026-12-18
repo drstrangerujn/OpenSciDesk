@@ -7,8 +7,10 @@
  */
 
 import { isReady } from "../../compat/stub";
-import { activeTab, dock } from "../../stores/ui";
-import { dockClose, dockToggle, setActiveTab } from "../artifacts/ui";
+import { activeTab, dock, openTabs } from "../../stores/ui";
+import { artifactTabKey } from "../artifacts/cache";
+import type { ArtifactRow } from "../artifacts/types";
+import { closeTab, dockClose, dockToggle, setActiveTab } from "../artifacts/ui";
 import { cycleTheme } from "../theme/theme";
 import "./chrome.css";
 import { $ } from "./dom";
@@ -101,7 +103,58 @@ function installWorkbenchKeys(): void {
       e.preventDefault();
       cycleTheme();
     }
+    handleDockKeyboard(e);
   });
+}
+
+function editableTarget(target: EventTarget | null): boolean {
+  const el = target as { tagName?: string; isContentEditable?: boolean } | null;
+  if (!el) return false;
+  const tag = String(el.tagName || "").toUpperCase();
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || !!el.isContentEditable;
+}
+
+export function handleDockKeyboard(e: KeyboardEvent): boolean {
+  if (e.isComposing || e.keyCode === 229) return false;
+  const dockState = dock.value as { open?: boolean } | null;
+  const tabs = (openTabs.value as ArtifactRow[]) || [];
+  const active = typeof document !== "undefined" ? (document.activeElement as Element | null) : null;
+
+  if (e.ctrlKey && e.key === "Tab" && dockState?.open && tabs.length > 1) {
+    e.preventDefault();
+    const currentIdx = tabs.findIndex((row) => row && artifactTabKey(row) === activeTab.value);
+    const base = currentIdx >= 0 ? currentIdx : 0;
+    const step = e.shiftKey ? -1 : 1;
+    const next = tabs[(base + step + tabs.length) % tabs.length];
+    if (next) setActiveTab(artifactTabKey(next));
+    return true;
+  }
+
+  if ((e.metaKey || e.ctrlKey) && (e.key === "w" || e.key === "W")) {
+    const inDockTabsOrViewer = !!(active && typeof active.closest === "function" && active.closest("#dock-tabs, #dock-viewer"));
+    const current = tabs.find((row) => row && artifactTabKey(row) === activeTab.value);
+    if (inDockTabsOrViewer && current) {
+      e.preventDefault();
+      closeTab(artifactTabKey(current));
+      return true;
+    }
+  }
+
+  if ((e.key === "[" || e.key === "]") && !e.metaKey && !e.ctrlKey && !e.altKey && !editableTarget(e.target)) {
+    const viewer = typeof document !== "undefined" ? document.getElementById("dock-viewer") : null;
+    if (!viewer || viewer.classList?.contains?.("hidden")) return false;
+    const pageInput = viewer.querySelector?.<HTMLInputElement>('input[aria-label="PDF 页码"], .wb-pdf-page');
+    if (!pageInput) return false;
+    const inViewer = !!(active && typeof active.closest === "function" && active.closest("#dock-viewer"));
+    if (!inViewer && active && active !== document.body) return false;
+    const next = Math.max(1, Math.floor((Number(pageInput.value) || 1) + (e.key === "]" ? 1 : -1)));
+    pageInput.value = String(next);
+    if (typeof Event === "function") pageInput.dispatchEvent?.(new Event("change", { bubbles: true }));
+    e.preventDefault();
+    return true;
+  }
+
+  return false;
 }
 
 /**

@@ -553,3 +553,212 @@ it.each(["en", "zh"] as const)("distinguishes unknown verification from unreport
       .toBe(locale === "en" ? "Not reported" : "未提供");
   } finally { await setLang(previousLanguage); }
 });
+
+describe("Wave 3A ViewerHost, Follow/Pinned, Split Canvas & Local Preview", () => {
+  class RichNode {
+    children: RichNode[] = [];
+    parentNode: RichNode | null = null;
+    parentElement: RichNode | null = null;
+    innerHTML = "";
+    textContent = "";
+    className = "";
+    title = "";
+    id = "";
+    href = "";
+    download = "";
+    type = "";
+    value = "";
+    selected = false;
+    disabled = false;
+    tabIndex = 0;
+    hidden = false;
+    dataset: Record<string, string> = {};
+    style: Record<string, string> = {};
+    attrs: Record<string, string> = {};
+    listeners: Record<string, Array<(e: unknown) => void>> = {};
+    onclick?: () => void;
+    onchange?: () => void;
+    constructor(readonly tagName = "div") {}
+    get isConnected(): boolean {
+      let cur: RichNode | null = this;
+      while (cur) {
+        if (cur.id === "dock-viewer" || cur.tagName === "BODY") return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    }
+    classList = {
+      add: (...tokens: string[]) => {
+        const set = new Set(this.className.split(/\s+/).filter(Boolean));
+        tokens.forEach((tok) => set.add(tok));
+        this.className = [...set].join(" ");
+      },
+      remove: (...tokens: string[]) => {
+        const drop = new Set(tokens);
+        this.className = this.className.split(/\s+/).filter((tok) => tok && !drop.has(tok)).join(" ");
+      },
+      toggle: (tok: string, force?: boolean) => {
+        const has = this.classList.contains(tok);
+        const on = force !== undefined ? force : !has;
+        if (on) this.classList.add(tok);
+        else this.classList.remove(tok);
+        return on;
+      },
+      contains: (tok: string) => this.className.split(/\s+/).filter(Boolean).includes(tok),
+    };
+    appendChild(child: RichNode) {
+      if (child.parentNode && child.parentNode !== this) child.remove();
+      child.parentNode = this;
+      child.parentElement = this;
+      this.children.push(child);
+      return child;
+    }
+    append(...children: RichNode[]) {
+      for (const child of children) this.appendChild(child);
+    }
+    replaceChildren(...nodes: RichNode[]) {
+      for (const child of this.children) {
+        child.parentNode = null;
+        child.parentElement = null;
+      }
+      this.children = [];
+      for (const node of nodes) this.appendChild(node);
+    }
+    remove() {
+      if (this.parentNode) {
+        this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+      }
+      this.parentNode = null;
+      this.parentElement = null;
+    }
+    setAttribute(k: string, val: string) {
+      this.attrs[k] = val;
+    }
+    getAttribute(k: string) {
+      return this.attrs[k] ?? null;
+    }
+    addEventListener(type: string, fn: (e: unknown) => void) {
+      (this.listeners[type] ||= []).push(fn);
+    }
+    removeEventListener(type: string, fn: (e: unknown) => void) {
+      if (!this.listeners[type]) return;
+      this.listeners[type] = this.listeners[type]!.filter((item) => item !== fn);
+    }
+    querySelector(sel: string): RichNode | null {
+      return this.querySelectorAll(sel)[0] ?? null;
+    }
+    querySelectorAll(sel: string): RichNode[] {
+      const walk = (n: RichNode): RichNode[] => [n, ...n.children.flatMap(walk)];
+      const all = this.children.flatMap(walk);
+      const attr = /\[data-action=["']([^"']+)["']\]/.exec(sel);
+      if (attr) return all.filter((n) => n.dataset.action === attr[1]);
+      if (sel.startsWith("#")) return all.filter((n) => n.id === sel.slice(1));
+      if (sel.startsWith(".")) return all.filter((n) => n.classList.contains(sel.slice(1)));
+      return all;
+    }
+  }
+
+  function setupDom() {
+    const body = new RichNode("BODY");
+    const root = new RichNode("div");
+    root.id = "dock-viewer";
+    body.appendChild(root);
+    vi.stubGlobal("document", {
+      body,
+      getElementById: (id: string) => (id === "dock-viewer" ? root : null),
+      querySelector: (sel: string) => body.querySelector(sel.replace(/^#dock-viewer\s+/, "")),
+      createElement: (tag: string) => new RichNode(tag.toUpperCase()),
+    });
+    return { root, body };
+  }
+
+  it("mounts ViewerHost on DOM panes, queues pending when pinned, and applies/dismisses pending pill", async () => {
+    const {
+      resetViewerSessionUi,
+      toggleFollowLatest,
+    } = await import("./viewer");
+    const { notifyViewerVersion, viewerSnapshot, PRIMARY_PANE } = await import("../features/artifacts/viewer-session");
+    const { renderArtifactBody } = await import("../features/artifacts/renderers");
+    vi.mocked(renderArtifactBody).mockClear();
+    resetStoreFields();
+    resetViewerSessionUi();
+    const { root } = setupDom();
+    try {
+      dockArtifact.value = { id: "fig1", filename: "plot.png", version_id: "v1" };
+      renderViewer();
+      await vi.waitFor(() => expect(viewerSnapshot(PRIMARY_PANE)?.committedTarget?.versionId).toBe("v1"));
+      expect(renderArtifactBody).toHaveBeenCalledTimes(1);
+
+      const followBtn = root.querySelector('[data-action="toggle-follow-mode"]');
+      expect(followBtn).not.toBeNull();
+      expect(followBtn!.getAttribute("aria-pressed")).toBe("true");
+      toggleFollowLatest();
+      expect(viewerSnapshot(PRIMARY_PANE)?.followMode).toBe("pinned");
+      expect(followBtn!.getAttribute("aria-pressed")).toBe("false");
+
+      expect(notifyViewerVersion({ id: "fig1", version_id: "v2" })).toBe("handled");
+      const pill = root.querySelector(".viewer-pending-pill");
+      expect(pill).not.toBeNull();
+      expect(pill!.classList.contains("hidden")).toBe(false);
+      expect(pill!.querySelector(".viewer-pending-msg")?.textContent).toContain("v2");
+
+      root.querySelector('[data-action="apply-pending-version"]')?.onclick?.();
+      await vi.waitFor(() => expect(viewerSnapshot(PRIMARY_PANE)?.committedTarget?.versionId).toBe("v2"));
+      expect(pill!.classList.contains("hidden")).toBe(true);
+
+      expect(notifyViewerVersion({ id: "fig1", version_id: "v3" })).toBe("handled");
+      expect(pill!.classList.contains("hidden")).toBe(false);
+      root.querySelector('[data-action="dismiss-pending-version"]')?.onclick?.();
+      expect(pill!.classList.contains("hidden")).toBe(true);
+      expect(viewerSnapshot(PRIMARY_PANE)?.pendingTarget).toBeNull();
+    } finally {
+      resetViewerSessionUi();
+      vi.unstubAllGlobals();
+      resetStoreFields();
+    }
+  });
+
+  it("opens 2-pane split canvas alongside primary pane and renders local previews", async () => {
+    const { openTabs } = await import("../stores/ui");
+    const { resetViewerSessionUi, toggleSplitCanvas, openArtifactInSplitPane } = await import("./viewer");
+    const { viewerSnapshot, PRIMARY_PANE, SPLIT_PANE } = await import("../features/artifacts/viewer-session");
+    resetStoreFields();
+    resetViewerSessionUi();
+    const { root } = setupDom();
+    try {
+      const a1 = { id: "a1", filename: "first.md", version_id: "v1" };
+      const a2 = { id: "a2", filename: "second.md", version_id: "v1" };
+      openTabs.value = [a1, a2];
+      dockArtifact.value = a1;
+      renderViewer();
+      toggleSplitCanvas();
+      await vi.waitFor(() => expect(viewerSnapshot(PRIMARY_PANE)?.committedTarget?.artifactId).toBe("a1"));
+      await vi.waitFor(() => expect(viewerSnapshot(SPLIT_PANE)?.committedTarget?.artifactId).toBe("a2"));
+      expect(root.querySelector(".viewer-split-grid")).not.toBeNull();
+      expect(root.querySelector("#dock-viewer-split")).not.toBeNull();
+
+      openArtifactInSplitPane({ id: "a3", filename: "third.md", version_id: "v4" });
+      await vi.waitFor(() => expect(viewerSnapshot(SPLIT_PANE)?.committedTarget?.artifactId).toBe("a3"));
+
+      toggleSplitCanvas(false);
+      expect(root.querySelector(".viewer-split-grid")).toBeNull();
+      expect(viewerSnapshot(SPLIT_PANE)).toBeNull();
+
+      dockArtifact.value = {
+        id: "local-preview-1",
+        filename: "draft.txt",
+        _localPreview: true,
+        _localKind: "text",
+        _localText: "hello local preview",
+        _localUploadPending: true,
+      };
+      renderViewer();
+      expect(root.querySelector(".local-preview-badge")).not.toBeNull();
+      expect(root.querySelector(".renderer-source")?.textContent).toBe("hello local preview");
+    } finally {
+      resetViewerSessionUi();
+      vi.unstubAllGlobals();
+      resetStoreFields();
+    }
+  });
+});

@@ -14,17 +14,80 @@ type Observation = {
   histogram?: { start: number; end: number; count: number }[];
 };
 type Point = { x: number; y: number; color?: number | string | null };
+export type MatrixColumnarEmbedding = {
+  format?: string;
+  x?: Array<number | null>;
+  y?: Array<number | null>;
+  color_mode?: string;
+  color_values?: Array<number | string | null>;
+  color_codes?: Array<number | null>;
+  categories?: Array<string | number | null>;
+};
+export type MatrixEmbedding = {
+  key: string;
+  points?: Point[];
+  columnar?: MatrixColumnarEmbedding;
+  sampled?: number;
+  total?: number;
+};
 type Summary = {
   format: string; n_obs?: number; n_vars?: number;
   obsm?: string[]; layers?: string[]; uns?: string[];
   obs?: Record<string, Observation>; obs_columns?: string[];
   embedding_keys?: string[];
-  embedding?: { key: string; points: Point[]; sampled: number; total: number };
+  embedding?: MatrixEmbedding;
   arrays?: Record<string, { shape?: number[]; dtype?: string; error?: string }>;
   bytes?: number; note?: string; metadata_only?: boolean;
 };
 
 const OKABE_ITO = ["#0072B2", "#E69F00", "#009E73", "#CC79A7", "#56B4E9", "#D55E00", "#F0E442", "#777777"];
+const CANVAS_WIDTH = 680;
+const CANVAS_HEIGHT = 365;
+
+function pixelRatio(): number {
+  return typeof window !== "undefined" && typeof window.devicePixelRatio === "number" && window.devicePixelRatio > 0
+    ? window.devicePixelRatio
+    : 1;
+}
+
+/** Decode either the columnar_v1 wire encoding or the legacy point array. */
+export function decodeMatrixEmbedding(embedding?: MatrixEmbedding): { points: Point[]; numeric: boolean } {
+  if (!embedding) return { points: [], numeric: false };
+  const columnar = embedding.columnar;
+  if (columnar && columnar.format === "columnar_v1") {
+    const xs = Array.isArray(columnar.x) ? columnar.x : [];
+    const ys = Array.isArray(columnar.y) ? columnar.y : [];
+    const numeric = columnar.color_mode === "numeric" || columnar.color_mode === "continuous";
+    const values = Array.isArray(columnar.color_values) ? columnar.color_values : [];
+    const codes = Array.isArray(columnar.color_codes) ? columnar.color_codes : [];
+    const categories = Array.isArray(columnar.categories) ? columnar.categories : [];
+    const count = Math.min(xs.length, ys.length, 10000);
+    const points: Point[] = [];
+    for (let i = 0; i < count; i++) {
+      const x = xs[i], y = ys[i];
+      if (typeof x !== "number" || typeof y !== "number" || !Number.isFinite(x) || !Number.isFinite(y)) continue;
+      let color: number | string | null = null;
+      if (numeric) {
+        const value = values[i];
+        color = typeof value === "number" && Number.isFinite(value) ? value : null;
+      } else if (codes.length && categories.length) {
+        const code = codes[i];
+        if (typeof code === "number" && Number.isInteger(code) && code >= 0 && code < categories.length) {
+          const category = categories[code];
+          color = category == null ? null : String(category);
+        }
+      } else if (values.length) {
+        const value = values[i];
+        color = value == null ? null : typeof value === "number" ? value : String(value);
+      }
+      points.push({ x, y, color });
+    }
+    return { points, numeric };
+  }
+  const raw = Array.isArray(embedding.points) ? embedding.points.slice(0, 10000) : [];
+  const points = raw.filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
+  return { points, numeric: false };
+}
 
 export function numericBins(values: number[], length = 20) {
   if (!values.length) return [];
@@ -37,15 +100,21 @@ export function numericBins(values: number[], length = 20) {
   return bins;
 }
 
-function Embedding({ points, cluster, setCluster, numeric }: {
-  points: Point[]; cluster: string; setCluster: (cluster: string) => void; numeric: boolean;
+function Embedding({ points, cluster, setCluster, numeric, offset, setOffset, zoom, setZoom }: {
+  points: Point[];
+  cluster: string;
+  setCluster: (cluster: string) => void;
+  numeric: boolean;
+  offset: { x: number; y: number };
+  setOffset: (updater: (offset: { x: number; y: number }) => { x: number; y: number }) => void;
+  zoom: number;
+  setZoom: (zoom: number) => void;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const drawn = useRef<{ x: number; y: number; source: Point }[]>([]);
   const drag = useRef<{ x: number; y: number; moved: boolean }>();
-  const [offset, setOffset] = useState({ x: 0, y: 0 });
-  const [zoom, setZoom] = useState(1);
   const [hover, setHover] = useState<Point>();
+  const dpr = pixelRatio();
   const categories = Array.from(new Set(points.flatMap((p) => p.color == null ? [] : [String(p.color)]))).sort();
   const colors = new Map(categories.map((category, i) => [category, OKABE_ITO[i % OKABE_ITO.length]!]));
   const values = numeric ? points.flatMap((p) => typeof p.color === "number" && Number.isFinite(p.color) ? [p.color] : []) : [];
@@ -54,7 +123,11 @@ function Embedding({ points, cluster, setCluster, numeric }: {
     const element = canvas.current;
     const ctx = element?.getContext("2d");
     if (!ctx || !element) return;
-    const width = element.width, height = element.height;
+    const ratio = pixelRatio();
+    const width = CANVAS_WIDTH, height = CANVAS_HEIGHT;
+    element.width = Math.round(width * ratio);
+    element.height = Math.round(height * ratio);
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
     const xs = points.map((point) => point.x), ys = points.map((point) => point.y);
     const xMin = Math.min(...xs), yMin = Math.min(...ys);
     const dx = Math.max(1e-10, Math.max(...xs) - xMin), dy = Math.max(1e-10, Math.max(...ys) - yMin);
@@ -77,7 +150,12 @@ function Embedding({ points, cluster, setCluster, numeric }: {
   }, [points, cluster, offset, zoom, numeric]);
   function coordinates(event: PointerEvent, element: HTMLCanvasElement) {
     const rect = element.getBoundingClientRect();
-    return { x: (event.clientX - rect.left) * element.width / rect.width, y: (event.clientY - rect.top) * element.height / rect.height };
+    const width = rect.width || CANVAS_WIDTH;
+    const height = rect.height || CANVAS_HEIGHT;
+    return {
+      x: (event.clientX - rect.left) * CANVAS_WIDTH / width,
+      y: (event.clientY - rect.top) * CANVAS_HEIGHT / height,
+    };
   }
   function nearest({ x, y }: { x: number; y: number }) {
     let point: Point | undefined, best = 9 ** 2;
@@ -90,9 +168,9 @@ function Embedding({ points, cluster, setCluster, numeric }: {
   return <>
     <div class="renderer-controls">
       <label>缩放 <input type="range" min={1} max={8} step={0.1} value={zoom} onInput={(event) => setZoom(Number(event.currentTarget.value))} /></label>
-      <button class="outline-btn small" onClick={() => { setOffset({ x: 0, y: 0 }); setZoom(1); }}>重置视图</button>
+      <button class="outline-btn small" onClick={() => { setOffset(() => ({ x: 0, y: 0 })); setZoom(1); }}>重置视图</button>
     </div>
-    <canvas ref={canvas} width={680} height={365} aria-label="二维嵌入散点，拖动平移" style={{ width: "100%", maxWidth: 680, touchAction: "none" }}
+    <canvas ref={canvas} width={Math.round(CANVAS_WIDTH * dpr)} height={Math.round(CANVAS_HEIGHT * dpr)} aria-label="二维嵌入散点，拖动平移" style={{ width: "100%", maxWidth: CANVAS_WIDTH, touchAction: "none" }}
       onPointerDown={(e) => {
         e.currentTarget.setPointerCapture(e.pointerId);
         drag.current = { ...coordinates(e, e.currentTarget), moved: false };
@@ -149,10 +227,23 @@ export function MatrixPreview({ artifact, url, signal }: ArtifactPreviewProps) {
   const [embedding, setEmbedding] = useState("");
   const [cluster, setCluster] = useState(locator?.cluster ?? (typeof locator?.target === "string" ? locator.target : ""));
   const [copy, setCopy] = useState("");
-  const options = { max_points: "10000", ...(embedding ? { embedding } : {}), ...(color ? { color } : {}) };
-  const { data, error } = useInspectorRead<Summary>(previewEndpoint("matrix", artifact, options), signal);
-  const points = (data?.embedding?.points ?? []).slice(0, 10000).filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
+  const [offset, setOffset] = useState({ x: 0, y: 0 });
+  const [zoom, setZoom] = useState(1);
+  const options = { max_points: "10000", format: "columnar", ...(embedding ? { embedding } : {}), ...(color ? { color } : {}) };
+  const { data, error, refreshing } = useInspectorRead<Summary>(
+    previewEndpoint("matrix", artifact, options),
+    signal,
+    { keepPrevious: true },
+  );
+  const decoded = decodeMatrixEmbedding(data?.embedding);
+  const points = decoded.points;
   const obs = data?.obs?.[color];
+  const numeric = decoded.numeric || obs?.type === "numeric";
+  const embeddingKey = data?.embedding?.key ?? "";
+  useEffect(() => {
+    setOffset({ x: 0, y: 0 });
+    setZoom(1);
+  }, [embeddingKey]);
   const filename = JSON.stringify(artifact.filename || "input.rds");
   const source = /\.(rda|rdata)$/i.test(artifact.filename || "")
     ? `e <- new.env(); print(load(${filename}, envir = e))\nx <- e[[ls(e)[1L]]] `
@@ -160,7 +251,9 @@ export function MatrixPreview({ artifact, url, signal }: ArtifactPreviewProps) {
   const snippet = `${source}\nif (inherits(x, "Seurat")) x <- Seurat::as.SingleCellExperiment(x)\nif (inherits(x, "SingleCellExperiment")) zellkonverter::writeH5AD(x, "preview.h5ad")\nif (is.data.frame(x) || is.matrix(x)) write.csv(x, "preview.csv", row.names = FALSE)`;
   const r = /\.(rds|rda|rdata)$/i.test(artifact.filename || "");
   return <section class="matrix-preview">
-    {error ? <p role="alert">{error}</p> : !data ? <p role="status">正在读取矩阵元数据…</p> : <>
+    {refreshing && <span class="renderer-refreshing" role="status" data-refreshing="1">更新中…</span>}
+    {error ? <p role="alert">{error}</p> : null}
+    {!data ? (error ? null : <p role="status">正在读取矩阵元数据…</p>) : <>
       <p><strong>{data.n_obs?.toLocaleString() ?? "—"} × {data.n_vars?.toLocaleString() ?? "—"}</strong> · {data.format?.toUpperCase()}
         {data.bytes != null && ` · ${data.bytes.toLocaleString()} 字节`}</p>
       {data.note && <p class="renderer-note">{data.note}</p>}
@@ -182,8 +275,9 @@ export function MatrixPreview({ artifact, url, signal }: ArtifactPreviewProps) {
       </div>
       {obs && <ObservationSummary obs={obs} values={points.flatMap((p) => typeof p.color === "number" && Number.isFinite(p.color) ? [p.color] : [])} />}
       {!!points.length && data.embedding ? <>
-        <p class="renderer-note">{data.embedding.key} · 显示 {points.length.toLocaleString()} / {data.embedding.total.toLocaleString()} 个观察</p>
-        <Embedding key={data.embedding.key + ":" + color} points={points} cluster={cluster} setCluster={setCluster} numeric={obs?.type === "numeric"} />
+        <p class="renderer-note">{data.embedding.key} · 显示 {points.length.toLocaleString()} / {(data.embedding.total ?? points.length).toLocaleString()} 个观察</p>
+        <Embedding points={points} cluster={cluster} setCluster={setCluster} numeric={numeric}
+          offset={offset} setOffset={(updater) => setOffset(updater)} zoom={zoom} setZoom={setZoom} />
         {cluster && obs?.type !== "numeric" && <button class="outline-btn small"
           onClick={() => referenceInComposer(artifact, `细胞群 ${color ? color + " = " : ""}${cluster} · ${data.embedding?.key}`)}>
           引用细胞群到对话 · {cluster}</button>}

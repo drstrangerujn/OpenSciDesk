@@ -314,3 +314,126 @@ function stubPaletteDom(): void {
     body: { appendChild: vi.fn() },
   });
 }
+
+describe("Wave 3A palette actions & dock keyboard shortcuts", () => {
+  beforeEach(() => {
+    resetStoreFields();
+    vi.unstubAllGlobals();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    resetStoreFields();
+  });
+
+  it("includes Follow-latest, Compare, Split, Review, Docs and open tabs in palette actions", async () => {
+    const { dockArtifact } = await import("../../stores/artifacts");
+    const { openTabs } = await import("../../stores/ui");
+    const toggleFollowLatest = vi.fn();
+    const compareCurrentArtifact = vi.fn();
+    const toggleSplitCanvas = vi.fn();
+    const setActiveTab = vi.fn();
+    vi.stubGlobal("window", {
+      toggleFollowLatest,
+      compareCurrentArtifact,
+      toggleSplitCanvas,
+      setActiveTab,
+    });
+    stubPaletteDom();
+    vi.stubGlobal("window", {
+      toggleFollowLatest,
+      compareCurrentArtifact,
+      toggleSplitCanvas,
+      setActiveTab,
+    });
+    dockArtifact.value = { id: "fig-1", filename: "volcano.png", version_id: "v2" };
+    openTabs.value = [
+      { id: "fig-1", filename: "volcano.png", version_id: "v2" },
+      { id: "tbl-1", filename: "counts.csv" },
+    ];
+    skillsCatalog.value = [];
+    const { PAL, palSearch } = await import("./palette");
+    PAL.listEl = paletteList() as unknown as HTMLElement;
+    await palSearch("");
+    expect(PAL.items[0]!.label.length).toBeGreaterThan(0);
+
+    await palSearch("volcano.png");
+    const tabItem = PAL.items.find((it) => it.label === "volcano.png");
+    expect(tabItem).toBeDefined();
+    tabItem!.run();
+    expect(setActiveTab).toHaveBeenCalledWith("fig-1");
+
+    const allActions = (await import("./palette")).palActions();
+    allActions.find((it) => /Follow-latest|跟随最新/.test(it.label))!.run();
+    expect(toggleFollowLatest).toHaveBeenCalledTimes(1);
+    allActions.find((it) => /Compare artifact|对比当前/.test(it.label))!.run();
+    expect(compareCurrentArtifact).toHaveBeenCalledTimes(1);
+    allActions.find((it) => /split preview|双栏分屏/.test(it.label))!.run();
+    expect(toggleSplitCanvas).toHaveBeenCalledTimes(1);
+    allActions.find((it) => /Review|审校/.test(it.label))!.run();
+    expect(setActiveTab).toHaveBeenCalledWith("osd-review");
+  });
+
+  it("handles Ctrl+Tab tab cycling, Ctrl+W close inside dock, and [ / ] PDF page navigation", async () => {
+    const { activeTab, dock, openTabs } = await import("../../stores/ui");
+    const { handleDockKeyboard } = await import("./index");
+    const pageInput = {
+      value: "3",
+      dispatchEvent: vi.fn(),
+    };
+    const viewerNode = {
+      classList: { contains: () => false, toggle: () => false, add: () => {}, remove: () => {} },
+      querySelector: () => pageInput,
+      closest: (sel: string) => (sel.includes("#dock-viewer") ? viewerNode : null),
+    };
+    const fakeDoc = {
+      activeElement: viewerNode,
+      body: {},
+      getElementById: (id: string) => (id === "dock-viewer" ? viewerNode : null),
+      createElement: (tag: string) => ({
+        tagName: tag.toUpperCase(),
+        className: "",
+        textContent: "",
+        innerHTML: "",
+        children: [],
+        dataset: {},
+        style: {},
+        appendChild: vi.fn(),
+        replaceChildren: vi.fn(),
+        setAttribute: vi.fn(),
+        toggleAttribute: vi.fn(),
+      }),
+    };
+    vi.stubGlobal("document", fakeDoc);
+    dock.value = { open: true, tab: "a1" };
+    openTabs.value = [{ id: "a1", filename: "a.pdf" }, { id: "a2", filename: "b.csv" }];
+    activeTab.value = "a1";
+
+    const nextEvt = {
+      ctrlKey: true, metaKey: false, altKey: false, shiftKey: false,
+      key: "Tab", isComposing: false, keyCode: 9, target: viewerNode,
+      preventDefault: vi.fn(),
+    } as unknown as KeyboardEvent;
+    expect(handleDockKeyboard(nextEvt)).toBe(true);
+    expect(activeTab.value).toBe("a2");
+
+    const bracketRight = {
+      ctrlKey: false, metaKey: false, altKey: false, shiftKey: false,
+      key: "]", isComposing: false, keyCode: 0, target: viewerNode,
+      preventDefault: vi.fn(),
+    } as unknown as KeyboardEvent;
+    expect(handleDockKeyboard(bracketRight)).toBe(true);
+    expect(pageInput.value).toBe("4");
+    expect(pageInput.dispatchEvent).toHaveBeenCalled();
+
+    const closeEvt = {
+      ctrlKey: true, metaKey: false, altKey: false, shiftKey: false,
+      key: "w", isComposing: false, keyCode: 87, target: viewerNode,
+      preventDefault: vi.fn(),
+    } as unknown as KeyboardEvent;
+    expect(handleDockKeyboard(closeEvt)).toBe(true);
+    expect(openTabs.value).toHaveLength(1);
+    expect((openTabs.value[0] as { id: string }).id).toBe("a1");
+  });
+});

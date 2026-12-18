@@ -7,7 +7,6 @@
 import { LANG, onLanguageChange } from "../../i18n";
 import { custTab, openCust } from "./actions";
 import { loadModels, watchSessionModelPin } from "./models";
-import { mountCustomize } from "./mount";
 import { customizeOpen, customizeTab } from "./state";
 import { telemetryRow } from "./telemetry";
 import { hint } from "./host";
@@ -45,13 +44,11 @@ export function installCustomize(target: WindowBag = globalThis as unknown as Wi
 let mounting: Promise<void> | null = null;
 
 /**
- * Mount the Settings UI once. Bundled statically with the shell so opening
- * Settings never depends on fetching a separate hashed chunk across rebuilds
- * or reverse-proxy session renewals.
+ * Load and mount the Settings UI on first open so Customize does not weigh
+ * down the initial entry bundle or run mount effects at app startup.
  */
 export function ensureCustomizeMounted(
-  load: () => Promise<{ mountCustomize: () => void }> = () =>
-    Promise.resolve({ mountCustomize }),
+  load: () => Promise<{ mountCustomize: () => void }> = () => import("./mount"),
 ): Promise<void> {
   if (!mounting) {
     const pending = load().then((ui) => ui.mountCustomize());
@@ -80,9 +77,6 @@ function settingsLoadFailed(): void {
 /** F-19 boot: window.openCust / custTab / telemetryRow. The modal mounts on first open. */
 export function bootCustomize(target: WindowBag = globalThis as unknown as WindowBag): void {
   installCustomize(target);
-  if (typeof document !== "undefined" && import.meta.env.MODE !== "test") {
-    void ensureCustomizeMounted().catch(() => undefined);
-  }
   // Stores only: `#model-select` renders from them once the shell mounts, so
   // this does not have to wait for the composer to exist.
   void loadModels();

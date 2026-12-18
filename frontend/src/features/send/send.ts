@@ -57,6 +57,7 @@ import { hint } from "../sessions/chrome";
 import { enableComposer, grow } from "../sessions/dom";
 import { loadSessions } from "../sessions/load";
 import { renderComposerRefChips } from "../sessions/transcript";
+import { clearComposerStructuredRefs, serializeComposerStructuredRefs } from "./composer-context";
 import { sub } from "../ws/connect";
 import {
   admissionSettled,
@@ -135,7 +136,7 @@ async function loadAnnotationsLocal(fid: string): Promise<boolean> {
   }
   let res: { annotations?: Annotation[] } | null = null;
   try {
-    res = (await api(`/frames/${fid}/annotations`)) as { annotations?: Annotation[] };
+    res = (await api(`/frames/${encodeURIComponent(fid)}/annotations`)) as { annotations?: Annotation[] };
   } catch {
     return false;
   }
@@ -195,7 +196,8 @@ export async function send(text?: string | null, opts?: { execute?: boolean }): 
     return;
   }
   const anns = openAnnotations();
-  if (!text && !anns.length) return;
+  const structuredRefs = serializeComposerStructuredRefs();
+  if (!text && !anns.length && !structuredRefs.length) return;
   const composerAtStart = $("#composer") as HTMLTextAreaElement | null;
   const composerDraft = composerAtStart ? composerAtStart.value : "";
   const sourceFrameId = currentId.value || null;
@@ -385,7 +387,10 @@ export async function send(text?: string | null, opts?: { execute?: boolean }): 
   const confirmHistorySubmission = beginHistorySubmission();
   const w = el("div", "msg user");
   const b = el("div", "bubble");
-  b.textContent = text || t("send.imageAnnotationFallback");
+  b.textContent = text ||
+    (anns.length
+      ? t("send.imageAnnotationFallback")
+      : structuredRefs.map((ref) => ref.filename || ref.artifact_id).join(", "));
   w.appendChild(b);
   if (anns.length) w.appendChild(annotAttachment(anns));
   if (queueing) w.classList.add("queued");
@@ -428,6 +433,7 @@ export async function send(text?: string | null, opts?: { execute?: boolean }): 
   const composer = $("#composer") as HTMLTextAreaElement | null;
   if (composer && composer.value === composerDraft && composerDraft.trim() === text) composer.value = "";
   grow();
+  if (structuredRefs.length) clearComposerStructuredRefs();
   renderComposerRefChips();
   if (annIds.length) {
     rememberAdmission(dispatchFrameId, admissionId);
@@ -455,6 +461,7 @@ export async function send(text?: string | null, opts?: { execute?: boolean }): 
         explore: exploreNow,
         annotation_ids: annIds,
         annotation_reservation_id: admissionId || undefined,
+        ...(structuredRefs.length ? { artifact_refs: structuredRefs } : {}),
         reasoning_effort: effort || undefined,
         service_tier: speed || undefined,
         wait: false,

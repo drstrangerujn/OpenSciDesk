@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { downloadPreview, referenceInComposer, usePreviewText } from "./renderers";
 import type { ArtifactPreviewProps } from "./types";
 
@@ -200,6 +200,9 @@ function exportPng(svg: SVGSVGElement): Promise<void> {
   });
 }
 
+type ChartPoint = { x: number; y: number; value: Value; name: string };
+const AREA = { left: 57, top: 20, width: 600, height: 320 };
+
 export function ChartPreview({ artifact, url, signal, text }: ArtifactPreviewProps & { text?: string }) {
   const fetched = usePreviewText(text == null ? url : null, signal);
   const source = text ?? fetched.data;
@@ -212,48 +215,149 @@ export function ChartPreview({ artifact, url, signal, text }: ArtifactPreviewPro
   const [hidden, setHidden] = useState<number[]>([]);
   const [raw, setRaw] = useState(false);
   const [exportError, setExportError] = useState("");
-  const [hover, setHover] = useState<{ x: number; y: number; value: Value; name: string }>();
-  const [selected, setSelected] = useState<typeof hover>();
+  const [hover, setHover] = useState<ChartPoint>();
+  const [selected, setSelected] = useState<ChartPoint>();
   const svg = useRef<SVGSVGElement>(null);
-  if (fetched.error || parsed.error) return <p role="alert">{fetched.error || parsed.error}</p>;
-  if (source == null) return <p role="status">正在读取图表…</p>;
-  const visible = (chart ?? []).flatMap((series, i) => hidden.includes(i) ? [] : [{ ...series, i }]);
-  const area = { left: 57, top: 20, width: 600, height: 320 };
-  const all = visible.flatMap((item) => item.values);
-  const firstKind = visible[0]?.kind;
-  const heat = firstKind === "heatmap";
-  const xs: Axis[] = all.map((p) => p.x);
-  const ys: Axis[] = all.flatMap((p) => p.sample ?? [p.y]);
-  const cellPads = (values: Axis[]) => {
-    const distinct = Array.from(new Set(values.filter(number))).sort((a, b) => a - b);
-    const first = distinct[0], last = distinct.at(-1);
-    return first != null && last != null ? [first - ((distinct[1] ?? first + 1) - first) / 2,
-      last + (last - (distinct.at(-2) ?? last - 1)) / 2] : [];
-  };
-  const xAxis = axisScale(heat && xs.every(number) ? [...xs, ...cellPads(xs)] : xs, area.width);
-  const yAxis = axisScale(heat && ys.every(number) ? [...ys, ...cellPads(ys)] : ys, area.height,
-    visible.some((s) => s.kind === "bar" || s.kind === "histogram"));
-  const xOf = (v: Axis) => area.left + xAxis.point(v);
-  const yOf = (v: Axis) => area.top + area.height - yAxis.point(v);
-  const marks = visible.flatMap((s) => s.values.map((value) => ({ x: xOf(value.x), y: yOf(value.y), value, name: s.name })));
-  const z = all.flatMap((v) => v.z == null ? [] : [v.z]);
-  const zMin = Math.min(...z), zMax = Math.max(...z);
-  const w = area.width / Math.max(1, new Set(xs).size);
-  const h = area.height / Math.max(1, new Set(all.map((p) => p.y)).size);
+  const pendingPointer = useRef<{ clientX: number; clientY: number; element: SVGSVGElement } | null>(null);
+  const hoverFrame = useRef<number | null>(null);
+  const chooseRef = useRef<(clientX: number, clientY: number, element: SVGSVGElement) => ChartPoint | undefined>(() => undefined);
+
+  const visible = useMemo(
+    () => (chart ?? []).flatMap((series, i) => hidden.includes(i) ? [] : [{ ...series, i }]),
+    [chart, hidden],
+  );
+
+  const geometry = useMemo(() => {
+    const all = visible.flatMap((item) => item.values);
+    const firstKind = visible[0]?.kind;
+    const heat = firstKind === "heatmap";
+    const xs: Axis[] = all.map((p) => p.x);
+    const ys: Axis[] = all.flatMap((p) => p.sample ?? [p.y]);
+    const cellPads = (values: Axis[]) => {
+      const distinct = Array.from(new Set(values.filter(number))).sort((a, b) => a - b);
+      const first = distinct[0], last = distinct.at(-1);
+      return first != null && last != null ? [first - ((distinct[1] ?? first + 1) - first) / 2,
+        last + (last - (distinct.at(-2) ?? last - 1)) / 2] : [];
+    };
+    const xAxis = axisScale(heat && xs.every(number) ? [...xs, ...cellPads(xs)] : xs, AREA.width);
+    const yAxis = axisScale(heat && ys.every(number) ? [...ys, ...cellPads(ys)] : ys, AREA.height,
+      visible.some((s) => s.kind === "bar" || s.kind === "histogram"));
+    const xOf = (v: Axis) => AREA.left + xAxis.point(v);
+    const yOf = (v: Axis) => AREA.top + AREA.height - yAxis.point(v);
+    const marks = visible.flatMap((s) => s.values.map((value) => ({ x: xOf(value.x), y: yOf(value.y), value, name: s.name })));
+    const z = all.flatMap((v) => v.z == null ? [] : [v.z]);
+    const zMin = Math.min(...z), zMax = Math.max(...z);
+    const w = AREA.width / Math.max(1, new Set(xs).size);
+    const h = AREA.height / Math.max(1, new Set(all.map((p) => p.y)).size);
+    return { all, visible, xAxis, yAxis, xOf, yOf, marks, zMin, zMax, w, h };
+  }, [visible]);
+
   const label = (v: Axis) => typeof v === "string" ? v.slice(0, 20) : String(Number(v.toPrecision(4)));
   const pointTitle = (p: Value) => p.label || [p.x, p.y, p.z].filter((x) => x != null).join(", ");
-  const choose = (event: PointerEvent | MouseEvent, element: SVGSVGElement) => {
+
+  const choose = (clientX: number, clientY: number, element: SVGSVGElement): ChartPoint | undefined => {
     const rect = element.getBoundingClientRect();
-    const x = 680 * (event.clientX - rect.left) / rect.width;
-    const y = 400 * (event.clientY - rect.top) / rect.height;
-    let hit: typeof hover;
+    const x = 680 * (clientX - rect.left) / rect.width;
+    const y = 400 * (clientY - rect.top) / rect.height;
+    let hit: ChartPoint | undefined;
     let best = Infinity;
-    for (const point of marks) {
+    for (const point of geometry.marks) {
       const distance = Math.hypot(point.x - x, point.y - y);
       if (distance < best) { best = distance; hit = point; }
     }
-    return x >= area.left && x <= area.left + area.width && y >= area.top && y <= area.top + area.height ? hit : undefined;
+    return x >= AREA.left && x <= AREA.left + AREA.width && y >= AREA.top && y <= AREA.top + AREA.height ? hit : undefined;
   };
+  chooseRef.current = choose;
+
+  const gridMarks = useMemo(() => (
+    <g>
+      {geometry.xAxis.ticks.map((x) => <g key={String(x)}><path d={`M${geometry.xOf(x)},20 v320`} stroke="#ececec" />
+        <text x={geometry.xOf(x)} y={359} fill="#333" fontSize={10} textAnchor="middle">{label(x)}</text></g>)}
+      {geometry.yAxis.ticks.map((y) => <g key={String(y)}><path d={`M57,${geometry.yOf(y)} h600`} stroke="#ececec" />
+        <text x={51} y={geometry.yOf(y) + 3} fill="#333" fontSize={10} textAnchor="end">{label(y)}</text></g>)}
+    </g>
+  ), [geometry]);
+
+  const axes = useMemo(() => <path d="M57,20 v320 h600" fill="none" stroke="#555" />, []);
+
+  const seriesMarks = useMemo(() => geometry.visible.map((series) => {
+    const color = COLORS[series.i % COLORS.length];
+    const path = series.values.map((v) => `${geometry.xOf(v.x)},${geometry.yOf(v.y)}`).join(" ");
+    const bars = geometry.visible.filter((s) => s.kind === "bar" || s.kind === "histogram");
+    const barWidth = Math.min(40, geometry.w * .8) / Math.max(1, bars.length);
+    const base = geometry.yOf(0);
+    const shift = bars.filter((s) => s.i < series.i).length * barWidth;
+    return <g key={series.i}>
+      {(series.kind === "line" || series.kind === "points-line") && <polyline points={path} fill="none" stroke={color} strokeWidth={1.5} />}
+      {series.values.map((v, i) => {
+        const x = geometry.xOf(v.x), y = geometry.yOf(v.y);
+        if (series.kind === "heatmap") return <rect key={i} x={x - geometry.w / 2} y={y - geometry.h / 2} width={geometry.w} height={geometry.h}
+          fill={`hsl(${248 - 196 * ((v.z ?? geometry.zMin) - geometry.zMin) / (geometry.zMax - geometry.zMin || 1)} 76% 47%)`} />;
+        if (series.kind === "bar" || series.kind === "histogram") {
+          return <rect key={i} x={x - Math.min(40, geometry.w * .8) / 2 + shift} y={Math.min(y, base)}
+            height={Math.max(1, Math.abs(base - y))} width={barWidth} fill={color} opacity={0.8} />;
+        }
+        if (v.sample) {
+          const [min, q1, median, q3, max] = v.sample.map(geometry.yOf);
+          return <g key={i} fill="none" stroke={color}>
+            <path d={`M${x},${min} V${q1} M${x},${q3} V${max} M${x - 10},${median} h20`} />
+            <rect x={x - 10} y={q3} width={20} height={(q1 ?? 0) - (q3 ?? 0)} />
+          </g>;
+        }
+        return series.kind === "line" ? null : <circle key={i} cx={x} cy={y} r={3} fill={color} />;
+      })}
+    </g>;
+  }), [geometry]);
+
+  const cancelHoverFrame = () => {
+    pendingPointer.current = null;
+    if (hoverFrame.current != null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(hoverFrame.current);
+    }
+    hoverFrame.current = null;
+  };
+  useEffect(() => () => cancelHoverFrame(), []);
+
+  const flushHover = () => {
+    hoverFrame.current = null;
+    const pending = pendingPointer.current;
+    pendingPointer.current = null;
+    if (pending) setHover(chooseRef.current(pending.clientX, pending.clientY, pending.element));
+  };
+  const onPointerMove = (event: PointerEvent) => {
+    pendingPointer.current = {
+      clientX: event.clientX,
+      clientY: event.clientY,
+      element: event.currentTarget as SVGSVGElement,
+    };
+    if (hoverFrame.current != null) return;
+    if (typeof requestAnimationFrame !== "function") {
+      flushHover();
+      return;
+    }
+    let ran = false;
+    const frame = requestAnimationFrame(() => {
+      ran = true;
+      flushHover();
+    });
+    if (!ran) hoverFrame.current = frame;
+  };
+
+  const selectedIndex = selected
+    ? geometry.marks.findIndex((point) => point.value === selected.value)
+    : -1;
+  const stepSelected = (delta: number) => {
+    const list = geometry.marks;
+    if (!list.length) return;
+    const current = selected ? list.findIndex((point) => point.value === selected.value) : -1;
+    const next = current < 0
+      ? (delta > 0 ? 0 : list.length - 1)
+      : Math.max(0, Math.min(list.length - 1, current + delta));
+    setSelected(list[next]);
+  };
+
+  if (fetched.error || parsed.error) return <p role="alert">{fetched.error || parsed.error}</p>;
+  if (source == null) return <p role="status">正在读取图表…</p>;
   return <section class="chart-preview">
     <div class="renderer-controls">
       <button class="outline-btn small" aria-pressed={raw} onClick={() => setRaw(!raw)}>{raw ? "查看图表" : "原始 JSON"}</button>
@@ -277,50 +381,26 @@ export function ChartPreview({ artifact, url, signal, text }: ArtifactPreviewPro
           setHidden(hidden.includes(i) ? hidden.filter((j) => i !== j) : [...hidden, i]); setHover(undefined); setSelected(undefined);
         }}><span style={{ color: COLORS[i % COLORS.length] }}>●</span> {series.name}</button>)}</div>
       <svg ref={svg} viewBox="0 0 680 400" width={680} height={400} role="img" aria-label="交互图表" style={{ width: "100%", height: "auto" }}
-        onPointerMove={(e) => setHover(choose(e, e.currentTarget))} onPointerLeave={() => setHover(undefined)}
-        onClick={(e) => setSelected(choose(e, e.currentTarget))}>
-        <rect width={680} height={400} fill="#fff" />
-        {xAxis.ticks.map((x) => <g key={x}><path d={`M${xOf(x)},20 v320`} stroke="#ececec" />
-          <text x={xOf(x)} y={359} fill="#333" fontSize={10} textAnchor="middle">{label(x)}</text></g>)}
-        {yAxis.ticks.map((y) => <g key={y}><path d={`M57,${yOf(y)} h600`} stroke="#ececec" />
-          <text x={51} y={yOf(y) + 3} fill="#333" fontSize={10} textAnchor="end">{label(y)}</text></g>)}
-        <path d="M57,20 v320 h600" fill="none" stroke="#555" />
-        {visible.map((series) => {
-          const color = COLORS[series.i % COLORS.length];
-          const path = series.values.map((v) => `${xOf(v.x)},${yOf(v.y)}`).join(" ");
-          return <g key={series.i}>
-            {(series.kind === "line" || series.kind === "points-line") && <polyline points={path} fill="none" stroke={color} strokeWidth={1.5} />}
-            {series.values.map((v, i) => {
-              const x = xOf(v.x), y = yOf(v.y);
-              if (series.kind === "heatmap") return <rect key={i} x={x - w / 2} y={y - h / 2} width={w} height={h}
-                fill={`hsl(${248 - 196 * ((v.z ?? zMin) - zMin) / (zMax - zMin || 1)} 76% 47%)`} />;
-              if (series.kind === "bar" || series.kind === "histogram") {
-                const width = Math.min(40, w * .8) / Math.max(1, visible.filter((s) => s.kind === "bar" || s.kind === "histogram").length);
-                const base = yOf(0);
-                const shift = visible.filter((s) => s.i < series.i && (s.kind === "bar" || s.kind === "histogram")).length * width;
-                return <rect key={i} x={x - Math.min(40, w * .8) / 2 + shift} y={Math.min(y, base)}
-                  height={Math.max(1, Math.abs(base - y))} width={width} fill={color} opacity={0.8} />;
-              }
-              if (v.sample) {
-                const [min, q1, median, q3, max] = v.sample.map(yOf);
-                return <g key={i} fill="none" stroke={color}>
-                  <path d={`M${x},${min} V${q1} M${x},${q3} V${max} M${x - 10},${median} h20`} />
-                  <rect x={x - 10} y={q3} width={20} height={(q1 ?? 0) - (q3 ?? 0)} />
-                </g>;
-              }
-              return series.kind === "line" ? null : <circle key={i} cx={x} cy={y} r={3} fill={color} />;
-            })}
-          </g>;
-        })}
+        onPointerMove={onPointerMove} onPointerLeave={() => { cancelHoverFrame(); setHover(undefined); }}
+        onClick={(e) => setSelected(choose(e.clientX, e.clientY, e.currentTarget))}>
+        <rect width={680} height={400} fill="var(--panel, #fff)" />
+        {gridMarks}
+        {axes}
+        {seriesMarks}
         {hover && <path d={`M${hover.x},20 v320 M57,${hover.y} h600`} stroke="#444" strokeDasharray="4 3" pointerEvents="none" />}
         {selected && <circle cx={selected.x} cy={selected.y} r={6} fill="none" stroke="#222" strokeWidth={2} />}
       </svg>
-      <p class="renderer-note">{hover ? hover.name + " · " + pointTitle(hover.value) : `显示 ${all.length} 项（本地绘图最多 ${LIMIT} 项）`}</p>
+      <p class="renderer-note">{hover ? hover.name + " · " + pointTitle(hover.value) : `显示 ${geometry.all.length} 项（本地绘图最多 ${LIMIT} 项）`}</p>
       <div class="renderer-controls">
-        <label>数据点 <select value={selected ? marks.findIndex((p) => p.value === selected.value) : -1} onChange={(e) => setSelected(marks[Number(e.currentTarget.value)])}>
-          <option value={-1}>选择数据点</option>
-          {marks.map((point, i) => <option key={i} value={i}>{point.name} · {pointTitle(point.value)}</option>)}
-        </select></label>
+        <button type="button" class="outline-btn small" aria-label="上一个数据点" disabled={!geometry.marks.length}
+          onClick={() => stepSelected(-1)}>←</button>
+        <span class="renderer-note" aria-live="polite">
+          {selected
+            ? `${selectedIndex >= 0 ? `${selectedIndex + 1} / ${geometry.marks.length} · ` : ""}${selected.name} · ${pointTitle(selected.value)}`
+            : geometry.marks.length ? `数据点 ${geometry.marks.length} 个` : "无数据点"}
+        </span>
+        <button type="button" class="outline-btn small" aria-label="下一个数据点" disabled={!geometry.marks.length}
+          onClick={() => stepSelected(1)}>→</button>
         <button class="outline-btn small" disabled={!selected} onClick={() => {
           if (selected) referenceInComposer(artifact, `数据点 · ${selected.name} · ${pointTitle(selected.value)}`);
         }}>引用选中数据点</button>

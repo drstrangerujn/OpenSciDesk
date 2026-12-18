@@ -26,8 +26,8 @@ function figureImage(src: string): Promise<HTMLImageElement> {
 }
 
 function paintDifference(canvas: HTMLCanvasElement, left: HTMLImageElement, right: HTMLImageElement): void {
-  const w = Math.max(left.naturalWidth, right.naturalWidth);
-  const h = Math.max(left.naturalHeight, right.naturalHeight);
+  const w = Math.max(left.naturalWidth || 1, right.naturalWidth || 1);
+  const h = Math.max(left.naturalHeight || 1, right.naturalHeight || 1);
   const scale = Math.min(1, 1600 / Math.max(w, h));
   canvas.width = Math.max(1, Math.round(w * scale));
   canvas.height = Math.max(1, Math.round(h * scale));
@@ -36,7 +36,14 @@ function paintDifference(canvas: HTMLCanvasElement, left: HTMLImageElement, righ
   function pixels(img: HTMLImageElement) {
     ctx!.fillStyle = "#fff";
     ctx!.fillRect(0, 0, canvas.width, canvas.height);
-    ctx!.drawImage(img, 0, 0, img.naturalWidth * scale, img.naturalHeight * scale);
+    // Fit each version into the shared canvas box (contain, centered) so
+    // differing pixel dimensions are compared in the same coordinate space.
+    const sw = img.naturalWidth || w;
+    const sh = img.naturalHeight || h;
+    const fit = Math.min(canvas.width / sw, canvas.height / sh);
+    const dw = sw * fit;
+    const dh = sh * fit;
+    ctx!.drawImage(img, (canvas.width - dw) / 2, (canvas.height - dh) / 2, dw, dh);
     return ctx!.getImageData(0, 0, canvas.width, canvas.height);
   }
   const older = pixels(left).data;
@@ -172,7 +179,7 @@ function ImagePair({ left, right, props }: { left: ArtifactVersionRow; right: Ar
         </div>
       </>}
       {mode === "diff" && <>
-        <p class="renderer-note">从左上角对齐原始像素。标出亮度差 ≥ 8/255 的区域。</p>
+        <p class="renderer-note">将两版图像缩放对齐到同一画布后比较像素。标出亮度差 ≥ 8/255 的区域。</p>
         {diffError && <p role="alert">{diffError}</p>}
         <canvas ref={diff} aria-label="像素亮度差异" style={{ maxWidth: "100%", height: "auto" }} />
       </>}
@@ -207,18 +214,33 @@ export function FigureCompare(props: ArtifactPreviewProps) {
       ? <ImagePair key={older.version_id + ":" + current.version_id} left={older} right={current} props={props} />
       : chartPair ? <div style={{ display: "grid", gridTemplateColumns: "repeat(2,minmax(0,1fr))", gap: 8 }}>
         {[older, current].map((row, i) => <ChartPreview key={i + row.version_id} artifact={target(row)} signal={props.signal} url={artUrl(target(row))} />)}
-      </div> : <TextComparison artifactId={id} older={target(older)} current={target(current)} signal={props.signal} />}
+      </div> : <TextComparison artifactId={props.artifact.id} older={target(older)} current={target(current)} signal={props.signal} />}
   </section>;
+}
+
+/** URLs for the text-version comparison: raw id for artUrl, encoded once for raw paths. */
+export function textComparisonLinks(
+  artifactId: string,
+  older: ArtifactVersionRow,
+  current: ArtifactVersionRow,
+): { downloads: string[]; diffPath: string } {
+  const encoded = encodeURIComponent(artifactId);
+  return {
+    downloads: [older, current].map((row) =>
+      artUrl({ id: artifactId, ...row, _exactVersion: true })),
+    diffPath: `/artifacts/${encoded}/diff?${new URLSearchParams({ from: older.version_id, to: current.version_id })}`,
+  };
 }
 
 function TextComparison({ artifactId, older, current, signal }: {
   artifactId: string; older: ArtifactVersionRow; current: ArtifactVersionRow; signal?: AbortSignal;
 }) {
+  const links = textComparisonLinks(artifactId, older, current);
   return <div>
-    <div class="renderer-controls">{[older, current].map((row) => <a class="outline-btn small" key={row.version_id}
-      href={artUrl({ id: artifactId, ...row, _exactVersion: true })} download={row.filename || "artifact"}>
+    <div class="renderer-controls">{[older, current].map((row, index) => <a class="outline-btn small" key={row.version_id}
+      href={links.downloads[index]} download={row.filename || "artifact"}>
       下载 v{row.ordinal ?? row.version_id}</a>)}</div>
-    <TextDiff path={`/artifacts/${artifactId}/diff?${new URLSearchParams({ from: older.version_id, to: current.version_id })}`} signal={signal} />
+    <TextDiff path={links.diffPath} signal={signal} />
   </div>;
 }
 

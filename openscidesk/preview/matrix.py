@@ -155,7 +155,7 @@ def _summary(values, kind, n):
     return summary
 
 
-def _hdf(path, fmt, *, embedding, color, seed, cap):
+def _hdf(path, fmt, *, embedding, color, seed, cap, format=None):
     try:
         import h5py
     except ImportError as exc:
@@ -208,6 +208,7 @@ def _hdf(path, fmt, *, embedding, color, seed, cap):
             vals, kind = _obs_values(obs[key], _stride(n, sample_cap, seed), h5py)
             obs_summary[key] = _summary(vals, kind, n)
         points = []
+        columnar = None
         if embedding:
             sample_cap = _decode_cap(obsm[embedding], cap, 16 * 1024**2, h5py)
             if color:
@@ -227,6 +228,30 @@ def _hdf(path, fmt, *, embedding, color, seed, cap):
                     if colors is not None:
                         point["color"] = colors[i]
                     points.append(point)
+            if str(format or "").strip().lower() == "columnar":
+                # Same sampled points, encoded column-wise: one x/y/color
+                # array triple instead of a list of per-point objects, which
+                # roughly halves the JSON size of a large scatter.
+                from openai4s.server.preview_engine import encode_columnar_points
+
+                columnar = encode_columnar_points(
+                    [v for v in coords[:, 0]],
+                    [v for v in coords[:, 1]],
+                    list(colors) if colors is not None else None,
+                )
+        embedding_payload = None
+        if embedding:
+            embedding_payload = {
+                "key": embedding,
+                "color": color or None,
+                "seed": seed,
+                "sampled": len(points),
+                "total": n,
+            }
+            if columnar is not None:
+                embedding_payload["columnar"] = columnar
+            else:
+                embedding_payload["points"] = points
         return {
             "format": fmt,
             "n_obs": n,
@@ -238,16 +263,7 @@ def _hdf(path, fmt, *, embedding, color, seed, cap):
             "uns": list(_group(f, "attrs" if loom else "uns", h5py))[:_MAX_KEYS],
             "obsm": list(obsm)[:_MAX_KEYS] if not loom else embedding_keys,
             "embedding_keys": embedding_keys,
-            "embedding": {
-                "key": embedding,
-                "points": points,
-                "color": color or None,
-                "seed": seed,
-                "sampled": len(points),
-                "total": n,
-            }
-            if embedding
-            else None,
+            "embedding": embedding_payload,
         }
 
 
@@ -400,6 +416,7 @@ def _r_dimensions(path, fmt):
 def inspect_matrix(path, **kwargs):
     path = Path(path)
     fmt = Path(kwargs.get("filename") or path.name).suffix.lower().lstrip(".")
+    wire_format = str(kwargs.get("format") or "").strip().lower()
     if fmt in {"h5ad", "loom"}:
         data = _hdf(
             path,
@@ -408,6 +425,7 @@ def inspect_matrix(path, **kwargs):
             color=kwargs.get("color") or kwargs.get("color_by"),
             seed=int(kwargs.get("seed", 0)),
             cap=max(1, min(_MAX_POINTS, int(kwargs.get("max_points", _MAX_POINTS)))),
+            format=wire_format,
         )
     elif fmt in {"npy", "npz"}:
         data = _array(path, fmt)
@@ -422,7 +440,23 @@ def inspect_matrix(path, **kwargs):
             return bounded_payload(data)
         except PreviewBudgetExceeded:
             sample = data.get("embedding")
-            if not sample or len(sample["points"]) < 2:
+            if not sample:
                 raise
-            sample["points"] = sample["points"][::2]
-            sample["sampled"] = len(sample["points"])
+            if "points" in sample:
+                if len(sample["points"]) < 2:
+                    raise
+                sample["points"] = sample["points"][::2]
+                sample["sampled"] = len(sample["points"])
+            elif "columnar" in sample:
+                columnar = sample["columnar"]
+                if columnar.get("count", 0) < 2:
+                    raise
+                columnar["x"] = columnar["x"][::2]
+                columnar["y"] = columnar["y"][::2]
+                for key in ("color_values", "color_codes"):
+                    if key in columnar:
+                        columnar[key] = columnar[key][::2]
+                columnar["count"] = len(columnar["x"])
+                sample["sampled"] = columnar["count"]
+            else:
+                raise

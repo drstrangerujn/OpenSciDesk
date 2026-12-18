@@ -2,6 +2,7 @@ import { signal } from "@preact/signals";
 import { useEffect } from "preact/hooks";
 import { LANG } from "../../i18n/runtime";
 import { openCustomize } from "../customize";
+import { customizeExpertMode } from "../customize/state";
 import { showToast } from "../chrome/toast";
 import { asyncReviewEnabled } from "../../stores/capabilities";
 import { currentId } from "../../stores/session";
@@ -30,6 +31,8 @@ export function useSlots() {
   const read = useRead(osd.models.slots, revision.value);
   return { ...read, data: read.data?.slots ? read.data : saved.value ?? undefined };
 }
+
+type SlotsRead = ReturnType<typeof useSlots>;
 
 export async function saveSlots(patch: Partial<ModelSlots>) {
   const result = await osd.models.setSlots(patch);
@@ -122,8 +125,7 @@ export function closeReviewPopover(): void {
   }
 }
 
-export function FastReviewPill() {
-  const slots = useSlots();
+function FastReviewPillContent({ slots }: { slots: SlotsRead }) {
   const payload = slots.data;
   const mode = payload?.slots.review_mode;
   // A reviewer the backend actually resolves: the informative effective ID when
@@ -216,6 +218,11 @@ export function FastReviewPill() {
       </div>
     </div>
   );
+}
+
+export function FastReviewPill() {
+  const slots = useSlots();
+  return <FastReviewPillContent slots={slots} />;
 }
 
 const specialistRevision = signal(0);
@@ -328,10 +335,14 @@ export function SpecialistPill() {
 }
 
 export function DualSlotBar() {
+  const expert = customizeExpertMode.value;
+  const slots = useSlots();
+  const reviewerConfigured = Boolean(slots.data?.slots.reviewer_profile_id || slots.data?.reviewer);
+  if (!expert && !reviewerConfigured) return null;
   return (
     <div class="osd osd-dual-slot" onClick={(event) => event.stopPropagation()}>
       <SpecialistPill />
-      <FastReviewPill />
+      <FastReviewPillContent slots={slots} />
       <AsyncReviewPill />
     </div>
   );

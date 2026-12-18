@@ -1,7 +1,15 @@
-"""Read-only preview endpoints for session workspaces and immutable artifacts."""
+"""Read-only preview endpoints for session workspaces and immutable artifacts.
+
+Rendering is served through the shared ``preview_engine`` single-flight
+executor: identical requests share one bounded build, immutable version
+previews answer ``304`` on matching ``If-None-Match``, and every response
+carries a stable ``ETag`` so clients can revalidate without re-parsing.
+"""
 
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
 from zipfile import BadZipFile
 
@@ -9,6 +17,14 @@ from openai4s.host.files import WorkspaceFileService
 from openai4s.server import team_policy
 from openai4s.server.artifact_workbench import WorkbenchError
 from openai4s.server.errors import GatewayError
+from openai4s.server.preview_engine import (
+    PreviewCache,
+    PreviewExecutor,
+    PreviewKey,
+    Saturated,
+    TableMaterializationCache,
+    if_none_match,
+)
 
 from .budget import bounded_payload
 from .chemistry import inspect_chemistry
@@ -20,20 +36,52 @@ from .trees import inspect_tree
 
 _ROUTES = {
     "/table-meta": (table_meta, ("sheet", "sheet_id")),
-    "/table": (inspect_table, ("sheet", "sheet_id", "limit", "offset")),
-    "/matrix": (inspect_matrix, ("embedding", "color", "max_points", "seed")),
+    "/table": (inspect_table, ("sheet", "sheet_id", "limit", "offset", "sort", "dir", "filters")),
+    "/matrix": (inspect_matrix, ("embedding", "color", "max_points", "seed", "format")),
     "/chemistry": (inspect_chemistry, ("page", "page_size")),
     "/tree": (inspect_tree, ()),
     "/figure-preflight": (inspect_figure, ()),
     "/references": (inspect_references, ()),
 }
 
+#: Bounded LRU of rendered preview bodies, keyed by :class:`PreviewKey`.
+PREVIEW_CACHE = PreviewCache(max_entries=512, max_bytes=64 << 20)
+#: Single-flight builder: concurrent identical previews share one build.
+PREVIEW_EXECUTOR = PreviewExecutor(PREVIEW_CACHE, workers=3, max_pending=32)
+#: Shared worksheet parse cache for ``/table`` (see ``preview.tabular``).
+TABLE_CACHE = TableMaterializationCache(
+    max_entries=32, max_bytes=64 << 20, query_cache_entries=128
+)
+
+_PREVIEW_BUILD_TIMEOUT = 12.0
+
+
+def _canonical_params(opts: dict) -> tuple:
+    """Freeze request options into a deterministic, hashable key component."""
+
+    def canon(value):
+        if isinstance(value, dict):
+            return ("d",) + tuple(
+                sorted((str(k), canon(v)) for k, v in value.items())
+            )
+        if isinstance(value, (list, tuple)):
+            return ("l",) + tuple(canon(v) for v in value)
+        if isinstance(value, bool):
+            return ("b", value)
+        if isinstance(value, int):
+            return ("i", int(value))
+        return ("s", str(value))
+
+    return tuple(sorted((str(k), canon(v)) for k, v in opts.items()))
+
 
 def _target(params, cfg, store, runner, identity):
     version_id = params.get("version_id")
     artifact_id = params.get("artifact_id")
     session_id = params.get("session_id")
-    if artifact_id or version_id:
+    versioned = bool(artifact_id or version_id)
+    version = None
+    if versioned:
         version = store.version_meta(version_id) if version_id else None
         if version_id and (
             not version or artifact_id not in (None, version["artifact_id"])
@@ -64,8 +112,6 @@ def _target(params, cfg, store, runner, identity):
             ):
                 raise FileNotFoundError()
             roots = [Path(runner.active_workspace_for(session_id))]
-        elif identity is None:
-            roots = [Path(cfg.artifacts_dir), Path(cfg.data_dir) / "agent-workspaces"]
         else:
             raise GatewayError(400, "session_id is required")
         raw = params.get("path")
@@ -86,7 +132,26 @@ def _target(params, cfg, store, runner, identity):
                 frame_id=lambda: session_id,
                 workspace=lambda: root,
             )
-            return service.open_verified_read(candidate.relative_to(root)), filename
+            opened = service.open_verified_read(candidate.relative_to(root))
+            if versioned:
+                # Immutable content-addressed snapshot: the version id is the
+                # identity; the stored size avoids a descriptor stat.
+                cache_source = "ver:%s" % version["version_id"]
+                stamp = 0
+                size = int(
+                    version.get("size_bytes")
+                    or os.fstat(opened.handle.fileno()).st_size
+                )
+                is_immutable = True
+            else:
+                # Mutable workspace file: (realpath, mtime_ns, size) identity
+                # so an edit yields a new key and a fresh render.
+                st = os.fstat(opened.handle.fileno())
+                cache_source = "path:%s" % os.path.realpath(candidate)
+                stamp = int(st.st_mtime_ns)
+                size = int(st.st_size)
+                is_immutable = False
+            return opened, filename, (cache_source, stamp, size, is_immutable)
     raise FileNotFoundError()
 
 
@@ -94,16 +159,74 @@ def handle(handler, method, rest, query, cfg, store, runner) -> bool:
     if method != "GET" or rest not in _ROUTES:
         return False
     inspect, accepted = _ROUTES[rest]
+    # Minimal test doubles expose only ``_body``/``_json``; only a real HTTP
+    # handler can carry conditional headers or write raw bytes.
+    send = getattr(handler, "_send", None)
+    send = send if callable(send) else None
+    request_etag = None
+    headers = getattr(handler, "headers", None)
+    if headers is not None:
+        get_header = getattr(headers, "get", None)
+        if callable(get_header):
+            request_etag = get_header("If-None-Match")
+    # Defaults the Saturated/Timeout replies can reference if a failure
+    # happens before the key is derived; the real values overwrite them.
+    etag = ""
+    cache_control = "private, no-cache"
     try:
         params = {k: v[0] if isinstance(v, list) and v else v for k, v in query.items()}
         opts = {k: params[k] for k in accepted if k in params}
         for key in ("page", "page_size", "offset", "limit", "seed", "max_points"):
             if key in opts:
                 opts[key] = int(opts[key])
-        opened, filename = _target(
+        if rest == "/table":
+            if "dir" in opts:
+                direction = str(opts["dir"] or "").strip().lower()
+                if direction not in ("", "asc", "desc"):
+                    raise ValueError("invalid sort dir")
+                opts["dir"] = direction
+            parsed_filters: dict[str, str] = {}
+            if "filters" in opts:
+                raw_filters = opts["filters"]
+                if isinstance(raw_filters, str):
+                    raw_filters = json.loads(raw_filters) if raw_filters.strip() else {}
+                if not isinstance(raw_filters, dict):
+                    raise ValueError("filters must be a JSON object")
+                parsed_filters.update(
+                    {
+                        str(k): str(v)
+                        for k, v in raw_filters.items()
+                        if str(k) and v is not None and str(v) != ""
+                    }
+                )
+            for key, value in params.items():
+                if key.startswith("q_") and key[2:] and value is not None and str(value) != "":
+                    parsed_filters[key[2:]] = str(value)
+            if parsed_filters:
+                opts["filters"] = parsed_filters
+            else:
+                opts.pop("filters", None)
+        opened, filename, (cache_source, stamp, size, is_immutable) = _target(
             params, cfg, store, runner, getattr(handler, "_team_identity", None)
         )
+        key = PreviewKey(rest, cache_source, stamp, size, _canonical_params(opts))
+        etag = key.etag()
+        # Immutable versions never change, so a matching client revalidation
+        # answers 304 for a year; mutable paths must always be re-checked.
+        cache_control = (
+            "private, max-age=31536000, immutable"
+            if is_immutable
+            else "private, no-cache"
+        )
         with opened:
+            if send is not None and if_none_match(request_etag, etag):
+                send(
+                    304,
+                    b"",
+                    "application/json",
+                    extra={"ETag": etag, "Cache-Control": cache_control},
+                )
+                return True
             descriptor = str(opened.handle.fileno())
             fdpath = next(
                 (
@@ -115,13 +238,59 @@ def handle(handler, method, rest, query, cfg, store, runner) -> bool:
             )
             if fdpath is None:
                 raise GatewayError(503, "descriptor-backed preview is unavailable")
-            result = bounded_payload(
-                {"ok": True, **inspect(fdpath, filename=filename, **opts)}
+
+            def build():
+                # Only /table understands the parse-cache identity; every other
+                # inspector has a keyword-only signature of its own.
+                identity = (
+                    {"_cache_key": (cache_source, stamp, size)}
+                    if rest == "/table"
+                    else {}
+                )
+                payload = bounded_payload(
+                    {"ok": True, **inspect(fdpath, filename=filename, **identity, **opts)}
+                )
+                return (
+                    json.dumps(
+                        payload, ensure_ascii=False, allow_nan=False
+                    ).encode("utf-8"),
+                    "application/json; charset=utf-8",
+                )
+
+            # The request thread holds the descriptor open for the whole
+            # wait: the leader's build reads through /proc/self/fd while
+            # followers share its future without touching this descriptor.
+            result = PREVIEW_EXECUTOR.get_or_build(
+                key, build, timeout=_PREVIEW_BUILD_TIMEOUT
             )
     except WorkbenchError as error:
         handler._json(
             {"error": "preview unavailable", "code": error.code}, error.status
         )
+    except Saturated:
+        # Admission control: shed load rather than queue unboundedly. The
+        # client's cache is still valid, so a short retry usually hits.
+        if send is not None:
+            send(
+                503,
+                b'{"error": "preview queue is busy; retry shortly"}',
+                "application/json; charset=utf-8",
+                extra={"Retry-After": "2", "ETag": etag},
+            )
+        else:
+            handler._json({"error": "preview queue is busy; retry shortly"}, 503)
+    except TimeoutError:
+        # Note: TimeoutError is an OSError; this clause must stay above the
+        # generic OSError arm so a slow build is a 504, not a 400.
+        if send is not None:
+            send(
+                504,
+                b'{"error": "preview build timed out"}',
+                "application/json; charset=utf-8",
+                extra={"ETag": etag},
+            )
+        else:
+            handler._json({"error": "preview build timed out"}, 504)
     except GatewayError as error:
         handler._json({"error": error.message}, error.code)
     except FileNotFoundError:
@@ -131,5 +300,15 @@ def handle(handler, method, rest, query, cfg, store, runner) -> bool:
     except (OSError, ValueError, OverflowError, TypeError, EOFError, BadZipFile):
         handler._json({"error": "invalid, unsupported or oversized preview"}, 400)
     else:
-        handler._json(result, 200)
+        if send is not None:
+            send(
+                200,
+                result.body,
+                result.content_type,
+                extra={"ETag": result.etag, "Cache-Control": cache_control},
+            )
+        else:
+            # Test doubles without _json byte transport still see the exact
+            # payload the wire carries.
+            handler._json(json.loads(result.body.decode("utf-8")), 200)
     return True

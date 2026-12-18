@@ -1,18 +1,23 @@
 import { currentId } from "../../stores/session";
 import { _seqSeen, _streamEpoch, ws as wsSignal } from "../../stores/stream";
+import { scheduleLoadArtifacts } from "./handlers";
 import { onEvent } from "./registry";
 import type { WsMessage } from "./types";
 
 export const API = "/api/v1";
 export const WS_PING_MS = 25000;
 export const WS_RECONNECT_MS = 1500;
+export const WS_RECONNECT_MAX_MS = 30_000;
+export const WS_RECONNECT_JITTER_MS = 500;
 
 export type WsSocket = {
   readyState: number;
   send: (data: string) => void;
+  close?: () => void;
   onopen: ((ev?: unknown) => void) | null;
   onclose: ((ev?: unknown) => void) | null;
   onmessage: ((ev: { data: unknown }) => void) | null;
+  onerror?: ((ev?: unknown) => void) | null;
 };
 
 export type WsConstructor = new (url: string) => WsSocket;
@@ -127,18 +132,114 @@ export function handleIncomingMessage(data: unknown): void {
   if (rid && sq > (seen[rid] || 0)) seen[rid] = sq;
 }
 
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let reconnectAttempt = 0;
+let hasConnected = false;
+let removeReconnectListeners: (() => void) | null = null;
+
+function clearReconnectTimer(): void {
+  if (reconnectTimer != null) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
+function reconnectDelay(attempt: number): number {
+  // The first retry stays deterministic; consecutive failed reconnects back
+  // off exponentially with a small positive jitter.
+  if (attempt <= 0) return WS_RECONNECT_MS;
+  const base = Math.min(WS_RECONNECT_MAX_MS, WS_RECONNECT_MS * 2 ** attempt);
+  const jitter = Math.floor(Math.random() * (WS_RECONNECT_JITTER_MS + 1));
+  return base + jitter;
+}
+
+function scheduleReconnect(socket: WsSocket): void {
+  if (reconnectTimer != null) return;
+  const attempt = reconnectAttempt;
+  reconnectAttempt += 1;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    if (wsSignal.value !== socket) return;
+    connectWS();
+  }, reconnectDelay(attempt));
+}
+
+function reconnectNow(): void {
+  const socket = wsSignal.value as WsSocket | null;
+  if (socket && (socket.readyState === 0 || socket.readyState === 1)) return;
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+  clearReconnectTimer();
+  connectWS();
+}
+
+function ensureReconnectListeners(): void {
+  if (removeReconnectListeners) return;
+  const offs: Array<() => void> = [];
+  const onOnline = () => reconnectNow();
+  const onVisibility = () => {
+    const state = typeof document !== "undefined" ? document.visibilityState : undefined;
+    if (state === "hidden") return;
+    reconnectNow();
+  };
+  const win = typeof window !== "undefined" ? window : null;
+  const doc = typeof document !== "undefined" ? document : null;
+  if (
+    win && typeof win.addEventListener === "function" &&
+    typeof win.removeEventListener === "function"
+  ) {
+    win.addEventListener("online", onOnline);
+    offs.push(() => win.removeEventListener("online", onOnline));
+  }
+  if (
+    doc && typeof doc.addEventListener === "function" &&
+    typeof doc.removeEventListener === "function"
+  ) {
+    doc.addEventListener("visibilitychange", onVisibility);
+    offs.push(() => doc.removeEventListener("visibilitychange", onVisibility));
+  }
+  removeReconnectListeners = offs.length ? () => offs.forEach((off) => off()) : () => {};
+}
+
 export const connectWS: ConnectWS = () => {
+  clearReconnectTimer();
+  ensureReconnectListeners();
+  const previous = wsSignal.value as WsSocket | null;
+  if (previous) {
+    // A superseded socket must not deliver events or open a duplicate loop.
+    previous.onopen = null;
+    previous.onclose = null;
+    previous.onmessage = null;
+    previous.onerror = null;
+    try {
+      previous.close?.();
+    } catch {
+      /* already closed */
+    }
+  }
   const socket = new (resolveWsCtor())(wsUrl());
   wsSignal.value = socket;
   socket.onopen = () => {
+    if (wsSignal.value !== socket) return;
+    const reconnected = hasConnected;
+    hasConnected = true;
+    reconnectAttempt = 0;
     conn(true);
     if (currentId.value) sub(currentId.value);
+    if (reconnected && currentId.value) scheduleLoadArtifacts();
+  };
+  socket.onerror = () => {
+    if (wsSignal.value !== socket) return;
+    conn(false);
   };
   socket.onclose = () => {
+    if (wsSignal.value !== socket) return;
     conn(false);
-    setTimeout(connectWS, WS_RECONNECT_MS);
+    clearInterval(connectWS._p);
+    connectWS._p = undefined;
+    scheduleReconnect(socket);
   };
   socket.onmessage = (e) => {
+    if (wsSignal.value !== socket) return;
     handleIncomingMessage(e.data);
   };
   clearInterval(connectWS._p);
@@ -154,4 +255,11 @@ export const connectWS: ConnectWS = () => {
 export function clearWsPing(): void {
   clearInterval(connectWS._p);
   connectWS._p = undefined;
+  clearReconnectTimer();
+  reconnectAttempt = 0;
+  hasConnected = false;
+  if (removeReconnectListeners) {
+    removeReconnectListeners();
+    removeReconnectListeners = null;
+  }
 }

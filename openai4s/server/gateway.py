@@ -207,6 +207,12 @@ from openai4s.server.notebook_lineage import (
     bind_cell_lineage,
     official_notebook_enabled,
 )
+from openai4s.server.preview_engine import (
+    PreviewCache,
+    PreviewExecutor,
+    PreviewKey,
+    Saturated,
+)
 
 # Keep the former gateway helper names as compatibility aliases; plan behavior
 # itself now lives together in PlanService.
@@ -486,6 +492,9 @@ def _allow_direct_local_auto_signin(
         return False
     sec_fetch_site = str(headers.get("Sec-Fetch-Site", "") or "").strip().lower()
     if sec_fetch_site == "cross-site":
+        return False
+    sec_fetch_dest = str(headers.get("Sec-Fetch-Dest", "") or "").strip().lower()
+    if sec_fetch_dest and sec_fetch_dest != "document":
         return False
     return method == "GET" and _is_bootstrap_path(path) and _wants_html(headers)
 
@@ -848,8 +857,17 @@ _THUMB_RASTER_CTYPES = frozenset(
         "image/tiff",
     }
 )
+# Retained for compatibility with existing test imports. Thumbnail bodies
+# now live in the per-handler PreviewExecutor's own bounded PreviewCache,
+# which also gives single-flight builds for concurrent thumbnail requests.
 _THUMB_CACHE: OrderedDict[tuple[str, int, int, int], tuple[bytes, str, str]] = OrderedDict()
 _THUMB_CACHE_LOCK = threading.Lock()
+#: Thumbnail builds run on a small bounded pool so one slow image decode
+#: cannot occupy request threads; oversized queues fall back to original
+#: bytes rather than queueing unboundedly.
+_THUMB_EXECUTOR_CACHE_BYTES = 32 << 20
+_THUMB_EXECUTOR_CACHE_ENTRIES = 256
+_THUMB_BUILD_TIMEOUT = 8.0
 
 
 def _parse_thumb_edge(query: Mapping[str, Any]) -> int | None:
@@ -908,6 +926,10 @@ def _build_image_thumbnail(
 
 def _is_fingerprinted_name(name: str) -> bool:
     return bool(_FINGERPRINT_NAME_RE.search(name))
+
+
+class _ThumbUnavailable(Exception):
+    """A thumbnail could not be built; the original bytes remain the answer."""
 
 
 def _gzip_eligible(name: str, size: int) -> bool:
@@ -985,6 +1007,52 @@ def _accepts_gzip(headers: Any) -> bool:
                     q = 0.0
         return q > 0.0
     return False
+
+
+def _parse_byte_range(header: str, size: int) -> tuple[int, int] | None:
+    """Resolve one ``Range: bytes=...`` header against a known size.
+
+    Returns ``(start, count)`` for a satisfiable single range, ``None`` when
+    the whole body should be sent (no usable range), or ``(-1, -1)`` when the
+    range is syntactically valid but unsatisfiable (the caller answers 416).
+    Multi-range requests are not supported and degrade to a full 200 body.
+    """
+
+    raw = str(header or "").strip()
+    if not raw or "," in raw:
+        return None
+    if not raw.lower().startswith("bytes="):
+        return None
+    spec = raw[len("bytes=") :].strip()
+    if not spec or "-" not in spec:
+        return None
+    first, _, last = spec.partition("-")
+    first, last = first.strip(), last.strip()
+    if first == "" and last == "":
+        return None
+    try:
+        if first == "":
+            # suffix range: the last N bytes (clamped to the whole body)
+            suffix = int(last)
+            if suffix <= 0:
+                return (-1, -1)
+            if size <= 0:
+                return (-1, -1)
+            count = min(suffix, size)
+            return (size - count, count)
+        start = int(first)
+        if start < 0 or start >= max(1, size):
+            return (-1, -1)
+        if size <= 0:
+            return (-1, -1)
+        if last == "":
+            return (start, size - start)
+        end = int(last)
+        if end < start:
+            return (-1, -1)
+        return (start, min(end, size - 1) - start + 1)
+    except ValueError:
+        return None
 
 
 def _gzip_cached_bytes(path: Path, st: os.stat_result) -> bytes:
@@ -1146,6 +1214,16 @@ class WSConnection:
 
     def send_json(self, obj: dict) -> None:
         self._enqueue(_ws_encode(json.dumps(obj, ensure_ascii=False).encode("utf-8")))
+
+    def send_frame(self, frame: bytes) -> None:
+        """Enqueue one already-encoded server frame verbatim.
+
+        ``WSHub.broadcast`` encodes an event once and hands the same bytes to
+        every authorized subscriber; a test double without this method keeps
+        working through ``send_json``.
+        """
+
+        self._enqueue(frame)
 
     def send_raw(self, payload: bytes, opcode: int) -> None:
         self._enqueue(_ws_encode(payload, opcode))
@@ -1411,9 +1489,29 @@ class WSHub:
             conn.subs.discard(root_frame_id)
 
     _MAX_LIVE_FRAMES = 64  # bound the resume-buffer dict (memory leak otherwise)
+    #: Hard ceiling on resume bytes buffered across ALL live frames. The
+    #: per-frame byte cap bounds one window; this one bounds the fleet, so a
+    #: burst of concurrent long turns cannot grow the daemon without bound.
+    _TOTAL_LIVE_BYTE_CAP = 64 * 1024 * 1024
+
+    @staticmethod
+    def _buffer_resident_bytes(buf: dict) -> int:
+        events = buf.get("event_bytes")
+        if not isinstance(events, int):
+            events = 0
+        active = buf.get("active_cell_sizes")
+        if isinstance(active, dict):
+            events += sum(size for size in active.values() if isinstance(size, int))
+        return events
 
     def _evict_live(self) -> None:
-        """Enforce a hard frame count, preferring completed buffers first."""
+        """Enforce the frame count and total byte caps.
+
+        Both prefer completed buffers first: a finished window is pure cache,
+        while a running one is the resume source a reconnecting client needs.
+        Under an all-running flood the oldest window goes instead — the turn
+        itself keeps running and durable state remains available afterwards.
+        """
 
         cap = max(0, int(self._MAX_LIVE_FRAMES))
         while len(self._live) > cap:
@@ -1428,6 +1526,17 @@ class WSHub:
                 victim = next(iter(self._live), None)
             if victim is None:
                 break
+            self._live.pop(victim, None)
+        byte_cap = max(0, int(self._TOTAL_LIVE_BYTE_CAP))
+        while self._live:
+            total = sum(self._buffer_resident_bytes(buf) for buf in self._live.values())
+            if total <= byte_cap:
+                break
+            victim = next(
+                (k for k, v in self._live.items() if not v.get("running")), None
+            )
+            if victim is None:
+                victim = next(iter(self._live), None)
             self._live.pop(victim, None)
 
     def _install_live_buffer(self, rid: str, buf: dict) -> dict:
@@ -1861,6 +1970,9 @@ class WSHub:
                 "ready",
             ):
                 buf["running"] = False
+        # The per-frame trim above bounds ONE window; the total byte cap
+        # bounds the fleet, and appends are where it actually grows.
+        self._evict_live()
 
     @staticmethod
     def _cell_event_id(obj: dict) -> str | None:
@@ -2048,13 +2160,25 @@ class WSHub:
                 # ``send_json`` only performs JSON encoding + a non-blocking
                 # queue put. Keeping enqueue under the hub lock makes its order
                 # atomic with subscribe/replay without coupling producers to
-                # socket I/O.
+                # socket I/O. The encoding itself happens once per fan-out,
+                # not once per subscriber; test doubles without ``send_frame``
+                # keep the legacy per-connection ``send_json`` call.
+                frame = None
                 for c in current:
-                    if authorization.get(c, False):
+                    if not authorization.get(c, False):
+                        continue
+                    send_frame = getattr(c, "send_frame", None)
+                    if callable(send_frame):
+                        if frame is None:
+                            frame = _ws_encode(
+                                json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                            )
+                        send_frame(frame)
+                    else:
                         c.send_json(obj)
-                        note = getattr(c, "note_delivered", None)
-                        if callable(note):
-                            note(root_frame_id, int(obj["seq"]))
+                    note = getattr(c, "note_delivered", None)
+                    if callable(note):
+                        note(root_frame_id, int(obj["seq"]))
                 observers = tuple(self._event_observers)
                 break
         # Never invoke observers while holding the WebSocket lock. Autosave
@@ -5862,6 +5986,7 @@ class SessionRunner:
         *,
         content: str,
         fmt: str = "mol",
+        expected_version_id: str | None = None,
     ) -> dict:
         """Serialize a Stage 9 editor write with every session writer."""
 
@@ -5870,6 +5995,7 @@ class SessionRunner:
                 artifact_id,
                 content=content,
                 fmt=fmt,
+                expected_version_id=expected_version_id,
             )
 
     def rename_artifact(
@@ -16507,11 +16633,28 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
     # when Stage 1 trusted delivery is enabled, and the grant route verifies
     # snapshots in every posture. Both derive their roots from `cfg.data_dir`.
     sandbox_delivery = CompletionDeliveryService(store=store, data_dir=cfg.data_dir)
+    # Bounded single-flight thumbnail builder, owned by this handler class so
+    # `_GatewayHTTPServer.server_close` can tear its worker pool down with
+    # the socket instead of leaking it for the process lifetime.
+    thumb_executor = PreviewExecutor(
+        PreviewCache(
+            max_entries=_THUMB_EXECUTOR_CACHE_ENTRIES,
+            max_bytes=_THUMB_EXECUTOR_CACHE_BYTES,
+        ),
+        workers=2,
+        max_pending=32,
+    )
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "openai4s-gateway/1.0"
         protocol_version = "HTTP/1.1"
         disable_nagle_algorithm = True
+        # One request socket must not hold a thread forever (a peer that
+        # opens a connection and never sends anything pins a worker; the
+        # ThreadingHTTPServer spawns per-connection threads that would
+        # otherwise never time out). The WebSocket upgrade path clears this
+        # again right after the 101 handshake.
+        timeout = 60
 
         def log_message(self, *a):  # quiet
             pass
@@ -16579,6 +16722,51 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                 return str(self.client_address[0]) in ("127.0.0.1", "::1")
             except Exception:
                 return False
+
+        def _peer_is_direct_loopback(self) -> bool:
+            """A loopback peer that is NOT a proxy or tunnel hop.
+
+            A reverse proxy or tunnel makes every forwarded request arrive
+            from loopback, so plain loopback provenance cannot mean "local
+            browser". Three transport facts together do: the peer address is
+            inside 127.0.0.0/8 or ::1, no Via/X-Forwarded-For marks a
+            forwarding hop, and the Host is not one of the operator's
+            trusted proxy names.
+            """
+
+            try:
+                ip = str(self.client_address[0])
+            except Exception:
+                return False
+            if ip != "::1" and not ip.startswith("127."):
+                return False
+            headers = getattr(self, "headers", None)
+            if headers is None:
+                # No header view (a test double): treat as direct loopback.
+                return True
+            get = getattr(headers, "get", None)
+            if not callable(get):
+                return True
+            if get("Via") or get("X-Forwarded-For"):
+                return False
+            host = str(get("Host", "") or "").strip().lower()
+            if not host:
+                return True
+            if host.startswith("["):  # IPv6 literal: [::1]:8760
+                name, _, port = host[1:].partition("]")
+                port = port.lstrip(":")
+            else:
+                name, _, port = host.partition(":")
+            name = name.strip()
+            try:
+                port_number = int(port) if port else None
+            except ValueError:
+                port_number = None
+            if (name, port_number) in _trusted_proxy_hosts:
+                return False
+            if port_number is None and (name, None) in _trusted_proxy_hosts:
+                return False
+            return True
 
         def _team_identity_from_request(self):
             """Resolve this request's identity, or None.
@@ -17611,12 +17799,18 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                     return
                 self._prepare_request_body(path, method)
                 if path == "/health" and method == "GET":
-                    self._json(
-                        {
-                            "status": "ok",
-                            "model": cfg.llm.model,
-                        }
-                    )
+                    from openscidesk import __version__ as _osd_version
+
+                    health_payload = {
+                        "status": "ok",
+                        "app": "openscidesk",
+                        "version": _osd_version,
+                        "model": cfg.llm.model,
+                    }
+                    launch_nonce = os.environ.get("OPENSCIDESK_LAUNCH_NONCE")
+                    if launch_nonce:
+                        health_payload["nonce"] = launch_nonce
+                    self._json(health_payload)
                     return
                 if method == "GET" and path == "/login":
                     # The team login page. Served in both modes (its script
@@ -17873,6 +18067,22 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
             security: dict[str, str] | None = None,
         ) -> None:
             try:
+                st = path.stat()
+            except OSError:
+                self._json({"error": "not found"}, 404)
+                return
+            headers = getattr(self, "headers", None)
+            range_header = ""
+            if headers is not None:
+                get = getattr(headers, "get", None)
+                if callable(get):
+                    range_header = str(get("Range", "") or "").strip()
+            # Large bodies and any range request belong on the streaming
+            # writer: read_bytes would materialize the whole file in RAM.
+            if st.st_size > _STATIC_STREAM_BYTES or range_header:
+                self._stream_file(path, ctype, extra=extra, security=security)
+                return
+            try:
                 body = path.read_bytes()
             except OSError:
                 self._json({"error": "not found"}, 404)
@@ -17885,10 +18095,20 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
             ):
                 extra_out.setdefault("Vary", "Accept-Encoding")
                 if _accepts_gzip(getattr(self, "headers", None)):
-                    compressed = gzip.compress(body, compresslevel=5, mtime=0)
-                    if len(compressed) < len(body):
-                        body = compressed
-                        extra_out["Content-Encoding"] = "gzip"
+                    if self._peer_is_direct_loopback():
+                        # A local browser reads loopback bandwidth that is
+                        # not the bottleneck; spending CPU per request to
+                        # recompress it is a net loss. Vary stays, so any
+                        # shared cache still negotiates correctly.
+                        pass
+                    else:
+                        # Tunnel/proxy peers pay real bandwidth: compress,
+                        # but cheaply — level 1 keeps most of the win at a
+                        # fraction of the level-5 CPU cost.
+                        compressed = gzip.compress(body, compresslevel=1, mtime=0)
+                        if len(compressed) < len(body):
+                            body = compressed
+                            extra_out["Content-Encoding"] = "gzip"
             self._send(200, body, ctype, extra=extra_out or None, security=security)
 
         def _stream_file(
@@ -17929,6 +18149,38 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                     self.send_header(key, _sanitize_header_value(value))
                 self.end_headers()
                 return
+            headers = getattr(self, "headers", None)
+            range_header = ""
+            if headers is not None:
+                get = getattr(headers, "get", None)
+                if callable(get):
+                    range_header = str(get("Range", "") or "").strip()
+            span = _parse_byte_range(range_header, size)
+            if span == (-1, -1):
+                # A syntactically valid range the body cannot satisfy. The
+                # Content-Range names the only valid extent so the client
+                # can recover in one round trip.
+                profile = security if security is not None else _default_security()
+                self._last_status = 416
+                self.send_response(416)
+                self.send_header("Content-Type", _sanitize_header_value(ctype))
+                self.send_header("Content-Length", "0")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header(
+                    "Cache-Control",
+                    _sanitize_header_value(
+                        extra.pop("Cache-Control", profile.get("Cache-Control", "no-cache"))
+                    ),
+                )
+                for key, value in profile.items():
+                    if key == "Cache-Control":
+                        continue
+                    self.send_header(key, _sanitize_header_value(value))
+                for key, value in extra.items():
+                    self.send_header(key, _sanitize_header_value(value))
+                self.end_headers()
+                return
             try:
                 source = path.open("rb")
             except OSError:
@@ -17939,10 +18191,21 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                 "Cache-Control", profile.get("Cache-Control", "no-cache")
             )
             with source:
-                self._last_status = 200
-                self.send_response(200)
+                if span is None:
+                    status, offset, count = 200, 0, size
+                else:
+                    status, offset, count = 206, span[0], span[1]
+                self._last_status = status
+                self.send_response(status)
                 self.send_header("Content-Type", _sanitize_header_value(ctype))
-                self.send_header("Content-Length", str(size))
+                self.send_header("Content-Length", str(count))
+                # Advertised on 200 and 206 alike: a client can only learn
+                # that ranges work by being told.
+                self.send_header("Accept-Ranges", "bytes")
+                if status == 206:
+                    self.send_header(
+                        "Content-Range", f"bytes {offset}-{offset + count - 1}/{size}"
+                    )
                 self.send_header("Cache-Control", _sanitize_header_value(cache_control))
                 # This path streams artifact bytes — agent-authored content, so
                 # the one that most needs nosniff and a closed CSP. It builds
@@ -17956,11 +18219,33 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                 for key, value in extra.items():
                     self.send_header(key, _sanitize_header_value(value))
                 self.end_headers()
-                while True:
-                    chunk = source.read(1024 * 1024)
+                if count <= 0:
+                    return
+                # Prefer the kernel's zero-copy path; fall back to bounded
+                # chunked writes when sendfile is unavailable (mock sockets,
+                # unsupported filesystems, TLS handoff).
+                connection = getattr(self, "connection", None)
+                sendfile = getattr(connection, "sendfile", None)
+                if callable(sendfile):
+                    try:
+                        self.wfile.flush()
+                        sendfile(source, offset, count)
+                        return
+                    except (OSError, ValueError, AttributeError, TypeError):
+                        # Headers are already committed; the fallback below
+                        # still delivers a complete, correct body.
+                        pass
+                try:
+                    source.seek(offset)
+                except (OSError, ValueError):
+                    return
+                remaining = count
+                while remaining > 0:
+                    chunk = source.read(min(256 * 1024, remaining))
                     if not chunk:
                         break
                     self.wfile.write(chunk)
+                    remaining -= len(chunk)
 
         # ---- artifact bytes --------------------------------------------
         def _serve_sandbox_grant(self, path: str) -> None:
@@ -18119,50 +18404,75 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
             *,
             source_bytes: bytes | None = None,
             path: Path | None = None,
+            source_loader=None,
         ) -> bool:
             media = (ctype or "").split(";", 1)[0].strip().casefold()
             if media not in _THUMB_RASTER_CTYPES or orig_size <= _THUMB_MIN_BYTES:
                 return False
-            digest = hashlib.sha256(cache_id.encode("utf-8")).hexdigest()[:16]
-            key = (digest, stamp, orig_size, edge)
-            cached: tuple[bytes, str, str] | None = None
-            with _THUMB_CACHE_LOCK:
-                hit = _THUMB_CACHE.get(key)
-                if hit is not None:
-                    _THUMB_CACHE.move_to_end(key)
-                    cached = hit
-            if cached is None:
-                built = _build_image_thumbnail(source_bytes, path, orig_size, edge)
-                if built is None:
-                    return False
-                thumb_bytes, thumb_ctype = built
-                etag = f'W/"thumb-{digest}-{stamp:x}-{orig_size:x}-{edge}"'
-                cached = (thumb_bytes, thumb_ctype, etag)
-                with _THUMB_CACHE_LOCK:
-                    _THUMB_CACHE[key] = cached
-                    _THUMB_CACHE.move_to_end(key)
-                    while len(_THUMB_CACHE) > _THUMB_CACHE_MAX_ENTRIES:
-                        _THUMB_CACHE.popitem(last=False)
-            thumb_bytes, thumb_ctype, etag = cached
-            extra_headers = {
-                "Cache-Control": "private, max-age=86400",
-                "ETag": etag,
-                "Content-Disposition": "inline",
-            }
+            key = PreviewKey("thumb", str(cache_id), int(stamp), int(orig_size), (int(edge),))
+            etag = key.etag()
+            # Revalidation before ANY read: a client that already holds the
+            # thumbnail must not cost a snapshot read + re-hash + decode.
             if _if_none_match(getattr(self, "headers", None), etag):
                 self._send(
                     304,
                     b"",
-                    thumb_ctype,
-                    extra=extra_headers,
+                    ctype,
+                    extra={
+                        "Cache-Control": "private, max-age=86400",
+                        "ETag": etag,
+                        "Content-Disposition": "inline",
+                    },
                     security=artifact_security_headers(),
                 )
                 return True
+            cached = self.thumb_executor.cache.get(key)
+            if cached is not None:
+                self._send(
+                    200,
+                    cached.body,
+                    cached.content_type,
+                    extra={
+                        "Cache-Control": "private, max-age=86400",
+                        "ETag": cached.etag,
+                        "Content-Disposition": "inline",
+                    },
+                    security=artifact_security_headers(),
+                )
+                return True
+
+            def build():
+                data = source_bytes
+                if data is None and source_loader is not None:
+                    data = source_loader()
+                if data is None and path is None:
+                    raise _ThumbUnavailable("no thumbnail source")
+                built = _build_image_thumbnail(
+                    data, None if data is not None else path, orig_size, edge
+                )
+                if built is None:
+                    # Never cached: an image that cannot be decoded today may
+                    # become decodable after an optional dependency appears.
+                    raise _ThumbUnavailable("image could not be thumbnailed")
+                return built
+
+            try:
+                result = self.thumb_executor.get_or_build(
+                    key, build, timeout=_THUMB_BUILD_TIMEOUT
+                )
+            except (Saturated, TimeoutError, _ThumbUnavailable):
+                return False
+            except Exception:  # noqa: BLE001 - thumbnails are best-effort
+                return False
             self._send(
                 200,
-                thumb_bytes,
-                thumb_ctype,
-                extra=extra_headers,
+                result.body,
+                result.content_type,
+                extra={
+                    "Cache-Control": "private, max-age=86400",
+                    "ETag": result.etag,
+                    "Content-Disposition": "inline",
+                },
                 security=artifact_security_headers(),
             )
             return True
@@ -18204,18 +18514,38 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                     self._json({"error": "artifact not found"}, 404)
                     return
                 self._team_guard_served_artifact(meta)
+                ctype = meta.get("content_type") or _guess_ctype(
+                    str(meta.get("filename") or decoded_ident)
+                )
+                if force_html:
+                    ctype = "text/html; charset=utf-8"
+                thumb_attempted = False
+                if not force_html and thumb_edge is not None:
+                    size_hint = meta.get("size_bytes")
+                    if isinstance(size_hint, int) and size_hint > 0:
+                        # A lazy loader: 304s and thumbnail cache hits never
+                        # read or re-hash the snapshot at all.
+                        if self._serve_artifact_thumbnail(
+                            f"ver:{decoded_ident}",
+                            0,
+                            int(size_hint),
+                            ctype,
+                            thumb_edge,
+                            source_loader=lambda: delivery_service.read_verified_snapshot(
+                                meta
+                            ),
+                        ):
+                            return
+                        thumb_attempted = True
                 try:
                     body = delivery_service.read_verified_snapshot(meta)
                 except DeliveryValidationError as error:
                     record_diagnostic(error, surface="artifact:exact_version_read")
                     self._json({"error": "artifact not found"}, 404)
                     return
-                ctype = meta.get("content_type") or _guess_ctype(
-                    str(meta.get("filename") or decoded_ident)
-                )
-                if force_html:
-                    ctype = "text/html; charset=utf-8"
-                if not force_html and thumb_edge is not None:
+                if not force_html and thumb_edge is not None and not thumb_attempted:
+                    # Snapshot size unknown up front: only now can the
+                    # thumbnail budget be judged, from the bytes in hand.
                     if self._serve_artifact_thumbnail(
                         f"ver:{decoded_ident}",
                         0,
@@ -22530,7 +22860,20 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
             # the persisted handshake headers on every call -- so a revoked
             # cookie, a demoted membership or a session flipped to private
             # stops the *existing* stream, not just the next subscribe.
-            conn.visibility_check = lambda rid: _ws_session_visible(str(rid))
+            # Single-user mode has no identity to re-ask about: installing the
+            # predicate would make every fan-out pay a no-op callback.
+            if _team_auth is not None:
+                conn.visibility_check = lambda rid: _ws_session_visible(str(rid))
+            # The 101 handshake completed under the handler's request
+            # timeout. A WebSocket is a long-lived stream where a quiet minute
+            # is normal, so hand the socket back to blocking reads -- guarded
+            # for test doubles without a real `.connection`.
+            conn_sock = getattr(self, "connection", None)
+            if conn_sock is not None:
+                try:
+                    conn_sock.settimeout(None)
+                except (OSError, ValueError, AttributeError):
+                    pass
             # Team mode (M1-7): the identity is RE-RESOLVED from the persisted
             # handshake headers on every message, not captured once. A member
             # who is disabled or whose password is reset (both delete their
@@ -22717,6 +23060,9 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
     # existed. The server owns the socket and the runner; it has to own this
     # too, which is what P0-3 means by "server-owned close".
     Handler.jobs_manager = _jobs_mgr
+    # Same ownership rule for the thumbnail pool: bounded workers this
+    # handler class created, closed with the server that uses them.
+    Handler.thumb_executor = thumb_executor
 
     return Handler
 
@@ -23457,7 +23803,48 @@ class _GatewayHTTPServer(ThreadingHTTPServer):
                     if manager is not None:
                         manager.close()
                 finally:
-                    super().server_close()
+                    try:
+                        # The thumbnail pool belongs to this server's handler
+                        # class; close it with the socket rather than leaving
+                        # idle workers for the process lifetime.
+                        thumb_executor = getattr(
+                            self.RequestHandlerClass, "thumb_executor", None
+                        )
+                        if thumb_executor is not None:
+                            thumb_executor.close()
+                    finally:
+                        super().server_close()
+
+
+def _startup_migrations_state(store: Any) -> dict:
+    """The recorded run-once startup migrations, or ``{}`` when unrecorded.
+
+    Never raises: an unreadable marker simply means the migrations run again,
+    which is the safe direction.
+    """
+
+    try:
+        raw = store.get_setting("schema.migrations")
+        state = json.loads(raw) if raw else {}
+    except Exception:  # noqa: BLE001 - unreadable == not done
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def _record_startup_migrations(store: Any, steps: dict[str, bool]) -> None:
+    """Persist which startup migrations completed cleanly.
+
+    Only clean completions are recorded: a step that reported failures or
+    needed re-entry stays ``False`` so the next boot retries it.
+    """
+
+    try:
+        store.set_setting(
+            "schema.migrations",
+            json.dumps({"version": 1, "steps": dict(steps)}),
+        )
+    except Exception:  # noqa: BLE001 - the next boot simply re-runs
+        pass
 
 
 def build_app_server(cfg: Config | None = None) -> ThreadingHTTPServer:
@@ -23512,14 +23899,25 @@ def build_app_server(cfg: Config | None = None) -> ThreadingHTTPServer:
             traceback.print_exc()
     hub = WSHub()
     runner = SessionRunner(cfg, hub)
-    # The Files index applies its hidden-priority filter before pagination.
-    # Mark older archives too, retaining their artifact and version identities.
-    for artifact in runner.store.list_artifacts({"content_type": "application/json"}):
-        if not _is_context_archive(artifact) or (artifact.get("priority") or 0) < 0:
-            continue
-        version = runner.store.version_meta(artifact["latest_version_id"]) or {}
-        if Path(version.get("path") or "").parent.name == ".openai4s-context":
-            runner.store.set_priority(artifact["artifact_id"], -1)
+    # Run-once startup migrations (B-1): the context-archive sweep scans every
+    # JSON artifact and the secret migrations re-read every settings row, and
+    # both are pure one-time repairs on an established database. A recorded
+    # clean completion skips the rescan; any failed or re-entry-required step
+    # records False and runs again on the next boot.
+    _boot_store = get_store(cfg.db_path)
+    _done_steps = _startup_migrations_state(_boot_store).get("steps") or {}
+    _archive_priority_done = bool(_done_steps.get("context_archive_priority"))
+    _secret_migration_done = bool(_done_steps.get("secret_migration"))
+    if not _archive_priority_done:
+        # The Files index applies its hidden-priority filter before pagination.
+        # Mark older archives too, retaining their artifact and version identities.
+        for artifact in runner.store.list_artifacts({"content_type": "application/json"}):
+            if not _is_context_archive(artifact) or (artifact.get("priority") or 0) < 0:
+                continue
+            version = runner.store.version_meta(artifact["latest_version_id"]) or {}
+            if Path(version.get("path") or "").parent.name == ".openai4s-context":
+                runner.store.set_priority(artifact["artifact_id"], -1)
+        _archive_priority_done = True
     # Seed the security-first permission defaults once (idempotent).
     try:
         get_store(cfg.db_path).seed_default_permission_rules()
@@ -23531,85 +23929,104 @@ def build_app_server(cfg: Config | None = None) -> ThreadingHTTPServer:
     # reference. Ordered write -> verify -> replace, so an interruption leaves
     # the old plaintext authoritative and the next start retries; a key that
     # cannot be migrated keeps working as plaintext rather than being lost.
-    try:
-        from openai4s.security.secret_migration import (
-            migrate_connector_env,
-            migrate_settings_secrets,
-        )
-
-        _store = get_store(cfg.db_path)
-        _report = migrate_settings_secrets(_store, _store.secrets)
-        if _report.migrated:
-            print(
-                f"[openai4s] moved {len(_report.migrated)} credential(s) into "
-                f"{_store.secrets.posture()['backend']}: "
-                f"{', '.join(_report.migrated)}",
-                file=sys.stderr,
-            )
-        if _report.failed:
-            print(
-                "[openai4s] one or more settings credentials could not be "
-                "migrated — they remain stored in plaintext",
-                file=sys.stderr,
-            )
-        if _report.reentry_required:
-            print(
-                "[openai4s] one or more settings credentials must be saved "
-                "again: their legacy system credentials have no Store namespace "
-                "and were not read",
-                file=sys.stderr,
+    _secrets_clean = _secret_migration_done
+    if not _secret_migration_done:
+        try:
+            from openai4s.security.secret_migration import (
+                migrate_connector_env,
+                migrate_settings_secrets,
             )
 
-        # Each saved model profile carries its own key inside the
-        # model_profiles blob; the active one is only mirrored into
-        # llm_api_key, so migrating that alone would leave every other
-        # configured endpoint's key in the clear.
-        _profiles = ModelProfileService(_store, cfg, providers=lambda: PROVIDERS)
-        _pr = _profiles.migrate_profile_keys()
-        if _pr["migrated"]:
-            print(
-                f"[openai4s] moved {len(_pr['migrated'])} model-profile key(s) "
-                f"into {_store.secrets.posture()['backend']}",
-                file=sys.stderr,
-            )
-        for _failure in _pr["failed"]:
-            print(
-                f"[openai4s] could not migrate profile {_failure['id']}: "
-                f"({_failure['error']}) — its key remains in plaintext",
-                file=sys.stderr,
-            )
-        for _profile_id in _pr["reentry_required"]:
-            print(
-                f"[openai4s] model profile {_profile_id} needs its credential "
-                f"saved again; its prior reference was not read",
-                file=sys.stderr,
-            )
+            _store = get_store(cfg.db_path)
+            _report = migrate_settings_secrets(_store, _store.secrets)
+            if _report.migrated:
+                print(
+                    f"[openai4s] moved {len(_report.migrated)} credential(s) into "
+                    f"{_store.secrets.posture()['backend']}: "
+                    f"{', '.join(_report.migrated)}",
+                    file=sys.stderr,
+                )
+            if _report.failed:
+                print(
+                    "[openai4s] one or more settings credentials could not be "
+                    "migrated — they remain stored in plaintext",
+                    file=sys.stderr,
+                )
+            if _report.reentry_required:
+                print(
+                    "[openai4s] one or more settings credentials must be saved "
+                    "again: their legacy system credentials have no Store namespace "
+                    "and were not read",
+                    file=sys.stderr,
+                )
 
-        _cr = migrate_connector_env(_store)
-        if _cr["migrated"]:
-            print(
-                f"[openai4s] moved env for {len(_cr['migrated'])} connector(s) "
-                f"into {_store.secrets.posture()['backend']}",
-                file=sys.stderr,
-            )
-        for _failure in _cr["failed"]:
-            print(
-                f"[openai4s] could not migrate connector {_failure['id']}: "
-                f"({_failure['error']}) — its env remains in plaintext",
-                file=sys.stderr,
-            )
-        for _connector_id in _cr["reentry_required"]:
-            print(
-                f"[openai4s] connector {_connector_id} needs its credential "
-                f"environment saved again; its prior reference was not read",
-                file=sys.stderr,
-            )
-    except Exception:  # noqa: BLE001 - never block startup on this
-        traceback.print_exc()
+            # Each saved model profile carries its own key inside the
+            # model_profiles blob; the active one is only mirrored into
+            # llm_api_key, so migrating that alone would leave every other
+            # configured endpoint's key in the clear.
+            _profiles = ModelProfileService(_store, cfg, providers=lambda: PROVIDERS)
+            _pr = _profiles.migrate_profile_keys()
+            if _pr["migrated"]:
+                print(
+                    f"[openai4s] moved {len(_pr['migrated'])} model-profile key(s) "
+                    f"into {_store.secrets.posture()['backend']}",
+                    file=sys.stderr,
+                )
+            for _failure in _pr["failed"]:
+                print(
+                    f"[openai4s] could not migrate profile {_failure['id']}: "
+                    f"({_failure['error']}) — its key remains in plaintext",
+                    file=sys.stderr,
+                )
+            for _profile_id in _pr["reentry_required"]:
+                print(
+                    f"[openai4s] model profile {_profile_id} needs its credential "
+                    f"saved again; its prior reference was not read",
+                    file=sys.stderr,
+                )
 
+            _cr = migrate_connector_env(_store)
+            if _cr["migrated"]:
+                print(
+                    f"[openai4s] moved env for {len(_cr['migrated'])} connector(s) "
+                    f"into {_store.secrets.posture()['backend']}",
+                    file=sys.stderr,
+                )
+            for _failure in _cr["failed"]:
+                print(
+                    f"[openai4s] could not migrate connector {_failure['id']}: "
+                    f"({_failure['error']}) — its env remains in plaintext",
+                    file=sys.stderr,
+                )
+            for _connector_id in _cr["reentry_required"]:
+                print(
+                    f"[openai4s] connector {_connector_id} needs its credential "
+                    f"environment saved again; its prior reference was not read",
+                    file=sys.stderr,
+                )
+            _secrets_clean = not (
+                _report.failed
+                or _report.reentry_required
+                or _pr["failed"]
+                or _pr["reentry_required"]
+                or _cr["failed"]
+                or _cr["reentry_required"]
+            )
+        except Exception:  # noqa: BLE001 - never block startup on this
+            traceback.print_exc()
+            _secrets_clean = False
+    _record_startup_migrations(
+        get_store(cfg.db_path),
+        {
+            "context_archive_priority": _archive_priority_done,
+            "secret_migration": _secrets_clean,
+        },
+    )
     try:
         from openai4s import search_settings
 
+        # Always runs: this is a load, not a migration, and the UI can write
+        # a new key at any time between boots.
         search_settings.load_keys_into_env(get_store(cfg.db_path))
     except Exception:  # noqa: BLE001
         pass
@@ -23801,8 +24218,27 @@ def serve_app(cfg: Config | None = None, *, block: bool = True) -> ThreadingHTTP
 
 
 def _seed_example_project(cfg: Config) -> None:
-    """Create an Example project (empty) on first boot so the dashboard isn't bare."""
+    """Create an Example project (empty) on first boot so the dashboard isn't bare.
+
+    Run-once: the marker makes restarts skip the DB round-trips entirely, and
+    ``OPENAI4S_SEED_EXAMPLE=1`` forces the check for a deliberate re-seed. A
+    fresh database has no marker, so first-boot behaviour (and the offline
+    suite's fresh-dir boots) are unchanged.
+    """
+
+    forced = os.environ.get("OPENAI4S_SEED_EXAMPLE", "0").strip().casefold() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
     store = get_store(cfg.db_path)
+    if not forced:
+        try:
+            if store.get_setting("osd.example_project_seeded"):
+                return
+        except Exception:  # noqa: BLE001 - unreadable marker -> just seed
+            pass
     if not store.get_project("proj_example"):
         store.create_project(
             name="Example project",
@@ -23810,6 +24246,10 @@ def _seed_example_project(cfg: Config) -> None:
             project_id="proj_example",
             is_example=True,
         )
+    try:
+        store.set_setting("osd.example_project_seeded", "1")
+    except Exception:  # noqa: BLE001 - the idempotent seed covers the retry
+        pass
 
 
 def _migrate_builtin_connector_commands(cfg: Config) -> None:

@@ -1,6 +1,5 @@
 import { Component, type ComponentChildren } from "preact";
 import { useEffect } from "preact/hooks";
-import { useProductUpdateChecks } from "../../features/customize/product-update";
 import { ReviewStyleTab } from "../../features/osd/ReviewStyleTab";
 import { LANG, languageRevision, t } from "../../i18n";
 import { closeCust, custTab } from "../../features/customize/actions";
@@ -39,6 +38,7 @@ import { PermissionsTab } from "./PermissionsTab";
 import { NetworkTab } from "./NetworkTab";
 import { MemoryTab } from "./MemoryTab";
 import { ModelsTab } from "./ModelsTab";
+import { DiagnosticsTab } from "./DiagnosticsTab";
 import { NestedEditor } from "./NestedEditor";
 import "./customize.css";
 
@@ -74,6 +74,21 @@ class TabErrorBoundary extends Component<
   }
 }
 
+function TabButton({ id, active }: { id: CustTab; active: boolean }) {
+  return (
+    <button
+      type="button"
+      class={"cust-tab" + (active ? " active" : "")}
+      data-tab={id}
+      role="tab"
+      aria-selected={active ? "true" : "false"}
+      onClick={() => custTab(id)}
+    >
+      {plainCopy(`settings.tab.${id}`)}
+    </button>
+  );
+}
+
 function ActiveTab({ expert }: { expert: boolean }) {
   switch (customizeTab.value) {
     case "general":
@@ -96,6 +111,8 @@ function ActiveTab({ expert }: { expert: boolean }) {
       return <ModelsTab expert={expert} />;
     case "review":
       return <ReviewStyleTab expert={expert} />;
+    case "diagnostics":
+      return <DiagnosticsTab />;
   }
 }
 
@@ -150,7 +167,6 @@ function LoadStatus({ tab, generation }: { tab: CustTab; generation: number }) {
 }
 
 export function Customize() {
-  useProductUpdateChecks();
   void languageRevision.value;
   void LANG;
   const open = customizeOpen.value;
@@ -223,33 +239,13 @@ export function Customize() {
               </div>
             </div>
             {simpleTabs.map((id) => (
-              <button
-                key={id}
-                type="button"
-                class={"cust-tab" + (id === tab ? " active" : "")}
-                data-tab={id}
-                role="tab"
-                aria-selected={id === tab ? "true" : "false"}
-                onClick={() => custTab(id)}
-              >
-                {plainCopy(`settings.tab.${id}`)}
-              </button>
+              <TabButton key={id} id={id} active={id === tab} />
             ))}
             {expertTabs.length ? (
               <div class="cust-tabs-divider">{plainCopy("settings.mode.advancedDivider")}</div>
             ) : null}
             {expertTabs.map((id) => (
-              <button
-                key={id}
-                type="button"
-                class={"cust-tab" + (id === tab ? " active" : "")}
-                data-tab={id}
-                role="tab"
-                aria-selected={id === tab ? "true" : "false"}
-                onClick={() => custTab(id)}
-              >
-                {plainCopy(`settings.tab.${id}`)}
-              </button>
+              <TabButton key={id} id={id} active={id === tab} />
             ))}
           </nav>
           <Content open={open}>

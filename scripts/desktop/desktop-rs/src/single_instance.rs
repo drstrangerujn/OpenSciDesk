@@ -5,7 +5,9 @@
 //! * macOS: an advisory lock file plus a Unix domain socket under the data
 //!   directory (`.openscidesk-wake.sock`).
 
+#[cfg(any(target_os = "windows", test))]
 use sha2::{Digest, Sha256};
+#[cfg(any(target_os = "windows", test))]
 use std::path::Path;
 
 /// Byte a secondary launch sends to wake the primary instance.
@@ -13,6 +15,7 @@ pub const WAKE_BYTE: u8 = 1;
 
 /// Normalize a root directory for instance-key hashing: strip verbatim
 /// prefixes, unify separators, drop trailing separators and upper-case.
+#[cfg(any(target_os = "windows", test))]
 pub fn normalize_root(root_dir: &Path) -> String {
     let canonical = root_dir
         .canonicalize()
@@ -26,6 +29,7 @@ pub fn normalize_root(root_dir: &Path) -> String {
 }
 
 /// Testable variant of [`build_instance_key`] with an explicit user name.
+#[cfg(any(target_os = "windows", test))]
 pub fn build_instance_key_for_user(root_dir: &Path, user: Option<&str>) -> String {
     let mut material = normalize_root(root_dir);
     if let Some(user) = user.map(str::trim).filter(|u| !u.is_empty()) {
@@ -38,6 +42,7 @@ pub fn build_instance_key_for_user(root_dir: &Path, user: Option<&str>) -> Strin
 
 /// Stable per-install, per-user key: first 24 upper-case hex chars of the
 /// SHA-256 of the normalized root path (plus user name when known).
+#[cfg(target_os = "windows")]
 pub fn build_instance_key(root_dir: &Path) -> String {
     let user = crate::config::env_first(&["USERNAME", "USER"]);
     build_instance_key_for_user(root_dir, user.as_deref())
@@ -49,6 +54,7 @@ pub use windows_impl::*;
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use super::WAKE_BYTE;
+    use crate::win_util::wide;
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
@@ -64,10 +70,6 @@ mod windows_impl {
     };
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
-
-    fn wide(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain(std::iter::once(0)).collect()
-    }
 
     pub fn mutex_name(key: &str) -> String {
         format!("Local\\OpenSciDesk-{key}")
@@ -316,6 +318,7 @@ mod tests {
         assert_eq!(normalize_root(raw), "\\NONEXISTENT\\OPENSCIDESK");
     }
 
+    #[cfg(unix)]
     #[test]
     fn unix_lock_and_wake_roundtrip() {
         let tmp = TempDir::new("wake");

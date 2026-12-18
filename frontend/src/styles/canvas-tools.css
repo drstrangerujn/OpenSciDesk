@@ -257,6 +257,34 @@
   grid-area: 2 / 1 / 3 / -1;
 }
 
+.annot-pin:focus-visible {
+  outline: 2px solid var(--osd-cobalt, var(--accent-fill));
+  outline-offset: 2px;
+}
+
+.annot-img.osd-img-fade {
+  opacity: .85;
+  transition: opacity 160ms ease-out;
+}
+
+.msg-ref-chip.structured-ref {
+  gap: 6px;
+}
+
+.msg-ref-chip .ref-chip-x {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  padding: 0 2px;
+  cursor: pointer;
+  font: inherit;
+  line-height: 1;
+  opacity: .75;
+}
+.msg-ref-chip .ref-chip-x:hover {
+  opacity: 1;
+}
+
 @media (prefers-reduced-motion: no-preference) {
   #rightdock:not(.collapsed) {
     animation: canvas-dock-open 160ms ease-out;

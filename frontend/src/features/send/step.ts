@@ -51,7 +51,7 @@ export type StepHandle = {
 };
 
 /** `lazyBody`: a collapsed card (its body is `display: none`) builds its body on first expand. */
-export type StepPaint = { lazyBody?: boolean };
+export type StepPaint = { lazyBody?: boolean; keepBody?: boolean };
 
 const STEP_ICON: Record<string, string> = {
   search: "search",
@@ -231,7 +231,12 @@ export function outputBlock(
     return;
   }
   const out = el("pre", "oc-out" + (opts.err ? " err" : ""));
-  out.textContent = raw.slice(0, 14000);
+  out.textContent = "";
+  if (typeof document !== "undefined" && typeof document.createTextNode === "function") {
+    out.appendChild(document.createTextNode(raw.slice(0, 14000)));
+  } else {
+    out.textContent = raw.slice(0, 14000);
+  }
   if (opts.mode === "reveal") {
     const tgl = el("button", "oc-out-tgl");
     const label = el("span", null, t("step.artifact.showOutput"));
@@ -901,7 +906,9 @@ export function applyStepState(handle: StepHandle, paint: StepPaint = {}): void 
   // A reopened session's history and every live update used to build the
   // full body -- code highlighting, output, search results -- for cards
   // nobody had expanded.
-  if (!paint.lazyBody || card.classList.contains("open")) paintStepBody(handle);
+  if (paint.keepBody) {
+    /* live stdout delta appended into the existing pre; keep body DOM */
+  } else if (!paint.lazyBody || card.classList.contains("open")) paintStepBody(handle);
   else handle.bodyStale = true;
 }
 
@@ -1007,13 +1014,56 @@ export function addLiveStep(m: Record<string, unknown>): void {
   down();
 }
 
+function stepStdoutText(step: Step): string | null {
+  if (step.kind !== "code" && step.kind !== "bash") return null;
+  const out = rec(step.output);
+  if (out.error) return null;
+  const stdout = step.kind === "code" ? String(out.stdout || out.result || "") : String(out.stdout || "");
+  return (stdout + (out.stderr ? "\n" + String(out.stderr) : "")).trim();
+}
+
+function appendTextNode(pre: HTMLElement, text: string): void {
+  if (typeof document !== "undefined" && typeof document.createTextNode === "function") {
+    pre.appendChild(document.createTextNode(text));
+  } else {
+    pre.textContent = (pre.textContent || "") + text;
+  }
+}
+
 export function updateLiveStep(m: Record<string, unknown>): void {
   const h = stepRegistry()[String(m.step_id || "")];
   if (!h) return;
+  const nextOutput = m.output != null ? rec(m.output) : null;
+  let appended = false;
+  if (
+    nextOutput &&
+    (h.step.kind === "code" || h.step.kind === "bash") &&
+    h.card.classList.contains("open") &&
+    !h.bodyStale &&
+    !rec(h.step.output).error &&
+    !nextOutput.error
+  ) {
+    const before = stepStdoutText(h.step) ?? "";
+    const after = stepStdoutText({ ...h.step, output: nextOutput }) ?? "";
+    if (
+      before.length > 0 &&
+      after.length > before.length &&
+      after.startsWith(before) &&
+      before.length < 14000 &&
+      !looksBinary(after)
+    ) {
+      const delta = after.slice(before.length, 14000);
+      const pre = h.body.querySelector?.(".oc-out") as HTMLElement | null;
+      if (pre && delta && (pre.textContent || "").length === before.length) {
+        appendTextNode(pre, delta);
+        appended = true;
+      }
+    }
+  }
   h.step.status = m.status != null ? String(m.status) : h.step.status;
-  h.step.output = rec(m.output);
+  if (nextOutput) h.step.output = nextOutput;
   if (m.summary != null) h.step.summary = String(m.summary);
-  applyStepState(h, LAZY_BODY);
+  applyStepState(h, appended ? { lazyBody: true, keepBody: true } : LAZY_BODY);
   if (h.step.kind === "review" && m.status !== "running") hint("");
   down();
 }

@@ -221,6 +221,42 @@ describe("a collapsed step card builds its body on first expand", () => {
   });
 });
 
+describe("live step output updates (A7/D4)", () => {
+  it("a status-only update preserves prior output", () => {
+    const host = new El("div");
+    const card = renderStoredStep({
+      step_id: "st-preserve",
+      kind: "code",
+      status: "running",
+      input: { code: "print(1)" },
+      output: { stdout: "kept output" },
+    }, host as never) as unknown as El;
+    open({ card: card as unknown as HTMLElement });
+    expect(card.querySelector(".oc-out")!.textContent).toBe("kept output");
+    updateLiveStep({ step_id: "st-preserve", status: "done" });
+    expect(card.querySelector(".oc-out")!.textContent).toBe("kept output");
+    expect(card.classes.has("running")).toBe(false);
+  });
+
+  it("an open card appends a stdout delta without rebuilding the code block", () => {
+    const host = new El("div");
+    const card = renderStoredStep({
+      step_id: "st-append",
+      kind: "code",
+      status: "running",
+      input: { code: "print(1)" },
+      output: { stdout: "line1\n" },
+    }, host as never) as unknown as El;
+    open({ card: card as unknown as HTMLElement });
+    const code = card.querySelector(".os-code")!;
+    const pre = card.querySelector(".oc-out")!;
+    updateLiveStep({ step_id: "st-append", status: "running", output: { stdout: "line1\nline2\n" } });
+    expect(card.querySelector(".os-code")).toBe(code);
+    expect(card.querySelector(".oc-out")).toBe(pre);
+    expect(pre.textContent).toBe("line1\nline2");
+  });
+});
+
 describe("opening a session whose turn is still running", () => {
   it("replayed steps update the stored cards instead of adding a second one", () => {
     // History renders the step the server persisted when it began.

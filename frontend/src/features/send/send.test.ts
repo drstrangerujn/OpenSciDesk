@@ -193,4 +193,43 @@ describe("send()", () => {
     expect(String((posted()[1]?.input_data as { request?: string }).request)).toContain(directive);
     expect(requests.filter((r) => r.path === "/skills/catalog")).toHaveLength(2);
   });
+
+  it("attaches structured artifact_refs on send, omits when empty, and clears chips afterwards", async () => {
+    const {
+      addComposerStructuredRef,
+      clearComposerStructuredRefs,
+      composerStructuredRefs,
+    } = await import("./composer-context");
+    const { renderComposerRefChips } = await import("../sessions/transcript");
+    const refsHost = fakeEl();
+    nodes["composer-refs"] = refsHost;
+    clearComposerStructuredRefs();
+
+    // Omitted when no structured refs are attached.
+    await send("plain message");
+    expect(posted()[0]).not.toHaveProperty("artifact_refs");
+
+    addComposerStructuredRef({
+      key: "cell-a1",
+      artifact_id: "tbl-1",
+      version_id: "v2",
+      filename: "results.csv",
+      locator: { kind: "csv_cell", row: 4, column: "p_adj" },
+    });
+    renderComposerRefChips();
+    expect(refsHost.children).toHaveLength(1);
+
+    closeTurnTicket();
+    await send("check p_adj in row 4");
+    expect(posted()).toHaveLength(2);
+    expect(posted()[1]?.artifact_refs).toEqual([
+      {
+        artifact_id: "tbl-1",
+        version_id: "v2",
+        filename: "results.csv",
+        locator: { kind: "csv_cell", row: 4, column: "p_adj" },
+      },
+    ]);
+    expect(composerStructuredRefs.value).toEqual([]);
+  });
 });

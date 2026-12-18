@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 /// `~/Downloads` (or `%USERPROFILE%\Downloads`), falling back to the temp dir.
+#[cfg(target_os = "macos")]
 pub fn downloads_dir() -> PathBuf {
     crate::config::env_first(&["HOME", "USERPROFILE"])
         .map(|home| PathBuf::from(home).join("Downloads"))
@@ -36,6 +37,46 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+const MAX_NAME_BYTES: usize = 255;
+
+fn truncate_to_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    for c in text.chars() {
+        if out.len() + c.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Truncate a file name to at most 255 bytes while preserving its extension.
+pub fn truncate_file_name(name: &str) -> String {
+    if name.len() <= MAX_NAME_BYTES {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => (stem, format!(".{ext}")),
+        _ => (name, String::new()),
+    };
+    let ext = if ext.len() + 1 > MAX_NAME_BYTES {
+        String::new()
+    } else {
+        ext
+    };
+    let budget = MAX_NAME_BYTES.saturating_sub(ext.len());
+    let stem = truncate_to_bytes(stem, budget);
+    let stem = if stem.is_empty() {
+        truncate_to_bytes("download", budget)
+    } else {
+        stem
+    };
+    format!("{stem}{ext}")
+}
+
 /// Make a download name safe for any file system.
 pub fn sanitize_file_name(name: &str) -> String {
     let cleaned: String = name
@@ -49,6 +90,7 @@ pub fn sanitize_file_name(name: &str) -> String {
         })
         .collect();
     let cleaned = cleaned.trim().trim_matches('.').trim().to_string();
+    let cleaned = truncate_file_name(&cleaned);
     if cleaned.is_empty() {
         "download".to_string()
     } else {
@@ -81,7 +123,17 @@ pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
         _ => (name.clone(), String::new()),
     };
     (1..10_000)
-        .map(|n| dir.join(format!("{stem} ({n}){ext}")))
+        .map(|n| {
+            let suffix = format!(" ({n})");
+            let budget = MAX_NAME_BYTES.saturating_sub(ext.len() + suffix.len());
+            let stem = truncate_to_bytes(&stem, budget);
+            let stem = if stem.is_empty() {
+                truncate_to_bytes("download", budget)
+            } else {
+                stem
+            };
+            dir.join(format!("{stem}{suffix}{ext}"))
+        })
         .find(|p| !p.exists())
         .unwrap_or(candidate)
 }
@@ -120,6 +172,24 @@ mod tests {
         assert_eq!(file_name_from_url("blob:abc").as_deref(), Some("blob_abc"));
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("%e4%b8%ad"), "中");
+    }
+
+    #[test]
+    fn download_name_truncates_preserving_extension() {
+        let long = format!("{}.csv", "a".repeat(300));
+        let name = sanitize_file_name(&long);
+        assert!(name.len() <= 255, "len={}", name.len());
+        assert!(name.ends_with(".csv"));
+        let wide = format!("{}.txt", "中".repeat(120));
+        let name = sanitize_file_name(&wide);
+        assert!(name.len() <= 255);
+        assert!(name.ends_with(".txt"));
+        assert!(std::str::from_utf8(name.as_bytes()).is_ok());
+        let tmp = TempDir::new("longdl");
+        let path = unique_path(tmp.path(), &long);
+        let file = path.file_name().unwrap().to_string_lossy();
+        assert!(file.len() <= 255);
+        assert!(file.ends_with(".csv"));
     }
 
     #[test]

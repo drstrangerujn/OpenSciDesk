@@ -631,3 +631,50 @@ def test_native_tool_policy_and_scoped_nim_poll(session, monkeypatch):
     assert pending["status"] == "pending"
     assert invoke("bionemo_poll", {"request_id": "job-a"})["result"] == {"score": 0.7}
     assert "error" in invoke("bionemo_poll", {"request_id": "foreign-job"})
+
+
+def test_preview_table_forwards_sort_dir_filters_and_requires_session_id(session):
+    store, cfg, fid, _, folder = session
+    (folder / "metrics.csv").write_text(
+        "gene,score,cohort\nTP53,10,A\nEGFR,50,B\nBRCA1,30,A\n",
+        encoding="utf-8",
+    )
+    code, page = get_preview(
+        session,
+        "/table",
+        "metrics.csv",
+        sort=["score"],
+        dir=["desc"],
+        q_cohort=["A"],
+    )
+    assert code == 200
+    assert [row[0] for row in page["rows"]] == ["BRCA1", "TP53"]
+    assert page["sorted_by"] == "score"
+    assert page["descending"] is True
+    assert page["filters"] == {"cohort": "A"}
+
+    code_json, page_json = get_preview(
+        session,
+        "/table",
+        "metrics.csv",
+        sort=["gene"],
+        dir=["asc"],
+        filters=[json.dumps({"cohort": "B"})],
+    )
+    assert code_json == 200
+    assert page_json["rows"] == [["EGFR", "50", "B"]]
+
+    code_bad, _ = get_preview(session, "/table", "metrics.csv", dir=["sideways"])
+    assert code_bad == 400
+
+    handler = Handler()
+    assert preview.handle(
+        handler,
+        "GET",
+        "/table",
+        {"path": ["metrics.csv"]},
+        cfg,
+        store,
+        SimpleNamespace(active_workspace_for=lambda _: folder),
+    )
+    assert handler.code == 400

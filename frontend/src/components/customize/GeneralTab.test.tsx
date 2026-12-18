@@ -70,6 +70,8 @@ vi.mock("../../features/customize/layout", () => ({
 import { GeneralTab } from "./GeneralTab";
 import { Seg } from "./ui";
 import { ThemePreview } from "./ThemePreview";
+import { PalettePreview } from "./PalettePreview";
+import { DiagnosticsTab } from "./DiagnosticsTab";
 import { ProductUpdate } from "./ProductUpdate";
 
 type Node = {
@@ -157,8 +159,26 @@ describe("General language", () => {
   });
 });
 
+describe("General mode pruning", () => {
+  it("shows the palette picker only in Expert mode and never embeds Diagnostics", () => {
+    hookState.length = 0;
+    hookCursor = 0;
+    effects.length = 0;
+    const simple = GeneralTab({ expert: false }) as Node;
+    expect(findAll(simple, PalettePreview)).toHaveLength(0);
+    expect(findAll(simple, DiagnosticsTab)).toHaveLength(0);
+
+    hookState.length = 0;
+    hookCursor = 0;
+    effects.length = 0;
+    const expert = GeneralTab({ expert: true }) as Node;
+    expect(findAll(expert, PalettePreview)).toHaveLength(1);
+    expect(findAll(expert, DiagnosticsTab)).toHaveLength(0);
+  });
+});
+
 describe("General update card", () => {
-  it("shows the check-for-updates card and opening settings issues no check", async () => {
+  it("mounts the check-for-updates card without issuing a write", async () => {
     const tree = render();
     const found: unknown[] = [];
     const walk = (node: unknown): void => {
@@ -173,8 +193,8 @@ describe("General update card", () => {
 
     effects.splice(0).forEach((effect) => effect());
     await vi.waitFor(() => expect(mocks.fetch).toHaveBeenCalled());
-    // Only the tab's own local config read happens on open; the update card
-    // does not contact the release index until its button is pressed.
+    // GeneralTab's own read is GET-only; ProductUpdate owns update checks
+    // once mounted, and no write happens on open.
     expect(
       mocks.fetch.mock.calls.every(([, init]) => (init?.method || "GET") === "GET"),
     ).toBe(true);

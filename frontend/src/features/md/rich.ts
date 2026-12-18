@@ -1,13 +1,96 @@
-import katex from "katex";
-import "katex/dist/katex.min.css";
 import { esc } from "./esc";
+
+/**
+ * KaTeX loads on demand (bundle split): the first formula imports the module
+ * and its stylesheet once, and every formula rendered before that paints an
+ * escaped placeholder span that the load swaps for real markup.
+ */
+type KatexApi = typeof import("katex");
+
+let katexModule: KatexApi | null = null;
+let katexLoading: Promise<void> | null = null;
+
+/** Bounded LRU for rendered formulas, keyed by `${displayMode}:${source}`. */
+const MATH_CACHE_LIMIT = 256;
+const mathCache = new Map<string, string>();
+
+function hydratePendingMath(): void {
+  if (typeof document === "undefined" || typeof Element === "undefined") return;
+  const doc = document as Document & { querySelectorAll?: unknown };
+  if (typeof doc.querySelectorAll !== "function") return;
+  let pending: NodeListOf<Element>;
+  try {
+    pending = doc.querySelectorAll(".osd-math-pending");
+  } catch {
+    return;
+  }
+  for (const node of pending) {
+    const tex = node.getAttribute("data-tex") ?? "";
+    const display = node.getAttribute("data-display") === "1";
+    const html = renderMath(tex, display);
+    if (html) {
+      const holder = document.createElement("span");
+      holder.innerHTML = html;
+      node.replaceWith(...holder.childNodes);
+    } else {
+      // Not renderable: keep the escaped source text, drop the pending mark.
+      node.classList.remove("osd-math-pending");
+    }
+  }
+}
+
+/** Import KaTeX and its stylesheet once; then hydrate every pending span. */
+export function ensureKatexLoaded(): Promise<void> {
+  if (katexModule) return Promise.resolve();
+  if (katexLoading) return katexLoading;
+  katexLoading = Promise.all([
+    import("katex"),
+    import("katex/dist/katex.min.css"),
+  ]).then(([module]) => {
+    katexModule = module;
+    // Nothing real is cached before the load; this clears any placeholder
+    // entries a racing render may have stored and starts the cache clean.
+    mathCache.clear();
+    try {
+      hydratePendingMath();
+    } catch {
+      /* a stubbed or gone document just cannot hydrate */
+    }
+  }).catch((error: unknown) => {
+    // A failed load is not cached as success: the next formula retries.
+    katexLoading = null;
+    throw error;
+  });
+  return katexLoading;
+}
 
 export function renderMath(source: string, displayMode: boolean): string {
   if (!source.trim() || source.length > 4096) return "";
+  const key = `${displayMode ? 1 : 0}:${source}`;
+  const cached = mathCache.get(key);
+  if (cached !== undefined) {
+    // Refresh recency so the bounded cache keeps the hot formulas.
+    mathCache.delete(key);
+    mathCache.set(key, cached);
+    return cached;
+  }
+  if (!katexModule) {
+    ensureKatexLoaded().catch(() => { /* the escaped source text stays visible */ });
+    // The placeholder is safe escaped markup and is never cached as rendered.
+    return `<span class="osd-math-pending" data-tex="${esc(source)}" data-display="${displayMode ? "1" : "0"}">${esc(source)}</span>`;
+  }
   try {
-    return katex.renderToString(source, {
+    const rendered = katexModule.renderToString(source, {
       displayMode, throwOnError: false, trust: false, strict: "ignore", maxExpand: 200, maxSize: 12,
     }).replace(/ xmlns="[^"]+"/g, "");
+    if (rendered) {
+      mathCache.set(key, rendered);
+      if (mathCache.size > MATH_CACHE_LIMIT) {
+        const oldest = mathCache.keys().next().value;
+        if (oldest !== undefined) mathCache.delete(oldest);
+      }
+    }
+    return rendered;
   } catch {
     return "";
   }

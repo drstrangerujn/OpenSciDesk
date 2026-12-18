@@ -55,6 +55,10 @@ def handle(
     if CAPABILITIES_ROUTE.match(method, sub) is not None:
         from openai4s.project_folders import ProjectFolderError, require_local_project_folders
         from openai4s.security.sandbox import _sandbox_mode
+        from openscidesk.documents.render_tools import (
+            pdf_render_available,
+            tex_compile_available,
+        )
         from openscidesk.review.async_review import get_async_review_config
 
         try:
@@ -70,6 +74,8 @@ def handle(
                 "local_project_folders_enabled": local_folders,
                 "sandbox_mode": _sandbox_mode(None),
                 "async_review_enabled": bool(async_cfg.get("enabled", True)),
+                "tex_compile_available": tex_compile_available(),
+                "pdf_render_available": pdf_render_available(),
             },
             200,
         )

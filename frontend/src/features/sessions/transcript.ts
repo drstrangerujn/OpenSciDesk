@@ -13,6 +13,11 @@ import { publicText } from "../scrub/scrub";
 import { t } from "../../i18n";
 import { artifacts } from "../../stores/artifacts";
 import { currentId } from "../../stores/session";
+import {
+  composerRefLabel,
+  composerStructuredRefs,
+  removeComposerStructuredRef,
+} from "../send/composer-context";
 import { $, el } from "./dom";
 import { iconEl } from "./icon";
 import { callLane } from "./lane";
@@ -42,10 +47,31 @@ export function renderComposerRefChips(): void {
     found.push({ name: m[1] || "", version: m[2] || "" });
     if (found.length >= 8) break;
   }
-  if (!found.length) {
+  const structured = composerStructuredRefs.value || [];
+  if (!found.length && !structured.length) {
     host.classList.add("hidden");
     return;
   }
+  structured.forEach((ref) => {
+    const chip = el("span", "msg-ref-chip structured-ref clickable");
+    if (chip.dataset) chip.dataset.refKey = ref.key;
+    chip.appendChild(iconEl("file-text", 11));
+    chip.appendChild(el("span", "ref-chip-label", publicText(composerRefLabel(ref), 72)));
+    chip.title = ref.excerpt || ref.label || composerRefLabel(ref);
+    chip.onclick = () => {
+      callLane("openArtifactAt", ref.artifact_id, ref.version_id ?? null, ref.locator ?? undefined);
+    };
+    const remove = el("button", "ref-chip-x", "×") as HTMLButtonElement;
+    remove.type = "button";
+    remove.setAttribute("aria-label", `${t("btn.remove")} ${composerRefLabel(ref)}`);
+    remove.onclick = (event) => {
+      event.stopPropagation();
+      removeComposerStructuredRef(ref.key);
+      renderComposerRefChips();
+    };
+    chip.appendChild(remove);
+    host.appendChild(chip);
+  });
   const pool = [...((artifacts.value || []) as Array<Record<string, unknown>>)];
   found.forEach((ref) => {
     const match = pool.find(

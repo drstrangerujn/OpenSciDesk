@@ -18,6 +18,10 @@ import { browseFiles, currentFilesFilter, filesGridArtifacts, filesGridPending, 
 import { loadArtifacts, loadProjectArtifacts } from "./load";
 import { filesIndexError, filesIndexItems, viewerVersionState } from "./state";
 import { abortPreviewReads } from "./api";
+import { parseTable } from "../csv/csv";
+import { scientificRenderers } from "./catalog";
+import { renderSheet } from "./sheet";
+import { destroyAllViewerHosts } from "./viewer-session";
 import { pruneThumbReads, tileThumb, tileThumbBig } from "./thumbs";
 import type { ArtifactDeepLink, ArtifactRow, VersionResolve } from "./types";
 
@@ -37,8 +41,13 @@ export function addOpenTab(a: ArtifactRow): void {
 }
 
 export function closeTab(id: string): void {
-  const tabs = ((openTabs.value as ArtifactRow[]) || []).filter((x) => x && artifactTabKey(x) !== id);
+  const tabsAll = ((openTabs.value as ArtifactRow[]) || []);
+  const removed = tabsAll.find((x) => x && artifactTabKey(x) === id);
+  const tabs = tabsAll.filter((x) => x && artifactTabKey(x) !== id);
   openTabs.value = tabs;
+  // A dropped-file preview tab owns temporary object URLs; closing it
+  // releases them immediately instead of waiting for a navigation.
+  if (removed && removed._localPreview) revokeLocalPreview(removed);
   const last = tabs.at(-1);
   const selected = dockArtifact.value as ArtifactRow | null;
   if (selected && artifactTabKey(selected) === id) dockArtifact.value = last ?? null;
@@ -75,13 +84,17 @@ export function renderDockTabs(): void {
   if (!bar) return;
   const tabs = openTabs.value as ArtifactRow[];
   bar.toggleAttribute?.("data-has-tabs", tabs.length > 0);
+  // A real tab list: one roving tab stop, arrow keys move within it.
+  bar.setAttribute?.("role", "tablist");
   bar.replaceChildren();
   tabs.forEach((a) => {
     const key = artifactTabKey(a);
     const label = (a.filename || "artifact") + (a._exactVersion ? " · " + a.version_id : "");
     const tab = tabBtn("div", artIcon(a), label);
     tab.title = label;
-    tab.tabIndex = 0;
+    tab.tabIndex = activeTab.value === key ? 0 : -1;
+    tab.setAttribute?.("role", "tab");
+    tab.setAttribute?.("aria-selected", String(activeTab.value === key));
     tab.setAttribute?.("aria-label", label);
     if (activeTab.value === key) tab.classList.add("active");
     const close = el("button", "t-close");
@@ -100,25 +113,54 @@ export function renderDockTabs(): void {
       setActiveTab(key);
     };
     tab.onkeydown = (event) => {
-      if (event.target !== tab || (event.key !== "Enter" && event.key !== " ")) return;
+      if (event.target !== tab) return;
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        tab.click();
+        return;
+      }
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" &&
+          event.key !== "Home" && event.key !== "End") return;
+      const at = tabs.findIndex((row) => artifactTabKey(row) === activeTab.value);
+      let next = at;
+      if (event.key === "Home") next = 0;
+      else if (event.key === "End") next = tabs.length - 1;
+      else if (event.key === "ArrowRight") next = Math.min(at < 0 ? 0 : at + 1, tabs.length - 1);
+      else next = Math.max(at < 0 ? 0 : at - 1, 0);
       event.preventDefault();
-      tab.click();
+      const row = tabs[next];
+      if (!row) return;
+      setActiveTab(artifactTabKey(row));
+      // setActiveTab rebuilt the bar; focus the fresh node to keep the
+      // roving stop where the reader landed.
+      const fresh = bar.children[next] as HTMLElement | undefined;
+      if (fresh && typeof fresh.focus === "function") fresh.focus();
     };
     bar.appendChild(tab);
   });
   const notebook = tabBtn("button", "notebook", "Notebook");
   notebook.title = "Notebook";
+  notebook.tabIndex = activeTab.value === "notebook" ? 0 : -1;
+  notebook.setAttribute?.("role", "tab");
+  notebook.setAttribute?.("aria-selected", String(activeTab.value === "notebook"));
   if (activeTab.value === "notebook") notebook.classList.add("active");
   notebook.onclick = () => setActiveTab("notebook");
   bar.appendChild(notebook);
   const timeline = tabBtn("button", "clock", LANG === "zh" ? "时间线" : translate("dock.tab.timeline"));
   timeline.title = translate("dock.tab.timeline");
+  timeline.tabIndex = activeTab.value === "timeline" ? 0 : -1;
+  timeline.setAttribute?.("role", "tab");
+  timeline.setAttribute?.("aria-selected", String(activeTab.value === "timeline"));
   if (activeTab.value === "timeline") timeline.classList.add("active");
   timeline.onclick = () => setActiveTab("timeline");
   bar.appendChild(timeline);
   if (activeTab.value === "files") {
     const files = tabBtn("button", "files", "Files");
     files.classList.add("active");
+    files.tabIndex = 0;
+    files.setAttribute?.("role", "tab");
+    files.setAttribute?.("aria-selected", "true");
     bar.appendChild(files);
   }
 }
@@ -192,9 +234,11 @@ export function dockOpen(): void {
 export function dockClose(): void {
   // Closing the dock leaves both preview kinds: cancel the artifact read (and
   // release its blob URLs, a notebook's images included) and the tile reads no
-  // card shows any more.
+  // card shows any more. The viewer sessions (primary and split) are torn
+  // down with it; a later open remounts them.
   abortPreviewReads(viewerEl());
   pruneThumbReads();
+  destroyAllViewerHosts();
   const d = dock.value as { open: boolean; tab: string };
   dock.value = { ...d, open: false, tab: d.tab };
   dockEl()?.classList.add("collapsed");
@@ -244,8 +288,9 @@ export function sessionNameFor(frameId: string | null | undefined): string {
 export function renderConversationArtifacts(): void {
   if (typeof document === "undefined") return;
   document.querySelectorAll(".generated, .uploaded").forEach((n) => n.remove());
-  // Repaint: reads whose tiles were just removed have no attached consumer.
-  pruneThumbReads();
+  // Repaint: prune only after the replacement tiles below have joined the
+  // existing reads, so unchanged thumbnails keep their cached bytes/URLs.
+  queueMicrotask(() => pruneThumbReads());
   const arts = visibleArtifacts();
   if (!arts.length) return;
   const mkTile = (a: ArtifactRow) => {
@@ -327,9 +372,10 @@ function paintFilesGrid(): void {
   // No cards yet is not zero files while the read that decides it is pending.
   const pending = !arts.length && !readFailed && filesGridPending();
   list.replaceChildren();
-  // The previous grid's cards are detached now: drop the tile reads no other
-  // view still shows before painting their replacements.
-  pruneThumbReads();
+  // The previous grid's cards are detached now. Drop the tile reads no other
+  // view still shows only once their replacements have joined the shared
+  // reads; pruning first revoked blob URLs and forced a re-download.
+  queueMicrotask(() => pruneThumbReads());
   if (count) count.textContent = pending ? "…" : String(arts.length);
   paintVersionBanner(list);
   if (readFailed) paintReadError(list, arts.length > 0);
@@ -454,8 +500,8 @@ export async function applyArtifactDeepLink(link: ArtifactDeepLink, source?: Pic
   }
   // stale / not-found: show the banner and do not substitute latest.
   dockArtifact.value = { id: link.artifactId, artifact_id: link.artifactId };
+  // setActiveTab renders the viewer pane itself when the tab maps to it.
   setActiveTab(artifactTabKey({ id: link.artifactId, version_id: link.versionId, _exactVersion: !!link.versionId }), false);
-  renderViewer();
 }
 
 export function consumeArtifactDeepLink(
@@ -539,4 +585,244 @@ if (typeof globalThis !== "undefined") {
     peekArtifactRef?: typeof peekArtifactRef;
   }).openArtifactRef = openArtifactRef;
   (globalThis as { peekArtifactRef?: typeof peekArtifactRef }).peekArtifactRef = peekArtifactRef;
+}
+
+/* ─── Wave 3A: drag-and-drop instant local preview tabs ──────────────────── */
+
+/** Temporary blob URLs owned by one optimistic local-preview tab. */
+const localPreviewUrls = new Map<string, string[]>();
+let localPreviewSeq = 0;
+
+function safeCreateObjectUrl(file: File): string | null {
+  try {
+    const holder = URL as unknown as { createObjectURL?: (value: Blob) => string };
+    if (typeof holder.createObjectURL !== "function") return null;
+    return holder.createObjectURL(file);
+  } catch {
+    return null;
+  }
+}
+
+function revokeLocalPreview(row: ArtifactRow): void {
+  const urls = localPreviewUrls.get(row.id);
+  if (!urls) return;
+  localPreviewUrls.delete(row.id);
+  try {
+    const holder = URL as unknown as { revokeObjectURL?: (value: string) => void };
+    if (typeof holder.revokeObjectURL !== "function") return;
+    for (const url of urls) holder.revokeObjectURL(url);
+  } catch {
+    /* a revoked or stubbed URL is already gone */
+  }
+}
+
+type LocalKind = "image" | "table" | "text" | "mol";
+
+function localPreviewKind(file: File): LocalKind | null {
+  const name = String(file.name || "").toLowerCase();
+  const type = String(file.type || "");
+  if (type.startsWith("image/") || /\.(png|jpe?g|gif|webp|svg)$/i.test(name)) return "image";
+  if (/\.(csv|tsv|tab)$/i.test(name) || /csv|tab-separated-values/i.test(type)) return "table";
+  if (/\.(mol|sdf)$/i.test(name)) return "mol";
+  if (/\.(md|markdown|txt|tex|json|log|ya?ml)$/i.test(name) || type.startsWith("text/") ||
+      /json|yaml/i.test(type)) return "text";
+  return null;
+}
+
+/** One optimistic tab for a dropped file, painted from browser data only. */
+function mountLocalPreviewRow(file: File): ArtifactRow | null {
+  const kind = localPreviewKind(file);
+  if (!kind) return null;
+  localPreviewSeq += 1;
+  const row = {
+    id: `local-preview-${localPreviewSeq}`,
+    filename: String(file.name || "upload"),
+    content_type: String(file.type || "") || null,
+    size_bytes: typeof file.size === "number" ? file.size : null,
+    is_user_upload: true,
+    _localPreview: true,
+    _localKind: kind,
+    _localUploadPending: true,
+    _localFrame: currentId.value || null,
+  } as ArtifactRow;
+  if (kind === "image") {
+    const url = safeCreateObjectUrl(file);
+    if (!url) return null;
+    row._localUrl = url;
+    localPreviewUrls.set(row.id, [url]);
+  }
+  return row;
+}
+
+function repaintLocalTab(row: ArtifactRow): void {
+  if (dockArtifact.value === row || activeTab.value === artifactTabKey(row)) renderViewer();
+}
+
+async function fillLocalPreviewRow(row: ArtifactRow, file: File): Promise<void> {
+  const kind = String(row._localKind || "");
+  if (kind === "table" || kind === "text" || kind === "mol") {
+    try {
+      const text = typeof file.text === "function" ? await file.text() : "";
+      (row as ArtifactRow & { _localText?: string })._localText = String(text).slice(0, 400_000);
+      if (kind === "table") {
+        (row as ArtifactRow & { _localRows?: unknown })._localRows = parseTable(
+          String(row._localText ?? ""),
+          row,
+        );
+      }
+    } catch {
+      (row as ArtifactRow & { _localText?: string })._localText = "";
+    }
+    repaintLocalTab(row);
+  }
+}
+
+/**
+ * Paint an optimistic local preview from browser data: object URLs for
+ * images, a parsed sheet for CSV/TSV, bounded source for text, and a parsed
+ * molfile summary for structures. The non-blocking "正在上传…" badge stays
+ * until the upload / WS arrival replaces this row.
+ */
+export function renderLocalPreviewBody(body: HTMLElement, a: ArtifactRow): void {
+  body.replaceChildren();
+  const badge = el("div", "local-preview-badge");
+  const pending = !!a._localUploadPending;
+  badge.textContent = pending
+    ? (LANG === "zh" ? "正在上传…" : "Uploading…")
+    : a._localUploadFailed
+      ? (LANG === "zh" ? "上传失败，可重试拖入" : "Upload failed; drop the file again to retry")
+      : "";
+  if (badge.textContent) body.appendChild(badge);
+  const kind = String(a._localKind || "text") as LocalKind;
+  if (kind === "image" && a._localUrl) {
+    const frame = el("div", "renderer-image-frame");
+    const img = el("img");
+    img.alt = a.filename || "upload";
+    img.src = String(a._localUrl);
+    frame.appendChild(img);
+    body.appendChild(frame);
+    return;
+  }
+  if (kind === "table" && a._localRows) {
+    renderSheet(body, a._localRows as never);
+    return;
+  }
+  const text = String((a as ArtifactRow & { _localText?: string })._localText ?? "");
+  if (kind === "mol") {
+    const runtime = scientificRenderers();
+    const model = runtime ? runtime.parseMolfile(text) : null;
+    const head = el("div", "renderer-note");
+    head.textContent = model
+      ? `${model.title || a.filename || "structure"} · ${model.atoms.length} atoms · ${model.bonds.length} bonds`
+      : (LANG === "zh" ? "结构解析中…" : "Parsing structure…");
+    body.appendChild(head);
+  }
+  if (text) {
+    const pre = el("pre", "renderer-source");
+    pre.textContent = text.slice(0, 100_000);
+    body.appendChild(pre);
+  } else if (kind !== "mol") {
+    body.appendChild(el("div", "renderer-loading", translate("common.loading")));
+  }
+}
+
+/**
+ * Open optimistic local preview tabs for dropped files and delegate the
+ * actual upload to the composer lane's `uploadFiles` (window contract) —
+ * one upload per drop, never a second one from this dock.
+ */
+export function openLocalPreviewTabs(files: ArrayLike<File> | null | undefined): void {
+  const list = files ? Array.from(files as ArrayLike<File>) : [];
+  if (!list.length) return;
+  const previewable = list.slice(0, 8);
+  for (const file of previewable) {
+    const row = mountLocalPreviewRow(file);
+    if (!row) continue;
+    presentViewer(row);
+    void fillLocalPreviewRow(row, file);
+  }
+  const uploadResult = callWindow("uploadFiles", list);
+  if (uploadResult !== undefined) void Promise.resolve(uploadResult).then(markLocalPreviewUploads, () => undefined);
+}
+
+function markLocalPreviewUploads(results: unknown): void {
+  const rows = Array.isArray(results) ? results : [];
+  const tabs = (openTabs.value as ArtifactRow[]) || [];
+  for (const result of rows) {
+    const rec = result && typeof result === "object" ? (result as { filename?: unknown; ok?: unknown }) : null;
+    if (!rec) continue;
+    const name = String(rec.filename || "");
+    const local = tabs.find((row) => row && row._localPreview && row.filename === name);
+    if (!local) continue;
+    local._localUploadPending = false;
+    local._localUploadFailed = rec.ok === false;
+    repaintLocalTab(local);
+  }
+}
+
+/**
+ * Replace an optimistic local-preview tab when its uploaded artifact
+ * arrives (WS artifact_created). Active tabs reopen at the server's row;
+ * background tabs swap in place without stealing focus. Temporary object
+ * URLs are always released.
+ */
+export function replaceLocalPreviewTab(artifactId: string, art: Record<string, unknown>, frameId?: unknown): void {
+  const tabs = (openTabs.value as ArtifactRow[]) || [];
+  const filename = typeof art.filename === "string" ? art.filename : "";
+  const local = tabs.find((row) => row && row._localPreview &&
+    (filename && row.filename === filename));
+  if (!local) return;
+  // A project-scoped event for another session's identically-named file is
+  // not this upload's arrival: keep waiting for our own.
+  const localFrame = local._localFrame;
+  const eventFrame = frameId == null ? null : String(frameId);
+  if (eventFrame && localFrame && eventFrame !== String(localFrame)) return;
+  const key = artifactTabKey(local);
+  const wasActive = activeTab.value === key || dockArtifact.value === local;
+  revokeLocalPreview(local);
+  const replacement: ArtifactRow = {
+    id: artifactId,
+    filename: filename || local.filename || "artifact",
+    ...(typeof art.content_type === "string" ? { content_type: art.content_type } : {}),
+    ...(art.version_id ? { version_id: String(art.version_id) } : {}),
+    ...(typeof art.size_bytes === "number" ? { size_bytes: art.size_bytes } : {}),
+    ...(local.root_frame_id != null ? { root_frame_id: local.root_frame_id } : {}),
+    ...(local.project_id != null ? { project_id: local.project_id } : {}),
+    is_user_upload: true,
+  };
+  const remaining = tabs.filter((row) => row && artifactTabKey(row) !== key);
+  openTabs.value = wasActive ? remaining : [...remaining, replacement];
+  if (wasActive) presentViewer(replacement);
+  else renderDockTabs();
+}
+
+/** Bind the dock's drop zone: drag feedback, instant preview, one upload. */
+export function bindDockDropZone(zone?: HTMLElement | null): void {
+  if (typeof document === "undefined") return;
+  const target = zone ?? document.getElementById("rightdock");
+  const node = target as (HTMLElement & { dataset?: Record<string, string> }) | null;
+  if (!node || node.dataset?.osdDropBound === "1") return;
+  if (node.dataset) node.dataset.osdDropBound = "1";
+  const hasFiles = (event: DragEvent): boolean => {
+    const files = event.dataTransfer && (event.dataTransfer as DataTransfer).files;
+    return !!(files && files.length);
+  };
+  node.addEventListener("dragover", (event) => {
+    if (!hasFiles(event as DragEvent)) return;
+    event.preventDefault();
+    node.classList?.add?.("osd-drop-hover");
+  });
+  node.addEventListener("dragleave", () => {
+    node.classList?.remove?.("osd-drop-hover");
+  });
+  node.addEventListener("drop", (event) => {
+    const drag = event as DragEvent;
+    node.classList?.remove?.("osd-drop-hover");
+    const files = drag.dataTransfer && drag.dataTransfer.files;
+    if (!files || !files.length) return;
+    event.preventDefault();
+    // The composer's own drop zone is elsewhere; keep this drop dock-local.
+    event.stopPropagation();
+    openLocalPreviewTabs(files);
+  });
 }

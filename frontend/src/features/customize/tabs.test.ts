@@ -7,10 +7,13 @@ import {
   customizeRefresh,
   customizeTab,
   nestedEditor,
+  setCustomizeExpertMode,
 } from "./state";
 import {
   CUST_TABS,
   CUST_TAB_ALIASES,
+  EXPERT_ONLY_TABS,
+  SIMPLE_CUST_TABS,
   isCustTab,
   normalizeTab,
 } from "./tabs";
@@ -18,10 +21,11 @@ import {
 describe("F-19 tab state machine", () => {
   afterEach(() => {
     closeCust();
+    setCustomizeExpertMode(false);
     resetStoreFields();
   });
 
-  it("names exactly the ten visible tabs", () => {
+  it("names exactly the eleven visible tabs", () => {
     expect([...CUST_TABS]).toEqual([
       "general",
       "skills",
@@ -33,6 +37,20 @@ describe("F-19 tab state machine", () => {
       "memory",
       "models",
       "review",
+      "diagnostics",
+    ]);
+  });
+
+  it("promotes Permissions to Simple and moves Review, Connectors and Diagnostics to Expert", () => {
+    expect([...SIMPLE_CUST_TABS]).toEqual(["general", "models", "compute", "permissions"]);
+    expect([...EXPERT_ONLY_TABS]).toEqual([
+      "connectors",
+      "review",
+      "skills",
+      "specialists",
+      "memory",
+      "network",
+      "diagnostics",
     ]);
   });
 

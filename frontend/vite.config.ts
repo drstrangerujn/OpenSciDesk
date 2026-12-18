@@ -1,5 +1,5 @@
 import preact from "@preact/preset-vite";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Plugin } from "vite";
@@ -11,6 +11,11 @@ const outDir = join(frontendRoot, "../openai4s/server/webui/dist");
 const DOC_NAMES = new Set(["README.md", "README_zh.md"]);
 // Match a <script> opening tag that has no src= before the closing '>'.
 const INLINE_SCRIPT = /<script\b(?![^>]*\bsrc\s*=)[^>]*>/i;
+// The SPA entry script must stay a small external file: it is fetched on the
+// critical path of every workbench load, and everything heavy belongs to a
+// vendor or on-demand chunk instead.
+const MAIN_ENTRY_BYTE_BUDGET = 750 * 1024;
+const MAIN_ENTRY_JS = /^index-[\w.-]+\.js$/;
 
 function listDirect(dir: string): { files: string[]; dirs: string[] } {
   const files: string[] = [];
@@ -115,6 +120,20 @@ function scanHtmlForInlineScripts(dir: string): void {
   }
 }
 
+/** Fail the build when the SPA entry chunk outgrows its byte budget. */
+function assertMainEntryBudget(assetsDir: string): void {
+  const entries = readdirSync(assetsDir).filter((name) => MAIN_ENTRY_JS.test(name));
+  for (const name of entries) {
+    const size = statSync(join(assetsDir, name)).size;
+    if (size > MAIN_ENTRY_BYTE_BUDGET) {
+      throw new Error(
+        `main entry chunk assets/${name} is ${size} bytes, over the ${MAIN_ENTRY_BYTE_BUDGET}-byte budget; ` +
+          "split more vendor or feature code into separate chunks instead of growing the entry script",
+      );
+    }
+  }
+}
+
 export function cspBuildGuard(outputDir = outDir): Plugin {
   let isBuild = false;
   return {
@@ -156,6 +175,7 @@ export function cspBuildGuard(outputDir = outDir): Plugin {
       const assetsDir = join(outputDir, "assets");
       if (existsSync(assetsDir)) {
         writeDistReadmes(assetsDir, "Workbench hashed assets", "Workbench 哈希资源");
+        assertMainEntryBudget(assetsDir);
       }
     },
   };
@@ -180,6 +200,25 @@ export default defineConfig({
     rollupOptions: {
       output: {
         inlineDynamicImports: false,
+        // Vendor splits: the Preact runtime and signals are on every page and
+        // belong to one cacheable chunk; KaTeX is only needed once a formula
+        // renders, so it never weighs down the entry script.
+        manualChunks(id: string) {
+          if (/[\\/]src[\\/]features[\\/]timeline[\\/]/.test(id)) return "feature-timeline";
+          if (/[\\/]src[\\/]features[\\/]osd[\\/]plain-copy\.ts$/.test(id)) return "feature-osd-copy";
+          if (/[\\/]src[\\/]features[\\/]artifacts[\\/]viewer-core[\\/]/.test(id) && !id.includes("latex_blocks")) {
+            return "feature-viewer-core";
+          }
+          if (!id.includes("node_modules")) return undefined;
+          if (
+            /[\\/]node_modules[\\/]preact[\\/]/.test(id) ||
+            /[\\/]node_modules[\\/]@preact[\\/]signals(?:-core)?[\\/]/.test(id)
+          ) {
+            return "vendor-preact";
+          }
+          if (/[\\/]node_modules[\\/]katex[\\/]/.test(id)) return "vendor-katex";
+          return undefined;
+        },
       },
     },
   },

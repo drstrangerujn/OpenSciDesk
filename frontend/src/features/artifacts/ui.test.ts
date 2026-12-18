@@ -375,3 +375,267 @@ it("openArtifactRef resolves uncached version_id via /osd/artifacts/resolve with
     resetStoreFields();
   }
 });
+
+
+it("conversation strip repaints reuse thumbnail reads and blob URLs (A2/D13)", async () => {
+  const { artifacts } = await import("../../stores/artifacts");
+  const { renderConversationArtifacts } = await import("./ui");
+  const created: string[] = [];
+  const revoked: string[] = [];
+  let n = 0;
+  vi.stubGlobal("URL", {
+    createObjectURL: () => {
+      const url = `blob:${++n}`;
+      created.push(url);
+      return url;
+    },
+    revokeObjectURL: (url: string) => {
+      revoked.push(url);
+    },
+  });
+  class Node {
+    tagName: string;
+    children: Node[] = [];
+    parent: Node | null = null;
+    className = "";
+    textContent = "";
+    title = "";
+    src = "";
+    dataset: Record<string, string> = {};
+    style = { setProperty: () => {} };
+    root: boolean;
+    onclick?: () => unknown;
+    classList = {
+      add: (...names: string[]) => {
+        for (const name of names) {
+          if (!this.className.split(/\s+/).includes(name)) {
+            this.className = (this.className ? this.className + " " : "") + name;
+          }
+        }
+      },
+      remove: (...names: string[]) => {
+        this.className = this.className.split(/\s+/).filter((c) => c && !names.includes(c)).join(" ");
+      },
+      contains: (name: string) => this.className.split(/\s+/).includes(name),
+      toggle: (name: string, on?: boolean) => {
+        const next = on === undefined ? !this.className.split(/\s+/).includes(name) : on;
+        if (next) this.classList.add(name);
+        else this.classList.remove(name);
+        return next;
+      },
+    };
+    constructor(tag = "div", root = false) {
+      this.tagName = tag;
+      this.root = root;
+    }
+    get isConnected(): boolean {
+      let node: Node | null = this;
+      while (node) {
+        if (node.root) return true;
+        node = node.parent;
+      }
+      return false;
+    }
+    appendChild(child: Node) {
+      child.parent = this;
+      this.children.push(child);
+      return child;
+    }
+    insertBefore(child: Node, ref: Node | null) {
+      child.parent = this;
+      const at = ref ? this.children.indexOf(ref) : -1;
+      if (at < 0) this.children.push(child);
+      else this.children.splice(at, 0, child);
+      return child;
+    }
+    replaceChildren(...nodes: Node[]) {
+      for (const child of this.children) child.parent = null;
+      this.children = [];
+      for (const child of nodes) this.appendChild(child);
+    }
+    remove() {
+      if (!this.parent) return;
+      this.parent.children = this.parent.children.filter((child) => child !== this);
+      this.parent = null;
+    }
+    querySelector() {
+      return null;
+    }
+    setAttribute() {}
+  }
+  const host = new Node("div", true);
+  vi.stubGlobal("document", {
+    querySelectorAll: (selector: string) => {
+      if (selector === ".generated, .uploaded") {
+        return host.children.filter((child) => child.className === "generated" || child.className === "uploaded");
+      }
+      return [];
+    },
+    querySelector: () => null,
+    getElementById: (id: string) => (id === "messages" ? host : null),
+    createElement: (tag: string) => new Node(tag),
+  });
+  resetStoreFields();
+  const reads: string[] = [];
+  setArtifactsFetch(async (url) => {
+    reads.push(url);
+    return new Response(new Uint8Array([1, 2, 3, 4]));
+  });
+  artifacts.value = [{ id: "pic", filename: "plot.png", content_type: "image/png", version_id: "v1", size_bytes: 4 }];
+  const walk = (node: Node): Node[] => [node, ...node.children.flatMap(walk)];
+  const srcs = () => host.children
+    .filter((child) => child.className === "generated")
+    .flatMap(walk)
+    .filter((node) => node.className === "tile")
+    .map((tile) => walk(tile).map((node) => node.src).find(Boolean));
+  try {
+    renderConversationArtifacts();
+    await vi.waitFor(() => expect(srcs()).toEqual(["blob:1"]));
+    expect(reads).toHaveLength(1);
+    renderConversationArtifacts();
+    await vi.waitFor(() => expect(srcs()).toEqual(["blob:1"]));
+    for (let i = 0; i < 6; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(reads).toHaveLength(1);
+    expect(created).toEqual(["blob:1"]);
+    expect(revoked).toEqual([]);
+    expect(n).toBe(1);
+  } finally {
+    vi.unstubAllGlobals();
+    setArtifactsFetch(null);
+    resetStoreFields();
+  }
+});
+
+
+it("text comparison encodes artifact ids once and passes raw ids to artUrl (D16/B9)", async () => {
+  const { textComparisonLinks } = await import("./FigureCompare");
+  const { artUrl } = await import("./cache");
+  resetStoreFields();
+  try {
+    const links = textComparisonLinks(
+      "art/1 a",
+      { version_id: "v1", ordinal: 1, filename: "a.txt" },
+      { version_id: "v2", ordinal: 2, filename: "a.txt" },
+    );
+    expect(links.diffPath).toBe("/artifacts/art%2F1%20a/diff?from=v1&to=v2");
+    expect(links.diffPath).not.toContain("%252F");
+    expect(links.downloads).toEqual([
+      "/api/v1/artifacts/versions/v1",
+      "/api/v1/artifacts/versions/v2",
+    ]);
+    expect(artUrl({ id: "art/1 a" })).toBe("/api/v1/artifacts/art%2F1%20a");
+  } finally {
+    resetStoreFields();
+  }
+});
+
+describe("Wave 3A dock roving tablist & drag-and-drop local preview", () => {
+  it("moves focus and active tab across #dock-tabs with ArrowLeft/ArrowRight/Home/End", async () => {
+    const { renderDockTabs } = await import("./ui");
+    resetStoreFields();
+    class TabNode {
+      children: TabNode[] = [];
+      className = "";
+      title = "";
+      type = "";
+      innerHTML = "";
+      textContent = "";
+      tabIndex = -1;
+      dataset: Record<string, string> = {};
+      attrs: Record<string, string> = {};
+      focusCount = 0;
+      onclick: ((e?: unknown) => void) | null = null;
+      onkeydown: ((e: unknown) => void) | null = null;
+      constructor(readonly tagName = "div") {}
+      classList = {
+        add: (c: string) => {
+          if (!this.className.split(/\s+/).includes(c)) this.className = (this.className + " " + c).trim();
+        },
+        remove: (c: string) => {
+          this.className = this.className.split(/\s+/).filter((t) => t && t !== c).join(" ");
+        },
+        toggle: () => false,
+        contains: (c: string) => this.className.split(/\s+/).includes(c),
+      };
+      appendChild(child: TabNode) { this.children.push(child); return child; }
+      replaceChildren(...nodes: TabNode[]) { this.children = [...nodes]; }
+      setAttribute(k: string, val: string) { this.attrs[k] = val; }
+      toggleAttribute() {}
+      focus() { this.focusCount += 1; }
+      click() { this.onclick?.({}); }
+    }
+    const bar = new TabNode("div");
+    const dockEl = new TabNode("aside");
+    vi.stubGlobal("document", {
+      getElementById: (id: string) => (id === "dock-tabs" ? bar : id === "rightdock" ? dockEl : null),
+      createElement: (tag: string) => new TabNode(tag),
+    });
+    try {
+      const a1: ArtifactRow = { id: "a1", filename: "one.csv" };
+      const a2: ArtifactRow = { id: "a2", filename: "two.csv" };
+      const a3: ArtifactRow = { id: "a3", filename: "three.csv" };
+      openTabs.value = [a1, a2, a3];
+      activeTab.value = "a1";
+      renderDockTabs();
+      expect(bar.attrs.role).toBe("tablist");
+      expect(bar.children[0]!.tabIndex).toBe(0);
+      expect(bar.children[0]!.attrs.role).toBe("tab");
+      expect(bar.children[0]!.attrs["aria-selected"]).toBe("true");
+      expect(bar.children[1]!.tabIndex).toBe(-1);
+
+      const fire = (idx: number, key: string) => {
+        const target = bar.children[idx]!;
+        target.onkeydown?.({ target, key, isComposing: false, keyCode: 0, preventDefault: vi.fn() });
+      };
+      fire(0, "ArrowRight");
+      expect(activeTab.value).toBe("a2");
+      expect(bar.children[1]!.focusCount).toBe(1);
+      expect(bar.children[1]!.tabIndex).toBe(0);
+
+      fire(1, "End");
+      expect(activeTab.value).toBe("a3");
+      expect(bar.children[2]!.focusCount).toBe(1);
+
+      fire(2, "ArrowLeft");
+      expect(activeTab.value).toBe("a2");
+
+      fire(1, "Home");
+      expect(activeTab.value).toBe("a1");
+    } finally {
+      vi.unstubAllGlobals();
+      resetStoreFields();
+    }
+  });
+
+  it("creates an instant local preview tab on dock drop, forwards one upload, and swaps when artifact arrives", async () => {
+    const { openLocalPreviewTabs, replaceLocalPreviewTab } = await import("./ui");
+    resetStoreFields();
+    const uploadFiles = vi.fn(async () => [{ filename: "plot.png", ok: true }]);
+    const createObjectURL = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:drop-1");
+    const revokeObjectURL = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    vi.stubGlobal("uploadFiles", uploadFiles);
+    vi.stubGlobal("window", { uploadFiles });
+    try {
+      const file = new File(["png"], "plot.png", { type: "image/png" });
+      openLocalPreviewTabs([file]);
+      expect(uploadFiles).toHaveBeenCalledTimes(1);
+      expect(uploadFiles).toHaveBeenCalledWith([file]);
+      expect(createObjectURL).toHaveBeenCalledWith(file);
+      const localTab = (openTabs.value as ArtifactRow[])[0]!;
+      expect(localTab._localPreview).toBe(true);
+      expect(localTab._localUrl).toBe("blob:drop-1");
+      expect(dockArtifact.value).toBe(localTab);
+
+      replaceLocalPreviewTab("srv-1", { filename: "plot.png", content_type: "image/png", version_id: "v1" });
+      expect(revokeObjectURL).toHaveBeenCalledWith("blob:drop-1");
+      const finalTab = (openTabs.value as ArtifactRow[])[0]!;
+      expect(finalTab.id).toBe("srv-1");
+      expect(finalTab._localPreview).toBeUndefined();
+    } finally {
+      createObjectURL.mockRestore();
+      revokeObjectURL.mockRestore();
+      vi.unstubAllGlobals();
+      resetStoreFields();
+    }
+  });
+});

@@ -1212,3 +1212,109 @@ def test_conditional_edit_public_http_errors(tmp_path, monkeypatch):
         server.shutdown()
         thread.join(timeout=5)
         server.server_close()
+
+
+def test_structure_save_enforces_expected_version_and_pdf_html_honor_pinned_version(tmp_path):
+    _cfg, runner, handler, fid = _setup(tmp_path)
+    workspace = runner.workspace_for_branch(fid, fid)
+    workspace.mkdir(parents=True, exist_ok=True)
+    try:
+        mol_art = _save_snapshot(
+            runner,
+            fid,
+            workspace / "mol.mol",
+            b"empty\n",
+            content_type="chemical/x-mdl-molfile",
+        )
+        v1_mol = mol_art["version_id"]
+        saved = runner.workbench_artifacts.save_structure(
+            mol_art["artifact_id"],
+            content=BENZENE_MOL,
+            fmt="mol",
+            expected_version_id=v1_mol,
+        )
+        assert saved["unchanged"] is False
+        with pytest.raises(workbench_mod.WorkbenchError) as stale:
+            runner.workbench_artifacts.save_structure(
+                mol_art["artifact_id"],
+                content=BENZENE_MOL,
+                fmt="mol",
+                expected_version_id=v1_mol,
+            )
+        assert stale.value.status == 409
+
+        code_409, payload_409 = _call(
+            handler,
+            "POST",
+            f"/artifacts/{mol_art['artifact_id']}/structure",
+            body={"content": BENZENE_MOL, "format": "mol", "expected_version_id": v1_mol},
+        )
+        assert code_409 == 409
+        assert payload_409["code"] == "artifact_conflict"
+
+        with pytest.raises(gateway_mod.GatewayError) as bad_req:
+            _call(
+                handler,
+                "POST",
+                f"/artifacts/{mol_art['artifact_id']}/structure",
+                body={"content": BENZENE_MOL, "format": "mol", "expected_version_id": ""},
+            )
+        assert bad_req.value.code == 400
+
+        html_art = _save_snapshot(
+            runner,
+            fid,
+            workspace / "doc.html",
+            b"<html><body><h1 id='v1'>First</h1></body></html>",
+            content_type="text/html",
+        )
+        v1_html = html_art["version_id"]
+        runner.artifacts.edit(
+            html_art["artifact_id"],
+            "<html><body><h2 id='v2'>Second</h2></body></html>",
+        )
+        code, pinned = _call(
+            handler,
+            "GET",
+            f"/artifacts/{html_art['artifact_id']}/html-outline",
+            query={"version_id": [v1_html]},
+        )
+        assert code == 200
+        assert pinned["version_id"] == v1_html
+        assert any(el.get("id") == "v1" for el in pinned["elements"])
+        assert not any(el.get("id") == "v2" for el in pinned["elements"])
+
+        pdf_art_v1 = _save_snapshot(
+            runner,
+            fid,
+            workspace / "draft.pdf",
+            b"%PDF-1.4\nBT /F1 12 Tf (version one text) Tj ET\n%%EOF\n",
+            content_type="application/pdf",
+        )
+        v1_pdf = pdf_art_v1["version_id"]
+        pdf_path = workspace / "draft.pdf"
+        v2_bytes = b"%PDF-1.4\nBT /F1 12 Tf (version two text) Tj ET\n%%EOF\n"
+        pdf_path.write_bytes(v2_bytes)
+        pdf_art_v2 = runner.store.save_artifact(
+            path=str(pdf_path),
+            filename="draft.pdf",
+            content_type="application/pdf",
+            size_bytes=len(v2_bytes),
+            checksum=_checksum(pdf_path),
+            frame_id=fid,
+            project_id="default",
+            artifact_id=pdf_art_v1["artifact_id"],
+        )
+        _freeze_version(runner, pdf_art_v2, pdf_path)
+        assert pdf_art_v2["artifact_id"] == pdf_art_v1["artifact_id"]
+        code_pdf, pinned_pdf = _call(
+            handler,
+            "GET",
+            f"/artifacts/{pdf_art_v1['artifact_id']}/pdf-text",
+            query={"version_id": [v1_pdf]},
+        )
+        assert code_pdf == 200
+        assert pinned_pdf["version_id"] == v1_pdf
+        assert "version one text" in pinned_pdf["pages"][0]["text"]
+    finally:
+        runner.close()

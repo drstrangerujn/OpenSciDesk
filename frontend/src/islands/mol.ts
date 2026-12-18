@@ -9,6 +9,7 @@ import { _molView, _molViewer } from "../stores/artifacts";
 import { currentId } from "../stores/session";
 import { api, ApiError, fetchArtifactText, isArtifactReadAborted, previewReadSignal } from "../features/artifacts/api";
 import { artifactBinding } from "../features/artifacts/cache";
+import { addComposerStructuredRef } from "../features/send/composer-context";
 import type { ArtifactRow } from "../features/artifacts/types";
 import { filesT, readFailureText } from "../features/artifacts/copy";
 import { loadArtifacts } from "../features/artifacts/load";
@@ -42,6 +43,7 @@ type MolViewer = {
   setStyle: (sel: MolSelection, style: Record<string, unknown>) => void;
   addSurface?: (typ: unknown, opts: Record<string, unknown>, sel?: MolSelection) => void | PromiseLike<unknown>;
   getView?: () => number[];
+  setView?: (view: number[]) => void;
   pngURI?: () => string;
   addLabel?: (text: string, style: Record<string, unknown>) => unknown;
   removeAllLabels?: () => void;
@@ -176,9 +178,50 @@ type MolSession = {
   controller: AbortController;
   viewer: MolViewer | null;
   detach: () => void;
+  /** The artifact whose structure this scene shows; "" for anonymous mounts. */
+  artifactId: string;
+  /** Closure over the live style/visibility state, for teardown capture. */
+  captureState?: () => MolViewState;
 };
 /** Dock and fullscreen own separate reads and scenes. */
 const molSessions = new Map<HTMLElement, MolSession>();
+
+// ─── per-artifact view persistence (Wave 3A) ────────────────────────────────
+
+/** What a returning structure should look like when the user reopens it. */
+export type MolViewState = {
+  camera?: number[];
+  style?: string;
+  chosenStyle?: boolean;
+  hiddenChains?: string[];
+  hiddenLigands?: string[];
+  activeLigand?: string;
+  coloring?: boolean;
+};
+
+/** Bounded per-artifact cache: reopening a structure restores the last view. */
+const MOL_VIEW_LIMIT = 24;
+const molViews = new Map<string, MolViewState>();
+
+export function rememberMolView(artifactId: string, state: MolViewState): void {
+  if (!artifactId || !state) return;
+  molViews.delete(artifactId);
+  molViews.set(artifactId, state);
+  while (molViews.size > MOL_VIEW_LIMIT) {
+    const oldest = molViews.keys().next().value;
+    if (oldest === undefined) break;
+    molViews.delete(oldest);
+  }
+}
+
+export function molViewFor(artifactId: string): MolViewState | undefined {
+  return molViews.get(artifactId);
+}
+
+/** Tests and session resets drop the remembered views. */
+export function forgetMolViews(): void {
+  molViews.clear();
+}
 
 function syncMolBridge(): void {
   // Opening order, not asynchronous completion order, selects the bridge.
@@ -226,6 +269,20 @@ export function molTeardown(root?: Element | null): void {
   for (const [container, session] of molSessions) {
     if (root && container.isConnected && root !== container && !root.contains(container)) continue;
     molSessions.delete(container);
+    // Capture the live view BEFORE clearing: reopening the same artifact
+    // restores camera, style and visibility instead of resetting them.
+    if (session.artifactId) {
+      try {
+        const camera = session.viewer?.getView?.();
+        const state = session.captureState?.() ?? {};
+        rememberMolView(session.artifactId, {
+          ...state,
+          ...(Array.isArray(camera) && camera.length ? { camera } : {}),
+        });
+      } catch {
+        /* capture is best-effort; teardown must always proceed */
+      }
+    }
     session.detach();
     session.controller.abort();
     try {
@@ -335,9 +392,20 @@ export function molecule(container: HTMLElement, url: string, nm: string, artifa
   container.appendChild(wrap);
   const parentSignal = previewReadSignal(container);
   const onClose = () => molTeardown(container);
+  const artifactId = (artifact && artifact.id) || "";
+  const captureState = (): MolViewState => ({
+    style: cur,
+    chosenStyle,
+    hiddenChains: [...hiddenChains],
+    hiddenLigands: [...hiddenLigands],
+    activeLigand,
+    coloring,
+  });
   const session: MolSession = {
     view, controller, viewer: null,
     detach: () => parentSignal?.removeEventListener("abort", onClose),
+    artifactId,
+    captureState,
   };
   molSessions.set(container, session);
   parentSignal?.addEventListener("abort", onClose, { once: true });
@@ -465,6 +533,25 @@ export function molecule(container: HTMLElement, url: string, nm: string, artifa
     composer.dispatchEvent(new Event("input", { bubbles: true }));
     composer.focus();
     hint("已将 3D 视角加入输入框");
+    // Wave 3A: the quote also lands as a structured chip, so clicking it
+    // reopens this exact structure (and `mol:` view) via openArtifactAt.
+    if (artifactId && binding?.artifact_id) {
+      const locator: Record<string, unknown> = { kind: "mol" };
+      if (pickedAtom) {
+        locator.chain = chainName(pickedAtom);
+        locator.residue = residueName(pickedAtom);
+      }
+      if (camera.length) locator.view = camera;
+      addComposerStructuredRef({
+        key: `mol:${artifactId}:${binding.version_id ?? ""}:${camera.join(",")}:${picked.textContent || ""}`,
+        artifact_id: binding.artifact_id,
+        version_id: binding.version_id ?? null,
+        filename: nm,
+        locator,
+        label: pickedAtom ? `3D 视角 · ${residueName(pickedAtom)}` : "3D 视角",
+        excerpt: prompt,
+      });
+    }
     if (!frameId) return;
     // Snapshot support is optional. Insert the reference before starting the upload.
     void (async () => {
@@ -566,10 +653,26 @@ export function molecule(container: HTMLElement, url: string, nm: string, artifa
           }
           activeLigand = ligandGroups.keys().next().value || "";
           hasLigand = !!activeLigand;
+          // Wave 3A: a returning structure reopens with its previous style,
+          // chain/ligand visibility, coloring and camera — not the defaults.
+          const saved = artifactId ? molViewFor(artifactId) : undefined;
+          if (saved) {
+            if (saved.style && pills[saved.style]) {
+              cur = saved.style;
+              chosenStyle = !!saved.chosenStyle;
+            }
+            for (const chain of saved.hiddenChains ?? []) hiddenChains.add(chain);
+            for (const key of saved.hiddenLigands ?? []) hiddenLigands.add(key);
+            if (saved.activeLigand && ligandGroups.has(saved.activeLigand)) {
+              activeLigand = saved.activeLigand;
+            }
+            coloring = !!saved.coloring;
+          }
           const polymer = atoms.filter((atom) => !atom.hetflag);
           const ca = polymer.filter((a) => a.atom === "CA" || a.name === "CA").length;
           caOnly = polymer.length > 0 && ca / polymer.length > 0.8;
           cnt.textContent = n ? n.toLocaleString() + " atoms" : "";
+          const chainChips: Array<{ chain: string; el: HTMLElement }> = [];
           for (const chain of [...new Set(atoms.map(chainName))].slice(0, 100)) {
             const chip = el("button", "mol-style on", "链 " + chain);
             chip.setAttribute("aria-pressed", "true");
@@ -581,12 +684,19 @@ export function molecule(container: HTMLElement, url: string, nm: string, artifa
               applyStyle(cur); paintContacts();
             };
             chains.appendChild(chip);
+            chainChips.push({ chain, el: chip });
+          }
+          for (const { chain, el: chip } of chainChips) {
+            if (!hiddenChains.has(chain)) continue;
+            chip.setAttribute("aria-pressed", "false");
+            chip.className = "mol-style";
           }
           if (hasLigand) {
             const label = el("label", null, "口袋配体 ");
             const select = el("select");
             label.appendChild(select);
             ligands.appendChild(label);
+            const ligandChips: Array<{ key: string; el: HTMLElement }> = [];
             for (const [key, group] of [...ligandGroups].slice(0, 100)) {
               const first = group[0]!;
               const name = `${chainName(first)} · ${residueName(first)}`;
@@ -603,6 +713,12 @@ export function molecule(container: HTMLElement, url: string, nm: string, artifa
                 applyStyle(cur); paintContacts();
               };
               ligands.appendChild(chip);
+              ligandChips.push({ key, el: chip });
+            }
+            for (const { key, el: chip } of ligandChips) {
+              if (!hiddenLigands.has(key)) continue;
+              chip.setAttribute("aria-pressed", "false");
+              chip.className = "mol-style";
             }
             select.value = activeLigand;
             select.onchange = () => { activeLigand = select.value; applyStyle(cur); paintContacts(); };
@@ -617,6 +733,14 @@ export function molecule(container: HTMLElement, url: string, nm: string, artifa
             else { bMin = Math.min(bMin, atom.b); bMax = Math.max(bMax, atom.b); }
           }
           score.disabled = scores === 0;
+          if (coloring) {
+            // Restored coloring state paints the toggle as the user left it.
+            score.setAttribute("aria-pressed", "true");
+            score.className = "mol-style on";
+            scoreNote.textContent = scoreLabel === "pLDDT"
+              ? "≥90 深蓝 · 70–90 浅蓝 · 50–70 黄 · <50 橙"
+              : `${bMin.toFixed(1)} Å²（蓝）至 ${bMax.toFixed(1)} Å²（红）`;
+          }
           measure.disabled = atoms.filter(validCoordinate).length < 2;
           viewer.setClickable?.({}, true, (atom) => {
             if (!viewer || stale() || !receptorVisible(atom) && !ligandVisible(atom)) return;
@@ -646,7 +770,16 @@ export function molecule(container: HTMLElement, url: string, nm: string, artifa
             viewer.render();
           });
           selectStyle(hasLigand && !chosenStyle ? "docking" : cur);
-          viewer.zoomTo();
+          // A remembered camera reopens where the user left it; zoomTo() is
+          // only the first-open default.
+          const remembered = saved?.camera;
+          if (remembered && remembered.length) {
+            try {
+              viewer.setView?.(remembered);
+            } catch {
+              /* a viewer without setView keeps its default framing */
+            }
+          } else viewer.zoomTo();
           viewer.render();
           capture.disabled = false;
         } catch {

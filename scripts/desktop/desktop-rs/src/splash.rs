@@ -1,5 +1,11 @@
-//! Bilingual splash page shown while the backend starts, plus helpers that
-//! build the JavaScript snippets Rust evaluates to update it.
+//! Bilingual splash page shown while the backend starts, plus the pure
+//! `SplashState` reducer and JavaScript snippets used to update it.
+
+use std::collections::VecDeque;
+
+/// Maximum number of technical log lines retained for replay.
+#[cfg(any(target_os = "windows", test))]
+pub const LOG_RING_LIMIT: usize = 200;
 
 /// Splash UI language.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,7 +25,9 @@ impl Locale {
     }
 
     /// Detect the locale from `OPENSCIDESK_LOCALE`, `LC_ALL`, `LC_MESSAGES`
-    /// or `LANG`; defaults to English.
+    /// or `LANG`; defaults to English. The splash page also re-detects from
+    /// `navigator.language` at runtime.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub fn detect() -> Self {
         crate::config::env_first(&["OPENSCIDESK_LOCALE", "LC_ALL", "LC_MESSAGES", "LANG"])
             .map(|tag| Self::from_tag(&tag))
@@ -32,18 +40,22 @@ impl Locale {
 pub enum SplashAction {
     Retry,
     EnableWsl,
+    RestartWsl,
     OpenBrowser,
     OpenLogs,
+    CopyDiagnostics,
 }
 
 impl SplashAction {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn as_message(self) -> &'static str {
         match self {
             SplashAction::Retry => "retry",
             SplashAction::EnableWsl => "enable_wsl",
+            SplashAction::RestartWsl => "restart_wsl",
             SplashAction::OpenBrowser => "open_browser",
             SplashAction::OpenLogs => "open_logs",
+            SplashAction::CopyDiagnostics => "copy_diagnostics",
         }
     }
 
@@ -51,8 +63,10 @@ impl SplashAction {
         match message.trim() {
             "retry" => Some(SplashAction::Retry),
             "enable_wsl" => Some(SplashAction::EnableWsl),
+            "restart_wsl" => Some(SplashAction::RestartWsl),
             "open_browser" => Some(SplashAction::OpenBrowser),
             "open_logs" => Some(SplashAction::OpenLogs),
+            "copy_diagnostics" => Some(SplashAction::CopyDiagnostics),
             _ => None,
         }
     }
@@ -66,8 +80,10 @@ pub struct Strings {
     pub details: &'static str,
     pub retry: &'static str,
     pub enable_wsl: &'static str,
+    pub restart_wsl: &'static str,
     pub open_browser: &'static str,
     pub open_logs: &'static str,
+    pub copy_diagnostics: &'static str,
 }
 
 pub fn strings(locale: Locale) -> Strings {
@@ -79,8 +95,10 @@ pub fn strings(locale: Locale) -> Strings {
             details: "Technical details",
             retry: "Retry",
             enable_wsl: "Enable WSL2",
+            restart_wsl: "Restart WSL",
             open_browser: "Open in Browser",
             open_logs: "Open Logs",
+            copy_diagnostics: "Copy Diagnostics",
         },
         Locale::Zh => Strings {
             lang: "zh-CN",
@@ -89,9 +107,80 @@ pub fn strings(locale: Locale) -> Strings {
             details: "技术详情",
             retry: "重试",
             enable_wsl: "启用 WSL2",
+            restart_wsl: "重启 WSL",
             open_browser: "在浏览器中打开",
             open_logs: "打开日志",
+            copy_diagnostics: "复制诊断信息",
         },
+    }
+}
+
+/// Error state rendered by the splash page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplashError {
+    pub title: String,
+    pub detail: String,
+    pub show_wsl: bool,
+    pub show_browser: bool,
+    pub show_restart_wsl: bool,
+}
+
+/// Pure reducer holding everything the splash page needs. Updates can arrive
+/// before the page script has loaded; [`SplashState::replay_script`] then
+/// replays the full state once the page reports `splash_ready`.
+#[derive(Debug, Clone)]
+pub struct SplashState {
+    pub status: String,
+    pub pct: u8,
+    pub log: VecDeque<String>,
+    pub error: Option<SplashError>,
+}
+
+impl SplashState {
+    pub fn new(locale: Locale) -> Self {
+        Self {
+            status: strings(locale).starting.to_string(),
+            pct: 3,
+            log: VecDeque::new(),
+            error: None,
+        }
+    }
+
+    pub fn set_status(&mut self, text: impl Into<String>, pct: u8) {
+        self.status = text.into();
+        self.pct = pct.min(100);
+        self.error = None;
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    pub fn push_log(&mut self, line: impl Into<String>) {
+        if self.log.len() >= LOG_RING_LIMIT {
+            self.log.pop_front();
+        }
+        self.log.push_back(line.into());
+    }
+
+    pub fn fail(&mut self, error: SplashError) {
+        self.error = Some(error);
+        self.pct = 100;
+    }
+
+    /// Combined script that brings a freshly loaded splash page up to date.
+    pub fn replay_script(&self) -> String {
+        let mut parts = vec![update_status_script(&self.status, self.pct)];
+        for line in &self.log {
+            parts.push(append_log_script(line));
+        }
+        if let Some(error) = &self.error {
+            parts.push(show_error_script(
+                &error.title,
+                &error.detail,
+                error.show_wsl,
+                error.show_browser,
+                error.show_restart_wsl,
+            ));
+        }
+        parts.join("\n")
     }
 }
 
@@ -140,8 +229,10 @@ const TEMPLATE: &str = r#"<!doctype html>
   <div class="actions">
     <button class="primary" data-action="retry">{{RETRY}}</button>
     <button data-action="enable_wsl" id="btn-wsl" hidden>{{ENABLE_WSL}}</button>
+    <button data-action="restart_wsl" id="btn-restart-wsl" hidden>{{RESTART_WSL}}</button>
     <button data-action="open_browser" id="btn-browser" hidden>{{OPEN_BROWSER}}</button>
     <button data-action="open_logs">{{OPEN_LOGS}}</button>
+    <button data-action="copy_diagnostics">{{COPY_DIAGNOSTICS}}</button>
   </div>
   <details id="details"><summary>{{DETAILS}}</summary><pre id="log"></pre></details>
 </main>
@@ -152,6 +243,24 @@ const TEMPLATE: &str = r#"<!doctype html>
   document.querySelectorAll('button[data-action]').forEach(function (b) {
     b.addEventListener('click', function () { post(b.getAttribute('data-action')); });
   });
+  var I18N = {{I18N_JSON}};
+  function applyLocale() {
+    var lang = String((navigator.language || navigator.userLanguage || '')).toLowerCase();
+    var t = lang.indexOf('zh') === 0 ? I18N.zh : I18N.en;
+    document.documentElement.lang = t.lang;
+    document.title = t.title;
+    document.getElementById('title').textContent = t.title;
+    var statusEl = document.getElementById('status');
+    if (!statusEl.getAttribute('data-updated')) statusEl.textContent = t.starting;
+    document.querySelector('[data-action="retry"]').textContent = t.retry;
+    document.getElementById('btn-wsl').textContent = t.enable_wsl;
+    document.getElementById('btn-restart-wsl').textContent = t.restart_wsl;
+    document.getElementById('btn-browser').textContent = t.open_browser;
+    document.querySelector('[data-action="open_logs"]').textContent = t.open_logs;
+    document.querySelector('[data-action="copy_diagnostics"]').textContent = t.copy_diagnostics;
+    document.getElementById('details').querySelector('summary').textContent = t.details;
+  }
+  applyLocale();
   function setPercent(p) {
     if (typeof p === 'number' && isFinite(p)) {
       document.getElementById('fill').style.width = Math.max(3, Math.min(100, p)) + '%';
@@ -159,7 +268,9 @@ const TEMPLATE: &str = r#"<!doctype html>
   }
   window.osdUpdateStatus = function (text, percent) {
     card.classList.remove('error');
-    document.getElementById('status').textContent = text;
+    var statusEl = document.getElementById('status');
+    statusEl.textContent = text;
+    statusEl.setAttribute('data-updated', '1');
     setPercent(percent);
   };
   window.osdAppendLog = function (line) {
@@ -167,19 +278,48 @@ const TEMPLATE: &str = r#"<!doctype html>
     log.textContent += line + '\n';
     log.scrollTop = log.scrollHeight;
   };
-  window.osdShowError = function (title, detail, showWsl, showBrowser) {
+  window.osdShowError = function (title, detail, showWsl, showBrowser, showRestartWsl) {
     card.classList.add('error');
     document.getElementById('status').textContent = title;
+    document.getElementById('status').setAttribute('data-updated', '1');
     document.getElementById('error-detail').textContent = detail || '';
     document.getElementById('btn-wsl').hidden = !showWsl;
+    document.getElementById('btn-restart-wsl').hidden = !showRestartWsl;
     document.getElementById('btn-browser').hidden = !showBrowser;
     setPercent(100);
   };
+  requestAnimationFrame(function () {
+    requestAnimationFrame(function () { post('splash_ready'); });
+  });
 })();
 </script>
 </body>
 </html>
 "#;
+
+fn i18n_json() -> String {
+    let table = |locale: Locale| {
+        let s = strings(locale);
+        serde_json::json!({
+            "lang": s.lang,
+            "title": s.title,
+            "starting": s.starting,
+            "details": s.details,
+            "retry": s.retry,
+            "enable_wsl": s.enable_wsl,
+            "restart_wsl": s.restart_wsl,
+            "open_browser": s.open_browser,
+            "open_logs": s.open_logs,
+            "copy_diagnostics": s.copy_diagnostics,
+        })
+    };
+    let value = serde_json::json!({"en": table(Locale::En), "zh": table(Locale::Zh)});
+    serde_json::to_string(&value)
+        .unwrap_or_else(|_| "{}".to_string())
+        .replace('<', "\\u003c")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
 
 /// Render the splash page for `locale`.
 pub fn splash_html(locale: Locale) -> String {
@@ -190,9 +330,12 @@ pub fn splash_html(locale: Locale) -> String {
         .replace("{{STARTING}}", s.starting)
         .replace("{{RETRY}}", s.retry)
         .replace("{{ENABLE_WSL}}", s.enable_wsl)
+        .replace("{{RESTART_WSL}}", s.restart_wsl)
         .replace("{{OPEN_BROWSER}}", s.open_browser)
         .replace("{{OPEN_LOGS}}", s.open_logs)
+        .replace("{{COPY_DIAGNOSTICS}}", s.copy_diagnostics)
         .replace("{{DETAILS}}", s.details)
+        .replace("{{I18N_JSON}}", &i18n_json())
 }
 
 fn js_string(text: &str) -> String {
@@ -223,13 +366,20 @@ pub fn append_log_script(line: &str) -> String {
 }
 
 /// Script that switches the splash into its error state.
-pub fn show_error_script(title: &str, detail: &str, show_wsl: bool, show_browser: bool) -> String {
+pub fn show_error_script(
+    title: &str,
+    detail: &str,
+    show_wsl: bool,
+    show_browser: bool,
+    show_restart_wsl: bool,
+) -> String {
     format!(
-        "window.osdShowError && window.osdShowError({}, {}, {}, {});",
+        "window.osdShowError && window.osdShowError({}, {}, {}, {}, {});",
         js_string(title),
         js_string(detail),
         show_wsl,
-        show_browser
+        show_browser,
+        show_restart_wsl
     )
 }
 
@@ -244,6 +394,8 @@ mod tests {
         assert!(en.contains("Starting OpenSciDesk"));
         assert!(en.contains("Enable WSL2"));
         assert!(en.contains("window.ipc.postMessage"));
+        assert!(en.contains("navigator.language"));
+        assert!(en.contains("splash_ready"));
         assert!(!en.contains("{{"));
         let zh = splash_html(Locale::Zh);
         assert!(zh.contains("lang=\"zh-CN\""));
@@ -257,8 +409,10 @@ mod tests {
         for action in [
             SplashAction::Retry,
             SplashAction::EnableWsl,
+            SplashAction::RestartWsl,
             SplashAction::OpenBrowser,
             SplashAction::OpenLogs,
+            SplashAction::CopyDiagnostics,
         ] {
             assert!(html.contains(&format!("data-action=\"{}\"", action.as_message())));
             assert_eq!(SplashAction::parse(action.as_message()), Some(action));
@@ -281,8 +435,35 @@ mod tests {
             s,
             "window.osdUpdateStatus && window.osdUpdateStatus(\"a\\\"b\\u003c/script>\\n\", 100);"
         );
-        let e = show_error_script("T", "x\u{2028}y", true, false);
-        assert!(e.contains("\"T\", \"x\\u2028y\", true, false"));
+        let e = show_error_script("T", "x\u{2028}y", true, false, true);
+        assert!(e.contains("\"T\", \"x\\u2028y\", true, false, true"));
         assert!(append_log_script("line").contains("osdAppendLog(\"line\")"));
+    }
+
+    #[test]
+    fn splash_state_replays_error_and_last_status() {
+        let mut state = SplashState::new(Locale::En);
+        state.set_status("Starting OpenSciDesk server…", 30);
+        for i in 0..250 {
+            state.push_log(format!("line {i}"));
+        }
+        assert_eq!(state.log.len(), LOG_RING_LIMIT);
+        assert_eq!(state.log.front().map(String::as_str), Some("line 50"));
+        assert_eq!(state.log.back().map(String::as_str), Some("line 249"));
+        state.fail(SplashError {
+            title: "Could not start".into(),
+            detail: "missing runtime".into(),
+            show_wsl: false,
+            show_browser: true,
+            show_restart_wsl: false,
+        });
+        let script = state.replay_script();
+        assert!(script.contains("Starting OpenSciDesk server"));
+        assert!(script.contains("Could not start"));
+        assert!(script.contains("missing runtime"));
+        assert!(script.contains("line 249"));
+        assert!(!script.contains("line 0\""));
+        assert_eq!(state.pct, 100);
+        assert!(script.lines().count() >= 200);
     }
 }

@@ -1,5 +1,6 @@
 import { LANG } from "../../i18n";
 import { PALETTES, type PaletteId } from "../../features/theme/palette";
+import "../../styles/palettes.css";
 
 /**
  * Color-palette picker for Settings -> General, next to the light/dark

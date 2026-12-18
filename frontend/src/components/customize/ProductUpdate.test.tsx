@@ -24,6 +24,7 @@ it("shows the real product version, applies only on click, and reconnects after 
   await act(() => render(<ProductUpdate />, root));
   await vi.waitFor(() => expect(root.textContent).toContain("OpenSciDesk 0.0.1"));
   expect(fetch.mock.calls.every(([, init]) => init?.method !== "POST")).toBe(true);
+  expect(root.querySelector('[data-faq-topic="updates"]')).not.toBeNull();
   const button = [...root.querySelectorAll("button")].find((el) => el.textContent === "更新并重启")!;
   await act(() => button.click());
   await vi.waitFor(() => expect(root.textContent).toContain("OpenSciDesk 0.0.2"));
@@ -81,4 +82,13 @@ it("shows a retry message when the update endpoint returns a conflict", async ()
   const check = [...root.querySelectorAll("button")].find((el) => el.textContent === "检查更新")!;
   await act(() => check.click());
   await vi.waitFor(() => expect(button.disabled).toBe(false));
+});
+
+it("hides the local-updates FAQ when no update source is configured", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({
+    running_version: "0.0.1", latest_version: "", status: "unconfigured", can_apply: false,
+  })));
+  await act(() => render(<ProductUpdate />, root));
+  await vi.waitFor(() => expect(root.textContent).toContain("尚未设置本机更新源"));
+  expect(root.querySelector('[data-faq-topic="updates"]')).toBeNull();
 });

@@ -238,7 +238,15 @@ describe("WS protocol handlers", () => {
     expect(artifacts.value).toHaveLength(2);
     expect((artifacts.value[1] as { id: string }).id).toBe("art2");
     expect(list).toHaveLength(1);
-    expect(seen).toEqual({ artifacts: 3, bust: 3 });
+    expect(_artBust.value.art2).toBeUndefined();
+    expect(seen).toEqual({ artifacts: 3, bust: 2 });
+
+    onEvent({
+      type: "artifact_created",
+      artifact: { id: "art2", filename: "plan.json", version_id: "v1" },
+    });
+    expect(_artBust.value.art2).toBe("v1");
+    expect(seen).toEqual({ artifacts: 4, bust: 3 });
     stop();
     stopBust();
 

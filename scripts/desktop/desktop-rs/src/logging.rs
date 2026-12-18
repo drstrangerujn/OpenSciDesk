@@ -36,6 +36,102 @@ pub fn now_utc() -> String {
     format_utc(secs)
 }
 
+/// Maximum log size before startup rotation (5 MiB).
+pub const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Log files rotated at startup.
+pub const LOG_FILES: &[&str] = &["desktop.log", "launcher.log", "app.out", "wsl-serve.log"];
+
+/// Strip query strings, fragments and userinfo from a URL before logging.
+pub fn redact_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if let Some(idx) = trimmed.find("://") {
+        let prefix = &trimmed[..idx + 3];
+        let rest = &trimmed[idx + 3..];
+        let authority_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        let after = &rest[authority_end..];
+        let host = authority.rsplit('@').next().unwrap_or(authority);
+        let path_end = after.find(['?', '#']).unwrap_or(after.len());
+        let path = &after[..path_end];
+        return format!("{prefix}{host}{path}");
+    }
+    if let Some(idx) = trimmed.find(':') {
+        let scheme = &trimmed[..idx];
+        if !scheme.is_empty()
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        {
+            let rest = &trimmed[idx + 1..];
+            let rest = rest.split(['?', '#']).next().unwrap_or("");
+            return format!("{scheme}:{rest}");
+        }
+    }
+    trimmed.split(['?', '#']).next().unwrap_or("").to_string()
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+fn redact_token(token: &str) -> String {
+    let lower = token.to_ascii_lowercase();
+    if lower.contains("://") || lower.starts_with("mailto:") {
+        return redact_url(token);
+    }
+    if let Some(eq) = token.find('=') {
+        let key = &token[..eq];
+        let cleaned = key
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+            .to_ascii_lowercase();
+        if [
+            "token",
+            "password",
+            "passwd",
+            "secret",
+            "api_key",
+            "apikey",
+            "authorization",
+            "cookie",
+        ]
+        .iter()
+        .any(|needle| cleaned.contains(needle))
+        {
+            return format!("{key}=***");
+        }
+    }
+    token.to_string()
+}
+
+/// Redact URLs and common secret assignments in a log line.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+pub fn redact_line(line: &str) -> String {
+    line.split_whitespace()
+        .map(redact_token)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Rotate `path` to `<path>.1` when it is larger than `max_bytes`.
+pub fn rotate_if_larger(path: &Path, max_bytes: u64) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() <= max_bytes {
+        return false;
+    }
+    let mut backup = path.as_os_str().to_os_string();
+    backup.push(".1");
+    let backup = PathBuf::from(backup);
+    let _ = std::fs::remove_file(&backup);
+    std::fs::rename(path, &backup).is_ok()
+}
+
+/// Rotate all known launcher/server logs in `logs_dir` at startup.
+pub fn rotate_logs(logs_dir: &Path) {
+    for name in LOG_FILES {
+        rotate_if_larger(&logs_dir.join(name), MAX_LOG_BYTES);
+    }
+}
+
 /// Append-only log file writer; failures are silently ignored so logging can
 /// never break startup.
 #[derive(Debug, Clone)]
@@ -46,9 +142,9 @@ pub struct Logger {
 impl Logger {
     pub fn new(logs_dir: &Path, file_name: &str) -> Self {
         let _ = std::fs::create_dir_all(logs_dir);
-        Self {
-            path: logs_dir.join(file_name),
-        }
+        let path = logs_dir.join(file_name);
+        let _ = rotate_if_larger(&path, MAX_LOG_BYTES);
+        Self { path }
     }
 
     #[cfg(test)]
@@ -75,6 +171,47 @@ mod tests {
         assert_eq!(format_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_utc(951_782_400), "2000-02-29T00:00:00Z");
         assert_eq!(format_utc(1_798_761_599), "2026-12-31T23:59:59Z");
+    }
+
+    #[test]
+    fn redact_url_strips_query_and_userinfo() {
+        assert_eq!(
+            redact_url("http://user:pass@127.0.0.1:8760/app?token=secret#frag"),
+            "http://127.0.0.1:8760/app"
+        );
+        assert_eq!(
+            redact_url("https://example.org/path?x=1"),
+            "https://example.org/path"
+        );
+        assert_eq!(
+            redact_url("http://[::1]:8760/?token=x"),
+            "http://[::1]:8760/"
+        );
+        assert_eq!(redact_url("mailto:a@b.c?subject=x"), "mailto:a@b.c");
+        assert_eq!(
+            redact_line("open http://u:p@127.0.0.1:8760/?token=x password=abc"),
+            "open http://127.0.0.1:8760/ password=***"
+        );
+    }
+
+    #[test]
+    fn rotate_if_larger() {
+        let tmp = TempDir::new("rotate");
+        let logs = tmp.path().join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let path = logs.join("desktop.log");
+        std::fs::write(&path, b"small").unwrap();
+        assert!(!super::rotate_if_larger(&path, 100));
+        assert!(path.is_file());
+        std::fs::write(&path, vec![b'x'; 200]).unwrap();
+        assert!(super::rotate_if_larger(&path, 100));
+        assert!(!path.exists());
+        let backup = logs.join("desktop.log.1");
+        assert_eq!(std::fs::metadata(&backup).unwrap().len(), 200);
+        // Second rotation replaces the backup.
+        std::fs::write(&path, vec![b'y'; 300]).unwrap();
+        assert!(super::rotate_if_larger(&path, 100));
+        assert_eq!(std::fs::metadata(&backup).unwrap().len(), 300);
     }
 
     #[test]

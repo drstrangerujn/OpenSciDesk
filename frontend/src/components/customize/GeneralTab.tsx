@@ -6,12 +6,10 @@ import { custTab } from "../../features/customize/actions";
 import { getLayout, setLayout, type LayoutName } from "../../features/customize/layout";
 import { useAlive } from "./use-timer-lease";
 import { markCustomizeLoaded } from "../../features/customize/load";
-import { DiagnosticsTab } from "./DiagnosticsTab";
 import { ProductUpdate } from "./ProductUpdate";
 import { ThemePreview } from "./ThemePreview";
 import { PalettePreview, paletteCopy } from "./PalettePreview";
 import { getPalette, setPalette, type PaletteId } from "../../features/theme/palette";
-import { HelpFaq } from "../onboarding/HelpFaq";
 import { CustRow, Hdr, Seg } from "./ui";
 
 const COPY = {
@@ -66,15 +64,17 @@ export function GeneralTab({ expert = true }: { expert?: boolean } = {}) {
           }}
         />
       </CustRow>
-      <CustRow name={paletteCopy().name} desc={paletteCopy().desc}>
-        <PalettePreview
-          value={palette}
-          onPick={(val) => {
-            setPalette(val);
-            setPaletteChoice(getPalette());
-          }}
-        />
-      </CustRow>
+      {expert ? (
+        <CustRow name={paletteCopy().name} desc={paletteCopy().desc}>
+          <PalettePreview
+            value={palette}
+            onPick={(val) => {
+              setPalette(val);
+              setPaletteChoice(getPalette());
+            }}
+          />
+        </CustRow>
+      ) : null}
       <CustRow name={t("cust.general.layoutName")} desc={t("cust.general.layoutDesc")}>
         <Seg
           value={layout}
@@ -113,12 +113,6 @@ export function GeneralTab({ expert = true }: { expert?: boolean } = {}) {
         </button>
       </CustRow>
       <ProductUpdate />
-      <HelpFaq topics={["updates"]} />
-      {expert ? (
-        <>
-          <DiagnosticsTab />
-        </>
-      ) : null}
     </div>
   );
 }

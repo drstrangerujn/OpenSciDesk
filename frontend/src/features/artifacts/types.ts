@@ -121,5 +121,8 @@ export type ArtifactLocator = {
   line?: number;
   cluster?: string;
   sheet_id?: string;
+  chain?: string;
+  residue?: string;
+  view?: number[];
   target?: unknown;
 };

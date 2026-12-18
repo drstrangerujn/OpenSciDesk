@@ -28,16 +28,21 @@ describe("ReviewPane re-review of the latest output", () => {
 
   const scope = { project_id: "p-1", session_id: "sess-run" };
 
-  function mountPane(result: ReviewReceipt | undefined, onResult: (receipt: ReviewReceipt) => void): void {
+  function mountPane(
+    result: ReviewReceipt | undefined,
+    onResult: (receipt: ReviewReceipt) => void,
+    options: { onJump?: () => void; visible?: boolean; skipInitialFetch?: boolean } = {},
+  ): void {
     act(() => {
       render(
         h(ReviewPane, {
           scope,
           result,
           onResult,
-          onJump: () => undefined,
+          onJump: options.onJump ?? (() => undefined),
           files: ["report.docx"],
-          visible: false,
+          visible: options.visible ?? false,
+          skipInitialFetch: options.skipInitialFetch,
         }),
         host,
       );
@@ -153,5 +158,58 @@ describe("ReviewPane re-review of the latest output", () => {
     );
     await vi.waitFor(() => expect(seen.receipt?.gate_receipt?.passed).toBe(true));
     expect(seen.receipt?.status).toBe("verified");
+  });
+
+  it("makes linked finding cards keyboard accessible without double-firing child locator buttons", () => {
+    const anchor = { kind: "markdown_line" as const, target: "report.md", index: 2 };
+    const onJump = vi.fn();
+    const result: ReviewReceipt = {
+      status: "completed_with_issues",
+      findings: [{
+        severity: "high",
+        category: "unsupported_claim",
+        evidence: "Check this.",
+        anchor,
+      }],
+    };
+    mountPane(result, () => undefined, { onJump });
+    const card = host.querySelector<HTMLElement>(".osd-finding")!;
+    expect(card.getAttribute("role")).toBe("button");
+    expect(card.tabIndex).toBe(0);
+    act(() => {
+      card.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(onJump).toHaveBeenCalledTimes(1);
+    expect(onJump).toHaveBeenLastCalledWith(expect.objectContaining(anchor), undefined);
+    act(() => {
+      card.dispatchEvent(new KeyboardEvent("keydown", { key: " ", bubbles: true }));
+    });
+    expect(onJump).toHaveBeenCalledTimes(2);
+
+    const link = card.querySelector<HTMLButtonElement>(".osd-anchor-link")!;
+    act(() => {
+      link.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(onJump).toHaveBeenCalledTimes(2);
+    act(() => link.click());
+    expect(onJump).toHaveBeenCalledTimes(3);
+  });
+
+  it("skips the initial sessionLatest read only when asked to", async () => {
+    const fetchMock = vi.fn(async (_input?: unknown) => Response.json({ status: "verified", session_id: "sess-run" }));
+    vi.stubGlobal("fetch", fetchMock);
+    const onResult = vi.fn();
+    mountPane(undefined, onResult, { visible: true, skipInitialFetch: true });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/review/session-latest"))).toBe(false);
+    expect(onResult).not.toHaveBeenCalled();
+
+    await act(() => render(null, host));
+    fetchMock.mockClear();
+    mountPane(undefined, onResult, { visible: true });
+    await vi.waitFor(() =>
+      expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/review/session-latest"))).toBe(true),
+    );
+    await vi.waitFor(() => expect(onResult).toHaveBeenCalledWith(expect.objectContaining({ status: "verified" })));
   });
 });

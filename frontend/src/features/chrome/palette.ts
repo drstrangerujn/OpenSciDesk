@@ -9,8 +9,12 @@
 
 import { cycleTheme, themeIsDark } from "../theme/theme";
 import { LANG, t } from "../../i18n/runtime";
+import { dockArtifact } from "../../stores/artifacts";
 import { skillsCatalog } from "../../stores/customize";
 import { currentId } from "../../stores/session";
+import { openTabs } from "../../stores/ui";
+import { artifactTabKey } from "../artifacts/cache";
+import type { ArtifactRow } from "../artifacts/types";
 import { syncSlidingGroup } from "../motion/sliding";
 import { api } from "./api";
 import { $, el, grow, icon } from "./dom";
@@ -159,7 +163,96 @@ export function palActions(): PaletteItem[] {
         invokeHost(hostFn("showDashboard"));
       },
     },
+    ...workbenchCommands(),
   ];
+}
+
+function workbenchCommands(): PaletteItem[] {
+  const items: PaletteItem[] = [];
+  const current = dockArtifact.value as ArtifactRow | null;
+  if (current) {
+    if (!current._exactVersion) {
+      items.push({
+        group: t("palette.group.commands"),
+        label: LANG === "zh" ? "切换预览锁定 / 跟随最新" : "Toggle Follow-latest / Pinned preview",
+        icon: "clock",
+        run: () => {
+          closePalette();
+          invokeHost(hostFn("toggleFollowLatest"));
+        },
+      });
+    }
+    if (current.version_id) {
+      items.push({
+        group: t("palette.group.commands"),
+        label: LANG === "zh" ? "对比当前产物的历史版本" : "Compare artifact versions",
+        icon: "layers",
+        run: () => {
+          closePalette();
+          invokeHost(hostFn("compareCurrentArtifact"));
+        },
+      });
+    }
+    items.push({
+      group: t("palette.group.commands"),
+      label: LANG === "zh" ? "切换双栏分屏预览" : "Toggle split preview canvas",
+      icon: "columns",
+      run: () => {
+        closePalette();
+        invokeHost(hostFn("toggleSplitCanvas"));
+      },
+    });
+  }
+  items.push(
+    {
+      group: t("palette.group.commands"),
+      label: LANG === "zh" ? "打开审校与核验面板" : "Open Review & verification pane",
+      icon: "shield",
+      run: () => {
+        closePalette();
+        invokeHost(hostFn("setActiveTab"), "osd-review");
+      },
+    },
+    {
+      group: t("palette.group.commands"),
+      label: LANG === "zh" ? "打开文档编辑与审阅面板" : "Open Documents pane",
+      icon: "file-text",
+      run: () => {
+        closePalette();
+        invokeHost(hostFn("setActiveTab"), "osd-docs");
+      },
+    },
+  );
+  return items;
+}
+
+function openTabItems(q: string): PaletteItem[] {
+  const tabs = (openTabs.value as ArtifactRow[]) || [];
+  if (!tabs.length) return [];
+  const group = LANG === "zh" ? "已打开标签" : "Open tabs";
+  return tabs
+    .filter((tab) => {
+      if (!tab) return false;
+      const name = String(tab.filename || tab.id || "").toLowerCase();
+      const ver = String(tab.version_id || "").toLowerCase();
+      return !q || name.includes(q) || ver.includes(q);
+    })
+    .slice(0, 8)
+    .map((tab) => {
+      const label = String(tab.filename || tab.id || "artifact");
+      const sub = tab._exactVersion && tab.version_id ? String(tab.version_id) : undefined;
+      return {
+        group,
+        label,
+        ...(sub ? { sub } : {}),
+        icon: "file",
+        run: () => {
+          closePalette();
+          dockArtifact.value = tab;
+          invokeHost(hostFn("setActiveTab"), artifactTabKey(tab));
+        },
+      };
+    });
 }
 
 /** app.js:11041 */
@@ -275,6 +368,7 @@ export async function palSearch(query: string): Promise<void> {
   palActions().forEach((a) => {
     if (!q || a.label.toLowerCase().includes(q)) items.push(a);
   });
+  items.push(...openTabItems(q));
   const cached = skillsCatalog.value as SkillRow[] | null;
   if (cached) items.push(...skillItems(q, cached));
   // This query's local matches show at once. The list used to keep the

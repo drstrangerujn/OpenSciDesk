@@ -1,6 +1,5 @@
 //! Package discovery and SHA-256 verification of the shipped payloads.
 
-use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Read;
@@ -12,7 +11,7 @@ const PAYLOAD_SUFFIX: &str = ".tar.gz";
 const CHUNK: usize = 64 * 1024;
 
 /// Facts about the packaged release next to the launcher.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageFacts {
     pub version: String,
     pub payload_path: PathBuf,

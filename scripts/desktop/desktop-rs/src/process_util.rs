@@ -2,7 +2,9 @@
 //! graceful child termination. Pure std, shared by every platform.
 
 use std::io::{self, Read};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+#[cfg(all(test, unix))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,6 +19,7 @@ pub struct CmdOutput {
     /// Exit code, `None` when killed by a signal or after a timeout.
     pub code: Option<i32>,
     pub stdout: Vec<u8>,
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
     pub stderr: Vec<u8>,
     pub timed_out: bool,
 }
@@ -31,13 +34,14 @@ impl CmdOutput {
         String::from_utf8_lossy(&self.stdout).trim().to_string()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn stderr_lossy(&self) -> String {
         String::from_utf8_lossy(&self.stderr).trim().to_string()
     }
 }
 
 /// Build a command that never flashes a console window on Windows.
+#[cfg(target_os = "windows")]
 pub fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     #[allow(unused_mut)]
     let mut cmd = Command::new(program);
@@ -108,23 +112,136 @@ pub fn wait_timeout(child: &mut Child, timeout: Duration) -> Option<ExitStatus> 
     }
 }
 
-/// Send SIGTERM to a process id (Unix) using the system `kill` utility.
+/// A spawned child with a lifeline stdin pipe and (on Windows) a kill-on-close
+/// job object, so the server cannot outlive the launcher.
+pub struct ManagedChild {
+    pub child: Child,
+    lifeline: Option<ChildStdin>,
+    #[cfg(target_os = "windows")]
+    _job: Option<crate::win_util::JobHandle>,
+}
+
+impl ManagedChild {
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    /// Close the write end of the child's stdin lifeline (EOF).
+    pub fn close_lifeline(&mut self) {
+        self.lifeline.take();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub fn kill(&mut self) -> io::Result<()> {
+        self.child.kill()
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        self.child.wait()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", test))]
+    pub fn wait_timeout(&mut self, timeout: Duration) -> Option<ExitStatus> {
+        wait_timeout(&mut self.child, timeout)
+    }
+
+    /// Close the lifeline, SIGTERM the process group, wait `grace`, then
+    /// SIGKILL the group.
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
+    pub fn terminate(&mut self, grace: Duration) -> Option<ExitStatus> {
+        if let Ok(Some(status)) = self.child.try_wait() {
+            return Some(status);
+        }
+        self.close_lifeline();
+        #[cfg(unix)]
+        {
+            if send_sigterm(self.child.id()) {
+                if let Some(status) = wait_timeout(&mut self.child, grace) {
+                    return Some(status);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = grace;
+        #[cfg(unix)]
+        {
+            let _ = send_sigkill(self.child.id());
+        }
+        let _ = self.child.kill();
+        self.child.wait().ok()
+    }
+}
+
+/// Spawn `cmd` with a lifeline stdin pipe. On Unix the child gets its own
+/// process group; on Windows it is attached to a kill-on-close Job Object.
+pub fn spawn_managed(cmd: &mut Command) -> io::Result<ManagedChild> {
+    cmd.stdin(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn()?;
+    let lifeline = child.stdin.take();
+    #[cfg(target_os = "windows")]
+    let job = crate::win_util::JobHandle::new_kill_on_close().and_then(|job| {
+        job.assign_child(&child).ok()?;
+        Some(job)
+    });
+    Ok(ManagedChild {
+        child,
+        lifeline,
+        #[cfg(target_os = "windows")]
+        _job: job,
+    })
+}
+
+/// Guard for late spawns after shutdown has begun.
+#[cfg(all(test, unix))]
+pub fn spawn_if_running<T>(shutting_down: &AtomicBool, spawn: impl FnOnce() -> T) -> Option<T> {
+    if shutting_down.load(Ordering::SeqCst) {
+        None
+    } else {
+        Some(spawn())
+    }
+}
+
+#[cfg(unix)]
+fn signal_pid_or_group(pid: u32, signal: i32) -> bool {
+    let pid = pid as i32;
+    if pid <= 0 {
+        return false;
+    }
+    unsafe {
+        let pgid = libc::getpgid(pid);
+        if pgid > 0 && pgid == pid {
+            libc::kill(-pgid, signal) == 0
+        } else {
+            libc::kill(pid, signal) == 0
+        }
+    }
+}
+
+/// Send SIGTERM to a process (or its process group when it leads one).
 #[cfg(unix)]
 pub fn send_sigterm(pid: u32) -> bool {
-    Command::new("kill")
-        .arg("-TERM")
-        .arg(pid.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    signal_pid_or_group(pid, libc::SIGTERM)
+}
+
+/// Send SIGKILL to a process (or its process group when it leads one).
+#[cfg(all(unix, any(target_os = "macos", test)))]
+pub fn send_sigkill(pid: u32) -> bool {
+    signal_pid_or_group(pid, libc::SIGKILL)
 }
 
 /// Terminate a managed child: SIGTERM, wait `grace`, then SIGKILL (Unix);
 /// immediate kill elsewhere. Returns the final exit status when known.
-#[cfg_attr(target_os = "windows", allow(dead_code))]
+#[cfg(all(test, unix))]
 pub fn terminate_child(child: &mut Child, grace: Duration) -> Option<ExitStatus> {
     if let Ok(Some(status)) = child.try_wait() {
         return Some(status);
@@ -136,6 +253,7 @@ pub fn terminate_child(child: &mut Child, grace: Duration) -> Option<ExitStatus>
                 return Some(status);
             }
         }
+        let _ = send_sigkill(child.id());
     }
     #[cfg(not(unix))]
     let _ = grace;
@@ -183,5 +301,59 @@ mod tests {
         thread::sleep(Duration::from_millis(200));
         let status = terminate_child(&mut child, Duration::from_secs(3)).unwrap();
         assert_eq!(status.code(), Some(7));
+    }
+
+    #[test]
+    fn lifeline_eof_terminates_child() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "cat >/dev/null; exit 9"]);
+        let mut child = spawn_managed(&mut cmd).unwrap();
+        child.close_lifeline();
+        let status = child
+            .wait_timeout(Duration::from_secs(2))
+            .expect("child should exit on stdin EOF");
+        assert_eq!(status.code(), Some(9));
+    }
+
+    #[test]
+    fn terminate_group_kills_grandchildren() {
+        use std::io::BufRead;
+        use std::io::BufReader;
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30 & echo $!; wait"])
+            .stdout(Stdio::piped());
+        let mut child = spawn_managed(&mut cmd).unwrap();
+        let stdout = child.child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let grandchild: i32 = line.trim().parse().unwrap();
+        assert!(grandchild > 0);
+        let _ = child.terminate(Duration::from_millis(500));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let alive = unsafe { libc::kill(grandchild, 0) == 0 };
+            if !alive {
+                break;
+            }
+            if Instant::now() >= deadline {
+                panic!("grandchild {grandchild} survived group termination");
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn shutdown_flag_prevents_late_spawn() {
+        let flag = AtomicBool::new(true);
+        let called = AtomicBool::new(false);
+        let result = spawn_if_running(&flag, || {
+            called.store(true, Ordering::SeqCst);
+            42
+        });
+        assert_eq!(result, None);
+        assert!(!called.load(Ordering::SeqCst));
+        let flag = AtomicBool::new(false);
+        assert_eq!(spawn_if_running(&flag, || 7), Some(7));
     }
 }

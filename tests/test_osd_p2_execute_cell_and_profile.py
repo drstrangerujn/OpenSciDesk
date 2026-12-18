@@ -299,6 +299,18 @@ def test_context_archive_stays_in_store_and_out_of_files_panel(tmp_path):
         state = SimpleNamespace(root_frame_id=frame, project_id="default", workspace=tmp_path)
         legacy = runner._archive_context_output(state, "old output", {}, {"sha256": "c" * 64})
         runner.store.set_priority(legacy["artifact_id"], 0)
+        # The startup sweep is run-once now: simulate the pre-marker state of
+        # a database whose legacy rows still need the boot-time priority fix,
+        # so the next boot performs the repair instead of skipping it.
+        gateway.get_store(cfg.db_path).set_setting(
+            "schema.migrations",
+            json.dumps(
+                {
+                    "version": 1,
+                    "steps": {"context_archive_priority": False, "secret_migration": True},
+                }
+            ),
+        )
     with gateway.build_app_server(cfg) as server:
         runner = server.runner
         archive = runner._archive_context_output(state, "full output", {}, {"sha256": "a" * 64})

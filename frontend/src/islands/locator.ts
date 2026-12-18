@@ -9,9 +9,10 @@ import { artifactBinding, artifactRendererVersion, artifactTabKey } from "../fea
 import { applyArtifactDeepLink, dockOpen, openViewer, setActiveTab } from "../features/artifacts/ui";
 import { artifacts, dockArtifact } from "../stores/artifacts";
 import { openTabs, provMode } from "../stores/ui";
+import { rememberMolView } from "./mol";
 import { hint } from "../features/sessions/chrome";
 import { el } from "./dom";
-import { translate } from "./host";
+import { callWindow, translate } from "./host";
 import { loadAnnotations, verifyAnnotationBinding, type Annotation } from "./annot";
 
 type Reveal = ArtifactLocator & { jump: number; session: string | null };
@@ -186,4 +187,77 @@ export function renderLocatorComments(
     }
     save.disabled = false;
   };
+}
+
+/* ─── Wave 3A: the unified artifact entry point ──────────────────────────── */
+
+export type OpenArtifactPane = "dock" | "split";
+
+export type OpenArtifactAtOptions = {
+  /** Mount into the split pane instead of the primary dock. */
+  pane?: OpenArtifactPane;
+};
+
+function knownRowFor(artifactId: string, supplied?: ArtifactRow): ArtifactRow | undefined {
+  if (supplied && supplied.id === artifactId) return supplied;
+  const tabs = (openTabs.value as ArtifactRow[]) || [];
+  const listed = (artifacts.value as ArtifactRow[]) || [];
+  const docked = dockArtifact.value as ArtifactRow | null;
+  return [docked, ...tabs, ...listed].find((row) => row && row.id === artifactId) ?? undefined;
+}
+
+/**
+ * Open an artifact — by row or by id, optionally at an exact version and
+ * optionally at a structured locator (`csv_cell`, `image`, `figure`,
+ * `table`, `chart`, `matrix`, `mol`, `pdf_page`, `docx_paragraph`,
+ * `markdown_line`, `latex_line`). Locator handling normalizes through
+ * `revealArtifactLocator`, so the matching renderer receives the active
+ * locator exactly as the deep-link path delivers it; a `mol` locator with a
+ * camera view restores that view when the structure opens.
+ */
+export function openArtifactAt(
+  target: ArtifactRow | string,
+  versionId?: string | null,
+  locator?: ArtifactLocator,
+  options?: OpenArtifactAtOptions,
+): void {
+  const artifactId = typeof target === "string" ? target : target && target.id;
+  if (!artifactId) return;
+  const row = knownRowFor(artifactId, typeof target === "object" ? target : undefined);
+
+  // The split pane is its own viewer session, not the singleton dock tab.
+  if (options?.pane === "split") {
+    const splitRow = row ?? ({ id: artifactId, ...(versionId ? { version_id: versionId } : {}) } as ArtifactRow);
+    const viaSplit = callWindow("openArtifactInSplitPane", splitRow);
+    if (viaSplit !== undefined) return;
+    // No split pane mounted: fall through to the dock below.
+  }
+
+  const molView = locator && (locator as { view?: unknown }).view;
+  if (locator && typeof locator.kind === "string") {
+    if (locator.kind === "mol" && Array.isArray(molView) && molView.every((value) => typeof value === "number")) {
+      // Seed the structure's remembered camera so its 3Dmol boot restores it.
+      rememberMolView(artifactId, { camera: molView as number[] });
+    }
+    revealArtifactLocator({
+      ...locator,
+      artifact_id: row?.id || artifactId,
+      version_id: versionId ?? locator.version_id ?? (row ? artifactRendererVersion(row) || null : null),
+      target: typeof locator.target === "string" ? locator.target : row?.filename,
+    });
+    return;
+  }
+
+  if (versionId) {
+    dockOpen();
+    provMode.value = false;
+    void applyArtifactDeepLink({ artifactId, versionId }, row ?? undefined);
+    return;
+  }
+  const latest = row ?? ({ id: artifactId } as ArtifactRow);
+  if (latest.version_id && !latest._exactVersion) {
+    void openViewer({ ...latest, version_id: String(latest.version_id) });
+    return;
+  }
+  void openViewer(latest);
 }

@@ -1,8 +1,9 @@
 import { openAside, sourceAnchor } from "../aside/state";
 import { insertContextReference } from "../send/composer-context";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { osd, type DocumentInput, type PdfMatch } from "./api";
+import { cachedCapabilities, osd, type DocumentInput, type PdfMatch } from "./api";
 import { focusAnchor } from "./DocxViewerEditor";
+import { plainCopy } from "./plain-copy";
 import { Feedback, useAction, useRead } from "./ui";
 
 function quotePattern(quote: string) {
@@ -19,16 +20,41 @@ export function PdfPageViewer({ document, page, jump }: { document: DocumentInpu
   const search = useAction<PdfMatch | { page_number?: undefined }>();
   const [highlight, setHighlight] = useState<PdfMatch>();
   const pageRef = useRef<HTMLElement>(null);
+  const [renderPages, setRenderPages] = useState(false);
+  const [failedPage, setFailedPage] = useState<number>();
   const current = pages.find((row) => row.page_number === selected);
+
+  useEffect(() => {
+    let alive = true;
+    void cachedCapabilities().then((capabilities) => {
+      if (alive) setRenderPages(capabilities.pdf_render_available === true);
+    }, () => { /* text-only fallback stays available */ });
+    return () => { alive = false; };
+  }, []);
 
   useEffect(() => {
     if (page != null) { setSelected(page); setNumber(String(page)); setHighlight(undefined); }
   }, [page, jump]);
+  useEffect(() => { setFailedPage(undefined); }, [selected]);
   useEffect(() => { if (current) focusAnchor(pageRef.current); }, [current, page, jump]);
   function select(next: number) {
     setSelected(next);
     setNumber(String(next));
     if (next === selected) focusAnchor(pageRef.current);
+  }
+
+  function handleKeyDown(event: { key: string; target: EventTarget | null; preventDefault: () => void }) {
+    const target = event.target;
+    const tag = target instanceof HTMLElement ? target.localName.toLowerCase() : "";
+    if (tag === "input" || tag === "textarea" || tag === "select") return;
+    if (target instanceof HTMLElement && target.isContentEditable) return;
+    if (event.key !== "[" && event.key !== "]") return;
+    const next = pages.find((row) => row.page_number === selected + (event.key === "[" ? -1 : 1));
+    if (!next) return;
+    event.preventDefault();
+    setHighlight(undefined);
+    setSelected(next.page_number);
+    setNumber(String(next.page_number));
   }
 
   const text = current?.text ?? "";
@@ -47,7 +73,7 @@ export function PdfPageViewer({ document, page, jump }: { document: DocumentInpu
   }
   const anchor = current && sourceAnchor(document, "pdf_page", current.page_number,
     marked ? text.slice(marked.start, marked.end) : text);
-  return <>
+  return <div class="osd osd-pdf-viewer" tabIndex={-1} onKeyDown={handleKeyDown}>
     <Feedback busy={loaded.busy} error={loaded.error} retry={loaded.error ? loaded.reload : undefined} />
     <div class="osd-columns">
       <form onSubmit={(event) => {
@@ -91,9 +117,16 @@ export function PdfPageViewer({ document, page, jump }: { document: DocumentInpu
           <button type="button" onClick={() => insertContextReference(anchor.title, anchor.excerpt, anchor.anchor_key)}>引用页码</button>
         </span>}
       </header>
+      {renderPages && failedPage !== current.page_number && <img
+        class="osd-pdf-page-img"
+        src={osd.docs.pdfPageImageUrl(document, current.page_number)}
+        alt={plainCopy("osd.pdf.pageImageAlt", current.page_number)}
+        loading="lazy"
+        onError={() => setFailedPage(current.page_number)}
+      />}
       <p class="osd-preline">{marked
         ? <>{text.slice(0, marked.start)}<mark>{text.slice(marked.start, marked.end)}</mark>{text.slice(marked.end)}</>
         : text}</p>
     </article>}
-  </>;
+  </div>;
 }

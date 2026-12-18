@@ -216,7 +216,8 @@ def test_raster_thumbnail_resize_etag_and_auth(perf_daemon):
     assert "private" in hdrs.get("cache-control", "")
     assert "max-age=86400" in hdrs.get("cache-control", "")
     etag = hdrs.get("etag", "")
-    assert etag.startswith('W/"thumb-')
+    # PreviewKey etags: a weak tag over (kind, source, stamp, size, params).
+    assert etag.startswith('W/"pv-')
     with Image.open(io.BytesIO(thumb_bytes)) as out_im:
         assert max(out_im.size) <= 240
 
@@ -242,13 +243,28 @@ def test_raster_thumbnail_resize_etag_and_auth(perf_daemon):
     assert "image/svg+xml" in svg_hdrs.get("content-type", "")
     assert got_svg == svg_bytes
 
-    # SVG is compressed when Accept-Encoding: gzip is present; PNG stays raw
-    svg_gz_status, svg_gz_hdrs, got_svg_gz = _request(
+    # A direct loopback peer skips the dynamic recompression: local bandwidth
+    # is not the bottleneck, so the bytes arrive identity-encoded.
+    svg_local_status, svg_local_hdrs, got_svg_local = _request(
         perf_daemon["port"],
         "GET",
         f"/api/v1/artifacts/{svg_rec['artifact_id']}?thumb=240",
         perf_daemon["token"],
         {"Accept-Encoding": "gzip"},
+    )
+    assert svg_local_status == 200
+    assert "content-encoding" not in svg_local_hdrs
+    assert "Accept-Encoding" in svg_local_hdrs.get("vary", "")
+    assert got_svg_local == svg_bytes
+
+    # A forwarded peer (Via / X-Forwarded-For marks a proxy hop) does pay
+    # real bandwidth, so compressible artifact bytes arrive gzip-encoded.
+    svg_gz_status, svg_gz_hdrs, got_svg_gz = _request(
+        perf_daemon["port"],
+        "GET",
+        f"/api/v1/artifacts/{svg_rec['artifact_id']}?thumb=240",
+        perf_daemon["token"],
+        {"Accept-Encoding": "gzip", "Via": "1.1 proxy", "X-Forwarded-For": "10.0.0.9"},
     )
     assert svg_gz_status == 200
     assert svg_gz_hdrs.get("content-encoding") == "gzip"

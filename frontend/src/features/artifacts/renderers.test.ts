@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { artifactWorkbench } from "../../stores/notebook";
 import { rendererDescriptors } from "../../stores/artifacts";
 import { resetStoreFields } from "../../stores/signal-field";
+import { revealArtifactLocator } from "../../islands/locator";
 import {
   bytes,
   CHEMISTRY_SOURCE_PREVIEW_CHARACTERS,
@@ -19,13 +20,31 @@ import { artUrl } from "./cache";
 import { compatibilityRendererDescriptor } from "./catalog";
 import { filesT } from "./copy";
 import {
+  referenceInComposer,
   renderArtifactBody,
   renderArtifactDescriptor,
   renderDownloadArtifact,
+  renderMarkdownArtifact,
   renderSequenceArtifact,
   renderTextArtifact,
 } from "./renderers";
 import type { ArtifactRow } from "./types";
+import { decodeMatrixEmbedding } from "./MatrixPreview";
+
+// The markdown line locator reads the active reveal from islands/locator;
+// plant it directly so no dock or UI side effect runs in these unit tests.
+vi.mock("../../islands/locator", () => {
+  let reveal: Record<string, unknown> | undefined;
+  return {
+    activeArtifactLocator: (a: { id: string }) =>
+      reveal && reveal.artifact_id === a.id ? reveal : undefined,
+    revealArtifactLocator: (detail: Record<string, unknown>) => {
+      reveal = detail && typeof detail === "object" ? { ...detail } : undefined;
+    },
+    openArtifactAside: () => undefined,
+    renderLocatorComments: () => undefined,
+  };
+});
 
 class FakeNode {
   children: FakeNode[] = [];
@@ -1519,4 +1538,525 @@ describe("renderer catalog recovery in the viewer (A2)", () => {
     expect(classes).toContain("wb-table-distribution");
     expect(classes).toContain("wb-table-export-zone");
   });
+});
+
+describe("markdown line locator keeps blocks whole (B4/D12)", () => {
+  /**
+   * The covering-block highlight needs parsed top-level elements behind
+   * innerHTML. This local fake keeps the same shape as the recording fakes
+   * above but splits the rendered HTML into real child nodes, so the mark,
+   * the highlight and the scroll target are all observable without jsdom.
+   */
+  const scrollLog: Array<{ node: { tagName: string; attrs: Record<string, string> }; options?: unknown }> = [];
+  const VOID_TAGS = new Set(["hr", "img", "br", "input", "source", "wbr", "meta", "link"]);
+
+  function stripTags(html: string): string {
+    return html.replace(/<[^>]*>/g, "");
+  }
+
+  class MarkNode {
+    children: MarkNode[] = [];
+    parent: MarkNode | null = null;
+    page = false;
+    tagName: string;
+    className = "";
+    textContent = "";
+    html = "";
+    attrs: Record<string, string> = {};
+    classTokens = new Set<string>();
+    constructor(tag = "div") {
+      this.tagName = tag.toUpperCase();
+    }
+    get isConnected(): boolean {
+      return this.page || (!!this.parent && this.parent.isConnected);
+    }
+    get classList() {
+      return {
+        add: (...names: string[]) => {
+          for (const name of names) this.classTokens.add(name);
+        },
+        contains: (name: string) => this.classTokens.has(name),
+      };
+    }
+    set innerHTML(value: string) {
+      this.children = [];
+      this.html = value;
+      this.textContent = stripTags(value);
+      this.parseTopLevel(value);
+    }
+    get innerHTML(): string {
+      return this.html;
+    }
+    private parseTopLevel(html: string): void {
+      let depth = 0;
+      let start = -1;
+      let at = 0;
+      while (at < html.length) {
+        const open = html.indexOf("<", at);
+        if (open < 0) break;
+        const close = html.indexOf(">", open);
+        if (close < 0) break;
+        const tag = html.slice(open, close + 1);
+        const name = (/^<\/?\s*([A-Za-z][\w:-]*)/.exec(tag)?.[1] ?? "").toLowerCase();
+        const closing = tag.startsWith("</");
+        const selfClosing = tag.endsWith("/>");
+        if (!closing && !selfClosing && !VOID_TAGS.has(name)) {
+          if (depth === 0) start = open;
+          depth += 1;
+        } else if (closing) {
+          depth -= 1;
+          if (depth === 0 && start >= 0) {
+            const segment = html.slice(start, close + 1);
+            const node = new MarkNode(name);
+            node.html = segment;
+            node.textContent = stripTags(segment);
+            const classes = /class\s*=\s*"([^"]*)"/.exec(segment)?.[1] ?? "";
+            node.className = classes;
+            for (const token of classes.split(/\s+/)) {
+              if (token) node.classTokens.add(token);
+            }
+            this.appendChild(node);
+            start = -1;
+          }
+        }
+        at = close + 1;
+      }
+    }
+    appendChild(child: MarkNode): MarkNode {
+      child.parent = this;
+      this.children.push(child);
+      return child;
+    }
+    remove(): void {
+      if (this.parent) this.parent.children = this.parent.children.filter((node) => node !== this);
+      this.parent = null;
+    }
+    replaceChildren(...nodes: unknown[]): void {
+      this.children = [];
+      for (const node of nodes) this.appendChild(node as MarkNode);
+    }
+    setAttribute(name: string, value: string): void {
+      this.attrs[name] = value;
+      if (name === "class") {
+        this.classTokens = new Set(value.split(/\s+/).filter(Boolean));
+        this.className = value;
+      }
+    }
+    scrollIntoView(options?: unknown): void {
+      scrollLog.push({ node: this, options });
+    }
+    matches(selector: string): boolean {
+      const tagMatch = /^[a-z]+$/i.test(selector);
+      if (tagMatch) return this.tagName === selector.toUpperCase();
+      const classMatch = /^\.([\w-]+)$/.exec(selector);
+      if (classMatch) return this.classTokens.has(classMatch[1]!);
+      const attrMatch = /^\[([\w-]+)(?:="([^"]*)")?\]$/.exec(selector);
+      if (attrMatch) {
+        const value = this.attrs[attrMatch[1]!] ?? this.getAttribute(attrMatch[1]!);
+        return attrMatch[2] === undefined ? value != null : value === attrMatch[2];
+      }
+      return false;
+    }
+    getAttribute(name: string): string | null {
+      if (name === "class") return this.className || null;
+      if (this.attrs[name] !== undefined) return this.attrs[name]!;
+      const inline = new RegExp(`\\s${name}\\s*=\\s*"([^"]*)"`).exec(this.html)?.[1];
+      return inline === undefined ? null : inline;
+    }
+    querySelector(selector: string): MarkNode | null {
+      for (const child of this.children) {
+        if (child.matches(selector)) return child;
+        const nested = child.querySelector(selector);
+        if (nested) return nested;
+      }
+      return null;
+    }
+  }
+
+  const hostNode = (node: MarkNode) => node as unknown as HTMLElement;
+  const walkMarked = (node: MarkNode): MarkNode[] => [
+    node,
+    ...node.children.flatMap(walkMarked),
+  ];
+
+  beforeEach(() => {
+    resetStoreFields();
+    scrollLog.length = 0;
+    vi.stubGlobal("document", { createElement: (tag: string) => new MarkNode(tag) });
+  });
+  afterEach(() => {
+    setArtifactsFetch(null);
+    vi.unstubAllGlobals();
+    resetStoreFields();
+  });
+
+  it("renders a fenced code block spanning the located line intact and scrolls to it", async () => {
+    const body = [
+      "# Method",
+      "",
+      "Prose before the block.",
+      "",
+      "```python",
+      "def analysis():",
+      "    return cohort()",
+      "```",
+      "",
+      "After the block.",
+    ].join("\n");
+    serve(body);
+    revealArtifactLocator({ kind: "markdown_line", target: "method.md", artifact_id: "m1", line: 7 });
+    const container = new MarkNode("div");
+    container.page = true;
+    renderMarkdownArtifact(hostNode(container), { id: "m1", filename: "method.md" }, "/api/v1/artifacts/m1");
+    await vi.waitFor(() => expect(container.children[0]?.children.length).toBeGreaterThan(0));
+    const markdown = container.children[0]!;
+    // One whole render: heading, prose, one intact fence, trailing prose.
+    expect(markdown.children.map((node) => node.tagName)).toEqual(["H1", "P", "DIV", "P"]);
+    const code = markdown.children[2]!;
+    expect(code.classTokens.has("codeblock")).toBe(true);
+    // The fence body renders as one code block, not a raw-source window.
+    expect(code.textContent).toContain("def analysis():");
+    expect(code.textContent).toContain("return cohort()");
+    expect(walkMarked(markdown).some((node) => node.tagName === "MARK")).toBe(false);
+    expect(walkMarked(markdown).some((node) => (node.className || "").includes("renderer-source"))).toBe(false);
+    // The covering block is marked, highlighted and scrolled to.
+    expect(code.getAttribute("data-markdown-line")).toBe("7");
+    expect(code.classList.contains("osd-anchor-active")).toBe(true);
+    expect(markdown.textContent).toContain("After the block.");
+    expect(scrollLog).toHaveLength(1);
+    expect(scrollLog[0]!.node).toBe(code);
+    expect(scrollLog[0]!.options).toEqual({ block: "center" });
+  });
+
+  it("marks the list that covers the located line without splitting it", async () => {
+    const body = ["Intro line.", "", "1. first", "2. second", "3. third", "", "Tail."].join("\n");
+    serve(body);
+    revealArtifactLocator({ kind: "line", target: "steps.md", artifact_id: "m2", line: 5 });
+    const container = new MarkNode("div");
+    container.page = true;
+    renderMarkdownArtifact(hostNode(container), { id: "m2", filename: "steps.md" }, "/api/v1/artifacts/m2");
+    await vi.waitFor(() => expect(container.children[0]?.children.length).toBeGreaterThan(0));
+    const markdown = container.children[0]!;
+    expect(markdown.children.map((node) => node.tagName)).toEqual(["P", "OL", "P"]);
+    const list = markdown.children[1]!;
+    expect((list.html.match(/<li>/g) ?? []).length).toBe(3);
+    expect(list.getAttribute("data-markdown-line")).toBe("5");
+    expect(list.classList.contains("osd-anchor-active")).toBe(true);
+    expect(scrollLog).toHaveLength(1);
+    expect(scrollLog[0]!.node).toBe(list);
+    expect(scrollLog[0]!.options).toEqual({ block: "center" });
+  });
+
+  it("notes a located line beyond the shown preview instead of marking anything", async () => {
+    serve("# tiny\n");
+    revealArtifactLocator({ kind: "md", target: "tiny.md", artifact_id: "m3", line: 999 });
+    const container = new MarkNode("div");
+    container.page = true;
+    renderMarkdownArtifact(hostNode(container), { id: "m3", filename: "tiny.md" }, "/api/v1/artifacts/m3");
+    await vi.waitFor(() => expect(container.children[0]?.children.length).toBeGreaterThan(0));
+    const markdown = container.children[0]!;
+    expect(markdown.children.map((node) => node.tagName)).toEqual(["H1", "DIV"]);
+    expect(markdown.children[1]?.textContent).toContain("预览范围内没有第 999 行。");
+    expect(walkMarked(markdown).some((node) => node.attrs["data-markdown-line"] !== undefined)).toBe(false);
+    expect(scrollLog).toEqual([]);
+  });
+});
+
+describe("optimistic local paint (B2)", () => {
+  class PaintNode {
+    children: PaintNode[] = [];
+    parent: PaintNode | null = null;
+    page = false;
+    className = "";
+    textContent = "";
+    html = "";
+    href = "";
+    disabled = false;
+    title = "";
+    hidden = false;
+    style: Record<string, string> = {};
+    attrs: Record<string, string> = {};
+    dataset: Record<string, string> = {};
+    onclick: (() => void) | null = null;
+    onchange: (() => void) | null = null;
+    tagName: string;
+    constructor(tag = "div") {
+      this.tagName = tag.toUpperCase();
+    }
+    get isConnected(): boolean {
+      return this.page || (!!this.parent && this.parent.isConnected);
+    }
+    get innerHTML(): string {
+      return this.html;
+    }
+    set innerHTML(value: string) {
+      for (const child of this.children) child.parent = null;
+      this.children = [];
+      this.html = value;
+    }
+    replaceChildren(...nodes: unknown[]): void {
+      this.innerHTML = "";
+      for (const node of nodes) this.appendChild(node as PaintNode);
+    }
+    appendChild(child: PaintNode): PaintNode {
+      child.parent = this;
+      this.children.push(child);
+      return child;
+    }
+    remove(): void {
+      if (this.parent) this.parent.children = this.parent.children.filter((node) => node !== this);
+      this.parent = null;
+    }
+    insertBefore(child: PaintNode, before: PaintNode | null): PaintNode {
+      child.parent = this;
+      const at = before ? this.children.indexOf(before) : -1;
+      if (at < 0) this.children.push(child);
+      else this.children.splice(at, 0, child);
+      return child;
+    }
+    setAttribute(name: string, value: string): void {
+      this.attrs[name] = value;
+      this.dataset[name] = value;
+    }
+  }
+  const walkPaint = (node: PaintNode): PaintNode[] => [node, ...node.children.flatMap(walkPaint)];
+  const hostPaint = (node: PaintNode) => node as unknown as HTMLElement;
+  const descriptorResponse = (rendererId: string) => new Response(JSON.stringify({
+    artifact_id: "D",
+    version_id: "v1",
+    matched_by: "extension",
+    renderer: { renderer_id: rendererId, label: rendererId },
+  }));
+  const tableProfile = {
+    artifact_id: "X",
+    version_id: "v1",
+    filtered_rows: 1,
+    approximate: false,
+    schema_version: 1,
+    columns: [
+      {
+        name: "a",
+        type: "integer",
+        missing: 0,
+        unique: 1,
+        min: 1,
+        max: 1,
+        mean: 1,
+        histogram: [{ start: 1, end: 2, count: 1 }],
+      },
+    ],
+  };
+
+  beforeEach(() => {
+    resetStoreFields();
+    vi.stubGlobal("document", {
+      createElement: (tag: string) => new PaintNode(tag),
+      createElementNS: (_ns: string, tag: string) => new PaintNode(tag),
+      createDocumentFragment: () => new PaintNode("#fragment"),
+      createTextNode: (text: string) => {
+        const node = new PaintNode("#text");
+        node.textContent = text;
+        return node;
+      },
+    });
+    vi.stubGlobal("OpenAI4SScientificRenderers", {
+      rendererIdFromDescriptor: (descriptor: { renderer?: { renderer_id?: string } }) =>
+        descriptor.renderer?.renderer_id || "download",
+    });
+  });
+  afterEach(() => {
+    setArtifactsFetch(null);
+    vi.unstubAllGlobals();
+    resetStoreFields();
+  });
+
+  it("paints a known local renderer at once and keeps it when the server descriptor matches", async () => {
+    let descriptorCalls = 0;
+    setArtifactsFetch(async (url: string) => {
+      if (url === "/api/v1/renderers") return new Response(JSON.stringify({ renderers: [] }));
+      if (url.includes("/renderer")) {
+        descriptorCalls += 1;
+        return descriptorResponse("legacy-doc");
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+    const body = new PaintNode("div");
+    body.page = true;
+    renderArtifactBody(hostPaint(body), { id: "D", filename: "paper.doc", version_id: "v1" });
+    // The local renderer painted synchronously: no loading row was ever shown.
+    const shell = walkPaint(body).find((node) => node.className === "renderer-shell")!;
+    expect(shell).toBeTruthy();
+    expect(shell.dataset.rendererId).toBe("legacy-doc");
+    const link = walkPaint(body).find((node) => node.tagName === "A")!;
+    expect(link.href).toBe("/api/v1/artifacts/versions/v1");
+    expect(walkPaint(body).some((node) => node.className === "renderer-loading")).toBe(false);
+    await vi.waitFor(() => expect(descriptorCalls).toBe(1), { timeout: 3000 });
+    for (let i = 0; i < 5; i++) await settle();
+    // A matching descriptor never repaints: the exact download link painted
+    // optimistically is still the live one.
+    expect(link.isConnected).toBe(true);
+    expect(walkPaint(body).find((node) => node.className === "renderer-shell")).toBe(shell);
+    expect(shell.dataset.rendererId).toBe("legacy-doc");
+  });
+
+  it("keeps the optimistic paint when the server descriptor names another renderer", async () => {
+    let descriptorCalls = 0;
+    setArtifactsFetch(async (url: string) => {
+      if (url === "/api/v1/renderers") return new Response(JSON.stringify({ renderers: [] }));
+      if (url.includes("/renderer")) {
+        descriptorCalls += 1;
+        return descriptorResponse("download");
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+    const body = new PaintNode("div");
+    body.page = true;
+    renderArtifactBody(hostPaint(body), { id: "D", filename: "paper.doc", version_id: "v1" });
+    const optimistic = walkPaint(body).find((node) => node.className === "renderer-shell")!;
+    const link = walkPaint(body).find((node) => node.tagName === "A")!;
+    expect(optimistic.dataset.rendererId).toBe("legacy-doc");
+    await vi.waitFor(() => expect(descriptorCalls).toBe(1), { timeout: 3000 });
+    for (let i = 0; i < 5; i++) await settle();
+    // A different server id cannot change what renders (the local renderer
+    // wins), so the optimistic paint, its live link and its retry row all stay.
+    expect(link.isConnected).toBe(true);
+    expect(walkPaint(body).find((node) => node.className === "renderer-shell")).toBe(optimistic);
+    expect(optimistic.dataset.rendererId).toBe("legacy-doc");
+    expect(walkPaint(body).some((node) => node.textContent === filesT("viewer.renderer.retry"))).toBe(true);
+  });
+
+  it("repaints when the server table descriptor brings workbench capabilities", async () => {
+    artifactWorkbench.value = true;
+    setArtifactsFetch(async (url: string) => {
+      if (url === "/api/v1/renderers") {
+        return new Response(JSON.stringify({
+          renderers: [
+            { renderer_id: "table", label: "Data table", capabilities: ["view", "sort", "filter", "profile", "export"] },
+          ],
+        }));
+      }
+      if (url.includes("/renderer")) {
+        return new Response(JSON.stringify({
+          artifact_id: "X",
+          version_id: "v1",
+          matched_by: "extension",
+          renderer: { renderer_id: "table", label: "Data table" },
+        }));
+      }
+      if (url.includes("/table/profile")) return new Response(JSON.stringify(tableProfile));
+      if (new URL(url, "http://localhost").pathname === "/api/v1/artifacts/X/table") {
+        return new Response(JSON.stringify({
+          artifact_id: "X",
+          version_id: "v1",
+          columns: ["a"],
+          rows: [["1"]],
+          total_rows: 1,
+          offset: 0,
+        }));
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+    const body = new PaintNode("div");
+    body.page = true;
+    renderArtifactBody(hostPaint(body), { id: "X", filename: "counts.xlsx", version_id: "v1" });
+    // Optimistic paint: the compatibility table shows at once, view-only.
+    await vi.waitFor(
+      () => expect(walkPaint(body).some((node) => node.className === "renderer-shell")).toBe(true),
+      { timeout: 3000 },
+    );
+    expect(walkPaint(body).some((node) => node.className === "wb-table-schema")).toBe(false);
+    // The descriptor's server-only capabilities require the workbench repaint.
+    await vi.waitFor(
+      () => expect(walkPaint(body).some((node) => node.className === "wb-table-schema")).toBe(true),
+      { timeout: 3000 },
+    );
+    expect(walkPaint(body).some((node) => node.className === "wb-table-distribution")).toBe(true);
+    expect(walkPaint(body).some((node) => node.className === "wb-table-export-zone")).toBe(true);
+  });
+});
+
+describe("MatrixPreview columnar embedding decoding", () => {
+  it("decodes columnar_v1 numeric coordinates and color values", () => {
+    const { points, numeric } = decodeMatrixEmbedding({
+      key: "umap",
+      columnar: {
+        format: "columnar_v1",
+        x: [1, 2, -3],
+        y: [4, -5, 6],
+        color_mode: "numeric",
+        color_values: [0.2, null, 9.5],
+      },
+    });
+    expect(numeric).toBe(true);
+    expect(points).toEqual([
+      { x: 1, y: 4, color: 0.2 },
+      { x: 2, y: -5, color: null },
+      { x: -3, y: 6, color: 9.5 },
+    ]);
+  });
+
+  it("decodes columnar_v1 categorical codes through categories", () => {
+    const { points, numeric } = decodeMatrixEmbedding({
+      key: "umap",
+      columnar: {
+        format: "columnar_v1",
+        x: [0, 1, 2],
+        y: [0, 1, 2],
+        color_mode: "categorical",
+        color_codes: [1, 0, 99],
+        categories: ["T cell", "B cell"],
+      },
+    });
+    expect(numeric).toBe(false);
+    expect(points.map((p) => p.color)).toEqual(["B cell", "T cell", null]);
+  });
+
+  it("keeps legacy point embeddings and filters non-finite coordinates", () => {
+    const { points, numeric } = decodeMatrixEmbedding({
+      key: "old",
+      points: [
+        { x: 1, y: 2, color: "alpha" },
+        { x: NaN, y: 2, color: "bad" },
+        { x: 3, y: 4, color: null },
+      ],
+    });
+    expect(numeric).toBe(false);
+    expect(points).toEqual([
+      { x: 1, y: 2, color: "alpha" },
+      { x: 3, y: 4, color: null },
+    ]);
+  });
+});
+
+it("referenceInComposer attaches both plain text and structured composer ref chip", async () => {
+  const { composerStructuredRefs, clearComposerStructuredRefs } = await import("../send/composer-context");
+  clearComposerStructuredRefs();
+  const composer = {
+    value: "",
+    dispatchEvent: vi.fn(),
+    focus: vi.fn(),
+  };
+  const renderComposerRefChips = vi.fn();
+  vi.stubGlobal("document", { querySelector: (sel: string) => (sel === "#composer" ? composer : null) });
+  vi.stubGlobal("renderComposerRefChips", renderComposerRefChips);
+  vi.stubGlobal("window", { renderComposerRefChips });
+  try {
+    referenceInComposer(
+      { id: "tree-1", version_id: "v3", filename: "tree.nwk" },
+      "Clade A bootstrap=98",
+      { kind: "chart", cluster: "Clade A" },
+    );
+    expect(composer.value).toContain("Clade A bootstrap=98 [tree.nwk · v3]");
+    expect(composerStructuredRefs.value).toHaveLength(1);
+    expect(composerStructuredRefs.value[0]).toMatchObject({
+      artifact_id: "tree-1",
+      version_id: "v3",
+      filename: "tree.nwk",
+      locator: { kind: "chart", cluster: "Clade A" },
+    });
+    expect(renderComposerRefChips).toHaveBeenCalledTimes(1);
+  } finally {
+    clearComposerStructuredRefs();
+    vi.unstubAllGlobals();
+  }
 });

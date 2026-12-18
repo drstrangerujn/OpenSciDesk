@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Shell } from "../../components/dashboard/Shell";
 import { Customize } from "../../components/customize/Customize";
 import { ConnectorSettings } from "./ConnectorSettings";
-import { FastReviewPill } from "./DualSlotBar";
+import { DualSlotBar, FastReviewPill } from "./DualSlotBar";
 import { EvidenceMemoryManager } from "./EvidenceMemory";
 import { LineagePane } from "./LineagePane";
 import { closeCust, openCust } from "../customize/actions";
@@ -47,8 +47,8 @@ describe("OpenSciDesk workbench", () => {
     for (const id of [
       "dashboard", "workspace", "sidebar", "main", "conv-view", "messages", "composer",
       "rightdock", "dock-viewer", "dock-notebook", "dock-timeline", "dock-files",
-      "cust", "cust-content", "modal", "proj-modal", "dash-import-operon",
-      "osd-archive-btn", "osd-jobs-btn", "dock-osd-review", "dock-osd-docs", "dock-osd-lineage",
+      "cust", "cust-content", "modal", "proj-modal",
+      "osd-jobs-btn", "dock-osd-review", "dock-osd-docs", "dock-osd-lineage",
     ]) {
       expect(root.querySelectorAll(`#${id}`), id).toHaveLength(1);
     }
@@ -56,9 +56,28 @@ describe("OpenSciDesk workbench", () => {
     for (const id of ["sidebar", "main", "rightdock"]) {
       expect(root.querySelector(`#workspace #${id}`), id).toBeTruthy();
     }
+    for (const selector of [
+      ".wm-beta", ".lang-seg", "#settings-gear", "#ws-theme", ".side-foot",
+      "#dash-running-count", "#dash-running", "#dash-import-operon", "#osd-archive-btn", "#dash-activity",
+    ]) {
+      expect(root.querySelector(selector), selector).toBeNull();
+    }
   });
 
-  it("starts in Simple mode (5 core tabs) and reveals all 10 tabs plus subsections in Expert mode", async () => {
+  it("reveals non-research dashboard and migration clutter only in Expert mode", async () => {
+    await act(() => render(<Shell />, root));
+    expect(root.querySelector("#dash-import-operon")).toBeNull();
+    expect(root.querySelector("#osd-archive-btn")).toBeNull();
+    expect(root.querySelector("#dash-activity")).toBeNull();
+
+    await act(() => setCustomizeExpertMode(true));
+    expect(root.querySelector("#dash-import-operon")).not.toBeNull();
+    expect(root.querySelector("#osd-archive-btn")).not.toBeNull();
+    await vi.waitFor(() => expect(root.querySelector("#dash-activity")).not.toBeNull());
+    expect(root.querySelector(".lang-seg")).toBeNull();
+  });
+
+  it("starts in Simple mode (4 core tabs) and reveals all 11 tabs plus subsections in Expert mode", async () => {
     await act(() => {
       openCust();
       render(<Customize />, root);
@@ -66,6 +85,12 @@ describe("OpenSciDesk workbench", () => {
     expect([...root.querySelectorAll<HTMLButtonElement>(".cust-tab")].map((node) => node.dataset.tab)).toEqual(
       SIMPLE_CUST_TABS,
     );
+    expect([...root.querySelectorAll<HTMLButtonElement>(".cust-tab")].map((node) => node.dataset.tab)).toEqual([
+      "general",
+      "models",
+      "compute",
+      "permissions",
+    ]);
     await act(() => root.querySelector<HTMLButtonElement>('[data-cust-mode="expert"]')!.click());
     expect([...root.querySelectorAll<HTMLButtonElement>(".cust-tab")].map((node) => node.dataset.tab)).toHaveLength(
       CUST_TABS.length,
@@ -387,12 +412,18 @@ describe("OpenSciDesk review and documents", () => {
       },
       "/docs/docx/preview-html": { html: markup },
       "/docs/docx/inspect": { paragraphs: [{ index: 2, text: "Claim [1]", citation_count: 1 }] },
-      "/docs/docx/edit": { ok: true, path: "paper.revised.docx" },
+      "/docs/docx/edit": { ok: true, path: "paper.docx", version_id: "v2" },
     });
     await act(() => render(<Shell />, root));
     await act(() => button("核查").click());
     const review = root.querySelector("#dock-osd-review")!;
-    const form = review.querySelector("form")!;
+    // ReviewPane is a lazy chunk: wait for it to mount instead of assuming
+    // the first paint already carries the form.
+    const form = await vi.waitFor(() => {
+      const found = review.querySelector<HTMLFormElement>("form");
+      if (!found) throw new Error("ReviewPane has not mounted yet");
+      return found;
+    });
     await act(() => fill(form.querySelector("textarea")!, "Claim [1]"));
     await act(() => submit(form));
     await vi.waitFor(() => expect(review.textContent).toContain("发现待处理问题"));
@@ -419,9 +450,9 @@ describe("OpenSciDesk review and documents", () => {
     const mutation = requests.mock.calls.find(([path]) => path === "/api/v1/osd/docs/docx/edit")?.[1];
     expect(mutation).toMatchObject({ method: "POST", credentials: "same-origin" });
     expect(JSON.parse(String(mutation?.body))).toMatchObject({
-      path: "paper.docx", dst_path: "paper.revised.docx", edits: { 2: "The sample count was 25 [1]." },
+      path: "paper.docx", in_place: true, edits: { 2: "The sample count was 25 [1]." },
     });
-    await vi.waitFor(() => expect(viewer.textContent).toContain("paper.revised.docx"));
+    await vi.waitFor(() => expect(requests.mock.calls.filter(([path]) => path === "/api/v1/osd/docs/docx/preview-html").length).toBeGreaterThanOrEqual(2));
   });
 
   it("keeps LaTeX edits in the current session across Inspector modes", async () => {
@@ -432,13 +463,13 @@ describe("OpenSciDesk review and documents", () => {
     await vi.waitFor(() => expect(viewer.querySelector(".osd-latex-split textarea")).toBeTruthy());
     const source = viewer.querySelector<HTMLTextAreaElement>(".osd-latex-split textarea")!;
     await act(() => fill(source, String.raw`\section{Results} $\frac{1}{2}$`));
-    expect(viewer.querySelector("math mfrac")).toBeTruthy();
+    await vi.waitFor(() => expect(viewer.querySelector("math mfrac")).toBeTruthy());
     await act(() => button("画布").click());
     expect(viewer.classList.contains("hidden")).toBe(true);
     await act(() => button("文稿").click());
     expect(viewer.classList.contains("hidden")).toBe(false);
     expect(source.value).toContain("Results");
-    expect(viewer.querySelector("math mfrac")).toBeTruthy();
+    await vi.waitFor(() => expect(viewer.querySelector("math mfrac")).toBeTruthy());
   });
 
   it("jumps to a PDF page and highlights the verified quote across layout whitespace", async () => {
@@ -457,6 +488,52 @@ describe("OpenSciDesk review and documents", () => {
     await act(() => fill(search, "observed change"));
     await act(() => submit(search.form!));
     await vi.waitFor(() => expect(viewer.querySelector('[data-page-number="2"] mark')?.textContent).toBe("observed\nchange"));
+  });
+
+  it("does not duplicate sessionLatest when the inspector and review pane both mount", async () => {
+    currentId.value = "sess-dup-1";
+    const requests = mockRoutes({
+      "/review/session-latest": { status: "verified", session_id: "sess-dup-1" },
+    });
+    await act(() => render(<Shell />, root));
+    await act(() => button("核查").click());
+    const review = root.querySelector("#dock-osd-review")!;
+    await vi.waitFor(() => expect(review.querySelector("form")).toBeTruthy());
+    await vi.waitFor(() => expect(review.textContent).toContain("已通过审阅"));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const latestCalls = requests.mock.calls.filter(([url]) => String(url).includes("/review/session-latest"));
+    expect(latestCalls).toHaveLength(1);
+  });
+
+  it("routes non-rich artifact anchors without forcing the docs tab", async () => {
+    currentId.value = "sess-loc-1";
+    const locators: unknown[] = [];
+    const onReveal = (event: Event) => locators.push((event as CustomEvent).detail);
+    window.addEventListener("osd:reveal-locator", onReveal);
+    try {
+      mockRoutes({
+        "/review/session-latest": {
+          status: "completed_with_issues",
+          findings: [{
+            severity: "high",
+            category: "figure_issue",
+            evidence: "Check figure axes.",
+            anchor: { kind: "image", target: "fig.png", index: 0 },
+          }],
+        },
+      });
+      await act(() => render(<Shell />, root));
+      await act(() => button("核查").click());
+      const review = root.querySelector("#dock-osd-review")!;
+      await vi.waitFor(() => expect(review.textContent).toContain("Check figure axes."));
+      await act(() => review.querySelector<HTMLElement>(".osd-finding")!.click());
+      expect(locators).toHaveLength(1);
+      expect(locators[0]).toMatchObject({ kind: "image", target: "fig.png", index: 0 });
+      expect(review.classList.contains("hidden")).toBe(false);
+      expect(root.querySelector("#dock-osd-docs")!.classList.contains("hidden")).toBe(true);
+    } finally {
+      window.removeEventListener("osd:reveal-locator", onReveal);
+    }
   });
 });
 
@@ -498,6 +575,25 @@ describe("OpenSciDesk quick slot bar", () => {
     });
     await act(() => render(<FastReviewPill />, root));
     await vi.waitFor(() => expect(root.textContent).toBe("审阅：关"));
+  });
+
+  it("hides the dual-slot bar in Simple mode unless a second model slot is configured", async () => {
+    const unconfigured = mockRoutes(slotPayload("", { reviewer: null, effective_reviewer_profile_id: "", reviewer_selection: "none" }));
+    await act(() => render(<DualSlotBar />, root));
+    await vi.waitFor(() => expect(unconfigured).toHaveBeenCalled());
+    await vi.waitFor(() => expect(root.querySelector(".osd-dual-slot")).toBeNull());
+
+    await act(() => render(null, root));
+    await act(() => setCustomizeExpertMode(true));
+    await act(() => render(<DualSlotBar />, root));
+    await vi.waitFor(() => expect(root.querySelector(".osd-dual-slot")).not.toBeNull());
+
+    await act(() => render(null, root));
+    await act(() => setCustomizeExpertMode(false));
+    const configured = mockRoutes(slotPayload("b", { reviewer: { id: "b", model: "glm-5.3", provider: "glm" } }));
+    await act(() => render(<DualSlotBar />, root));
+    await vi.waitFor(() => expect(configured).toHaveBeenCalled());
+    await vi.waitFor(() => expect(root.querySelector(".osd-dual-slot")).not.toBeNull());
   });
 });
 
@@ -910,6 +1006,7 @@ describe("connector settings", () => {
         }],
         runbooks: [],
       },
+      "/models/slots": { slots: { author_profile_id: "a", reviewer_profile_id: "b", review_mode: "auto_fix", reviewer_token_ratio_cap: 0.15, max_repair_rounds: 2 } },
       "/review/plans": { plans: [], verified: true },
       "/review/freeze-plan": { record: { sequence: 1, plan_hash: "abcdef1234567890", plan: { population: "OA" } } },
     });
@@ -941,7 +1038,7 @@ describe("connector settings", () => {
 
       await act(() => button("复现").click());
       const lineagePane = root.querySelector("#dock-osd-lineage")!;
-      expect(lineagePane.textContent).toContain("让 AI 评估并整理方案");
+      await vi.waitFor(() => expect(lineagePane.textContent).toContain("让 AI 评估并整理方案"));
       const summary = Array.from(lineagePane.querySelectorAll("summary")).find((el) =>
         el.textContent?.includes("手动记录分析方案"),
       )!;
@@ -1019,9 +1116,11 @@ describe("connector settings", () => {
 
       await act(() => button("Repro").click());
       const lineage = root.querySelector("#dock-osd-lineage")!;
-      expect(lineage.textContent).toContain("Analysis method & records");
-      expect(lineage.textContent).toContain("Let AI assess and draft the plan");
-      expect(lineage.textContent).toContain("No frozen plan saved yet; AI currently picks the analysis method from the data.");
+      await vi.waitFor(() => {
+        expect(lineage.textContent).toContain("Analysis method & records");
+        expect(lineage.textContent).toContain("Let AI assess and draft the plan");
+        expect(lineage.textContent).toContain("No frozen plan saved yet; AI currently picks the analysis method from the data.");
+      });
     } finally {
       await setLang(prevLang);
     }

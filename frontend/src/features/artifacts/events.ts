@@ -4,7 +4,8 @@ import { activeTab, dock } from "../../stores/ui";
 import { artifactTabKey, syncArtifactVersion } from "./cache";
 import { browseFiles } from "./files-index";
 import { loadProjectArtifacts, markProjectListingStale } from "./load";
-import { renderFilesGrid, renderViewer } from "./ui";
+import { replaceLocalPreviewTab, renderFilesGrid, renderViewer } from "./ui";
+import { notifyViewerVersion } from "./viewer-session";
 import type { ArtifactRow } from "./types";
 import type { WsMessage } from "../ws/types";
 
@@ -61,8 +62,16 @@ export function artifactCreatedSideEffects(m: WsMessage): void {
   if (aid) {
     const docked = dockArtifact.value as ArtifactRow | null;
     if (docked && !docked._exactVersion && docked.id === aid && activeTab.value === artifactTabKey(docked)) {
-      renderViewer();
+      // A live version update for the artifact on screen goes through the
+      // pane's ViewerHost: throttled, zero-flash, and queued as pending when
+      // the pane is pinned or holds a draft. Identical version/checksum is a
+      // no-op inside the host. With no host mounted (headless, pre-boot),
+      // the full repaint below remains the fallback.
+      if (notifyViewerVersion(art) === "no-host") renderViewer();
     }
+    // An optimistic local-preview tab for this upload is replaced by the
+    // server's row, releasing its temporary object URLs.
+    replaceLocalPreviewTab(String(aid), art, m.root_frame_id);
   }
   // Repaints the Notebook itself when a cell gained this file.
   bindNotebookArtifact(m);

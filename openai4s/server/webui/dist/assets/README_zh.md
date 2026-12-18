@@ -8,7 +8,18 @@
 
 | 文件 | 职责 |
 | --- | --- |
-| `FigureCompare-Bs8Egal8.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `AnimatedNumber-Dg0shkSw.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `ArchiveModal-C2qdvs7r.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `CapabilityBadges-DuN1bXGA.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `ChartPreview-C3NaIslf.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `ComputeSettings-BSYXmelG.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `DashActivity-C04sKVxi.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `DocxViewerEditor-CPoAZPCO.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `EvidenceMemory-DVBUtPGJ.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `FigureCompare-DU_kQnQO.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `FigurePreflight-C1Kq9H2b.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `GenomePreview-Bcyyxg0a.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `JobsDrawer-CPFrXVtz.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
 | `KaTeX_AMS-Regular-BQhdFMY1.woff2` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
 | `KaTeX_AMS-Regular-DMm9YOAa.woff` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
 | `KaTeX_AMS-Regular-DRggAlZN.ttf` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
@@ -69,10 +80,28 @@
 | `KaTeX_Typewriter-Regular-C0xS9mPB.woff` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
 | `KaTeX_Typewriter-Regular-CO6r4hn1.woff2` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
 | `KaTeX_Typewriter-Regular-D3Ib7_Hf.ttf` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
-| `LatexSplitEditor-Ch4g7Ked.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `LatexSplitEditor-9-6oFvPk.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `LineagePane-DFAVmdx5.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `MatrixPreview-DSbqE-l5.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `MoleculeGrid-D8EcYf6s.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `OperonImport-vvPZBtfJ.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `PdfPageViewer-us8lKLe9.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `ReferenceLedger-onjUQeVc.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `ReviewPane-C-Eoc0fC.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `ReviewStyleTab-3VUY1IH9.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `SequencePreview-DkwuZti3.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `TreePreview-BlQtV5ut.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
 | `en-BT5gRDOU.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
-| `index-1pH7d_9n.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
-| `index-Cw5onanQ.css` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `feature-osd-copy-lnYJXq7c.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `feature-timeline-Bz84D-up.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `feature-viewer-core-B6ApYhGI.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `index-BO0LhgNA.css` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `index-BtTcQlcf.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
 | `mount-B832wkxM.css` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
-| `mount-DfqF7Rvp.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `mount-CN6xijbT.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `mount-DLqf0w6y.css` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `mount-DdST3DlA.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `vendor-katex-CuTQJWVe.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `vendor-katex-DAR36jk3.css` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `vendor-preact-CF3P6l83.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
 | `zh-BLvBF3FR.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |

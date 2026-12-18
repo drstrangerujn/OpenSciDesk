@@ -1,5 +1,4 @@
-import { artifactBinding, artifactMetadataTarget } from "../features/artifacts/cache";
-/**
+import { artifactBinding, artifactMetadataTarget } from "../features/artifacts/cache";/**
  * Image annotator. Port of app.js:8965-8993 helpers and 9149-9429.
  *
  * This island owns figure mark-up, zoom/pan, the draft popup, and annotation CRUD.
@@ -7,6 +6,7 @@ import { artifactBinding, artifactMetadataTarget } from "../features/artifacts/c
 
 import { artifacts as artifactsSignal, dockArtifact } from "../stores/artifacts";
 import { _annotDraft, annotations, currentId } from "../stores/session";
+import { filesT } from "../features/artifacts/copy";
 import {
   api,
   apiErrorText,
@@ -19,6 +19,9 @@ import {
 } from "../features/artifacts/api";
 import { rendererFailure } from "../features/artifacts/renderers";
 import { attachImageReveal } from "../features/artifacts/image-reveal";
+import { createDoubleBufferController } from "../features/artifacts/viewer-core/swap.mjs";
+import type { DoubleBufferController } from "../features/artifacts/viewer-core/swap.mjs";
+import { setViewerPaneDirty } from "../features/artifacts/viewer-session";
 import type { ArtifactRow } from "../features/artifacts/types";
 import { openViewer } from "../features/artifacts/ui";
 import { hint } from "../features/sessions/chrome";
@@ -198,7 +201,23 @@ export function renderPins(stage: AnnotStage, a: ArtifactRow): void {
     pin.style.top = Number(an.y || 0) * 100 + "%";
     pin.textContent = String(an.number ?? "");
     pin.title = an.body || "";
+    // C2-4: a saved pin is a real button — focusable, named, and operable
+    // from the keyboard, not a mouse-only hotspot.
+    pin.tabIndex = 0;
+    pin.setAttribute("role", "button");
+    pin.setAttribute(
+      "aria-label",
+      (LANG === "zh" ? `批注 ${an.number ?? ""}` : `Annotation ${an.number ?? ""}`) +
+        (an.body ? " · " + String(an.body).slice(0, 80) : ""),
+    );
     pin.onclick = (e) => {
+      e.stopPropagation();
+      openPinPop(stage, a, an);
+    };
+    pin.onkeydown = (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key !== "Enter" && e.key !== " ") return;
+      e.preventDefault();
       e.stopPropagation();
       openPinPop(stage, a, an);
     };
@@ -225,6 +244,8 @@ export function closeAnnotDraft(): void {
     /* already removed */
   }
   _annotDraft.value = null;
+  // The pane no longer holds an unsaved draft: live updates may resume.
+  setViewerPaneDirty(d.stage, false);
 }
 
 export function closeAnnotPop(): void {
@@ -262,11 +283,13 @@ function openAnnotDraft(
   if (!layer) return;
   const region = renderRegion(layer.querySelector(".annot-svg"), locator);
   region?.classList.add("draft");
-  const num = annotationsFor(a.id).length + 1;
+  // D14: an unsaved draft has no number yet — a bullet, not a lie about
+  // which annotation this will become.
   const pin = el("div", "annot-pin draft");
   pin.style.left = x * 100 + "%";
   pin.style.top = y * 100 + "%";
-  pin.textContent = String(num);
+  pin.textContent = "•";
+  pin.setAttribute("aria-label", LANG === "zh" ? "未保存批注" : "Unsaved annotation");
   layer.appendChild(pin);
   const pop = el("div", "annot-pop edit");
   const ta = el("textarea", "annot-input");
@@ -325,6 +348,9 @@ function openAnnotDraft(
   layer.appendChild(pop);
   positionPop(pop, layer, x, y);
   _annotDraft.value = { stage, art: a, x, y, pin, pop, region };
+  // D1: the pane now holds an unsaved draft — an incoming artifact update
+  // must queue as pending instead of tearing the popup down.
+  setViewerPaneDirty(stage, true);
   setTimeout(() => ta.focus(), 0);
 }
 
@@ -564,7 +590,7 @@ export async function deleteAnnotations(ids: Array<string | undefined | null>): 
   const wanted = [...new Set((ids || []).filter(Boolean))] as string[];
   if (!wanted.length) return;
   const results = await Promise.allSettled(
-    wanted.map((id) => api(`/annotations/${id}`, { method: "DELETE" }).then(() => id)),
+    wanted.map((id) => api(`/annotations/${encodeURIComponent(id)}`, { method: "DELETE" }).then(() => id)),
   );
   const deleted = results
     .filter((r): r is PromiseFulfilledResult<string> => r.status === "fulfilled")
@@ -601,6 +627,14 @@ export async function loadAnnotations(fid: string): Promise<boolean> {
    math to reconcile. Panning is native overflow scroll. */
 export function renderAnnotatableImage(body: HTMLElement, a: ArtifactRow, url: string): void {
   a = artifactMetadataTarget(a);
+  // A live re-render of the SAME artifact (new version, repaint) must not
+  // destroy the reader's context: swap the bytes in place, keeping the draft
+  // popup, saved pins and zoom/pan exactly where they are.
+  const existing = annotStageOf(body);
+  if (existing && existing._artId === a.id) {
+    updateAnnotatableImage(existing, a, url);
+    return;
+  }
   closeAnnotDraft();
   const wrap = el("div", "annot-wrap");
   const toolbar = el("div", "annot-toolbar");
@@ -642,12 +676,15 @@ export function renderAnnotatableImage(body: HTMLElement, a: ArtifactRow, url: s
   layer.appendChild(svg);
   stage.appendChild(img);
   stage.appendChild(layer);
+  // The stage's snapshot is the artifact the reveal callbacks must use; an
+  // in-place update rewrites it before the new bytes paint.
+  const currentArt = (): ArtifactRow => (stage._artifactSnapshot as ArtifactRow | undefined) || a;
   const reveal = attachImageReveal(stage, img, {
     aspectRatio: "4 / 3",
-    onLoad: () => renderPins(stage, a),
+    onLoad: () => renderPins(stage, currentArt()),
     onError: () => {
       if (body.isConnected === false) return;
-      rendererFailure(body, a, url, undefined, () => renderAnnotatableImage(body, a, url));
+      rendererFailure(body, currentArt(), url, undefined, () => renderAnnotatableImage(body, currentArt(), url));
     },
   });
   zoom.appendChild(stage);
@@ -745,7 +782,7 @@ export function renderAnnotatableImage(body: HTMLElement, a: ArtifactRow, url: s
 
   // Pins are %-positioned so they don't need the fit width; CSS fits the image at
   // z=1, so nothing here depends on pane-layout timing.
-  const ready = (): void => renderPins(stage, a);
+  const ready = (): void => renderPins(stage, currentArt());
   if (img.complete) requestAnimationFrame(ready);
   img.addEventListener("load", ready);
 
@@ -826,4 +863,150 @@ export function renderAnnotatableImage(body: HTMLElement, a: ArtifactRow, url: s
   const cancel = (event: PointerEvent): void => { if (gesture?.id === event.pointerId) clearGesture(); };
   layer.addEventListener("pointercancel", cancel);
   layer.addEventListener("lostpointercapture", cancel);
+}
+
+// ─── zero-flash in-place byte updates (Wave 3A) ─────────────────────────────
+
+function annotStageOf(node: HTMLElement | null | undefined): AnnotStage | null {
+  if (!node || typeof node !== "object") return null;
+  const probe = node as HTMLElement & { querySelector?: unknown };
+  try {
+    if (node.classList && typeof node.classList.contains === "function" && node.classList.contains("annot-stage")) {
+      return node as AnnotStage;
+    }
+  } catch {
+    /* className-based fallback below */
+  }
+  if (String((node as { className?: unknown }).className || "").split(/\s+/).includes("annot-stage")) {
+    return node as AnnotStage;
+  }
+  if (typeof probe.querySelector !== "function") return null;
+  try {
+    return (node.querySelector(".annot-stage") as AnnotStage | null) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+type ImageSwapHandle = { url: string };
+
+/** One double-buffer per stage; the live URL is tracked beside it. */
+const imageSwaps = new WeakMap<object, DoubleBufferController<ImageSwapHandle>>();
+const liveImageUrls = new WeakMap<object, string>();
+
+function revokeQuietly(url: string): void {
+  if (!url || !/^blob:/.test(url)) return;
+  try {
+    const holder = URL as unknown as { revokeObjectURL?: (value: string) => void };
+    if (typeof holder.revokeObjectURL === "function") holder.revokeObjectURL(url);
+  } catch {
+    /* already revoked, or URL is a stub in a minimal environment */
+  }
+}
+
+/** Swap the live img's bytes with a short crossfade; zoom and pan are untouched. */
+function swapImageSrc(img: HTMLImageElement, url: string): void {
+  try {
+    img.classList?.add?.("osd-img-fade");
+  } catch {
+    /* minimal mock */
+  }
+  img.src = url;
+  const clear = (): void => {
+    try {
+      img.classList?.remove?.("osd-img-fade");
+    } catch {
+      /* minimal mock */
+    }
+  };
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(() => requestAnimationFrame(clear));
+  } else if (typeof setTimeout === "function") {
+    setTimeout(clear, 180);
+  } else clear();
+}
+
+/**
+ * Update the bytes of an already-mounted annotatable image in place.
+ * The new object URL is decoded off-DOM, the live `<img>` crossfades to it,
+ * and the PREVIOUS object URL is revoked strictly after the swap commits —
+ * never before, or the reader would watch the old frame die first. Zoom
+ * level, scroll position, pins and any open draft are preserved because the
+ * stage and its img element are not replaced.
+ */
+export function updateAnnotatableImage(wrapOrBody: HTMLElement, a: ArtifactRow, url: string): void {
+  const stage = annotStageOf(wrapOrBody);
+  if (!stage) return;
+  const target = artifactMetadataTarget(a);
+  const img = (() => {
+    try {
+      return stage.querySelector(".annot-img") as HTMLImageElement | null;
+    } catch {
+      return null;
+    }
+  })();
+  if (!img) return;
+  // The reveal's load callbacks must bind pins to the version now painting.
+  stage._artifactSnapshot = target;
+  stage._artId = target.id;
+  const owner = (stage.isConnected !== false ? stage : wrapOrBody) as HTMLElement;
+  const signal = previewReadSignal(wrapOrBody) ?? previewReadSignal(stage);
+  let controller = imageSwaps.get(stage);
+  if (!controller) {
+    // The mounted bytes are the live URL this controller must eventually
+    // release — seed it, so the first in-place swap revokes it.
+    if (img.src) liveImageUrls.set(stage, String(img.src));
+    controller = createDoubleBufferController<ImageSwapHandle>({
+      onCommit(next) {
+        // Strictly after the new bytes are on screen: release the old URL.
+        const previous = liveImageUrls.get(stage);
+        swapImageSrc(img, next.url);
+        liveImageUrls.set(stage, next.url);
+        if (previous && previous !== next.url) revokeQuietly(previous);
+      },
+      onDispose(handle) {
+        // A superseded / aborted preparation never reached the screen.
+        // The live URL stays valid until its own successor commits.
+        if (liveImageUrls.get(stage) === handle.url) return;
+        revokeQuietly(handle.url);
+      },
+      onError() {
+        /* the committed bytes stay on screen */
+      },
+    });
+    imageSwaps.set(stage, controller);
+  }
+  const swap = controller;
+  readArtifactBytes(url, { signal })
+    .then((bytes) => {
+      if (stage.isConnected === false) return;
+      const nextUrl = previewObjectUrl(
+        bytes,
+        artifactMediaType(target.filename, target.content_type, "application/octet-stream"),
+        owner,
+      );
+      void swap
+        .swap(async () => {
+          // Decode off-DOM when the platform offers it, so the commit flips
+          // to fully-painted bytes. A missing or refusing decode() is not
+          // an error: the src swap still paints when it loads.
+          const probe = el("img") as HTMLImageElement;
+          probe.src = nextUrl;
+          const decoder = (probe as HTMLImageElement & { decode?: () => Promise<void> }).decode;
+          if (typeof decoder === "function") {
+            await decoder.call(probe).catch(() => {});
+          }
+          return { url: nextUrl };
+        })
+        .then((result) => {
+          if (result.status === "superseded") revokeQuietly(nextUrl);
+        })
+        .catch(() => revokeQuietly(nextUrl));
+    })
+    .catch((error: unknown) => {
+      // Aborts are routine (tab switched, read superseded). A real failure
+      // keeps the committed image on screen; the next full render retries.
+      if (isArtifactReadAborted(error) || stage.isConnected === false) return;
+      hint(filesT("viewer.read.failed") + " · " + apiErrorText(error), true);
+    });
 }

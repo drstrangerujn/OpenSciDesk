@@ -1,9 +1,13 @@
 //! Launcher configuration shared by every platform: directories, host/port
 //! resolution, loopback port allocation and a dependency-free `/health` probe.
 
+#[cfg(test)]
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+#[cfg(test)]
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::time::Duration;
 
 /// Port used when neither `OPENSCIDESK_PORT` nor `OPENAI4S_PORT` is set.
@@ -16,7 +20,10 @@ pub const SLIM_RUNTIME_ENV: &str = "OPENSCIDESK_SLIM_RUNTIME";
 const DATA_DIR_ENV: &[&str] = &["OPENSCIDESK_DATA_DIR", "OPENAI4S_DATA_DIR"];
 const HOST_ENV: &[&str] = &["OPENSCIDESK_HOST", "OPENAI4S_HOST"];
 const PORT_ENV: &[&str] = &["OPENSCIDESK_PORT", "OPENAI4S_PORT"];
-const HEALTH_TIMEOUT: Duration = Duration::from_millis(900);
+#[cfg(test)]
+const HEALTH_CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
+#[cfg(test)]
+const HEALTH_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Fully resolved launcher configuration.
 #[derive(Debug, Clone)]
@@ -33,12 +40,18 @@ impl Config {
     pub fn from_env() -> Result<Self, String> {
         let app_dir = app_dir()?;
         let (bind_host, client_host) = resolve_hosts();
+        let data_dir = resolve_data_dir();
+        let env_port = env_first_with(PORT_ENV, |name| std::env::var(name).ok())
+            .and_then(|value| parse_port(&value));
+        let preferred_port = env_port
+            .or_else(|| read_last_port(&data_dir))
+            .unwrap_or(DEFAULT_PORT);
         Ok(Self {
             app_dir,
-            data_dir: resolve_data_dir(),
+            data_dir,
             bind_host,
             client_host,
-            preferred_port: resolve_preferred_port(),
+            preferred_port,
         })
     }
 
@@ -141,16 +154,53 @@ pub fn parse_port(text: &str) -> Option<u16> {
     }
 }
 
-/// Resolve the preferred server port from the environment.
-pub fn resolve_preferred_port() -> u16 {
-    resolve_preferred_port_with(|name| std::env::var(name).ok())
-}
-
-/// Testable variant of [`resolve_preferred_port`].
+/// Testable variant of preferred-port resolution from the environment.
+#[cfg(test)]
 pub fn resolve_preferred_port_with(lookup: impl Fn(&str) -> Option<String>) -> u16 {
     env_first_with(PORT_ENV, lookup)
         .and_then(|value| parse_port(&value))
         .unwrap_or(DEFAULT_PORT)
+}
+
+/// Last successfully used server port persisted in `<data_dir>/runtime.json`.
+pub fn read_last_port(data_dir: &Path) -> Option<u16> {
+    let text = std::fs::read_to_string(data_dir.join("runtime.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let port = value.get("port")?.as_u64()?;
+    u16::try_from(port).ok().filter(|p| *p != 0)
+}
+
+/// Persist the last good server port so the WebView origin stays stable.
+pub fn save_last_port(data_dir: &Path, port: u16) {
+    if port == 0 {
+        return;
+    }
+    let _ = std::fs::create_dir_all(data_dir);
+    let path = data_dir.join("runtime.json");
+    let body = serde_json::json!({"port": port});
+    let Ok(text) = serde_json::to_string_pretty(&body) else {
+        return;
+    };
+    let tmp = data_dir.join("runtime.json.tmp");
+    if std::fs::write(&tmp, text + "\n").is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// Version of the packaged app (from `VERSION` when present, else the crate).
+pub fn app_version(app_dir: &Path) -> String {
+    for candidate in [
+        app_dir.join("VERSION"),
+        app_dir.parent().map(|p| p.join("Resources").join("VERSION")).unwrap_or_default(),
+    ] {
+        if let Ok(text) = std::fs::read_to_string(candidate) {
+            let text = text.trim();
+            if !text.is_empty() {
+                return text.to_string();
+            }
+        }
+    }
+    env!("CARGO_PKG_VERSION").to_string()
 }
 
 /// Return `preferred` if it is free on the IPv4 loopback, otherwise an
@@ -168,9 +218,6 @@ pub fn allocate_loopback_port(preferred: u16) -> u16 {
 /// True when an HTTP status line reports `200`.
 pub fn is_http_ok_status_line(line: &str) -> bool {
     let line = line.trim();
-    if line.contains("200 OK") {
-        return true;
-    }
     let mut parts = line.split_whitespace();
     matches!(
         (parts.next(), parts.next()),
@@ -179,21 +226,23 @@ pub fn is_http_ok_status_line(line: &str) -> bool {
 }
 
 /// Pure-stdlib `GET /health` probe that succeeds only on an HTTP 200 answer.
+#[cfg(test)]
 pub fn probe_http_health(host: &str, port: u16) -> bool {
     let host = host.trim().trim_start_matches('[').trim_end_matches(']');
     let addrs: Vec<SocketAddr> = match (host, port).to_socket_addrs() {
         Ok(addrs) => addrs.collect(),
         Err(_) => return false,
     };
-    addrs.iter().any(|addr| probe_addr(addr))
+    addrs.iter().any(probe_addr)
 }
 
+#[cfg(test)]
 fn probe_addr(addr: &SocketAddr) -> bool {
-    let Ok(mut stream) = TcpStream::connect_timeout(addr, HEALTH_TIMEOUT) else {
+    let Ok(mut stream) = TcpStream::connect_timeout(addr, HEALTH_CONNECT_TIMEOUT) else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(HEALTH_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(HEALTH_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(HEALTH_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(HEALTH_READ_TIMEOUT));
     let request = b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     if stream.write_all(request).is_err() {
         return false;
@@ -362,6 +411,38 @@ mod tests {
             l.local_addr().unwrap().port()
         };
         assert!(!probe_http_health("127.0.0.1", port));
+    }
+
+    #[test]
+    fn health_probe_fast_fail_on_closed_port() {
+        let port = {
+            let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let start = std::time::Instant::now();
+        assert!(!probe_http_health("127.0.0.1", port));
+        assert!(
+            start.elapsed() < Duration::from_millis(300),
+            "probe took {:?}",
+            start.elapsed()
+        );
+        let expected = crate::health::HealthIdentity::expected("0.4.0", Some("n"));
+        let start = std::time::Instant::now();
+        assert!(!crate::health::probe_identity("127.0.0.1", port, &expected));
+        assert!(start.elapsed() < Duration::from_millis(300));
+    }
+
+    #[test]
+    fn last_good_port_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!("openscidesk-port-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert_eq!(read_last_port(&tmp), None);
+        save_last_port(&tmp, 8761);
+        assert_eq!(read_last_port(&tmp), Some(8761));
+        std::fs::write(tmp.join("runtime.json"), "not json").unwrap();
+        assert_eq!(read_last_port(&tmp), None);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

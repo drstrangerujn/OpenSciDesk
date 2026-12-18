@@ -9,7 +9,7 @@ import {
   isArtifactReadAborted,
   looksBinary,
   PREVIEW_READ_MAX_BYTES,
-  readArtifactBytes,
+  readArtifactBlob,
   readArtifactPrefix,
   THUMB_READ_CONCURRENCY,
   THUMB_READ_MAX_BYTES,
@@ -516,28 +516,38 @@ function fillImageThumb(tile: HTMLElement, a: ArtifactRow): void {
       const thumbUrl = isSvg
         ? url
         : `${url}${url.includes("?") ? "&" : "?"}thumb=${THUMB_IMAGE_EDGE}`;
-      return readArtifactBytes(thumbUrl, {
+      const mime = artifactMediaType(a.filename, a.content_type, "application/octet-stream");
+      return readArtifactBlob(thumbUrl, mime, {
         maxBytes: PREVIEW_READ_MAX_BYTES,
         signal: controller.signal,
-      });
+      }).then(async (blob) => ({ blob, isSvg }));
     })
-    .then((bytes) => {
+    .then(async ({ blob: initial, isSvg }) => {
       // Server thumbnail may transcode raster plots to WebP regardless of suffix.
-      const isWebp =
-        bytes.length >= 12 &&
-        bytes[0] === 0x52 &&
-        bytes[1] === 0x49 &&
-        bytes[2] === 0x46 &&
-        bytes[3] === 0x46 &&
-        bytes[8] === 0x57 &&
-        bytes[9] === 0x45 &&
-        bytes[10] === 0x42 &&
-        bytes[11] === 0x50;
-      const mime = isWebp
-        ? "image/webp"
-        : artifactMediaType(a.filename, a.content_type, "application/octet-stream");
-      // Still inside the thumb slot, so at most four full images decode at once.
-      return tileImageBlob(new Blob([bytes], { type: mime }));
+      let blob = initial;
+      try {
+        const head = new Uint8Array(await initial.slice(0, 12).arrayBuffer());
+        const isWebp =
+          head.length >= 12 &&
+          head[0] === 0x52 &&
+          head[1] === 0x49 &&
+          head[2] === 0x46 &&
+          head[3] === 0x46 &&
+          head[8] === 0x57 &&
+          head[9] === 0x45 &&
+          head[10] === 0x42 &&
+          head[11] === 0x50;
+        if (isWebp && blob.type !== "image/webp") {
+          blob = new Blob([blob], { type: "image/webp" });
+        }
+      } catch {
+        /* keep the declared media type */
+      }
+      // The server's ?thumb=480 raster is already tile-sized: keep it directly
+      // instead of paying for a canvas re-encode. Larger/SVG images keep the
+      // bounded tile copy path (still inside the thumb slot).
+      if (!isSvg && blob.size <= THUMB_READ_MAX_BYTES) return blob;
+      return tileImageBlob(blob);
     })
     .then((blob) => {
       if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {

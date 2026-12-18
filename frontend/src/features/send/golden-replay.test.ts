@@ -23,6 +23,7 @@ import {
 } from "../messages/research";
 import { cancelledIdentity, stoppedMarker } from "../messages/stopped";
 import { syncMessagesReadingNav, resetReadingNavs } from "../md/reading-nav";
+import { setCustomizeExpertMode } from "../customize/state";
 import { DualSlotBar } from "../osd/DualSlotBar";
 import { clearConversationChrome } from "../sessions/dom";
 import { loadEarlierMessages, yieldToMain } from "../sessions/messages";
@@ -227,6 +228,11 @@ describe("Golden replay, research overlay cleanup, DualSlot popover, and yield h
     const barHost = document.createElement("div");
     document.body.appendChild(barHost);
     try {
+      setCustomizeExpertMode(false);
+      await act(() => render(h(DualSlotBar, {}), barHost));
+      expect(barHost.querySelector('button[popovertarget="osd-review-popover"]')).toBeNull();
+
+      setCustomizeExpertMode(true);
       await act(() => render(h(DualSlotBar, {}), barHost));
       const popBtn = barHost.querySelector<HTMLButtonElement>('button[popovertarget="osd-review-popover"]')!;
       const popCard = barHost.querySelector<HTMLElement>('#osd-review-popover[popover="auto"]')!;
@@ -239,6 +245,7 @@ describe("Golden replay, research overlay cleanup, DualSlot popover, and yield h
       expect(popCard.getAttribute("data-open")).toBe("true");
       expect(popCard.querySelector(".osd-review-popover-settings")).not.toBeNull();
     } finally {
+      setCustomizeExpertMode(false);
       await act(() => render(null, barHost));
       barHost.remove();
     }

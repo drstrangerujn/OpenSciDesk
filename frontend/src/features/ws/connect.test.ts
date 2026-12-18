@@ -110,6 +110,50 @@ describe("connectWS", () => {
     expect(FakeWebSocket.instances).toHaveLength(2);
   });
 
+  it("ignores a stale socket close after a newer socket took over (D8)", () => {
+    connectWS();
+    const first = FakeWebSocket.instances[0]!;
+    const staleClose = first.onclose;
+    connectWS();
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    const second = FakeWebSocket.instances[1]!;
+    expect(wsSignal.value).toBe(second);
+    staleClose?.({});
+    vi.advanceTimersByTime(WS_RECONNECT_MS + 2000);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+  });
+
+  it("backs off exponentially across consecutive drops and resets after open (D8)", () => {
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    try {
+      connectWS();
+      FakeWebSocket.instances[0]!.drop();
+      vi.advanceTimersByTime(WS_RECONNECT_MS - 1);
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      vi.advanceTimersByTime(1);
+      expect(FakeWebSocket.instances).toHaveLength(2);
+
+      FakeWebSocket.instances[1]!.drop();
+      vi.advanceTimersByTime(2 * WS_RECONNECT_MS - 1);
+      expect(FakeWebSocket.instances).toHaveLength(2);
+      vi.advanceTimersByTime(1);
+      expect(FakeWebSocket.instances).toHaveLength(3);
+
+      FakeWebSocket.instances[2]!.drop();
+      vi.advanceTimersByTime(4 * WS_RECONNECT_MS - 1);
+      expect(FakeWebSocket.instances).toHaveLength(3);
+      vi.advanceTimersByTime(1);
+      expect(FakeWebSocket.instances).toHaveLength(4);
+
+      FakeWebSocket.instances[3]!.open();
+      FakeWebSocket.instances[3]!.drop();
+      vi.advanceTimersByTime(WS_RECONNECT_MS);
+      expect(FakeWebSocket.instances).toHaveLength(5);
+    } finally {
+      random.mockRestore();
+    }
+  });
+
   it("onmessage applies onEvent before advancing _seqSeen", () => {
     const order: string[] = [];
     registerWsHandler("ok", () => {

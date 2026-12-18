@@ -1,8 +1,14 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { renderMd } from "../render";
-import { bindRichMarkdown } from "../rich";
+import { bindRichMarkdown, ensureKatexLoaded, renderMath } from "../rich";
 import { mdStableCut } from "../stable-cut";
+
+// KaTeX is a lazy chunk now: preload it once so the synchronous `.katex`
+// assertions below keep asserting real rendered markup.
+beforeAll(async () => {
+  await ensureKatexLoaded();
+});
 
 function render(source: string, resources?: "none") {
   const root = document.createElement("div");
@@ -60,5 +66,50 @@ describe("block settlement and delegated controls", () => {
     expect(toggle.getAttribute("aria-pressed")).toBe("true");
     toggle.click();
     expect(source.hidden).toBe(true);
+  });
+});
+
+describe("on-demand KaTeX (bundle split)", () => {
+  it("emits an escaped pending placeholder before the load, then hydrates it", async () => {
+    // A fresh module instance has no KaTeX yet; the placeholder path and the
+    // hydration swap are observable without touching the loaded singleton.
+    vi.resetModules();
+    const fresh = await import("../rich");
+    const inline = fresh.renderMath("x^2", false);
+    expect(inline).toContain('class="osd-math-pending"');
+    expect(inline).toContain('data-tex="x^2"');
+    expect(inline).toContain('data-display="0"');
+    const display = fresh.renderMath("E=mc^2", true);
+    expect(display).toContain('data-display="1"');
+    // Hostile source stays escaped: it cannot close the span or its attribute.
+    const hostile = fresh.renderMath('a"onerror="alert(1) < img', false);
+    expect(hostile).toContain("osd-math-pending");
+    expect(hostile).not.toContain('onerror="alert(1)');
+    expect(hostile).toContain("&lt; img");
+
+    const holder = document.createElement("div");
+    holder.innerHTML = hostile + display;
+    document.body.appendChild(holder);
+    try {
+      await fresh.ensureKatexLoaded();
+      expect(holder.querySelectorAll(".osd-math-pending")).toHaveLength(0);
+      expect(holder.querySelector(".katex-display")).toBeTruthy();
+      // A second call resolves from the singleton without re-importing.
+      await fresh.ensureKatexLoaded();
+      expect(holder.querySelector(".katex")).toBeTruthy();
+    } finally {
+      holder.remove();
+    }
+  });
+
+  it("re-renders formulas from the bounded cache with display and inline keys apart", () => {
+    const inline = renderMath("a_1", false);
+    expect(inline).toContain("katex");
+    expect(renderMath("a_1", false)).toBe(inline);
+    expect(renderMath("a_1", true)).not.toBe(inline);
+    // Push well past the 256-entry bound: the oldest entries evict, and a
+    // re-render still produces the same markup.
+    for (let i = 0; i < 600; i++) void renderMath(`a_{${i}}`, false);
+    expect(renderMath("a_1", false)).toBe(inline);
   });
 });

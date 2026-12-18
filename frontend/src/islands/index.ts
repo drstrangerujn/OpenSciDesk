@@ -22,9 +22,18 @@ import {
   updateAnnotBadge,
 } from "./annot";
 import { openKetcher } from "./ketcher";
-import { renderLocatorComments } from "./locator";
+import { openArtifactAt, renderLocatorComments } from "./locator";
 import { molRetheme, molTeardown, molecule } from "./mol";
-import { isTextEditable, openArtifact, renderViewer, showVersions } from "./viewer";
+import {
+  compareCurrentArtifact,
+  isTextEditable,
+  openArtifact,
+  openArtifactInSplitPane,
+  renderViewer,
+  showVersions,
+  toggleFollowLatest,
+  toggleSplitCanvas,
+} from "./viewer";
 
 export {
   ARTIFACT_IFRAME_SANDBOX,
@@ -49,9 +58,18 @@ export {
   updateAnnotBadge,
 } from "./annot";
 export { openKetcher } from "./ketcher";
-export { renderLocatorComments } from "./locator";
+export { openArtifactAt, renderLocatorComments } from "./locator";
 export { MOL_VENDOR_SRC, molTeardown, molecule } from "./mol";
-export { isTextEditable, openArtifact, renderViewer, showVersions } from "./viewer";
+export {
+  compareCurrentArtifact,
+  isTextEditable,
+  openArtifact,
+  openArtifactInSplitPane,
+  renderViewer,
+  showVersions,
+  toggleFollowLatest,
+  toggleSplitCanvas,
+} from "./viewer";
 
 type Target = Record<string, unknown>;
 
@@ -85,7 +103,12 @@ export function installIslands(target?: Target): void {
   host.refreshAllStages = refreshAllStages;
   host.openKetcher = openKetcher;
   host.renderLocatorComments = renderLocatorComments;
+  host.openArtifactAt = openArtifactAt;
   host.openArtifact = openArtifact;
+  host.openArtifactInSplitPane = openArtifactInSplitPane;
+  host.toggleFollowLatest = toggleFollowLatest;
+  host.compareCurrentArtifact = compareCurrentArtifact;
+  host.toggleSplitCanvas = toggleSplitCanvas;
   host.showVersions = showVersions;
   host.isTextEditable = isTextEditable;
   host.renderViewer = renderViewer;

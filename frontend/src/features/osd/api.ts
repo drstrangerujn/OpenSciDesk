@@ -92,7 +92,8 @@ export type ModelResult = {
 };
 
 export type Anchor = {
-  kind: "docx_paragraph" | "pdf_page" | "markdown_line" | "csv_cell";
+  kind: "docx_paragraph" | "pdf_page" | "markdown_line" | "csv_cell"
+    | "image" | "figure" | "table" | "chart" | "matrix" | "mol" | (string & {});
   target: string;
   index: number;
   artifact_id?: string;
@@ -359,6 +360,22 @@ export type NimResult = {
 };
 
 export type DocumentInput = { path: string } & Scope & { artifact_id?: string; version_id?: string };
+export type OsdCapabilities = {
+  ok?: boolean;
+  local_project_folders?: boolean;
+  local_project_folders_enabled?: boolean;
+  sandbox_mode?: string;
+  async_review_enabled?: boolean;
+  tex_compile_available?: boolean;
+  pdf_render_available?: boolean;
+  [key: string]: unknown;
+};
+export type LatexCompileResult = {
+  ok: boolean;
+  log?: string;
+  pdf_artifact?: { id?: string; artifact_id?: string; version_id?: string; filename?: string };
+  error?: string;
+};
 export type Paragraph = { index: number; style?: string; text: string; citation_count?: number; citations?: unknown[] };
 export type PdfPage = { page_number: number; text: string; char_count?: number };
 export type PdfMatch = { page_number: number; start?: number; end?: number; text?: string; quote?: string };
@@ -462,15 +479,7 @@ function send<T>(path: string, body: object, method: Method = "POST", query?: Qu
 export const osd = {
   aside: createAsideApi(request),
   health: (signal?: AbortSignal) => get<{ ok: boolean; product: string; version: string }>("/health", signal),
-  capabilities: (signal?: AbortSignal) =>
-    get<{
-      ok?: boolean;
-      local_project_folders?: boolean;
-      local_project_folders_enabled?: boolean;
-      sandbox_mode?: string;
-      async_review_enabled?: boolean;
-      [key: string]: unknown;
-    }>("/capabilities", signal),
+  capabilities: (signal?: AbortSignal) => get<OsdCapabilities>("/capabilities", signal),
   models: {
     catalog: (signal?: AbortSignal) => get<{ catalog: Vendor[] }>("/models/catalog", signal),
     chatgptPlan: (signal?: AbortSignal) => get<ChatGPTPlanStatus>("/models/chatgpt-plan", signal),
@@ -559,8 +568,27 @@ export const osd = {
   docs: {
     inspectDocx: (body: DocumentInput) => send<{ paragraphs: Paragraph[] }>("/docs/docx/inspect", body),
     previewDocx: (body: DocumentInput) => send<{ html: string }>("/docs/docx/preview-html", body),
-    editDocx: (body: DocumentInput & { edits: Record<number, string>; dst_path?: string; allow_heavy_rewrite?: boolean }) =>
-      send<{ ok?: boolean; path?: string; output_path?: string }>("/docs/docx/edit", body),
+    editDocx: (body: DocumentInput & {
+      edits: Record<number, string>;
+      dst_path?: string;
+      allow_heavy_rewrite?: boolean;
+      expected_version_id?: string;
+      in_place?: boolean;
+    }) =>
+      send<{ ok?: boolean; path?: string; output_path?: string; version_id?: string }>("/docs/docx/edit", body),
+    compileLatex: (body: DocumentInput & { source?: string }) =>
+      send<LatexCompileResult>("/docs/latex/compile", body),
+    pdfPageImageUrl: (doc: DocumentInput, page: number, scale?: number): string => {
+      const params = new URLSearchParams();
+      params.set("path", doc.path);
+      params.set("page", String(page));
+      if (doc.artifact_id != null && doc.artifact_id !== "") params.set("artifact_id", doc.artifact_id);
+      if (doc.version_id != null && doc.version_id !== "") params.set("version_id", doc.version_id);
+      if (doc.session_id != null && doc.session_id !== "") params.set("session_id", doc.session_id);
+      if (doc.project_id != null && doc.project_id !== "") params.set("project_id", doc.project_id);
+      if (scale != null) params.set("scale", String(scale));
+      return `/api/v1/osd/docs/pdf/page-image?${params.toString()}`;
+    },
     pdfPages: (body: DocumentInput) => send<{ pages: PdfPage[] }>("/docs/pdf/pages", body),
     findPdfQuote: (body: DocumentInput & { quote: string }) =>
       send<{ matches?: PdfMatch[]; found?: boolean; page_number?: number }>("/docs/pdf/find-quote", body),
@@ -608,3 +636,34 @@ export const osd = {
       ),
   },
 };
+
+/**
+ * Capabilities are stable for a page load, so viewers share one request.
+ * Keyed by the fetch function as well so a test that stubs global fetch per
+ * case cannot inherit an earlier answer; failures are not cached.
+ */
+const CAPABILITIES_TTL_MS = 60_000;
+let capabilitiesCache: {
+  fetchRef: typeof fetch | undefined;
+  at: number;
+  promise: Promise<OsdCapabilities>;
+} | null = null;
+
+export function cachedCapabilities(): Promise<OsdCapabilities> {
+  const fetchRef = typeof fetch === "function" ? fetch : undefined;
+  const now = Date.now();
+  if (capabilitiesCache && capabilitiesCache.fetchRef === fetchRef
+    && now - capabilitiesCache.at < CAPABILITIES_TTL_MS) {
+    return capabilitiesCache.promise;
+  }
+  const promise = osd.capabilities().catch((error: unknown) => {
+    if (capabilitiesCache?.promise === promise) capabilitiesCache = null;
+    throw error;
+  });
+  capabilitiesCache = { fetchRef, at: now, promise };
+  return promise;
+}
+
+export function resetCapabilitiesCache(): void {
+  capabilitiesCache = null;
+}

@@ -7,7 +7,8 @@ import { currentId } from "../stores/session";
 import { resetStoreFields } from "../stores/signal-field";
 import { filesT, readFailureText } from "../features/artifacts/copy";
 import { abortPreviewReads, beginPreviewRead } from "../features/artifacts/api";
-import { formatDockingViewPrompt, MOL_VENDOR_SRC, molRetheme, molTeardown, molecule } from "./mol";
+import { formatDockingViewPrompt, forgetMolViews, MOL_VENDOR_SRC, molRetheme, molTeardown, molViewFor, molecule, rememberMolView } from "./mol";
+import { clearComposerStructuredRefs, composerStructuredRefs } from "../features/send/composer-context";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const artifactsDir = join(here, "../features/artifacts");
@@ -406,5 +407,169 @@ describe("3Dmol viewer lifetimes (AUDIT A37)", () => {
     expect(views.filter((view) => walk(second).includes(view))).toHaveLength(1);
     expect(views.filter((view) => walk(first).includes(view))).toHaveLength(1);
     expect(fetch).toHaveBeenCalledTimes(2);
+  });
+});
+
+/* ─── Wave 3A: per-artifact view/style persistence + mol: structured refs ─── */
+
+describe("3Dmol view persistence (Wave 3A)", () => {
+  class FakeNode {
+    children: FakeNode[] = [];
+    parent: FakeNode | null = null;
+    page = false;
+    className = "";
+    textContent = "";
+    style: Record<string, string> = {};
+    attrs: Record<string, string> = {};
+    onclick: (() => void) | null = null;
+    constructor(readonly tagName = "div") {}
+    get isConnected(): boolean {
+      return this.page || (!!this.parent && this.parent.isConnected);
+    }
+    set innerHTML(_value: string) {
+      for (const child of this.children) child.parent = null;
+      this.children = [];
+    }
+    replaceChildren(...nodes: unknown[]): void {
+      this.innerHTML = "";
+      for (const node of nodes) this.appendChild(node as never);
+    }
+    appendChild(child: FakeNode): FakeNode {
+      child.parent = this;
+      this.children.push(child);
+      return child;
+    }
+    setAttribute(name: string, value: string): void {
+      this.attrs[name] = value;
+    }
+    getAttribute(name: string): string | null {
+      return this.attrs[name] ?? null;
+    }
+    remove(): void {
+      if (this.parent) this.parent.children = this.parent.children.filter((node) => node !== this);
+      this.parent = null;
+    }
+    contains(other: FakeNode): boolean {
+      return this === other || this.children.some((child) => child.contains(other));
+    }
+    querySelector(): FakeNode | null {
+      return this.children.find((node) => node.tagName === "canvas") ?? null;
+    }
+  }
+  const walk = (node: FakeNode): FakeNode[] => [node, ...node.children.flatMap(walk)];
+  const host = (node: FakeNode) => node as unknown as HTMLElement;
+
+  const atoms = [
+    { atom: "CA", resn: "ALA", resi: 1, chain: "A", hetflag: false, x: 0, y: 0, z: 0 },
+    { atom: "CA", resn: "GLY", resi: 2, chain: "B", hetflag: false, x: 1, y: 1, z: 1 },
+  ];
+
+  function setupViewer() {
+    resetStoreFields();
+    forgetMolViews();
+    const head = new FakeNode("head");
+    head.page = true;
+    vi.stubGlobal("document", { head, createElement: (tag: string) => new FakeNode(tag) });
+    const setView = vi.fn();
+    const zoomTo = vi.fn();
+    const viewer = {
+      addModel: () => ({ selectedAtoms: () => atoms }),
+      setStyle: vi.fn(),
+      removeAllSurfaces: vi.fn(),
+      setClickable: vi.fn(),
+      addLabel: vi.fn(),
+      removeAllLabels: vi.fn(),
+      render: vi.fn(),
+      clear: vi.fn(),
+      getView: () => [2, 4, 6],
+      setView,
+      zoomTo,
+      getRenderer: () => ({ getContext: () => null }),
+    };
+    vi.stubGlobal("$3Dmol", { createViewer: () => viewer });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("ATOM      1  CA  ALA A   1\n")));
+    return { viewer, setView, zoomTo };
+  }
+
+  afterEach(() => {
+    abortPreviewReads();
+    molTeardown();
+    forgetMolViews();
+    vi.unstubAllGlobals();
+    resetStoreFields();
+  });
+
+  it("captures the view on teardown and restores style, chains and camera on reopen", async () => {
+    const { setView, zoomTo } = setupViewer();
+    const page = new FakeNode();
+    page.page = true;
+    const container = page.appendChild(new FakeNode());
+    const art = { id: "m1", filename: "kinase.pdb", version_id: "v1" };
+    molecule(host(container), "/kinase.pdb", "kinase.pdb", art);
+    await vi.waitFor(() => expect(zoomTo).toHaveBeenCalledTimes(1));
+    expect(setView).not.toHaveBeenCalled();
+
+    // The user picks a style and hides chain A.
+    walk(container).find((node) => node.textContent === "Stick")!.onclick!();
+    const chainA = walk(container).find((node) => node.textContent === "链 A")!;
+    chainA.onclick!();
+
+    molTeardown(host(container));
+    const saved = molViewFor("m1")!;
+    expect(saved.camera).toEqual([2, 4, 6]);
+    expect(saved.style).toBe("stick");
+    expect(saved.chosenStyle).toBe(true);
+    expect(saved.hiddenChains).toEqual(["A"]);
+
+    // Reopen: the saved view is restored, not the first-open default.
+    const reopened = page.appendChild(new FakeNode());
+    molecule(host(reopened), "/kinase.pdb", "kinase.pdb", art);
+    await vi.waitFor(() => expect(setView).toHaveBeenCalledWith([2, 4, 6]));
+    expect(zoomTo).toHaveBeenCalledTimes(1);
+    expect(walk(reopened).find((node) => node.textContent === "Stick")!.className).toContain("on");
+    const restoredChain = walk(reopened).find((node) => node.textContent === "链 A")!;
+    expect(restoredChain.getAttribute("aria-pressed")).toBe("false");
+    expect(walk(reopened).find((node) => node.textContent === "链 B")!.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("capture quotes the camera into the composer AND attaches a mol: structured chip", async () => {
+    const { zoomTo } = setupViewer();
+    const page = new FakeNode();
+    page.page = true;
+    const container = page.appendChild(new FakeNode());
+    const composer = { value: "", focus: vi.fn(), dispatchEvent: vi.fn() };
+    vi.stubGlobal("document", {
+      ...(globalThis.document as object),
+      head: new FakeNode("head"),
+      createElement: (tag: string) => new FakeNode(tag),
+      getElementById: (id: string) => (id === "composer" ? composer : null),
+      querySelector: () => null,
+    });
+    const art = { id: "pose1", filename: "pose.pdb", version_id: "v9" };
+    molecule(host(container), "/pose.pdb", "pose.pdb", art);
+    // The capture button exists before the scene boots; wait for the boot
+    // itself (first open, no saved camera → zoomTo) before clicking it.
+    await vi.waitFor(() => expect(zoomTo).toHaveBeenCalledTimes(1));
+    walk(container).find((node) => node.className === "mol-capture")!.onclick!();
+    expect(composer.value).toContain("[2,4,6]");
+    const refs = composerStructuredRefs.value;
+    expect(refs).toHaveLength(1);
+    expect(refs[0]).toMatchObject({
+      artifact_id: "pose1",
+      version_id: "v9",
+      filename: "pose.pdb",
+    });
+    expect(refs[0]!.locator).toMatchObject({ kind: "mol", view: [2, 4, 6] });
+    clearComposerStructuredRefs();
+  });
+
+  it("the cache is bounded and oldest entries drop first", () => {
+    for (let i = 0; i < 30; i += 1) rememberMolView(`art-${i}`, { style: "cartoon" });
+    expect(molViewFor("art-0")).toBeUndefined();
+    expect(molViewFor("art-5")).toBeUndefined();
+    expect(molViewFor("art-6")).toBeDefined();
+    expect(molViewFor("art-29")).toBeDefined();
+    forgetMolViews();
+    expect(molViewFor("art-29")).toBeUndefined();
   });
 });

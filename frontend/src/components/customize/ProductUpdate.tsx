@@ -4,11 +4,17 @@ import { LANG } from "../../i18n";
 import { api, ApiError } from "../../features/customize/api";
 import { CustRow } from "./ui";
 
-import { productUpdateStatus, type ProductUpdateStatus as UpdateStatus } from "../../features/customize/product-update";
+import {
+  productUpdateStatus,
+  useProductUpdateChecks,
+  type ProductUpdateStatus as UpdateStatus,
+} from "../../features/customize/product-update";
+import { HelpFaq } from "../onboarding/HelpFaq";
 
 const WAITING = new Set(["updating", "applying", "pending", "restarting", "queued"]);
 
 export function ProductUpdate() {
+  useProductUpdateChecks();
   const [status, setStatus] = useState<UpdateStatus | undefined>(productUpdateStatus.value);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -99,14 +105,17 @@ export function ProductUpdate() {
     : status?.status === "unconfigured" ? (zh ? "尚未设置本机更新源" : "Local update source is not configured")
     : WAITING.has(status?.status ?? "") ? (zh ? "正在更新…" : "Updating…")
     : (zh ? "自动检查本机发布版本" : "Checks local releases automatically");
-  return <section id="osd-product-update" aria-label={zh ? "版本与更新" : "Version and updates"}>
-    <CustRow name={zh ? "版本与更新" : "Version and updates"} desc={status?.running_version ? `OpenSciDesk ${status.running_version}` : "OpenSciDesk"} />
-    <p class="cust-sub" role="status">{label}{status?.latest_version && status.latest_version !== status.running_version ? ` · ${status.latest_version}` : ""}</p>
-    {error && <p class="timeline-error" role="alert">{error}</p>}
-    <div class="osd-actions">
-      <button type="button" class="outline-btn small" disabled={busy} onClick={() => setCheck((value) => value + 1)}>{zh ? "检查更新" : "Check for updates"}</button>
-      {status?.can_apply === true && <button type="button" class="osd-primary" disabled={busy || (Boolean(error) && status.status !== "failed")} onClick={() => void apply()}>{busy ? (zh ? "正在更新…" : "Updating…") : (zh ? "更新并重启" : "Update and restart")}</button>}
-      {changed && <button type="button" class="outline-btn small" onClick={() => window.location.reload()}>{zh ? "刷新页面" : "Reload page"}</button>}
-    </div>
-  </section>;
+  return <>
+    <section id="osd-product-update" aria-label={zh ? "版本与更新" : "Version and updates"}>
+      <CustRow name={zh ? "版本与更新" : "Version and updates"} desc={status?.running_version ? `OpenSciDesk ${status.running_version}` : "OpenSciDesk"} />
+      <p class="cust-sub" role="status">{label}{status?.latest_version && status.latest_version !== status.running_version ? ` · ${status.latest_version}` : ""}</p>
+      {error && <p class="timeline-error" role="alert">{error}</p>}
+      <div class="osd-actions">
+        <button type="button" class="outline-btn small" disabled={busy} onClick={() => setCheck((value) => value + 1)}>{zh ? "检查更新" : "Check for updates"}</button>
+        {status?.can_apply === true && <button type="button" class="osd-primary" disabled={busy || (Boolean(error) && status.status !== "failed")} onClick={() => void apply()}>{busy ? (zh ? "正在更新…" : "Updating…") : (zh ? "更新并重启" : "Update and restart")}</button>}
+        {changed && <button type="button" class="outline-btn small" onClick={() => window.location.reload()}>{zh ? "刷新页面" : "Reload page"}</button>}
+      </div>
+    </section>
+    {status?.status !== "unconfigured" && <HelpFaq topics={["updates"]} />}
+  </>;
 }

@@ -151,10 +151,27 @@ export function upsertArtifactFromEvent(m: WsMessage): Record<string, unknown> |
     const rec = item as { id?: unknown; artifact_id?: unknown };
     return rec.id === id || rec.artifact_id === id;
   });
+  const priorRow = idx >= 0 ? (rows[idx] as Record<string, unknown>) : null;
   artifactsSignal.value = idx >= 0
     ? rows.map((item, at) => (at === idx ? { ...(item as object), ...row } : item))
     : [...rows, row];
-  _artBust.value = { ..._artBust.value, [id]: row.version_id || String(Date.now()) };
+  // Version/checksum events change bytes and need a fresh cache-bust token;
+  // versionless events are metadata refreshes and must not churn URLs.
+  const nextVersion =
+    row.version_id != null && String(row.version_id) !== ""
+      ? String(row.version_id)
+      : row.checksum != null && String(row.checksum) !== ""
+        ? String(row.checksum)
+        : "";
+  if (nextVersion) {
+    const priorVersion = priorRow
+      ? String(priorRow.version_id ?? priorRow.checksum ?? "")
+      : "";
+    const priorBust = (_artBust.value || {})[id];
+    if (priorBust !== nextVersion || priorVersion !== nextVersion) {
+      _artBust.value = { ..._artBust.value, [id]: nextVersion };
+    }
+  }
   const fn = String(row.filename || "");
   const tbl = _tbl.value;
   const base = fn.split("/").pop();

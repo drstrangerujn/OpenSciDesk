@@ -19,8 +19,14 @@ vi.mock("preact/hooks", () => ({
 vi.mock("../../features/sessions/boot", () => ({ bindWorkbench: () => Promise.resolve() }));
 vi.mock("../../features/artifacts/boot", () => ({ finishArtifactsBoot: () => undefined }));
 vi.mock("../../features/messages/components", () => ({ HistoryLoadStatus: () => null }));
-vi.mock("./ModelSelect", () => ({ ModelSelect: () => null, EffortSelect: () => null }));
+const modelSelectMock = vi.hoisted(() => ({
+  ModelSelect: () => null,
+  EffortSelect: () => null,
+}));
+vi.mock("./ModelSelect", () => modelSelectMock);
 
+import { setCustomizeExpertMode } from "../../features/customize/state";
+import { ModelSelect, EffortSelect } from "./ModelSelect";
 import { Shell } from "./Shell";
 
 type VNode = { type?: unknown; props?: Record<string, unknown> & { children?: unknown } };
@@ -64,7 +70,33 @@ function paintAt(pathname: string): unknown {
   return Shell();
 }
 
+function someNode(tree: unknown, test: (node: VNode) => boolean): boolean {
+  if (Array.isArray(tree)) return tree.some((child) => someNode(child, test));
+  if (!tree || typeof tree !== "object") return false;
+  const node = tree as VNode;
+  if (test(node)) return true;
+  return someNode(node.props?.children, test);
+}
+
+function countType(tree: unknown, type: unknown): number {
+  if (Array.isArray(tree)) return tree.reduce((sum, child) => sum + countType(child, type), 0);
+  if (!tree || typeof tree !== "object") return 0;
+  const node = tree as VNode;
+  return (node.type === type ? 1 : 0) + countType(node.props?.children, type);
+}
+
+/** Lazy components from preact/compat carry `displayName: "Lazy"`. */
+function countLazy(tree: unknown): number {
+  if (Array.isArray(tree)) return tree.reduce((sum, child) => sum + countLazy(child), 0);
+  if (!tree || typeof tree !== "object") return 0;
+  const node = tree as VNode;
+  const type = node.type as { displayName?: string } | undefined;
+  return (typeof node.type === "function" && type?.displayName === "Lazy" ? 1 : 0)
+    + countLazy(node.props?.children);
+}
+
 afterEach(() => {
+  setCustomizeExpertMode(false);
   vi.unstubAllGlobals();
 });
 
@@ -121,5 +153,38 @@ describe("the Shell before the first route", () => {
       expect(classes(byId(tree, "workspace"))).toContain("hidden");
       expect(byId(tree, "route-loading")?.props?.hidden).toBe(true);
     }
+  });
+});
+
+describe("research-focused Shell pruning", () => {
+  it("keeps decorative and migration clutter out of Simple mode", () => {
+    const tree = paintAt("/");
+    for (const id of [
+      "dash-import-operon", "osd-archive-btn", "dash-running-count", "dash-running",
+      "settings-gear", "ws-theme",
+    ]) {
+      expect(byId(tree, id), id).toBeNull();
+    }
+    for (const selector of [".wm-beta", ".lang-seg", ".side-foot"]) {
+      const cls = selector.slice(1);
+      expect(someNode(tree, (node) => classes(node).includes(cls)), selector).toBe(false);
+    }
+    expect(countLazy(tree)).toBe(0);
+    expect(countType(tree, EffortSelect)).toBe(0);
+    expect(countType(tree, ModelSelect)).toBe(1);
+  });
+
+  it("reveals the Expert-only dashboard, archive and effort controls without restoring duplicate chrome", () => {
+    setCustomizeExpertMode(true);
+    const tree = paintAt("/");
+    expect(byId(tree, "dash-import-operon")).not.toBeNull();
+    expect(byId(tree, "osd-archive-btn")).not.toBeNull();
+    expect(countLazy(tree)).toBe(1);
+    expect(countType(tree, EffortSelect)).toBe(1);
+    expect(countType(tree, ModelSelect)).toBe(1);
+    for (const id of ["settings-gear", "ws-theme", "dash-running-count", "dash-running"]) {
+      expect(byId(tree, id), id).toBeNull();
+    }
+    expect(someNode(tree, (node) => classes(node).includes("lang-seg"))).toBe(false);
   });
 });

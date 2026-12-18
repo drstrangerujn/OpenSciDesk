@@ -1,6 +1,10 @@
 //! Navigation policy: decide which URLs stay inside the WebView and which are
 //! handed to the system default browser.
 
+use std::collections::VecDeque;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
 /// Parsed pieces of an absolute `http`/`https` URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpUrlParts {
@@ -28,10 +32,17 @@ pub fn url_scheme(url: &str) -> Option<String> {
     Some(scheme.to_ascii_lowercase())
 }
 
+fn strip_tabs_newlines(url: &str) -> String {
+    url.chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect()
+}
+
 /// Split an absolute `http`/`https` URL. Returns `None` for other schemes or
 /// malformed authorities (empty host, invalid port).
 pub fn split_http_url(url: &str) -> Option<HttpUrlParts> {
-    let url = url.trim();
+    let cleaned = strip_tabs_newlines(url);
+    let url = cleaned.trim();
     let scheme = url_scheme(url)?;
     let default_port = match scheme.as_str() {
         "http" => 80,
@@ -39,7 +50,8 @@ pub fn split_http_url(url: &str) -> Option<HttpUrlParts> {
         _ => return None,
     };
     let after = url[scheme.len() + 1..].strip_prefix("//")?;
-    let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    // WHATWG treats backslash as an authority terminator for special schemes.
+    let end = after.find(['/', '?', '#', '\\']).unwrap_or(after.len());
     let authority = &after[..end];
     let rest = after[end..].to_string();
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
@@ -80,7 +92,10 @@ pub fn split_http_url(url: &str) -> Option<HttpUrlParts> {
 /// `about:`, `data:` and `blob:` URLs stay inside. `http(s)` URLs stay inside
 /// only when the host matches one of `allowed_hosts` (case-insensitive) and the
 /// effective port equals `app_port`. Everything else is external.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 pub fn is_external_url(url: &str, allowed_hosts: &[&str], app_port: u16) -> bool {
+    let cleaned = strip_tabs_newlines(url);
+    let url = cleaned.trim();
     let Some(scheme) = url_scheme(url) else {
         // Relative or empty URLs are resolved by the WebView against the page.
         return false;
@@ -101,23 +116,95 @@ pub fn is_external_url(url: &str, allowed_hosts: &[&str], app_port: u16) -> bool
     }
 }
 
-/// True when an external URL may be handed to the OS opener. Script and local
-/// file schemes are never forwarded, to avoid executing content from a page.
+/// Parse `OPENSCIDESK_EXTERNAL_SCHEMES` (comma/semicolon/whitespace separated).
+pub fn external_schemes_from_env() -> Vec<String> {
+    let Some(spec) = crate::config::env_first(&["OPENSCIDESK_EXTERNAL_SCHEMES"]) else {
+        return Vec::new();
+    };
+    parse_external_schemes(&spec)
+}
+
+fn parse_external_schemes(spec: &str) -> Vec<String> {
+    spec.split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| url_scheme(&format!("{s}:")))
+        .collect()
+}
+
+/// Strict external-opener allowlist: `https`, `http`, `mailto` and any extra
+/// schemes explicitly configured via `OPENSCIDESK_EXTERNAL_SCHEMES`.
+pub fn is_safe_to_open_externally_with(url: &str, extra_schemes: &[String]) -> bool {
+    let cleaned = strip_tabs_newlines(url);
+    let url = cleaned.trim();
+    // Network shares such as `\\host\share` have no scheme and must not be
+    // handed to the OS opener.
+    if url.starts_with("\\\\") || url.starts_with("//") {
+        return false;
+    }
+    let Some(scheme) = url_scheme(url) else {
+        return false;
+    };
+    match scheme.as_str() {
+        "https" | "http" | "mailto" => true,
+        other => extra_schemes.iter().any(|allowed| allowed == other),
+    }
+}
+
+/// True when an external URL may be handed to the OS opener.
 pub fn is_safe_to_open_externally(url: &str) -> bool {
-    !matches!(
-        url_scheme(url).as_deref(),
-        None | Some("javascript") | Some("vbscript") | Some("file")
-    )
+    let extra = external_schemes_from_env();
+    is_safe_to_open_externally_with(url, &extra)
+}
+
+/// Burst rate limiter for handing URLs to the OS.
+#[derive(Debug)]
+pub struct OpenRateLimiter {
+    max: usize,
+    window: Duration,
+    opens: Mutex<VecDeque<Instant>>,
+}
+
+impl OpenRateLimiter {
+    pub fn new(max: usize, window: Duration) -> Self {
+        Self {
+            max,
+            window,
+            opens: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    pub fn allow(&self) -> bool {
+        self.allow_at(Instant::now())
+    }
+
+    pub fn allow_at(&self, now: Instant) -> bool {
+        let mut opens = self.opens.lock().unwrap();
+        while let Some(front) = opens.front().copied() {
+            if now.saturating_duration_since(front) >= self.window {
+                opens.pop_front();
+            } else {
+                break;
+            }
+        }
+        if opens.len() >= self.max {
+            return false;
+        }
+        opens.push_back(now);
+        true
+    }
+}
+
+fn global_rate_limiter() -> &'static OpenRateLimiter {
+    static LIMITER: OnceLock<OpenRateLimiter> = OnceLock::new();
+    LIMITER.get_or_init(|| OpenRateLimiter::new(3, Duration::from_secs(5)))
 }
 
 /// Replace the host of an `http(s)` URL, keeping scheme, port and path.
+#[cfg(any(target_os = "windows", test))]
 pub fn rewrite_url_host(url: &str, new_host: &str) -> Option<String> {
     let parts = split_http_url(url)?;
-    let host = if new_host.contains(':') && !new_host.starts_with('[') {
-        format!("[{new_host}]")
-    } else {
-        new_host.to_string()
-    };
+    let host = url_host(new_host);
     let rest = if parts.rest.is_empty() { "/".to_string() } else { parts.rest };
     Some(format!("{}://{}:{}{}", parts.scheme, host, parts.port, rest))
 }
@@ -143,10 +230,14 @@ pub fn extract_http_url(output: &str) -> Option<String> {
 
 /// Open a URL in the system default handler without blocking.
 pub fn open_external(url: &str) -> Result<(), String> {
+    let redacted = crate::logging::redact_url(url);
     if !is_safe_to_open_externally(url) {
-        return Err(format!("refusing to open unsafe URL: {url}"));
+        return Err(format!("refusing to open unsafe URL: {redacted}"));
     }
-    open::that_detached(url).map_err(|e| format!("cannot open {url}: {e}"))
+    if !global_rate_limiter().allow() {
+        return Err(format!("rate limited opening external URL: {redacted}"));
+    }
+    open::that_detached(url).map_err(|e| format!("cannot open {redacted}: {e}"))
 }
 
 #[cfg(test)]
@@ -197,10 +288,76 @@ mod tests {
         assert!(is_external_url("mailto:a@b.c", HOSTS, 8760));
         assert!(is_external_url("zotero://select/items/1", HOSTS, 8760));
         assert!(is_external_url("file:///etc/passwd", HOSTS, 8760));
-        assert!(!is_safe_to_open_externally("file:///etc/passwd"));
-        assert!(!is_safe_to_open_externally("JavaScript:alert(1)"));
-        assert!(is_safe_to_open_externally("https://example.org"));
-        assert!(is_safe_to_open_externally("mailto:a@b.c"));
+        assert!(!is_safe_to_open_externally_with("file:///etc/passwd", &[]));
+        assert!(!is_safe_to_open_externally_with("JavaScript:alert(1)", &[]));
+        assert!(is_safe_to_open_externally_with("https://example.org", &[]));
+        assert!(is_safe_to_open_externally_with("mailto:a@b.c", &[]));
+    }
+
+    #[test]
+    fn external_scheme_allowlist() {
+        for refused in [
+            "ms-msdt:/id PCWDiagnostic",
+            "search-ms:query=secret",
+            "smb://server/share",
+            r"\\host\share",
+            "vscode://file/etc/passwd",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+        ] {
+            assert!(
+                !is_safe_to_open_externally_with(refused, &[]),
+                "should refuse {refused}"
+            );
+        }
+        for allowed in ["https://example.org/a", "http://example.org", "mailto:a@b.c"] {
+            assert!(
+                is_safe_to_open_externally_with(allowed, &[]),
+                "should allow {allowed}"
+            );
+        }
+        let extra = parse_external_schemes("zotero, doi");
+        assert!(is_safe_to_open_externally_with("zotero://select/1", &extra));
+        assert!(is_safe_to_open_externally_with("doi:10.1/x", &extra));
+        assert!(!is_safe_to_open_externally_with("smb://x", &extra));
+    }
+
+    #[test]
+    fn open_rate_limiter_caps_bursts() {
+        let limiter = OpenRateLimiter::new(3, Duration::from_secs(5));
+        let t0 = Instant::now();
+        assert!(limiter.allow_at(t0));
+        assert!(limiter.allow_at(t0 + Duration::from_millis(100)));
+        assert!(limiter.allow_at(t0 + Duration::from_millis(200)));
+        assert!(!limiter.allow_at(t0 + Duration::from_millis(300)));
+        assert!(!limiter.allow_at(t0 + Duration::from_millis(4999)));
+        assert!(limiter.allow_at(t0 + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn backslash_authority_is_external() {
+        assert!(is_external_url(
+            r"http://evil.com\@127.0.0.1:8760/",
+            HOSTS,
+            8760
+        ));
+        let parts = split_http_url(r"http://evil.com\@127.0.0.1:8760/").unwrap();
+        assert_eq!(parts.host, "evil.com");
+    }
+
+    #[test]
+    fn tabs_newlines_stripped() {
+        assert!(!is_external_url(
+            "http://127.0.0.1:\t8760/pa\nth",
+            HOSTS,
+            8760
+        ));
+        assert!(is_external_url(
+            "ht\tp://evil.com\r/\n@127.0.0.1:8760/",
+            HOSTS,
+            8760
+        ));
     }
 
     #[test]

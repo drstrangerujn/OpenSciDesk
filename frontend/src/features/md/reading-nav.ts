@@ -360,14 +360,15 @@ export function measureTopClearance(
   return { chromeOverlap, barStickyTop, barHeight, clearance };
 }
 
-function computeState(
-  scrollContainer: HTMLElement,
-  content: HTMLElement,
-  headings: readonly HeadingEntry[],
-  mode: ReadingNavMode,
-  surface: ReadingNavSurface,
-  clearance: number,
-): { progress: number; activeIndex: number } {
+type ScrollMetrics = {
+  scRect: ReturnType<typeof rectOf>;
+  scTop: number;
+  scrollTop: number;
+  clientHeight: number;
+  scrollHeight: number;
+};
+
+function scrollMetrics(scrollContainer: HTMLElement): ScrollMetrics {
   const rootScroller = isRootScrollContainer(scrollContainer);
   const scRect = rectOf(scrollContainer);
   const scTop = rootScroller ? 0 : scRect.top;
@@ -378,7 +379,17 @@ function computeState(
     ? (typeof window !== "undefined" ? Number(window.innerHeight) : 0) || Number(scrollContainer.clientHeight) || scRect.height || 0
     : Number(scrollContainer.clientHeight) || scRect.height || 0;
   const scrollHeight = Number(scrollContainer.scrollHeight) || 0;
+  return { scRect, scTop, scrollTop, clientHeight, scrollHeight };
+}
 
+function computeProgress(
+  scrollContainer: HTMLElement,
+  content: HTMLElement,
+  surface: ReadingNavSurface,
+  clearance: number,
+): { progress: number; metrics: ScrollMetrics } {
+  const metrics = scrollMetrics(scrollContainer);
+  const { scTop, scrollTop, clientHeight, scrollHeight } = metrics;
   let progress = 0;
   if (surface === "messages") {
     const docRect = rectOf(content);
@@ -393,6 +404,19 @@ function computeState(
     const maxScroll = Math.max(0, scrollHeight - clientHeight);
     progress = maxScroll > 0 ? clamp01(scrollTop / maxScroll) : 0;
   }
+  return { progress, metrics };
+}
+
+function computeState(
+  scrollContainer: HTMLElement,
+  content: HTMLElement,
+  headings: readonly HeadingEntry[],
+  mode: ReadingNavMode,
+  surface: ReadingNavSurface,
+  clearance: number,
+): { progress: number; activeIndex: number } {
+  const { progress, metrics } = computeProgress(scrollContainer, content, surface, clearance);
+  const { scTop, scrollTop, clientHeight, scrollHeight } = metrics;
 
   const threshold = clearance + (mode === "compact" ? 16 : 12);
   const rects = headings.map((h) => rectOf(h.element));
@@ -586,6 +610,9 @@ export function attachReadingNav(options: ReadingNavOptions): ReadingNavHandle |
   let rafId = 0;
   let jumpLockIndex = -1;
   let jumpLockUntil = 0;
+  let clearanceCache: StickyClearance | null = null;
+  let headingObserver: IntersectionObserver | null = null;
+  let observedActiveIndex = 0;
 
   const setMenuOpen = (open: boolean): void => {
     menuOpen = open;
@@ -630,12 +657,60 @@ export function attachReadingNav(options: ReadingNavOptions): ReadingNavHandle |
     return metrics;
   };
 
+  const disconnectHeadingObserver = (): void => {
+    headingObserver?.disconnect();
+    headingObserver = null;
+  };
+
+  // Track the heading at the sticky clearance line with IntersectionObserver so
+  // scroll frames only compute progress. Mode/resize/clearance refresh rebuilds
+  // the thin observation band.
+  const observeHeadings = (clearancePx: number): void => {
+    disconnectHeadingObserver();
+    if (typeof IntersectionObserver !== "function") return;
+    const rootScroller = isRootScrollContainer(scrollContainer);
+    const rect = rectOf(scrollContainer);
+    const height = rootScroller
+      ? (typeof window !== "undefined" && Number(window.innerHeight)) || rect.height || 600
+      : rect.height || Number(scrollContainer.clientHeight) || 600;
+    const topPad = Math.max(0, Math.round(clearancePx + (mode === "compact" ? 16 : 12)));
+    const bottomPad = Math.max(0, Math.round(height - topPad - 1));
+    try {
+      headingObserver = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            const index = headings.findIndex((entryHeading) => entryHeading.element === entry.target);
+            if (index >= 0) observedActiveIndex = index;
+          }
+        },
+        {
+          root: rootScroller ? null : scrollContainer,
+          rootMargin: `-${topPad}px 0px -${bottomPad}px 0px`,
+          threshold: 0,
+        },
+      );
+      headings.forEach((entryHeading) => headingObserver?.observe(entryHeading.element));
+    } catch {
+      headingObserver = null;
+    }
+  };
+
+  const refreshClearance = (): StickyClearance => {
+    clearanceCache = syncStickyMetrics();
+    observeHeadings(clearanceCache.clearance);
+    return clearanceCache;
+  };
+
+  const currentClearance = (): StickyClearance => clearanceCache ?? refreshClearance();
+
   const jumpTo = (index: number): void => {
     if (disposed) return;
     const entry = headings[index];
     if (!entry) return;
     setMenuOpen(false);
-    const metrics = syncStickyMetrics();
+    const metrics = currentClearance();
+    observedActiveIndex = index;
     jumpLockIndex = index;
     jumpLockUntil = mode === "compact" || prefersReducedMotion() ? 0 : performance.now() + 450;
     applyActiveAndProgress(index, progress);
@@ -713,18 +788,32 @@ export function attachReadingNav(options: ReadingNavOptions): ReadingNavHandle |
     if (nextMode !== mode) {
       mode = nextMode;
       applyVisibility();
+      clearanceCache = null;
     }
-    const metrics = syncStickyMetrics();
-    const next = computeState(scrollContainer, content, headings, mode, surface, metrics.clearance);
+    const metrics = currentClearance();
+    let nextActive: number;
+    let nextProgress: number;
+    if (headingObserver) {
+      const computed = computeProgress(scrollContainer, content, surface, metrics.clearance);
+      nextProgress = computed.progress;
+      nextActive = observedActiveIndex;
+      const { scrollTop, clientHeight, scrollHeight } = computed.metrics;
+      const atBottom = scrollHeight > 0 && clientHeight > 0 && scrollTop + clientHeight >= scrollHeight - 4;
+      if (atBottom && headings.length > 0 && surface !== "messages") nextActive = headings.length - 1;
+    } else {
+      const next = computeState(scrollContainer, content, headings, mode, surface, metrics.clearance);
+      nextActive = next.activeIndex;
+      nextProgress = next.progress;
+    }
     const keepLocked =
       jumpLockIndex >= 0 &&
-      next.activeIndex !== jumpLockIndex &&
+      nextActive !== jumpLockIndex &&
       performance.now() < jumpLockUntil;
     if (!keepLocked) {
       jumpLockIndex = -1;
       jumpLockUntil = 0;
     }
-    applyActiveAndProgress(keepLocked ? jumpLockIndex : next.activeIndex, next.progress);
+    applyActiveAndProgress(keepLocked ? jumpLockIndex : nextActive, nextProgress);
   };
 
   const scheduleMeasure = (): void => {
@@ -740,6 +829,7 @@ export function attachReadingNav(options: ReadingNavOptions): ReadingNavHandle |
     scheduleMeasure();
   };
   const onResize = (): void => {
+    clearanceCache = null;
     scheduleMeasure();
   };
   const onDocClick = (event: Event): void => {
@@ -774,7 +864,10 @@ export function attachReadingNav(options: ReadingNavOptions): ReadingNavHandle |
   let resizeObserver: ResizeObserver | null = null;
   if (typeof ResizeObserver === "function") {
     try {
-      resizeObserver = new ResizeObserver(() => scheduleMeasure());
+      resizeObserver = new ResizeObserver(() => {
+        clearanceCache = null;
+        scheduleMeasure();
+      });
       resizeObserver.observe(shell);
       if (scrollContainer !== shell) resizeObserver.observe(scrollContainer);
     } catch {
@@ -827,6 +920,7 @@ export function attachReadingNav(options: ReadingNavOptions): ReadingNavHandle |
     }
     resizeObserver?.disconnect();
     resizeObserver = null;
+    disconnectHeadingObserver();
     signal?.removeEventListener("abort", onAbort);
     compactBar.remove();
     rail.remove();

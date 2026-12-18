@@ -142,6 +142,11 @@ def _heatmap_payload(
         " AND COALESCE(a.project_id, f.project_id) = ?" if scope_pid is not None else ""
     )
 
+    # The dashboard answers a bounded window (``weeks``, at most 53), so the
+    # aggregation queries get the same lower bound the day drill-down already
+    # applies: without it every heatmap render scanned all-time history.
+    start_ms, start_s = _heatmap_window_start(weeks)
+
     # Top projects always reflect all visible projects so the ranking drawer works
     # regardless of which project filter is active in the heatmap.
     proj_totals: dict[str, dict[str, Any]] = {}
@@ -170,86 +175,101 @@ def _heatmap_payload(
 
     with store._lock:
         conn = store._conn
-        for tbl_expr, field in (
+        for table_alias, join_on, col_expr, field in (
             (
-                f"SELECT {_day_expr('m.created_at')} AS d, COUNT(*) AS c "
-                f"FROM messages m JOIN frames f ON f.frame_id = m.root_frame_id "
-                f"WHERE m.created_at IS NOT NULL{pid_clause}{vis_clause} GROUP BY d",
+                "messages m",
+                "JOIN frames f ON f.frame_id = m.root_frame_id",
+                "m.created_at",
                 "messages",
             ),
             (
-                f"SELECT {_day_expr('s.created_at')} AS d, COUNT(*) AS c "
-                f"FROM frame_steps s JOIN frames f ON f.frame_id = s.frame_id "
-                f"WHERE s.created_at IS NOT NULL{pid_clause}{vis_clause} GROUP BY d",
+                "frame_steps s",
+                "JOIN frames f ON f.frame_id = s.frame_id",
+                "s.created_at",
                 "steps",
             ),
             (
-                f"SELECT {_day_expr('g.created_at')} AS d, COUNT(*) AS c "
-                f"FROM action_groups g JOIN frames f ON f.frame_id = g.root_frame_id "
-                f"WHERE g.created_at IS NOT NULL{pid_clause}{vis_clause} GROUP BY d",
+                "action_groups g",
+                "JOIN frames f ON f.frame_id = g.root_frame_id",
+                "g.created_at",
                 "actions",
             ),
         ):
-            for row in conn.execute(tbl_expr, [*pid_params, *vis_params]):
+            pred, pred_params = _window_start_pred(col_expr, start_ms, start_s)
+            sql = (
+                f"SELECT {_day_expr(col_expr)} AS d, COUNT(*) AS c "
+                f"FROM {table_alias} "
+                f"{join_on} "
+                f"WHERE {col_expr} IS NOT NULL AND {pred}{pid_clause}{vis_clause} GROUP BY d"
+            )
+            for row in conn.execute(sql, [*pred_params, *pid_params, *vis_params]):
                 bump(row[0], field, row[1])
 
+        art_pred, art_pred_params = _window_start_pred(
+            "a.created_at", start_ms, start_s
+        )
         art_sql = (
             f"SELECT {_day_expr('a.created_at')} AS d, COUNT(*) AS c "
             f"FROM artifacts a LEFT JOIN frames f ON f.frame_id = a.root_frame_id "
-            f"WHERE a.created_at IS NOT NULL{art_pid_clause}{art_vis_clause} GROUP BY d"
+            f"WHERE a.created_at IS NOT NULL AND {art_pred}{art_pid_clause}{art_vis_clause} GROUP BY d"
         )
-        for row in conn.execute(art_sql, [*pid_params, *art_vis_params]):
+        for row in conn.execute(art_sql, [*art_pred_params, *pid_params, *art_vis_params]):
             bump(row[0], "artifacts", row[1])
 
-        for sql_proj, field in (
+        for table_alias, join_on, col_expr, field in (
             (
-                f"SELECT p.project_id, p.name, COUNT(*) AS c "
-                f"FROM messages m "
-                f"JOIN frames f ON f.frame_id = m.root_frame_id "
-                f"JOIN projects p ON p.project_id = f.project_id "
-                f"WHERE m.created_at IS NOT NULL{vis_clause} "
-                f"GROUP BY p.project_id",
+                "messages m",
+                "JOIN frames f ON f.frame_id = m.root_frame_id",
+                "m.created_at",
                 "messages",
             ),
             (
-                f"SELECT p.project_id, p.name, COUNT(*) AS c "
-                f"FROM frame_steps s "
-                f"JOIN frames f ON f.frame_id = s.frame_id "
-                f"JOIN projects p ON p.project_id = f.project_id "
-                f"WHERE s.created_at IS NOT NULL{vis_clause} "
-                f"GROUP BY p.project_id",
+                "frame_steps s",
+                "JOIN frames f ON f.frame_id = s.frame_id",
+                "s.created_at",
                 "steps",
             ),
             (
-                f"SELECT p.project_id, p.name, COUNT(*) AS c "
-                f"FROM action_groups g "
-                f"JOIN frames f ON f.frame_id = g.root_frame_id "
-                f"JOIN projects p ON p.project_id = f.project_id "
-                f"WHERE g.created_at IS NOT NULL{vis_clause} "
-                f"GROUP BY p.project_id",
+                "action_groups g",
+                "JOIN frames f ON f.frame_id = g.root_frame_id",
+                "g.created_at",
                 "actions",
             ),
-            (
-                f"SELECT p.project_id, p.name, COUNT(DISTINCT f.frame_id) AS c "
-                f"FROM frames f "
-                f"JOIN projects p ON p.project_id = f.project_id "
-                f"WHERE f.parent_id IS NULL{vis_clause} "
-                f"GROUP BY p.project_id",
-                "sessions",
-            ),
         ):
-            for row in conn.execute(sql_proj, vis_params):
+            pred, pred_params = _window_start_pred(col_expr, start_ms, start_s)
+            sql = (
+                f"SELECT p.project_id, p.name, COUNT(*) AS c "
+                f"FROM {table_alias} "
+                f"{join_on} "
+                f"JOIN projects p ON p.project_id = f.project_id "
+                f"WHERE {col_expr} IS NOT NULL AND {pred}{vis_clause} "
+                f"GROUP BY p.project_id"
+            )
+            for row in conn.execute(sql, [*pred_params, *vis_params]):
                 bump_proj(row[0], row[1], field, row[2])
 
+        sessions_proj_sql = (
+            f"SELECT p.project_id, p.name, COUNT(DISTINCT f.frame_id) AS c "
+            f"FROM frames f "
+            f"JOIN projects p ON p.project_id = f.project_id "
+            f"WHERE f.parent_id IS NULL{vis_clause} "
+            f"GROUP BY p.project_id"
+        )
+        for row in conn.execute(sessions_proj_sql, vis_params):
+            bump_proj(row[0], row[1], "sessions", row[2])
+
+        art_pred, art_pred_params = _window_start_pred(
+            "a.created_at", start_ms, start_s
+        )
         art_proj_sql = (
             f"SELECT p.project_id, p.name, COUNT(*) AS c "
             f"FROM artifacts a "
             f"LEFT JOIN frames f ON f.frame_id = a.root_frame_id "
             f"JOIN projects p ON p.project_id = COALESCE(a.project_id, f.project_id) "
-            f"WHERE a.created_at IS NOT NULL{art_vis_clause} "
+            f"WHERE a.created_at IS NOT NULL AND {art_pred}{art_vis_clause} "
             f"GROUP BY p.project_id"
         )
-        for row in conn.execute(art_proj_sql, art_vis_params):
+        for row in conn.execute(art_proj_sql, [*art_pred_params, *art_vis_params]):
             bump_proj(row[0], row[1], "artifacts", row[2])
 
     today = date.today()
@@ -317,6 +337,32 @@ def _day_range_pred(col: str, start_ms: int, end_ms: int, start_s: int, end_s: i
         f"(({col} >= ? AND {col} < ?) OR ({col} < 1000000000000 AND {col} >= ? AND {col} < ?))"
     )
     return pred, [start_ms, end_ms, start_s, end_s]
+
+
+def _window_start_pred(col: str, start_ms: int, start_s: int) -> tuple[str, list[int]]:
+    """``created_at >= window_start`` in both epoch spellings.
+
+    Mirrors ``_day_range_pred``: rows store either seconds or milliseconds,
+    so the bound is expressed once per epoch. Older rows can never appear in
+    the returned window (the ``window_days`` filter drops them afterwards),
+    so the predicate only removes work the query was doing for nothing.
+    """
+
+    pred = f"(({col} >= ?) OR ({col} < 1000000000000 AND {col} >= ?))"
+    return pred, [start_ms, start_s]
+
+
+def _heatmap_window_start(weeks: int) -> tuple[int, int]:
+    """Lower epoch bounds (ms, s) for the heatmap window, from today.
+
+    Slack of two days covers the localtime conversion in ``_day_expr`` (a UTC
+    midnight near a timezone edge lands on the previous or next local day)
+    and a client clock slightly ahead of the server.
+    """
+
+    start_day = date.today() - timedelta(days=max(1, weeks) * 7 + 2)
+    start_s = int(datetime(start_day.year, start_day.month, start_day.day).timestamp())
+    return start_s * 1000, start_s
 
 
 def _day_payload(

@@ -199,4 +199,127 @@ describe("production HTML artifact preview", () => {
     expect(content.children[0]!.getAttribute("sandbox")).toBe("");
     expect(content.children).toHaveLength(2);
   });
+
+  it("coalesces concurrent grant mints for the same artifact across panes", async () => {
+    let release!: (value: Response) => void;
+    const request = vi.fn(() => new Promise<Response>((done) => { release = done; }));
+    setArtifactsFetch(request);
+    // Dock, modal and split pane open the same report while the POST is out.
+    const panes = [new FakeNode(), new FakeNode(), new FakeNode()];
+    panes.forEach((pane) => renderHtmlPreview(host(pane), { id: "report" }));
+    expect(request).toHaveBeenCalledTimes(1);
+    release(response(grant));
+    await flush();
+    for (const pane of panes) {
+      expect(pane.children[0]!.src).toBe(origin + path);
+      expect(pane.children[0]!.getAttribute("sandbox")).toBe("allow-scripts allow-same-origin");
+    }
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it("a refused grant is never cached, so the next pane retries the mint", async () => {
+    let calls = 0;
+    setArtifactsFetch(async () => {
+      calls += 1;
+      return calls === 1 ? response({ error: "refused" }, 409) : response(grant);
+    });
+    const first = new FakeNode();
+    renderHtmlPreview(host(first), { id: "report" });
+    await flush();
+    expect(first.children[0]!.src).toBe("/preview/report");
+    const second = new FakeNode();
+    renderHtmlPreview(host(second), { id: "report" });
+    await flush();
+    expect(calls).toBe(2);
+    expect(second.children[0]!.src).toBe(origin + path);
+  });
+});
+
+describe("off-screen iframe swap for a live HTML preview", () => {
+  beforeEach(() => {
+    vi.stubGlobal("location", app);
+    vi.stubGlobal("document", { createElement: (tag: string) => new FakeNode(tag) });
+    forgetGrants();
+  });
+
+  afterEach(() => {
+    setArtifactsFetch(null);
+    forgetGrants();
+    vi.unstubAllGlobals();
+  });
+
+  /** A host whose first paint already committed a frame and a caption. */
+  function liveHost(): { content: FakeNode; frame: FakeNode; note: FakeNode } {
+    const content = new FakeNode();
+    const frame = new FakeNode("iframe");
+    frame.src = origin + path;
+    frame.setAttribute("sandbox", "allow-scripts allow-same-origin");
+    frame.dataset.osdHtmlFrame = "1";
+    const note = new FakeNode("p");
+    note.className = "muted renderer-noscript";
+    note.textContent = interactive;
+    content.appendChild(frame);
+    content.appendChild(note);
+    (content as unknown as { querySelector: (sel: string) => FakeNode | null }).querySelector =
+      (sel: string) => {
+        if (sel.includes("data-osd-html-frame")) return frame.parentNode === content ? frame : null;
+        if (sel.includes("renderer-noscript")) return note;
+        return null;
+      };
+    return { content, frame, note };
+  }
+
+  it("stages the replacement off screen and swaps only once it loads", async () => {
+    const request = vi.fn(async () => response({ ...grant, path: "/sandbox/frame.2.signature/preview/report" }));
+    setArtifactsFetch(request);
+    const { content, frame, note } = liveHost();
+    renderHtmlPreview(host(content), { id: "report", version_id: "version-2", _exactVersion: true });
+    // The committed frame stays on screen while the replacement loads.
+    expect(content.children[0]).toBe(frame);
+    expect(frame.parentNode).toBe(content);
+    await flush();
+    await flush();
+    const next = content.children.find((child) => child !== frame && child.tagName === "iframe") as FakeNode | undefined;
+    expect(next).toBeDefined();
+    expect(request).toHaveBeenCalledWith(
+      "/api/v1/artifacts/report/sandbox-grant?version_id=version-2",
+      expect.objectContaining({ method: "POST" }),
+    );
+    // Revealed (no aria-hidden) and granted; the old frame is gone.
+    expect(next!.getAttribute("aria-hidden") !== "true").toBe(true);
+    expect(next!.src).toContain("/sandbox/frame.2.signature/preview/report");
+    expect(next!.getAttribute("sandbox")).toBe("allow-scripts allow-same-origin");
+    expect(frame.parentNode).toBeNull();
+    expect(note.textContent).toBe(interactive);
+    expect(content.children).toHaveLength(2);
+  });
+
+  it("keeps the committed frame when the replacement's grant is refused", async () => {
+    setArtifactsFetch(async () => response({ error: "unavailable" }, 409));
+    const { content, note } = liveHost();
+    renderHtmlPreview(host(content), { id: "report", version_id: "version-9", _exactVersion: true });
+    await flush();
+    await flush();
+    // The staged inert replacement was never granted: it swaps in as the
+    // inert document with its explanation, never as a blank frame.
+    const frames = content.children.filter((child) => child.tagName === "iframe");
+    expect(frames).toHaveLength(1);
+    expect(frames[0]!.src).toBe("/preview/version-9");
+    expect(frames[0]!.getAttribute("sandbox")).toBe("");
+    expect(note.textContent).toBe(noscript);
+  });
+
+  it("aborts the staged swap when the host was detached meanwhile", async () => {
+    let release!: (value: Response) => void;
+    setArtifactsFetch(() => new Promise<Response>((done) => { release = done; }));
+    const { content, frame, note } = liveHost();
+    renderHtmlPreview(host(content), { id: "report", version_id: "version-3", _exactVersion: true });
+    frame.remove();
+    release(response({ ...grant, path: "/sandbox/frame.3.signature/preview/report" }));
+    await flush();
+    await flush();
+    // The old frame is gone from the host, so nothing commits into it.
+    expect(content.children.filter((child) => child.tagName === "iframe")).toHaveLength(0);
+    expect(note.parentNode).toBe(content);
+  });
 });

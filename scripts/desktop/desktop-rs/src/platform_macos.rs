@@ -2,31 +2,39 @@
 //! `OpenSciDesk.app/Contents/Resources`.
 
 use crate::config::{self, Config};
+use crate::diagnostics::{self, DiagnosticsInfo};
 use crate::downloads;
 use crate::gui_common::{
     self, NavPolicy, UserEvent, MENU_BROWSER, MENU_LOGS, MENU_OPEN, MENU_QUIT, MENU_RELOAD,
+    MENU_ZOOM_IN, MENU_ZOOM_OUT, MENU_ZOOM_RESET,
 };
-use crate::logging::Logger;
-use crate::process_util::{run_with_timeout, terminate_child, CmdOutput};
+use crate::health::{self, HealthIdentity, HealthProbeResult, ProgressDeadline};
+use crate::ipc_policy::{IpcPolicy, IpcPolicyState};
+use crate::logging::{self, Logger};
+use crate::process_util::{run_with_timeout, spawn_managed, CmdOutput, ManagedChild};
 use crate::single_instance::{UnixInstance, UnixRole};
-use crate::splash::{self, Locale, SplashAction};
+use crate::splash::{self, Locale, SplashAction, SplashError, SplashState};
+use crate::startup_trace;
 use crate::url_policy;
-use muda::accelerator::{Accelerator, Code, Modifiers};
-use muda::{AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu};
+use crate::window_state::{self, MonitorRect, SavedWindowState};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tao::dpi::{LogicalSize, PhysicalPosition};
+use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder, EventLoopProxy};
 use tao::window::{Window, WindowBuilder};
-use wry::{WebView, WebViewBuilder};
+use tray_icon::menu::accelerator::{Accelerator, Code, Modifiers};
+use tray_icon::menu::{AboutMetadata, Menu, MenuItem, PredefinedMenuItem, Submenu};
+use wry::{PageLoadEvent, WebView, WebViewBuilder};
 
 const HEALTH_DEADLINE: Duration = Duration::from_secs(35);
+const HEALTH_HARD_DEADLINE: Duration = Duration::from_secs(300);
 const CLI_TIMEOUT: Duration = Duration::from_secs(20);
 const TERM_GRACE: Duration = Duration::from_secs(3);
+const SPLASH_FALLBACK: Duration = Duration::from_millis(400);
 
 /// Starts (or reuses) the bundled server and owns the managed child process.
 struct MacBackend {
@@ -34,7 +42,8 @@ struct MacBackend {
     src: PathBuf,
     config: Config,
     logger: Logger,
-    child: Mutex<Option<Child>>,
+    child: Mutex<Option<ManagedChild>>,
+    shutting_down: AtomicBool,
 }
 
 impl MacBackend {
@@ -51,10 +60,11 @@ impl MacBackend {
             config,
             logger,
             child: Mutex::new(None),
+            shutting_down: AtomicBool::new(false),
         }
     }
 
-    fn command(&self, port: u16) -> Command {
+    fn command(&self, port: u16, nonce: Option<&str>) -> Command {
         let mut cmd = Command::new(&self.python);
         let bin_dir = self.python.parent().map(Path::to_path_buf).unwrap_or_default();
         let existing = std::env::var_os("PATH")
@@ -67,18 +77,22 @@ impl MacBackend {
             .env("PYTHONPATH", &self.src)
             .env("OPENAI4S_DATA_DIR", data)
             .env("OPENSCIDESK_DATA_DIR", data)
-            .env("OPENAI4S_HOST", "127.0.0.1")
+            .env("OPENAI4S_HOST", &self.config.bind_host)
             .env("OPENAI4S_PORT", port.to_string())
             .env("OPENAI4S_KERNEL_SANDBOX", "enforce")
             .env(config::SLIM_RUNTIME_ENV, config::slim_runtime_value())
             .env("PYTHONUSERBASE", data.join("pysite"))
+            .env("PYTHONPYCACHEPREFIX", data.join("pycache"))
             .env("MPLBACKEND", "Agg")
             .current_dir(data);
+        if let Some(nonce) = nonce {
+            cmd.env("OPENSCIDESK_LAUNCH_NONCE", nonce);
+        }
         cmd
     }
 
     fn cli(&self, port: u16, sub: &str) -> Option<CmdOutput> {
-        let mut cmd = self.command(port);
+        let mut cmd = self.command(port, None);
         cmd.args(["-P", "-m", "openscidesk", sub]);
         run_with_timeout(&mut cmd, CLI_TIMEOUT).ok()
     }
@@ -93,6 +107,10 @@ impl MacBackend {
         self.config.logs_dir().join("app.out")
     }
 
+    fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+    }
+
     fn ensure_running(&self, progress: &dyn Fn(String, u8)) -> Result<String, String> {
         if !self.python.is_file() || !self.src.is_dir() {
             return Err(format!(
@@ -103,75 +121,121 @@ impl MacBackend {
         }
         std::fs::create_dir_all(self.config.logs_dir())
             .map_err(|e| format!("cannot create {}: {e}", self.config.logs_dir().display()))?;
+        let _ = std::fs::create_dir_all(self.config.data_dir.join("pycache"));
+
+        let version = config::app_version(&self.config.app_dir);
+        let nonce = health::generate_nonce();
+        let expected = HealthIdentity::expected(version, Some(&nonce));
 
         progress("Checking for a running OpenSciDesk…".into(), 10);
         let preferred = self.config.preferred_port;
-        if self.cli(preferred, "status").is_some_and(|out| out.success()) {
-            if let Some(url) = self.cli_url(preferred) {
-                let healthy = url_policy::split_http_url(&url)
-                    .is_some_and(|p| config::probe_http_health(&p.host, p.port));
-                if healthy {
-                    self.logger.log(&format!("reusing running server at {url}"));
-                    return Ok(url);
-                }
+        match health::classify_identity(&self.config.client_host, preferred, &expected) {
+            HealthProbeResult::Healthy(_) => {
+                config::save_last_port(&self.config.data_dir, preferred);
+                let url = self
+                    .cli_url(preferred)
+                    .unwrap_or_else(|| format!("http://127.0.0.1:{preferred}/"));
+                self.logger.log(&format!(
+                    "reusing running server at {}",
+                    logging::redact_url(&url)
+                ));
+                return Ok(url);
             }
+            HealthProbeResult::VersionMismatch(_) => {
+                self.logger.log("stopping stale server with mismatched version/nonce");
+                let _ = self.cli(preferred, "stop");
+            }
+            HealthProbeResult::Foreign | HealthProbeResult::Unreachable => {}
+        }
+
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err("OpenSciDesk is shutting down.".into());
         }
 
         progress("Starting OpenSciDesk server…".into(), 30);
         let port = config::allocate_loopback_port(preferred);
+        let app_out = self.app_out();
+        let _ = logging::rotate_if_larger(&app_out, logging::MAX_LOG_BYTES);
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.app_out())
-            .map_err(|e| format!("cannot open {}: {e}", self.app_out().display()))?;
+            .open(&app_out)
+            .map_err(|e| format!("cannot open {}: {e}", app_out.display()))?;
         let log_err = log.try_clone().map_err(|e| e.to_string())?;
         let port_text = port.to_string();
-        let child = self
-            .command(port)
-            .args(["-u", "-P", "-m", "openscidesk", "serve", "--no-browser"])
-            .args(["--host", "127.0.0.1", "--port", &port_text])
-            .stdin(Stdio::null())
+        let mut cmd = self.command(port, Some(&nonce));
+        cmd.args(["-u", "-P", "-m", "openscidesk", "serve", "--no-browser"])
+            .args(["--host", &self.config.bind_host, "--port", &port_text])
             .stdout(Stdio::from(log))
-            .stderr(Stdio::from(log_err))
-            .spawn()
-            .map_err(|e| format!("cannot start the server: {e}"))?;
+            .stderr(Stdio::from(log_err));
+
+        let mut previous = {
+            let mut guard = self.child.lock().unwrap();
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return Err("OpenSciDesk is shutting down.".into());
+            }
+            guard.take()
+        };
+        if let Some(mut old) = previous.take() {
+            let _ = old.terminate(Duration::from_millis(500));
+        }
+        let child = spawn_managed(&mut cmd).map_err(|e| format!("cannot start the server: {e}"))?;
         self.logger
             .log(&format!("spawned server pid {} on port {port}", child.id()));
-        *self.child.lock().unwrap() = Some(child);
+        {
+            let mut guard = self.child.lock().unwrap();
+            if self.shutting_down.load(Ordering::SeqCst) {
+                drop(guard);
+                let mut child = child;
+                let _ = child.terminate(Duration::from_millis(200));
+                return Err("OpenSciDesk is shutting down.".into());
+            }
+            *guard = Some(child);
+        }
 
         progress("Waiting for OpenSciDesk to respond…".into(), 60);
-        let deadline = Instant::now() + HEALTH_DEADLINE;
+        let start = Instant::now();
+        let mut deadline = ProgressDeadline::new(HEALTH_DEADLINE, HEALTH_HARD_DEADLINE);
+        let mut slow_notice = false;
         loop {
             if let Some(child) = self.child.lock().unwrap().as_mut() {
                 if let Ok(Some(status)) = child.try_wait() {
                     return Err(format!(
                         "The server exited during startup ({status}).\nSee {}",
-                        self.app_out().display()
+                        app_out.display()
                     ));
                 }
             }
-            if config::probe_http_health("127.0.0.1", port) {
+            if health::probe_identity(&self.config.client_host, port, &expected) {
                 break;
             }
-            if Instant::now() >= deadline {
+            if !slow_notice && start.elapsed() >= Duration::from_secs(10) {
+                slow_notice = true;
+                progress("First launch can take a minute…".into(), 70);
+            }
+            let log_size = std::fs::metadata(&app_out).map(|m| m.len()).unwrap_or(0);
+            if deadline.expired(Instant::now(), log_size) {
                 return Err(format!(
                     "OpenSciDesk did not answer within {} seconds.\nSee {}",
                     HEALTH_DEADLINE.as_secs(),
-                    self.app_out().display()
+                    app_out.display()
                 ));
             }
-            std::thread::sleep(Duration::from_millis(300));
+            std::thread::sleep(health::poll_interval(start.elapsed()));
         }
+        config::save_last_port(&self.config.data_dir, port);
         progress("Opening OpenSciDesk…".into(), 100);
         Ok(self
             .cli_url(port)
             .unwrap_or_else(|| format!("http://127.0.0.1:{port}/")))
     }
 
-    /// Terminate the managed server: SIGTERM, 3 s grace, then SIGKILL.
+    /// Terminate the managed server: close lifeline, SIGTERM group, 3 s grace,
+    /// then SIGKILL.
     fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
         if let Some(mut child) = self.child.lock().unwrap().take() {
-            let status = terminate_child(&mut child, TERM_GRACE);
+            let status = child.terminate(TERM_GRACE);
             self.logger.log(&format!("server stopped: {status:?}"));
         }
     }
@@ -192,6 +256,8 @@ fn start_backend(backend: Arc<MacBackend>, busy: Arc<AtomicBool>, proxy: EventLo
                 detail,
                 show_wsl: false,
                 show_browser: false,
+                show_restart_wsl: false,
+                wsl_kind: None,
             },
         };
         busy.store(false, Ordering::SeqCst);
@@ -199,7 +265,7 @@ fn start_backend(backend: Arc<MacBackend>, busy: Arc<AtomicBool>, proxy: EventLo
     });
 }
 
-fn build_menu() -> Result<Menu, muda::Error> {
+fn build_menu() -> Result<Menu, tray_icon::menu::Error> {
     let sep = PredefinedMenuItem::separator;
     let about = AboutMetadata {
         name: Some("OpenSciDesk".into()),
@@ -253,6 +319,26 @@ fn build_menu() -> Result<Menu, muda::Error> {
                 true,
                 Some(Accelerator::new(Some(Modifiers::SUPER), Code::KeyR)),
             ),
+            &sep(),
+            &MenuItem::with_id(
+                MENU_ZOOM_IN,
+                "Zoom In",
+                true,
+                Some(Accelerator::new(Some(Modifiers::SUPER), Code::Equal)),
+            ),
+            &MenuItem::with_id(
+                MENU_ZOOM_OUT,
+                "Zoom Out",
+                true,
+                Some(Accelerator::new(Some(Modifiers::SUPER), Code::Minus)),
+            ),
+            &MenuItem::with_id(
+                MENU_ZOOM_RESET,
+                "Actual Size",
+                true,
+                Some(Accelerator::new(Some(Modifiers::SUPER), Code::Digit0)),
+            ),
+            &sep(),
             &MenuItem::with_id(MENU_BROWSER, "Open in Browser", true, None),
             &MenuItem::with_id(MENU_LOGS, "Open Logs", true, None),
             &sep(),
@@ -277,21 +363,70 @@ fn build_menu() -> Result<Menu, muda::Error> {
     Ok(menu)
 }
 
-fn center_window(window: &Window) {
-    if let Some(monitor) = window.current_monitor().or_else(|| window.primary_monitor()) {
-        let screen = monitor.size();
-        let origin = monitor.position();
-        let size = window.outer_size();
-        let x = origin.x + (screen.width.saturating_sub(size.width) / 2) as i32;
-        let y = origin.y + (screen.height.saturating_sub(size.height) / 2) as i32;
-        window.set_outer_position(PhysicalPosition::new(x, y));
+#[allow(clippy::too_many_arguments)]
+fn quit_app(
+    window: &Window,
+    backend: &Arc<MacBackend>,
+    tray: &mut Option<tray_icon::TrayIcon>,
+    data_dir: &Path,
+    zoom: f64,
+    fallback: &SavedWindowState,
+    watchdog_stop: &AtomicBool,
+    control_flow: &mut ControlFlow,
+) {
+    backend.begin_shutdown();
+    watchdog_stop.store(true, Ordering::SeqCst);
+    window.set_visible(false);
+    tray.take();
+    let state = capture_window_state(window, zoom, fallback);
+    let _ = window_state::save(data_dir, &state);
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(8));
+        std::process::exit(0);
+    });
+    backend.shutdown();
+    *control_flow = ControlFlow::Exit;
+}
+
+fn capture_window_state(window: &Window, zoom: f64, fallback: &SavedWindowState) -> SavedWindowState {
+    let pos = window.outer_position().ok();
+    let size = window.inner_size();
+    SavedWindowState {
+        x: pos.map(|p| p.x).unwrap_or(fallback.x),
+        y: pos.map(|p| p.y).unwrap_or(fallback.y),
+        w: if size.width > 0 { size.width } else { fallback.w },
+        h: if size.height > 0 { size.height } else { fallback.h },
+        maximized: window.is_maximized(),
+        zoom,
     }
 }
 
-fn show_window(window: &Window) {
-    window.set_visible(true);
-    window.set_minimized(false);
-    window.set_focus();
+fn copy_diagnostics(
+    logs_dir: &Path,
+    config: &Config,
+    app_url: Option<&str>,
+    wsl_kind: Option<&str>,
+    logger: &Logger,
+) {
+    let server_version = config::app_version(&config.app_dir);
+    let port = app_url
+        .and_then(url_policy::split_http_url)
+        .map(|p| p.port);
+    let info = DiagnosticsInfo {
+        logs_dir,
+        shell_version: env!("CARGO_PKG_VERSION"),
+        server_version: Some(&server_version),
+        webview_version: None,
+        wsl_kind,
+        port,
+    };
+    match diagnostics::write_diagnostics(&info) {
+        Ok(path) => {
+            logger.log(&format!("diagnostics written to {}", path.display()));
+            gui_common::reveal(&path);
+        }
+        Err(err) => logger.log(&format!("diagnostics failed: {err}")),
+    }
 }
 
 pub fn run() -> i32 {
@@ -307,6 +442,8 @@ pub fn run() -> i32 {
             return 1;
         }
     };
+    let _ = std::fs::create_dir_all(config.logs_dir());
+    logging::rotate_logs(&config.logs_dir());
     let logger = Logger::new(&config.logs_dir(), "desktop.log");
     logger.log(&format!("OpenSciDesk {} starting", env!("CARGO_PKG_VERSION")));
 
@@ -337,26 +474,64 @@ pub fn run() -> i32 {
     gui_common::forward_menu_events(&proxy);
     gui_common::forward_tray_events(&proxy);
 
-    let window = match WindowBuilder::new()
+    // Start the backend worker before window/WebView creation.
+    let backend = Arc::new(MacBackend::new(config.clone(), logger.clone()));
+    let busy = Arc::new(AtomicBool::new(false));
+    start_backend(backend.clone(), busy.clone(), proxy.clone());
+
+    let monitors: Vec<MonitorRect> = event_loop
+        .available_monitors()
+        .map(|m| {
+            let pos = m.position();
+            let size = m.size();
+            MonitorRect {
+                x: pos.x,
+                y: pos.y,
+                w: size.width,
+                h: size.height,
+            }
+        })
+        .collect();
+    let restored = window_state::load(&config.data_dir)
+        .map(|saved| window_state::clamp_to_monitors(&saved, &monitors));
+    let mut builder = WindowBuilder::new()
         .with_title("OpenSciDesk")
-        .with_inner_size(LogicalSize::new(1360.0, 880.0))
         .with_min_inner_size(LogicalSize::new(960.0, 640.0))
         .with_visible(false)
-        .build(&event_loop)
-    {
+        .with_background_color((0xf5, 0xf6, 0xf8, 255));
+    if let Some(saved) = &restored {
+        builder = builder
+            .with_inner_size(PhysicalSize::new(saved.w.max(1), saved.h.max(1)))
+            .with_position(PhysicalPosition::new(saved.x, saved.y))
+            .with_maximized(saved.maximized);
+    } else {
+        builder = builder.with_inner_size(LogicalSize::new(1360.0, 880.0));
+    }
+    let window = match builder.build(&event_loop) {
         Ok(window) => window,
         Err(err) => {
             eprintln!("OpenSciDesk: cannot create window: {err}");
             return 1;
         }
     };
-    center_window(&window);
+    let bg = gui_common::theme_background(window.theme());
+    window.set_background_color(Some(bg));
+    if restored.is_none() {
+        gui_common::center_window(&window);
+    }
+    startup_trace::mark("window");
 
     let locale = Locale::detect();
     let policy = NavPolicy::default();
+    let ipc_policy = IpcPolicy::new(IpcPolicyState {
+        splash_active: true,
+        ..Default::default()
+    });
     let download_logger = logger.clone();
+    let page_proxy = proxy.clone();
     let builder = WebViewBuilder::new()
         .with_html(splash::splash_html(locale))
+        .with_background_color(bg)
         .with_devtools(cfg!(debug_assertions))
         .with_download_started_handler(|url, path| {
             let dest = downloads::download_destination(&downloads::downloads_dir(), &url, path);
@@ -365,21 +540,39 @@ pub fn run() -> i32 {
         })
         .with_download_completed_handler(move |url, path, ok| {
             let state = if ok { "finished" } else { "failed" };
-            download_logger.log(&format!("download {state}: {url} -> {path:?}"));
+            download_logger.log(&format!(
+                "download {state}: {} -> {path:?}",
+                logging::redact_url(&url)
+            ));
+        })
+        .with_on_page_load_handler(move |event, url| {
+            if matches!(event, PageLoadEvent::Finished) {
+                let _ = page_proxy.send_event(UserEvent::PageLoaded(url));
+            }
         });
     let webview: WebView =
-        match gui_common::with_policy_handlers(builder, &policy, &proxy).build(&window) {
+        match gui_common::with_policy_handlers(builder, &policy, &ipc_policy, &proxy)
+            .build(&window)
+        {
             Ok(webview) => webview,
             Err(err) => {
                 eprintln!("OpenSciDesk: cannot create WebView: {err}");
                 return 1;
             }
         };
-    show_window(&window);
+    let mut current_zoom = restored.as_ref().map(|s| s.zoom).unwrap_or(1.0);
+    if (current_zoom - 1.0).abs() > f64::EPSILON {
+        let _ = webview.zoom(current_zoom);
+    }
 
-    let backend = Arc::new(MacBackend::new(config.clone(), logger.clone()));
-    let busy = Arc::new(AtomicBool::new(false));
-    start_backend(backend.clone(), busy.clone(), proxy.clone());
+    // 400 ms fallback show timer so early errors are never invisible.
+    {
+        let fallback_proxy = proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(SPLASH_FALLBACK);
+            let _ = fallback_proxy.send_event(UserEvent::RevealSplash);
+        });
+    }
 
     let logs_dir = config.logs_dir();
     let mut menu: Option<Menu> = None;
@@ -390,17 +583,35 @@ pub fn run() -> i32 {
         .map(|contents| contents.join("Resources").join("OpenSciDesk.png"))
         .unwrap_or_default();
     let mut app_url: Option<String> = None;
+    let mut splash_state = SplashState::new(locale);
+    let mut splash_ready = false;
+    let mut splash_shown = false;
+    let mut last_wsl_kind: Option<String> = None;
+    let mut dirty_since: Option<Instant> = None;
+    let mut state_fallback = restored.unwrap_or(SavedWindowState {
+        x: 0,
+        y: 0,
+        w: 1360,
+        h: 880,
+        maximized: false,
+        zoom: current_zoom,
+    });
+    let watchdog_started = Arc::new(AtomicBool::new(false));
+    let watchdog_stop = Arc::new(AtomicBool::new(false));
 
     event_loop.run(move |event, _target, control_flow| {
         *control_flow = ControlFlow::Wait;
         let _ = (&instance, &menu, &tray);
+        if let Some(at) = dirty_since {
+            if Instant::now() >= at {
+                let state = capture_window_state(&window, current_zoom, &state_fallback);
+                let _ = window_state::save(&config.data_dir, &state);
+                state_fallback = state;
+                dirty_since = None;
+            }
+        }
         let eval = |js: String| {
             let _ = webview.evaluate_script(&js);
-        };
-        let quit = |control_flow: &mut ControlFlow| {
-            window.set_visible(false);
-            backend.shutdown();
-            *control_flow = ControlFlow::Exit;
         };
         match event {
             Event::NewEvents(StartCause::Init) => match build_menu() {
@@ -415,38 +626,204 @@ pub fn run() -> i32 {
                 }
                 Err(err) => logger.log(&format!("menu unavailable: {err}")),
             },
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => quit(control_flow),
-            Event::LoopDestroyed => backend.shutdown(),
+            Event::WindowEvent { event, .. } => match event {
+                WindowEvent::CloseRequested => window.set_visible(false),
+                WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                    dirty_since = Some(Instant::now() + Duration::from_millis(500));
+                    *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(500));
+                }
+                _ => {}
+            },
+            Event::Reopen { .. } => gui_common::show_window(&window),
+            Event::LoopDestroyed => {
+                watchdog_stop.store(true, Ordering::SeqCst);
+                backend.shutdown();
+                startup_trace::flush(&logger);
+            }
             Event::UserEvent(user_event) => match user_event {
                 UserEvent::Status(text, pct) => {
                     logger.log(&text);
-                    eval(splash::update_status_script(&text, pct));
+                    splash_state.set_status(&text, pct);
+                    ipc_policy.clear_error();
+                    if splash_ready {
+                        eval(splash::update_status_script(&text, pct));
+                    }
                 }
-                UserEvent::Log(line) => eval(splash::append_log_script(&line)),
                 UserEvent::Ready(url) => {
+                    startup_trace::mark("server_ready");
                     policy.set_app_url(&url);
+                    ipc_policy.set_app_origin(&url);
+                    app_url = Some(url.clone());
                     let _ = webview.load_url(&url);
-                    app_url = Some(url);
+                    if let Some(parts) = url_policy::split_http_url(&url) {
+                        watchdog_stop.store(false, Ordering::SeqCst);
+                        let expected =
+                            HealthIdentity::expected(config::app_version(&config.app_dir), None);
+                        gui_common::start_health_watchdog(
+                            &watchdog_started,
+                            &parts.host,
+                            parts.port,
+                            expected,
+                            proxy.clone(),
+                            watchdog_stop.clone(),
+                        );
+                    }
                 }
-                UserEvent::Failed { title, detail, show_browser, .. } => {
+                UserEvent::Failed {
+                    title,
+                    detail,
+                    show_wsl,
+                    show_browser,
+                    show_restart_wsl,
+                    wsl_kind,
+                } => {
                     logger.log(&format!("{title}: {detail}"));
+                    last_wsl_kind = wsl_kind;
                     let show_browser = show_browser || app_url.is_some();
-                    eval(splash::show_error_script(&title, &detail, false, show_browser));
-                    show_window(&window);
+                    splash_state.fail(SplashError {
+                        title: title.clone(),
+                        detail: detail.clone(),
+                        show_wsl,
+                        show_browser,
+                        show_restart_wsl,
+                    });
+                    ipc_policy.set_error(true, show_wsl, show_restart_wsl);
+                    if splash_ready {
+                        eval(splash::show_error_script(
+                            &title,
+                            &detail,
+                            show_wsl,
+                            show_browser,
+                            show_restart_wsl,
+                        ));
+                    }
                 }
-                UserEvent::Wake | UserEvent::TrayActivate => show_window(&window),
+                UserEvent::Ipc(message) => {
+                    if message == "splash_ready" {
+                        if !splash_ready {
+                            splash_ready = true;
+                            startup_trace::mark("splash_ready");
+                            eval(splash_state.replay_script());
+                            if !splash_shown {
+                                splash_shown = true;
+                                gui_common::show_window(&window);
+                            }
+                        }
+                        return;
+                    }
+                    if message == "app_ready" {
+                        startup_trace::mark("app_ready");
+                        startup_trace::flush(&logger);
+                        return;
+                    }
+                    if message == "focus_window" {
+                        gui_common::show_window(&window);
+                        return;
+                    }
+                    match SplashAction::parse(&message) {
+                        Some(SplashAction::Retry) => {
+                            ipc_policy.set_splash(true);
+                            ipc_policy.clear_error();
+                            watchdog_started.store(false, Ordering::SeqCst);
+                            watchdog_stop.store(false, Ordering::SeqCst);
+                            splash_ready = false;
+                            splash_state = SplashState::new(locale);
+                            let _ = webview.load_html(&splash::splash_html(locale));
+                            start_backend(backend.clone(), busy.clone(), proxy.clone());
+                        }
+                        Some(SplashAction::OpenBrowser) => {
+                            if let Some(url) = &app_url {
+                                let _ = url_policy::open_external(url);
+                            }
+                        }
+                        Some(SplashAction::OpenLogs) => gui_common::reveal(&logs_dir),
+                        Some(SplashAction::CopyDiagnostics) => {
+                            copy_diagnostics(
+                                &logs_dir,
+                                &config,
+                                app_url.as_deref(),
+                                last_wsl_kind.as_deref(),
+                                &logger,
+                            );
+                        }
+                        Some(SplashAction::EnableWsl) | Some(SplashAction::RestartWsl) | None => {}
+                    }
+                }
+                UserEvent::RevealSplash => {
+                    if !splash_shown {
+                        splash_shown = true;
+                        gui_common::show_window(&window);
+                    }
+                }
+                UserEvent::PageLoaded(url) => {
+                    if url.starts_with("http")
+                        && app_url
+                            .as_deref()
+                            .is_some_and(|app| url.starts_with(app))
+                    {
+                        startup_trace::mark("app_ready");
+                        startup_trace::flush(&logger);
+                    }
+                }
+                UserEvent::ServerLost => {
+                    logger.log("server health watchdog: server lost");
+                    let title = "OpenSciDesk server stopped";
+                    let detail = "The local OpenSciDesk server is no longer responding. Restart it or open the logs for details.";
+                    splash_state = SplashState::new(locale);
+                    splash_state.fail(SplashError {
+                        title: title.into(),
+                        detail: detail.into(),
+                        show_wsl: false,
+                        show_browser: false,
+                        show_restart_wsl: false,
+                    });
+                    ipc_policy.set_error(true, false, false);
+                    splash_ready = false;
+                    let _ = webview.load_html(&splash::splash_html(locale));
+                    splash_shown = true;
+                    gui_common::show_window(&window);
+                }
+                UserEvent::Wake | UserEvent::TrayActivate => gui_common::show_window(&window),
                 UserEvent::Navigate(url) => {
                     let _ = webview.load_url(&url);
                 }
                 UserEvent::Menu(id) => match id.as_ref() {
-                    MENU_OPEN => show_window(&window),
-                    MENU_QUIT => quit(control_flow),
+                    MENU_OPEN => gui_common::show_window(&window),
+                    MENU_QUIT => quit_app(
+                        &window,
+                        &backend,
+                        &mut tray,
+                        &config.data_dir,
+                        current_zoom,
+                        &state_fallback,
+                        &watchdog_stop,
+                        control_flow,
+                    ),
                     MENU_RELOAD => match &app_url {
-                        Some(url) => {
-                            let _ = webview.load_url(url);
-                        }
+                        Some(_) => gui_common::reload_webview(&webview),
                         None => start_backend(backend.clone(), busy.clone(), proxy.clone()),
                     },
+                    MENU_ZOOM_IN => {
+                        current_zoom = (current_zoom + 0.1).min(3.0);
+                        let _ = webview.zoom(current_zoom);
+                        let state = capture_window_state(&window, current_zoom, &state_fallback);
+                        let _ = window_state::save(&config.data_dir, &state);
+                        state_fallback = state;
+                    }
+                    MENU_ZOOM_OUT => {
+                        current_zoom = (current_zoom - 0.1).max(0.5);
+                        let _ = webview.zoom(current_zoom);
+                        let state = capture_window_state(&window, current_zoom, &state_fallback);
+                        let _ = window_state::save(&config.data_dir, &state);
+                        state_fallback = state;
+                    }
+                    MENU_ZOOM_RESET => {
+                        current_zoom = 1.0;
+                        let _ = webview.zoom(current_zoom);
+                        let state = capture_window_state(&window, current_zoom, &state_fallback);
+                        let _ = window_state::save(&config.data_dir, &state);
+                        state_fallback = state;
+                    }
                     MENU_BROWSER => {
                         if let Some(url) = &app_url {
                             let _ = url_policy::open_external(url);
@@ -455,20 +832,6 @@ pub fn run() -> i32 {
                     MENU_LOGS => gui_common::reveal(&logs_dir),
                     _ => {}
                 },
-                UserEvent::Ipc(message) => match SplashAction::parse(&message) {
-                    Some(SplashAction::Retry) => {
-                        let _ = webview.load_html(&splash::splash_html(locale));
-                        start_backend(backend.clone(), busy.clone(), proxy.clone());
-                    }
-                    Some(SplashAction::OpenBrowser) => {
-                        if let Some(url) = &app_url {
-                            let _ = url_policy::open_external(url);
-                        }
-                    }
-                    Some(SplashAction::OpenLogs) => gui_common::reveal(&logs_dir),
-                    Some(SplashAction::EnableWsl) | None => {}
-                },
-                UserEvent::SmokeIpc(_) | UserEvent::SmokeTimeout | UserEvent::EnableWslDone(_) => {}
             },
             _ => {}
         }

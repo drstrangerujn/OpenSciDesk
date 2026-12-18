@@ -2,22 +2,16 @@ import { h, render, type ComponentType } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { currentId } from "../../stores/session";
 import { activeArtifactLocator, openArtifactAside, renderLocatorComments } from "../../islands/locator";
-import { DocxViewerEditor } from "../osd/DocxViewerEditor";
-import { PdfPageViewer } from "../osd/PdfPageViewer";
-import { FigurePreflight } from "./FigurePreflight";
-import { MatrixPreview } from "./MatrixPreview";
-import { ChartPreview } from "./ChartPreview";
-import { ReferenceLedger } from "./ReferenceLedger";
-import { MoleculeGrid } from "./MoleculeGrid";
-import { TreePreview } from "./TreePreview";
-import { SequencePreview } from "./SequencePreview";
-import { GenomePreview } from "./GenomePreview";
+import type { DocumentInput } from "../osd/api";
 import { isReady } from "../../compat/stub";
 import { parseTable } from "../csv/csv";
 import { attachReadingNav } from "../md/reading-nav";
+import { renderMath } from "../md/rich";
 import { renderMd } from "../md/render";
+import { closesDisplayMath, displayMathLine } from "../md/stable-cut";
 import { attachImageReveal } from "./image-reveal";
 import { publicText } from "../scrub/scrub";
+import { addComposerStructuredRef } from "../send/composer-context";
 import { readWorkbenchFlag, renderTableArtifact as renderTableArtifactM04 } from "../table";
 import { applyArtifactIframeSandbox } from "../../islands/frames";
 import { molTeardown } from "../../islands/mol";
@@ -61,8 +55,36 @@ import { renderHtmlPreview } from "./preview";
 import { renderNotebookArtifact } from "./notebook";
 import { partialNotice, previewDownload } from "./partial";
 import { readScienceSearchEnvelope, renderScienceResults } from "./science-results";
-import type { ArtifactLocator, ArtifactRow } from "./types";
+import type { ArtifactLocator, ArtifactPreviewProps, ArtifactRow, RendererDescriptor } from "./types";
 import { TEXT_EXT } from "./types";
+
+// Heavy preview components are separate chunks (bundle split): they mount
+// through `mountLazyArtifactPreview` only when their renderer is actually
+// the live one, so none of them is part of the entry script.
+type DocxEditorProps = { document: DocumentInput; index?: number; jump?: number };
+type PdfViewerProps = { document: DocumentInput; page?: number; jump?: number };
+type LazyPreviewLoader<P extends object> = () => Promise<{ default: ComponentType<P> }>;
+
+const lazyDocxViewerEditor: LazyPreviewLoader<DocxEditorProps> = () =>
+  import("../osd/DocxViewerEditor").then((module) => ({ default: module.DocxViewerEditor }));
+const lazyPdfPageViewer: LazyPreviewLoader<PdfViewerProps> = () =>
+  import("../osd/PdfPageViewer").then((module) => ({ default: module.PdfPageViewer }));
+const lazyFigurePreflight: LazyPreviewLoader<ArtifactPreviewProps & { image?: HTMLImageElement }> = () =>
+  import("./FigurePreflight").then((module) => ({ default: module.FigurePreflight }));
+const lazyMatrixPreview: LazyPreviewLoader<ArtifactPreviewProps> = () =>
+  import("./MatrixPreview").then((module) => ({ default: module.MatrixPreview }));
+const lazyChartPreview: LazyPreviewLoader<ArtifactPreviewProps & { text?: string }> = () =>
+  import("./ChartPreview").then((module) => ({ default: module.ChartPreview }));
+const lazyReferenceLedger: LazyPreviewLoader<ArtifactPreviewProps> = () =>
+  import("./ReferenceLedger").then((module) => ({ default: module.ReferenceLedger }));
+const lazyMoleculeGrid: LazyPreviewLoader<ArtifactPreviewProps> = () =>
+  import("./MoleculeGrid").then((module) => ({ default: module.MoleculeGrid }));
+const lazyTreePreview: LazyPreviewLoader<ArtifactPreviewProps> = () =>
+  import("./TreePreview").then((module) => ({ default: module.TreePreview }));
+const lazySequencePreview: LazyPreviewLoader<ArtifactPreviewProps & { alignment?: boolean }> = () =>
+  import("./SequencePreview").then((module) => ({ default: module.SequencePreview }));
+const lazyGenomePreview: LazyPreviewLoader<ArtifactPreviewProps> = () =>
+  import("./GenomePreview").then((module) => ({ default: module.GenomePreview }));
 
 export function previewEndpoint(kind: string, artifact: ArtifactRow, extra: Record<string, string> = {}): string {
   const target = artifactMetadataTarget(artifact);
@@ -72,34 +94,60 @@ export function previewEndpoint(kind: string, artifact: ArtifactRow, extra: Reco
   return `/osd/preview/${kind}?${query}`;
 }
 
-type InspectorRead<T> = { data?: T; error?: string };
+export type InspectorRead<T> = { data?: T; error?: string; refreshing?: boolean };
+export type InspectorReadOptions = { keepPrevious?: boolean };
 
 function usePreviewRead<T>(path: string | null, signal: AbortSignal | undefined,
-  read: (path: string, signal: AbortSignal) => Promise<T>): InspectorRead<T> {
-  const [state, setState] = useState<InspectorRead<T> & { path: string }>();
+  read: (path: string, signal: AbortSignal) => Promise<T>, keepPrevious = false): InspectorRead<T> {
+  const [state, setState] = useState<InspectorRead<T> & { path: string; pending?: boolean }>();
   useEffect(() => {
     if (!path || signal?.aborted) return;
     const controller = new AbortController();
     const cancel = () => controller.abort();
     signal?.addEventListener("abort", cancel, { once: true });
+    if (keepPrevious) {
+      setState((previous) => previous
+        ? { ...previous, pending: true, error: undefined }
+        : { path, pending: true });
+    }
     void read(path, controller.signal).then((data) => {
-      if (!controller.signal.aborted) setState({ path, data });
+      if (!controller.signal.aborted) setState({ path, data, pending: false });
     }).catch((error: unknown) => {
-      if (!controller.signal.aborted) setState({ path, error: apiErrorText(error) });
+      if (controller.signal.aborted) return;
+      const message = apiErrorText(error);
+      if (keepPrevious) {
+        setState((previous) => previous
+          ? { ...previous, path, error: message, pending: false }
+          : { path, error: message, pending: false });
+      } else {
+        setState({ path, error: message, pending: false });
+      }
     });
     return () => {
       cancel();
       signal?.removeEventListener("abort", cancel);
     };
-  }, [path, signal, read]);
-  return path && state?.path === path ? state : {};
+  }, [path, signal, read, keepPrevious]);
+  if (!path) return {};
+  if (!keepPrevious) {
+    return state?.path === path ? { data: state.data, error: state.error } : {};
+  }
+  return {
+    data: state?.data,
+    error: state?.path === path ? state.error : undefined,
+    refreshing: state?.pending === true || state?.path !== path,
+  };
 }
 
 const readInspector = (path: string, signal: AbortSignal): Promise<unknown> => api(path, { signal });
 const readTextPreview = (path: string, signal: AbortSignal): Promise<string> => fetchArtifactText(path, { signal });
 
-export function useInspectorRead<T>(path: string, signal?: AbortSignal): InspectorRead<T> {
-  return usePreviewRead(path, signal, readInspector) as InspectorRead<T>;
+export function useInspectorRead<T>(
+  path: string,
+  signal?: AbortSignal,
+  options?: InspectorReadOptions,
+): InspectorRead<T> {
+  return usePreviewRead(path, signal, readInspector, options?.keepPrevious === true) as InspectorRead<T>;
 }
 
 export function usePreviewText(path: string | null, signal?: AbortSignal): InspectorRead<string> {
@@ -117,10 +165,97 @@ export function mountArtifactPreview<P extends object>(node: HTMLElement, Compon
   return unmount;
 }
 
-export function referenceInComposer(a: ArtifactRow, citation: string): void {
-  const composer = document.querySelector<HTMLTextAreaElement>("#composer");
-  if (!composer) return;
+/** The shared `.renderer-loading` row, used while a preview chunk arrives. */
+function rendererLoadingRow(): HTMLElement {
+  const loading = el("div", "renderer-loading");
+  loading.appendChild(iconEl("loader", 16, "spin"));
+  loading.appendChild(el("span", null, translate("viewer.loading")));
+  return loading;
+}
+
+/**
+ * Mount a lazily imported preview component: a `.renderer-loading` row while
+ * its chunk arrives, then the component under the same preview-read signal.
+ * A preview that aborts or leaves the document before the chunk resolves
+ * never mounts it.
+ */
+export function mountLazyArtifactPreview<P extends object>(
+  container: HTMLElement,
+  loader: LazyPreviewLoader<P>,
+  props: P,
+): () => void {
+  const signal = previewReadSignal(container) ?? beginPreviewRead(container);
+  const loading = rendererLoadingRow();
+  container.appendChild(loading);
+  let settled = false;
+  let stop: (() => void) | undefined;
+  const settle = (): void => {
+    settled = true;
+    signal.removeEventListener("abort", onAbort);
+  };
+  const onAbort = (): void => {
+    if (settled) return;
+    settle();
+    loading.remove();
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+  void loader().then(
+    (module) => {
+      if (settled) return;
+      settle();
+      loading.remove();
+      if (signal.aborted || !container.isConnected) return;
+      stop = mountArtifactPreview(container, module.default, props);
+    },
+    (error: unknown) => {
+      if (settled) return;
+      settle();
+      loading.remove();
+      if (signal.aborted || !container.isConnected) return;
+      container.replaceChildren();
+      const carried = props as Partial<ArtifactPreviewProps> & { document?: DocumentInput };
+      const artifact = carried.artifact ??
+        (carried.document ? { id: carried.document.artifact_id ?? "", filename: carried.document.path ?? "" } : { id: "", filename: "" });
+      rendererFailure(container, artifact, carried.url ?? "", error, () => {
+        mountLazyArtifactPreview(container, loader, props);
+      });
+    },
+  );
+  return () => {
+    if (!settled) settle();
+    loading.remove();
+    stop?.();
+  };
+}
+
+export function referenceInComposer(
+  a: ArtifactRow,
+  citation: string,
+  locator?: Record<string, unknown> | null,
+): void {
   const target = artifactMetadataTarget(a);
+  if (target.id) {
+    const key = [
+      "ref",
+      target.id,
+      target.version_id ?? "",
+      locator ? JSON.stringify(locator) : citation,
+    ].join(":");
+    addComposerStructuredRef({
+      key,
+      artifact_id: target.id,
+      version_id: target.version_id ?? null,
+      filename: target.filename ?? null,
+      locator: locator ?? null,
+      label: citation,
+      excerpt: citation,
+    });
+    callWindow("renderComposerRefChips");
+  }
+  const composer = typeof document !== "undefined"
+    ? document.querySelector<HTMLTextAreaElement>("#composer")
+    : null;
+  if (!composer) return;
   const version = target.version_id ? ` · ${target.version_id}` : "";
   const line = `${citation} [${target.filename || target.id}${version}]`;
   composer.value += (composer.value ? "\n" : "") + line;
@@ -222,6 +357,169 @@ function appendResidues(
   return shown.length;
 }
 
+/**
+ * 1-based source lines where `renderMd` starts a top-level block. Mirrors
+ * the renderer's own top-level scan (fence, display math, heading, hr, quote,
+ * table, list, paragraph) so the k-th entry lines up with the k-th rendered
+ * element. A drift here can only mis-aim the locator highlight, never break
+ * the rendering itself.
+ */
+function markdownBlockStarts(lines: string[]): number[] {
+  const n = lines.length;
+  const fenceRe = /^(\s*)(`{3,}|~{3,})[ \t]*([\w+#.\-]*)(?:[ \t]+([^\n]*))?$/;
+  const listRe = /^(\s*)([-*+]|\d+[.)])[ \t]+/;
+  const hrRe = /^\s*([-*_])[ \t]*(?:\1[ \t]*){2,}$/;
+  const headingRe = /^(#{1,6})[ \t]/;
+  const quoteRe = /^\s*>/;
+  const itemRe = /^(\s*)([-*+]|\d+[.)])[ \t]+(.*)$/;
+  const cellDelimRe = /^[ \t]*:?-+:?[ \t]*$/;
+  const isDelimRow = (s: string): boolean => {
+    let tr = s.trim();
+    if (tr.indexOf("-") === -1) return false;
+    if (tr.charAt(0) === "|") tr = tr.slice(1);
+    if (tr.charAt(tr.length - 1) === "|") tr = tr.slice(0, -1);
+    for (const cell of tr.split("|")) {
+      if (!cellDelimRe.test(cell ?? "")) return false;
+    }
+    return true;
+  };
+  const looksTable = (idx: number): boolean => {
+    const row = lines[idx];
+    const next = lines[idx + 1];
+    return row != null && row.indexOf("|") !== -1 && idx + 1 < n && next != null && isDelimRow(next);
+  };
+  const starts: number[] = [];
+  let i = 0;
+  while (i < n) {
+    const line = lines[i] ?? "";
+    if (fenceRe.test(line)) {
+      const marker = /^(\s*)(`{3,}|~{3,})/.exec(line)?.[2] ?? "";
+      const fenceChar = marker.charAt(0);
+      const fenceLength = marker.length;
+      starts.push(i);
+      i++;
+      while (i < n) {
+        const trimmed = (lines[i] ?? "").trim();
+        if (trimmed.length >= fenceLength && [...trimmed].every((ch) => ch === fenceChar)) break;
+        i++;
+      }
+      if (i < n) i++;
+      continue;
+    }
+    if (!line.trim()) {
+      i++;
+      continue;
+    }
+    const display = displayMathLine(line);
+    if (display) {
+      let end = i;
+      const body = [display.body];
+      if (!display.closed) {
+        end++;
+        while (end < n && !closesDisplayMath(lines[end] ?? "") && !fenceRe.test(lines[end] ?? "")) {
+          body.push(lines[end] ?? "");
+          end++;
+        }
+        if (end < n && closesDisplayMath(lines[end] ?? "")) body.push((lines[end] ?? "").trimEnd().slice(0, -2));
+      }
+      const closed = display.closed || closesDisplayMath(lines[end] ?? "");
+      const math = closed ? renderMath(body.join("\n"), true) : "";
+      if (math) {
+        starts.push(i);
+        i = end + 1;
+        continue;
+      }
+      if (!display.closed) {
+        // Unclosed display math renders as one paragraph, exactly as in the
+        // renderer; the fence that ended the scan opens the next block.
+        starts.push(i);
+        i = closed ? end + 1 : end;
+        continue;
+      }
+      // Closed display math that did not render falls through to the rest.
+    }
+    if (headingRe.test(line)) {
+      starts.push(i);
+      i++;
+      continue;
+    }
+    if (hrRe.test(line)) {
+      starts.push(i);
+      i++;
+      continue;
+    }
+    if (quoteRe.test(line)) {
+      starts.push(i);
+      while (i < n && quoteRe.test(lines[i] ?? "")) i++;
+      continue;
+    }
+    if (looksTable(i)) {
+      starts.push(i);
+      i += 2;
+      while (i < n && (lines[i] ?? "").indexOf("|") !== -1 && !!(lines[i] ?? "").trim()) i++;
+      continue;
+    }
+    if (listRe.test(line)) {
+      starts.push(i);
+      let j = i;
+      while (j < n) {
+        const row = lines[j] ?? "";
+        if (itemRe.test(row)) {
+          j++;
+          continue;
+        }
+        if (!row.trim()) {
+          let k = j + 1;
+          while (k < n && !(lines[k] ?? "").trim()) k++;
+          if (k < n && itemRe.test(lines[k] ?? "")) {
+            j = k;
+            continue;
+          }
+          break;
+        }
+        if (/^\s+\S/.test(row)) {
+          j++;
+          continue;
+        }
+        break;
+      }
+      i = j;
+      continue;
+    }
+    starts.push(i);
+    i++;
+    while (i < n) {
+      const next = lines[i] ?? "";
+      if (
+        !next.trim() || listRe.test(next) || fenceRe.test(next) ||
+        !!displayMathLine(next) || hrRe.test(next) || headingRe.test(next) ||
+        quoteRe.test(next) || looksTable(i)
+      ) break;
+      i++;
+    }
+  }
+  return starts;
+}
+
+/**
+ * Mark the rendered block covering `line` (1-based) with the locator
+ * attribute and the anchor highlight, without splitting the Markdown.
+ */
+function markMarkdownLine(markdown: HTMLElement, lines: string[], line: number): void {
+  const starts = markdownBlockStarts(lines);
+  if (!starts.length) return;
+  const target = line - 1;
+  let covering = 0;
+  for (let index = 0; index < starts.length; index++) {
+    if (starts[index]! <= target) covering = index;
+    else break;
+  }
+  const block = markdown.children[covering] as HTMLElement | undefined;
+  if (!block) return;
+  block.setAttribute("data-markdown-line", String(line));
+  block.classList?.add?.("osd-anchor-active");
+}
+
 export function renderMarkdownArtifact(container: HTMLElement, a: ArtifactRow, url: string): void {
   fetchArtifactText(url, { signal: previewReadSignal(container) })
     .then((text) => {
@@ -235,33 +533,15 @@ export function renderMarkdownArtifact(container: HTMLElement, a: ArtifactRow, u
       const markdown = el("div", "md renderer-markdown");
       const locator = activeArtifactLocator(a);
       const line = /^(?:markdown(?:_line)?|line|md)$/i.test(locator?.kind || "") ? targetIndex(locator, "line") : undefined;
-      if (line == null) markdown.innerHTML = renderMd(slice.shown);
-      else {
-        const lines = slice.shown.split("\n");
-        const from = Math.max(0, line - 4), to = Math.min(lines.length, line + 2);
-        if (line <= lines.length) {
-          if (from) {
-            const before = el("div");
-            before.innerHTML = renderMd(lines.slice(0, from).join("\n"));
-            markdown.appendChild(before);
-          }
-          const source = el("pre", "renderer-source");
-          for (let i = from; i < to; i++) {
-            const row = el(i + 1 === line ? "mark" : "span", null, `${i + 1}  ${lines[i]}`);
-            row.style.display = "block";
-            if (i + 1 === line) row.dataset.markdownLine = String(line);
-            source.appendChild(row);
-          }
-          markdown.appendChild(source);
-          if (to < lines.length) {
-            const after = el("div");
-            after.innerHTML = renderMd(lines.slice(to).join("\n"));
-            markdown.appendChild(after);
-          }
-        } else {
-          markdown.innerHTML = renderMd(slice.shown);
-          markdown.appendChild(el("div", "renderer-note", `预览范围内没有第 ${line} 行。`));
-        }
+      // B4/D12: the shown Markdown renders once, whole. Cutting raw source
+      // around the located line used to break fences, display math, lists and
+      // tables that crossed the cut and replaced real blocks with raw source;
+      // the covering rendered block is marked and scrolled to instead.
+      markdown.innerHTML = renderMd(slice.shown);
+      const lines = slice.shown.replace(/\r\n?/g, "\n").split("\n");
+      if (line != null && line <= lines.length) markMarkdownLine(markdown, lines, line);
+      else if (line != null) {
+        markdown.appendChild(el("div", "renderer-note", `预览范围内没有第 ${line} 行。`));
       }
       container.appendChild(markdown);
       attachReadingNav({
@@ -270,7 +550,9 @@ export function renderMarkdownArtifact(container: HTMLElement, a: ArtifactRow, u
         minHeadings: 2,
         signal: previewReadSignal(container),
       });
-      if (line) markdown.querySelector?.("mark[data-markdown-line]")?.scrollIntoView?.({ block: "center" });
+      if (line != null) {
+        markdown.querySelector?.(`[data-markdown-line="${line}"]`)?.scrollIntoView?.({ block: "center" });
+      }
       if (slice.truncated) {
         partialNotice(container, slice.shown.length);
         previewDownload(container, a, url);
@@ -882,7 +1164,7 @@ function renderDockPdf(content: HTMLElement, a: ArtifactRow, url: string): void 
     pageInput.hidden = showText;
     if (showText) {
       if (!stop) {
-        stop = mountArtifactPreview(mount, PdfPageViewer, { document: documentInput(a), page, jump: locator?.jump });
+        stop = mountLazyArtifactPreview(mount, lazyPdfPageViewer, { document: documentInput(a), page, jump: locator?.jump });
         renderLocatorComments(reader, a, "pdf", null, selectedPage);
       }
     } else {
@@ -1000,7 +1282,7 @@ export function renderArtifactDescriptor(
       details.append(summary, panel);
       let stop: (() => void) | undefined;
       details.ontoggle = () => {
-        if (details.open && !stop) stop = mountArtifactPreview(panel, FigurePreflight,
+        if (details.open && !stop) stop = mountLazyArtifactPreview(panel, lazyFigurePreflight,
           { ...props, image: content.querySelector("img") || undefined });
         else if (!details.open && stop) { stop(); stop = undefined; }
       };
@@ -1010,7 +1292,7 @@ export function renderArtifactDescriptor(
   else if (rendererId === "rich-doc") {
     const locator = activeArtifactLocator(target);
     const index = /docx|para/i.test(locator?.kind || "") ? targetIndex(locator, "index") : undefined;
-    mountArtifactPreview(content, DocxViewerEditor, { document: documentInput(target), index, jump: locator?.jump });
+    mountLazyArtifactPreview(content, lazyDocxViewerEditor, { document: documentInput(target), index, jump: locator?.jump });
   }
   else if (rendererId === "legacy-doc") {
     const note = nm.endsWith(".docm") ? "宏启用的 Word 文档仅供下载，预览器不会运行宏。"
@@ -1018,14 +1300,14 @@ export function renderArtifactDescriptor(
     content.appendChild(el("div", "renderer-note", note));
     previewDownload(content, target, url);
   }
-  else if (rendererId === "matrix") mountArtifactPreview(content, MatrixPreview, props);
-  else if (rendererId === "chart") mountArtifactPreview(content, ChartPreview, props);
-  else if (rendererId === "tree") mountArtifactPreview(content, TreePreview, props);
-  else if (rendererId === "references") mountArtifactPreview(content, ReferenceLedger, props);
-  else if (dock && rendererId === "chemistry-2d" && !nm.endsWith(".mol2")) mountArtifactPreview(content, MoleculeGrid, props);
-  else if (dock && rendererId === "genome-track") mountArtifactPreview(content, GenomePreview, props);
+  else if (rendererId === "matrix") mountLazyArtifactPreview(content, lazyMatrixPreview, props);
+  else if (rendererId === "chart") mountLazyArtifactPreview(content, lazyChartPreview, props);
+  else if (rendererId === "tree") mountLazyArtifactPreview(content, lazyTreePreview, props);
+  else if (rendererId === "references") mountLazyArtifactPreview(content, lazyReferenceLedger, props);
+  else if (dock && rendererId === "chemistry-2d" && !nm.endsWith(".mol2")) mountLazyArtifactPreview(content, lazyMoleculeGrid, props);
+  else if (dock && rendererId === "genome-track") mountLazyArtifactPreview(content, lazyGenomePreview, props);
   else if (dock && (rendererId === "sequence" || rendererId === "msa")) {
-    mountArtifactPreview(content, SequencePreview, { ...props, alignment: rendererId === "msa" });
+    mountLazyArtifactPreview(content, lazySequencePreview, { ...props, alignment: rendererId === "msa" });
   }
   else if (rendererId === "pdf") renderPdfGlue(content, target, url);
   else if (rendererId === "html-preview") renderHtmlPreviewGlue(content, target);
@@ -1053,6 +1335,20 @@ export function renderArtifactDescriptor(
  * annotation draft being written. The row detaches with its body, and when
  * any later render (or another modal) clears a reused body.
  */
+
+/**
+ * B2: does the resolved server descriptor invalidate an optimistic local
+ * paint? `renderArtifactDescriptor` lets the local renderer id win, so a
+ * differing server id would repaint identical content and drop live edits;
+ * the one real reason to repaint is a capability the compatibility paint
+ * could not know — the table workbench's sort/filter/profile/export panels.
+ */
+function optimisticPaintOutdated(optimisticId: string, descriptor: RendererDescriptor): boolean {
+  if (optimisticId !== "table") return false;
+  const capabilities = descriptor.renderer?.capabilities;
+  return Array.isArray(capabilities) && capabilities.some((capability) => capability !== "view");
+}
+
 export function renderArtifactBody(body: HTMLElement, a: ArtifactRow): void {
   // A new artifact (or a repaint) owns the viewer: anything the previous view
   // was still reading is no longer needed, and its blob URLs (a notebook's
@@ -1066,9 +1362,26 @@ export function renderArtifactBody(body: HTMLElement, a: ArtifactRow): void {
   const signal = beginPreviewRead(body);
   const target = artifactMetadataTarget(a);
   body.replaceChildren();
-  const loading = el("div", "renderer-loading");
-  loading.appendChild(iconEl("loader", 16, "spin"));
-  loading.appendChild(el("span", null, translate("viewer.loading")));
+  const optimistic = localRendererId(String(a.filename || "").toLowerCase());
+  if (optimistic !== undefined) {
+    // B2 optimistic local paint: a renderer the client knows from the file
+    // name renders at once from the compatibility descriptor while the
+    // server descriptor is still on the wire. When it resolves, only an
+    // actual difference repaints; a late answer for a replaced or aborted
+    // view never touches the live one.
+    renderArtifactDescriptor(body, target, compatibilityRendererDescriptor(target));
+    artifactRendererDescriptor(target)
+      .then((descriptor) => {
+        if (signal.aborted || !body.isConnected) return;
+        if (!optimisticPaintOutdated(optimistic, descriptor)) return;
+        renderArtifactDescriptor(body, target, descriptor);
+      })
+      .catch(() => {
+        /* the optimistic paint stands; its Retry row re-runs this */
+      });
+    return;
+  }
+  const loading = rendererLoadingRow();
   body.appendChild(loading);
   artifactRendererDescriptor(target)
     .then((descriptor) => {

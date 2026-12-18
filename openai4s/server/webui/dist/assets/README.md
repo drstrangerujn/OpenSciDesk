@@ -8,7 +8,18 @@ Committed output of `frontend/` (`npm run build`). The gateway serves this tree 
 
 | File | Responsibility |
 | --- | --- |
-| `FigureCompare-Bs8Egal8.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `AnimatedNumber-Dg0shkSw.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `ArchiveModal-C2qdvs7r.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `CapabilityBadges-DuN1bXGA.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `ChartPreview-C3NaIslf.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `ComputeSettings-BSYXmelG.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `DashActivity-C04sKVxi.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `DocxViewerEditor-CPoAZPCO.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `EvidenceMemory-DVBUtPGJ.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `FigureCompare-DU_kQnQO.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `FigurePreflight-C1Kq9H2b.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `GenomePreview-Bcyyxg0a.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `JobsDrawer-CPFrXVtz.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
 | `KaTeX_AMS-Regular-BQhdFMY1.woff2` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
 | `KaTeX_AMS-Regular-DMm9YOAa.woff` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
 | `KaTeX_AMS-Regular-DRggAlZN.ttf` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
@@ -69,10 +80,28 @@ Committed output of `frontend/` (`npm run build`). The gateway serves this tree 
 | `KaTeX_Typewriter-Regular-C0xS9mPB.woff` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
 | `KaTeX_Typewriter-Regular-CO6r4hn1.woff2` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
 | `KaTeX_Typewriter-Regular-D3Ib7_Hf.ttf` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
-| `LatexSplitEditor-Ch4g7Ked.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `LatexSplitEditor-9-6oFvPk.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `LineagePane-DFAVmdx5.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `MatrixPreview-DSbqE-l5.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `MoleculeGrid-D8EcYf6s.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `OperonImport-vvPZBtfJ.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `PdfPageViewer-us8lKLe9.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `ReferenceLedger-onjUQeVc.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `ReviewPane-C-Eoc0fC.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `ReviewStyleTab-3VUY1IH9.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `SequencePreview-DkwuZti3.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `TreePreview-BlQtV5ut.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
 | `en-BT5gRDOU.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
-| `index-1pH7d_9n.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
-| `index-Cw5onanQ.css` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `feature-osd-copy-lnYJXq7c.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `feature-timeline-Bz84D-up.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `feature-viewer-core-B6ApYhGI.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `index-BO0LhgNA.css` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `index-BtTcQlcf.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
 | `mount-B832wkxM.css` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
-| `mount-DfqF7Rvp.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `mount-CN6xijbT.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `mount-DLqf0w6y.css` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `mount-DdST3DlA.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `vendor-katex-CuTQJWVe.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `vendor-katex-DAR36jk3.css` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `vendor-preact-CF3P6l83.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
 | `zh-BLvBF3FR.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
