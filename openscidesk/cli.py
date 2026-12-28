@@ -158,6 +158,43 @@ def _doctor(argv: list[str]) -> int:
 
     result = doctor.report(cfg)
     conda_exe, conda_flavor = discover_conda_exe(cfg.data_dir)
+    store = doctor._store_for(cfg)
+    mcp_summary: dict = {
+        "servers_count": 0,
+        "enabled_count": 0,
+        "tooluniverse": {
+            "registered": False,
+            "enabled": False,
+            "runtime_status": "not_installed",
+            "ready": False,
+            "mode": "compact",
+        },
+    }
+    try:
+        from openscidesk.mcp_registry.manager import MCPRegistryManager
+        from openscidesk.mcp_registry.presets import (
+            TOOLUNIVERSE_PRESET_ID,
+            detect_tooluniverse_runtime,
+        )
+
+        tu_runtime = detect_tooluniverse_runtime(cfg.data_dir)
+        mcp_servers = MCPRegistryManager(store).list_servers() if store is not None else []
+        tu_server = next(
+            (row for row in mcp_servers if row.get("id") == TOOLUNIVERSE_PRESET_ID), None
+        )
+        mcp_summary = {
+            "servers_count": len(mcp_servers),
+            "enabled_count": sum(1 for row in mcp_servers if row.get("enabled")),
+            "tooluniverse": {
+                "registered": tu_server is not None,
+                "enabled": bool(tu_server and tu_server.get("enabled")),
+                "runtime_status": tu_runtime["status"],
+                "ready": bool(tu_runtime["ready"]),
+                "mode": tu_runtime["mode"],
+            },
+        }
+    except Exception:  # noqa: BLE001 - informational doctor block only
+        pass
     summary = {
         "product": PRODUCT_NAME,
         "version": __version__,
@@ -172,7 +209,8 @@ def _doctor(argv: list[str]) -> int:
             "flavor": conda_flavor,
             "managed_envs_dir": str(managed_conda_envs_dir(cfg.data_dir)),
         },
-        "dual_slot": _slot_diagnostics(doctor._store_for(cfg), cfg),
+        "mcp": mcp_summary,
+        "dual_slot": _slot_diagnostics(store, cfg),
     }
     result["openscidesk"] = summary
     slot_status = summary["dual_slot"]["anti_self_review"]

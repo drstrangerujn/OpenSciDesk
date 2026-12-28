@@ -202,7 +202,8 @@ def test_connector_catalog_and_mcp_registry(workbench):
     assert "gtex" in {row["id"] for row in biology["databases"]}
     assert all("biology" in row["domains"] for row in biology["databases"])
 
-    assert workbench.api("GET", "/mcp/presets")["presets"] == []
+    presets = workbench.api("GET", "/mcp/presets")["presets"]
+    assert "tooluniverse" in {row["id"] for row in presets}
     server = workbench.api("POST", "/mcp/servers", {
         "name": "Example",
         "transport": "streamable_http",

@@ -6,11 +6,35 @@ import re
 from typing import Any, Mapping
 
 from .manager import MCPRegistryError, MCPRegistryManager
+from .presets import (
+    BUILTIN_PRESETS,
+    TOOLUNIVERSE_PRESET_ID,
+    detect_tooluniverse_runtime,
+    get_install_status,
+    install_tooluniverse_runtime,
+    list_presets,
+    uninstall_tooluniverse_runtime,
+)
 
 __all__ = ["handle"]
 
 _SERVER = re.compile(r"/servers/([^/]+)")
 _PROBE = re.compile(r"/servers/([^/]+)/probe")
+_PRESET_STATUS = re.compile(r"/presets/([^/]+)/status")
+_PRESET_INSTALL = re.compile(r"/presets/([^/]+)/install")
+_PRESET_RUNTIME = re.compile(r"/presets/([^/]+)/runtime")
+
+
+def _data_dir(cfg: Any, store: Any) -> Any:
+    raw = getattr(cfg, "data_dir", None)
+    if raw:
+        return raw
+    db_path = getattr(store, "db_path", None) if store is not None else None
+    if db_path:
+        from pathlib import Path
+
+        return Path(db_path).expanduser().parent
+    return None
 
 
 def _json(handler: Any, payload: Any, status: int = 200) -> None:
@@ -59,8 +83,101 @@ def handle(
         return True
 
     if sub == "/presets" and method == "GET":
-        # Older clients query this route before listing configured servers.
-        _json(handler, {"presets": [], "templates": [], "count": 0})
+        presets = list_presets(store, _data_dir(cfg, store))
+        _json(handler, {"presets": presets, "templates": presets, "count": len(presets)})
+        return True
+
+    match = _PRESET_STATUS.fullmatch(sub)
+    if match and method == "GET":
+        preset_id = match.group(1).strip().lower()
+        if preset_id not in BUILTIN_PRESETS:
+            _error(
+                handler,
+                MCPRegistryError(f"unknown MCP preset {preset_id!r}", status=404, code="unknown_preset"),
+            )
+            return True
+        data_dir = _data_dir(cfg, store)
+        preset = next(
+            (item for item in list_presets(store, data_dir) if item["id"] == preset_id),
+            None,
+        )
+        _json(
+            handler,
+            {
+                "preset": preset,
+                "runtime": preset["runtime"] if preset else {},
+                "install_status": preset["install_status"] if preset else {},
+                "server": preset["server"] if preset else None,
+            },
+        )
+        return True
+
+    match = _PRESET_INSTALL.fullmatch(sub)
+    if match and method == "POST":
+        preset_id = match.group(1).strip().lower()
+        if preset_id != TOOLUNIVERSE_PRESET_ID:
+            _error(
+                handler,
+                MCPRegistryError(f"unknown MCP preset {preset_id!r}", status=404, code="unknown_preset"),
+            )
+            return True
+        data_dir = _data_dir(cfg, store)
+        if not data_dir:
+            _error(
+                handler,
+                MCPRegistryError("data directory unavailable for managed install", status=400, code="no_data_dir"),
+            )
+            return True
+        try:
+            install_status = install_tooluniverse_runtime(
+                data_dir,
+                on_complete=lambda: manager.apply_preset(preset_id, data_dir=data_dir, overrides={"enabled": True}),
+            )
+        except RuntimeError as error:
+            _error(handler, MCPRegistryError(str(error), status=400, code="unsupported_platform"))
+            return True
+        runtime = detect_tooluniverse_runtime(data_dir)
+        _json(
+            handler,
+            {
+                "ok": True,
+                "preset_id": preset_id,
+                "runtime": runtime,
+                "install_status": install_status,
+                "server": manager.get_server(preset_id),
+            },
+            202,
+        )
+        return True
+
+    match = _PRESET_RUNTIME.fullmatch(sub)
+    if match and method == "DELETE":
+        preset_id = match.group(1).strip().lower()
+        if preset_id != TOOLUNIVERSE_PRESET_ID:
+            _error(
+                handler,
+                MCPRegistryError(f"unknown MCP preset {preset_id!r}", status=404, code="unknown_preset"),
+            )
+            return True
+        data_dir = _data_dir(cfg, store)
+        removed = bool(uninstall_tooluniverse_runtime(data_dir)) if data_dir else False
+        from openai4s.mcp_client import manager as native_manager
+
+        native_manager().disconnect(f"osd-mcp-{preset_id}")
+        runtime = detect_tooluniverse_runtime(data_dir)
+        server = manager.get_server(preset_id)
+        if server is not None and not runtime["ready"] and server.get("enabled"):
+            server = manager.update_server(preset_id, {"enabled": False})
+        _json(
+            handler,
+            {
+                "ok": True,
+                "removed": removed,
+                "runtime": runtime,
+                "install_status": get_install_status(data_dir),
+                "server": server,
+            },
+        )
         return True
 
     if sub == "/servers" and method == "POST":
@@ -68,10 +185,11 @@ def handle(
         try:
             preset_id = str(body.get("preset") or "").strip()
             if preset_id:
-                raise MCPRegistryError(
-                    f"unknown MCP preset {preset_id!r}", code="unknown_preset"
+                server = manager.apply_preset(
+                    preset_id, data_dir=_data_dir(cfg, store), overrides=body
                 )
-            server = manager.create_server(body)
+            else:
+                server = manager.create_server(body)
         except MCPRegistryError as error:
             _error(handler, error)
             return True

@@ -54,7 +54,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from openai4s.capabilities import CapabilityStateService, SpecialistProfileService
 from openai4s.execution.dependencies import (
@@ -64,8 +64,8 @@ from openai4s.execution.dependencies import (
 )
 from openai4s.security.permissions import harden_db, harden_dir
 from openai4s.security.secret_broker import is_ref
-from openai4s.storage.actions import ActionLedgerRepository
-from openai4s.storage.activation import SessionActivationRepository
+from openai4s.storage.actions import ACTION_LEDGER_SCHEMA, ActionLedgerRepository
+from openai4s.storage.activation import ACTIVATION_SCHEMA, SessionActivationRepository
 from openai4s.storage.agents import AgentProfileRepository
 from openai4s.storage.annotations import AnnotationRepository
 from openai4s.storage.artifact_observations import (
@@ -89,7 +89,10 @@ from openai4s.storage.background_execs import (
 )
 from openai4s.storage.branch_projection import count_cursor, project_branch_records
 from openai4s.storage.capabilities import CapabilityStateRepository
-from openai4s.storage.checkpoint_state import CheckpointStateRepository
+from openai4s.storage.checkpoint_state import (
+    CHECKPOINT_STATE_SCHEMA,
+    CheckpointStateRepository,
+)
 from openai4s.storage.compute_jobs import ComputeJobRepository
 from openai4s.storage.connectors import (
     ConnectorRepository,
@@ -101,7 +104,10 @@ from openai4s.storage.datapro_index import (
     DataProIndexRepository,
     create_datapro_index_schema,
 )
-from openai4s.storage.delegation import DelegationProjectionRepository
+from openai4s.storage.delegation import (
+    DELEGATION_SCHEMA,
+    DelegationProjectionRepository,
+)
 from openai4s.storage.delegation_attempts import create_delegation_request_schema
 from openai4s.storage.delivery import (
     CompletionDeliveryRepository,
@@ -112,7 +118,10 @@ from openai4s.storage.governance import (
     GovernanceRepository,
     create_governance_schema,
 )
-from openai4s.storage.kernels import KernelGenerationRepository
+from openai4s.storage.kernels import (
+    KERNEL_GENERATION_SCHEMA,
+    KernelGenerationRepository,
+)
 from openai4s.storage.leases import LeaseRepository, create_lease_schema
 from openai4s.storage.memories import MemoryRepository
 from openai4s.storage.metadata import (
@@ -144,12 +153,14 @@ from openai4s.storage.permissions import (
 from openai4s.storage.permissions import PermissionRuleRepository
 from openai4s.storage.permissions import perm_match as _perm_match
 from openai4s.storage.plans import PlanRepository
-from openai4s.storage.recovery import RecoveryJournalRepository
+from openai4s.storage.recovery import RECOVERY_JOURNAL_SCHEMA, RecoveryJournalRepository
 from openai4s.storage.session_imports import SessionImportRepository
 from openai4s.storage.settings import SettingsRepository
 from openai4s.storage.shares import SharesRepository
-from openai4s.storage.skills import SkillVersionRepository
+from openai4s.storage.skills import SKILL_VERSION_SCHEMA, SkillVersionRepository
 from openai4s.storage.snapshots import (
+    CHECKPOINT_SOURCE_INDEX,
+    SNAPSHOT_SCHEMA,
     SessionSnapshotRepository,
     WorkspaceCAS,
     revert_recovery_setting_key,
@@ -1315,13 +1326,36 @@ class Store:
         harden_db(self.db_path)
         self._conn.row_factory = sqlite3.Row
         self._apply_pragmas()
-        self._conn.executescript(_SCHEMA)
-        self._conn.commit()
+        fresh = self._is_empty_database()
+        if fresh:
+            self._create_schema(_SCHEMA)
+        else:
+            self._conn.executescript(_SCHEMA)
+            self._conn.commit()
         # Re-run: the schema write is the first thing that can materialise a
         # -wal/-shm sidecar, which would otherwise be born world-readable
         # carrying the same rows.
         harden_db(self.db_path)
         self._migrate()
+        if fresh:
+            # The repositories below own these schemas and still install them;
+            # on a new file they then find every object present and write
+            # nothing. The order is the constructors' order, and it stays after
+            # the migrations, whose steps look at which tables exist.
+            self._create_schema(
+                ACTION_LEDGER_SCHEMA,
+                before_commit=lambda: install_auto_mode_action_guards(self._conn),
+            )
+            self._create_schema(
+                KERNEL_GENERATION_SCHEMA,
+                CHECKPOINT_STATE_SCHEMA,
+                SNAPSHOT_SCHEMA,
+                CHECKPOINT_SOURCE_INDEX,
+                ACTIVATION_SCHEMA,
+                RECOVERY_JOURNAL_SCHEMA,
+                DELEGATION_SCHEMA,
+                SKILL_VERSION_SCHEMA,
+            )
         self._actions = ActionLedgerRepository(
             self._conn,
             self._lock,
@@ -1357,6 +1391,7 @@ class Store:
             clock_ms=lambda: _now_ms(),
             get_branch=self._session_snapshots.get_branch,
             get_checkpoint=self._session_snapshots.get_checkpoint,
+            get_checkpoint_link=self._session_snapshots.get_checkpoint_link,
             checkpoint_is_restorable=lambda tree_id: WorkspaceCAS(
                 self.db_path.parent / "workspace-cas"
             ).verify_tree(tree_id),
@@ -1546,6 +1581,41 @@ class Store:
             clock_ms=lambda: _now_ms(),
         )
         self._load_capability_receipt_overlays()
+
+    # --- first creation ---------------------------------------------------
+    def _is_empty_database(self) -> bool:
+        """True for a file no schema has ever been committed to."""
+        return (
+            self._conn.execute("PRAGMA user_version").fetchone()[0] == 0
+            and self._conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            is None
+        )
+
+    def _create_schema(
+        self, *scripts: str, before_commit: Callable[[], None] | None = None
+    ) -> None:
+        """Create objects in a new database in one transaction.
+
+        A bare ``executescript`` runs in autocommit, so each CREATE is its own
+        durable transaction: a rollback journal and about four fsyncs, some
+        ninety times over. That was almost all of the time this constructor
+        took on a first launch.
+
+        IMMEDIATE takes the write lock up front, so a second process creating
+        the same file waits out the busy timeout and then finds the objects
+        there (every statement is IF NOT EXISTS). Only a new file comes here:
+        reopening a current database must not need a write lock.
+        """
+        with self._lock:
+            try:
+                self._conn.executescript("BEGIN IMMEDIATE;\n" + ";\n".join(scripts))
+                if before_commit is not None:
+                    before_commit()
+                self._conn.commit()
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.rollback()
+                raise
 
     # --- migration (add columns missing from a pre-existing DB) -----------
     _MIGRATIONS = {
@@ -2681,6 +2751,7 @@ class Store:
             # Lifecycle repositories still delete both rows explicitly: that
             # keeps upgraded/externally-opened databases correct too.
             self._conn.execute("PRAGMA foreign_keys = ON")
+            self._conn.execute(f"PRAGMA busy_timeout = {int(_BUSY_TIMEOUT_S * 1000)}")
             # Allocate RAM on 4c8g hosts for page cache, temp sorting, and
             # read mmap I/O while keeping journal_mode and synchronous durable.
             self._conn.execute("PRAGMA cache_size = -65536")
@@ -2697,7 +2768,6 @@ class Store:
                 "yes",
                 "on",
             ):
-                self._conn.execute("PRAGMA busy_timeout = 5000")
                 self._conn.execute("PRAGMA journal_mode = WAL")
                 self._conn.execute("PRAGMA synchronous = FULL")
             try:
@@ -4086,6 +4156,10 @@ class Store:
     def get_session_checkpoint(self, checkpoint_id: str) -> dict | None:
         return self._session_snapshots.get_checkpoint(checkpoint_id)
 
+    def get_session_checkpoint_link(self, checkpoint_id: str) -> dict | None:
+        """Only the cursors and links a branch-history walk needs."""
+        return self._session_snapshots.get_checkpoint_link(checkpoint_id)
+
     def get_session_checkpoint_for_source(
         self,
         root_frame_id: str,
@@ -4902,6 +4976,65 @@ class Store:
 
     def delete_setting_if_value(self, key: str, expected_value: str) -> bool:
         return self._settings.delete_if_value(key, expected_value)
+
+    def _rows_for(self, sql: str, values: Sequence[str]) -> list[Any]:
+        """Run ``sql``, whose ``{}`` is an IN list, over any number of values."""
+
+        rows: list[Any] = []
+        with self._lock:
+            # Older SQLite builds bind at most 999 values.
+            for start in range(0, len(values), 500):
+                part = tuple(values[start : start + 500])
+                marks = ",".join("?" * len(part))
+                rows.extend(self._conn.execute(sql.format(marks), part).fetchall())
+        return rows
+
+    def existing_settings(self, keys: Sequence[str]) -> set[str]:
+        """Which of these settings are stored, without reading their values."""
+
+        rows = self._rows_for("SELECT key FROM settings WHERE key IN ({})", keys)
+        return {str(row[0]) for row in rows}
+
+    def sessions_with_attention_records(
+        self, root_frame_ids: Sequence[str]
+    ) -> dict[str, Any]:
+        """Which of these sessions have records an attention card is built from.
+
+        A superset: a session missing from a set has nothing of that kind to
+        show, so its own projection need not be read. It says nothing about
+        what a listed session should show.
+        """
+
+        roots = list(root_frame_ids)
+        recovery = self._rows_for(
+            "SELECT DISTINCT root_frame_id FROM recovery_journal "
+            "WHERE root_frame_id IN ({})",
+            roots,
+        ) + self._rows_for(
+            "SELECT DISTINCT root_frame_id FROM kernel_generations "
+            "WHERE state IN ('partial','failed','crashed') AND root_frame_id IN ({})",
+            roots,
+        )
+        delegation = self._rows_for(
+            "SELECT DISTINCT root_frame_id FROM delegation_children "
+            "WHERE status IN ('running','pending') AND root_frame_id IN ({})",
+            roots,
+        )
+        branches = self._rows_for(
+            "SELECT root_frame_id,current_branch_id FROM session_branch_selection "
+            "WHERE root_frame_id IN ({})",
+            roots,
+        )
+        with self._lock:
+            owners = self._conn.execute(
+                "SELECT DISTINCT owner_key FROM compute_jobs"
+            ).fetchall()
+        return {
+            "recovery": {row[0] for row in recovery},
+            "delegation": {row[0] for row in delegation},
+            "branches": {row[0]: row[1] for row in branches},
+            "compute_owners": {row[0] for row in owners},
+        }
 
     def list_settings_with_prefix(self, prefix: str) -> list[tuple[str, str]]:
         escaped = (

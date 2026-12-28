@@ -211,6 +211,7 @@ class TableMaterializationCache:
         loader: Callable[[], Any],
         *,
         measure: Callable[[Any], int],
+        largest: int | None = None,
     ) -> Any:
         """One opaque parsed value per key, single-flight and LRU-bounded.
 
@@ -219,7 +220,8 @@ class TableMaterializationCache:
         still share the expensive parse through this method. ``loader()`` runs
         at most once per resident key (its failure is propagated, never
         cached) and the value is bounded by ``max_entries`` and an estimated
-        ``measure(value)`` against ``max_bytes``.
+        ``measure(value)`` against ``max_bytes``. A value above ``largest``
+        (a quarter of ``max_bytes`` unless given) is returned but not kept.
         """
         cache_key = tuple(cache_key)
         with self._lock:
@@ -239,7 +241,7 @@ class TableMaterializationCache:
             with self._lock:
                 if self._key_locks.get(cache_key) is key_lock:
                     del self._key_locks[cache_key]
-                if size > self.max_bytes // 4:
+                if size > (self.max_bytes // 4 if largest is None else largest):
                     # One huge parse must not flush the resident working set
                     # (the same admission rule ``PreviewCache`` applies).
                     return value

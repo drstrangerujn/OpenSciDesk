@@ -66,17 +66,11 @@ pub fn load(data_dir: &Path) -> Option<SavedWindowState> {
 /// Persist the state (best effort).
 pub fn save(data_dir: &Path, state: &SavedWindowState) -> bool {
     let path = window_state_path(data_dir);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let Ok(json) = serde_json::to_string_pretty(state) else {
+    let Ok(mut json) = serde_json::to_string_pretty(state) else {
         return false;
     };
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, json + "\n").is_err() {
-        return false;
-    }
-    std::fs::rename(&tmp, &path).is_ok()
+    json.push('\n');
+    crate::config::write_file_atomic(&path, json.as_bytes()).is_ok()
 }
 
 fn intersection_area(saved: &SavedWindowState, monitor: MonitorRect) -> u64 {
@@ -128,10 +122,12 @@ pub fn clamp_to_monitors(saved: &SavedWindowState, monitors: &[MonitorRect]) -> 
         })
         .unwrap_or(monitors[0]);
 
+    const MIN_W: u32 = 480;
+    const MIN_H: u32 = 320;
     let max_w = chosen.w.max(1);
     let max_h = chosen.h.max(1);
-    state.w = saved.w.max(1).min(max_w);
-    state.h = saved.h.max(1).min(max_h);
+    state.w = saved.w.max(MIN_W.min(max_w)).min(max_w);
+    state.h = saved.h.max(MIN_H.min(max_h)).min(max_h);
 
     let min_x = i64::from(chosen.x);
     let max_x = i64::from(chosen.x) + i64::from(chosen.w) - i64::from(state.w);
@@ -187,5 +183,11 @@ mod tests {
         assert_eq!(clamped.w, 1920);
         assert_eq!(clamped.h, 1080);
         assert_eq!(clamped.zoom, 1.25);
+
+        // Corrupted tiny geometry expands to minimum usable bounds.
+        let tiny = SavedWindowState { x: 0, y: 0, w: 160, h: 28, ..saved };
+        let clamped = clamp_to_monitors(&tiny, &monitors);
+        assert_eq!(clamped.w, 480);
+        assert_eq!(clamped.h, 320);
     }
 }

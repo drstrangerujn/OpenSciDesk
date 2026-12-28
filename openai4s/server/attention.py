@@ -31,7 +31,7 @@ import base64
 import hashlib
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from openai4s.server import compute_tasks
@@ -56,6 +56,8 @@ SEVERITIES = frozenset({"high", "medium", "low"})
 #: which is also what lets a queued-behind-recovery fixture emit exactly
 #: one queued card.
 _RUNNING_OWNERS = frozenset({"agent", "user_repl"})
+
+_RECOVERY_CARD_STATES = frozenset({"failed", "partial"})
 
 _DOCK = {
     "running": "timeline",
@@ -108,6 +110,9 @@ RecoveryStatus = Callable[..., Mapping[str, Any]]
 RecoveryActions = Callable[..., Mapping[str, Any]]
 ExecutionSnapshot = Callable[[str], Mapping[str, Any]]
 WorkspaceKey = Callable[[str], str]
+#: For the given sessions, which of them each source might have a card for. It
+#: may name too many, never too few. A source it leaves out is read for all.
+Candidates = Callable[[Sequence[str]], Mapping[str, "set[str]"]]
 
 
 class AttentionService:
@@ -122,6 +127,7 @@ class AttentionService:
         recovery_actions: RecoveryActions,
         execution_snapshot: ExecutionSnapshot,
         workspace_key: WorkspaceKey,
+        candidates: Candidates | None = None,
     ) -> None:
         self.store = store
         self.workbench = workbench
@@ -129,6 +135,7 @@ class AttentionService:
         self._recovery_actions = recovery_actions
         self._execution_snapshot = execution_snapshot
         self._workspace_key = workspace_key
+        self._candidates = candidates
 
     def list(
         self,
@@ -142,10 +149,13 @@ class AttentionService:
         fingerprint = _scope_fingerprint(visible_to_user_id)
         cursor_key = _decode_cursor(cursor, fingerprint)
         sessions = self._visible_sessions(visible_to_user_id)
-        items = self._collect(sessions)
+        candidates = self._candidates_for(sessions)
+        items = self._collect(sessions, candidates)
         if include_results:
+            # Sessions of one project share its newest artifacts.
+            newest: dict[str, list[dict]] = {}
             for frame in sessions:
-                items.extend(self._result_items(frame))
+                items.extend(self._result_items(frame, candidates, newest))
         items.sort(key=lambda item: (item["updated_at"], item["id"]), reverse=True)
         if cursor_key is not None:
             cursor_t, cursor_id = cursor_key
@@ -192,7 +202,21 @@ class AttentionService:
                 break
         return out[:MAX_SCAN_SESSIONS]
 
-    def _collect(self, sessions: list[dict]) -> list[dict[str, Any]]:
+    def _candidates_for(self, sessions: list[dict]) -> Mapping[str, set[str]]:
+        """Sessions worth reading, by source. Most have nothing waiting."""
+
+        if self._candidates is None:
+            return {}
+        try:
+            return self._candidates(
+                [str(frame["frame_id"]) for frame in sessions if frame.get("frame_id")]
+            )
+        except Exception:  # noqa: BLE001 — a shortcut may fail, a card may not
+            return {}
+
+    def _collect(
+        self, sessions: list[dict], candidates: Mapping[str, set[str]]
+    ) -> list[dict[str, Any]]:
         merged: dict[tuple[str, str], dict[str, Any]] = {}
         for frame in sessions:
             frame_id = str(frame.get("frame_id") or "")
@@ -204,7 +228,7 @@ class AttentionService:
                 snapshot = {}
             if not isinstance(snapshot, Mapping):
                 snapshot = {}
-            for item in self._items_for(frame, snapshot):
+            for item in self._items_for(frame, snapshot, candidates):
                 key = (item["source_kind"], item["source_id"])
                 previous = merged.get(key)
                 if previous is None or _better(item, previous):
@@ -212,26 +236,44 @@ class AttentionService:
         return list(merged.values())
 
     def _items_for(
-        self, frame: Mapping[str, Any], snapshot: Mapping[str, Any]
+        self,
+        frame: Mapping[str, Any],
+        snapshot: Mapping[str, Any],
+        candidates: Mapping[str, set[str]],
     ) -> list[dict[str, Any]]:
         frame_id = str(frame.get("frame_id") or "")
         items: list[dict[str, Any]] = []
         items.extend(self._execution_items(frame, snapshot))
-        items.extend(self._approval_items(frame))
-        items.extend(self._recovery_items(frame))
-        items.extend(self._compute_items(frame))
-        items.extend(self._delegation_items(frame))
+        for source, read in (
+            ("approval", self._approval_items),
+            ("recovery", self._recovery_items),
+            ("compute", self._compute_items),
+            ("delegation", self._delegation_items),
+        ):
+            if _worth_reading(candidates, source, frame_id):
+                items.extend(read(frame))
         return [item for item in items if item.get("frame_id") == frame_id]
 
-    def _result_items(self, frame: Mapping[str, Any]) -> list[dict[str, Any]]:
+    def _result_items(
+        self,
+        frame: Mapping[str, Any],
+        candidates: Mapping[str, set[str]],
+        newest: dict[str, list[dict]],
+    ) -> list[dict[str, Any]]:
         """Read terminal receipts only inside already-authorized sessions."""
         from openscidesk.review.bridge import latest_review
 
         frame_id = str(frame["frame_id"])
         items = []
         try:
-            owner = self._workspace_key(frame_id)
-            for job in self.store.compute_jobs_for_owner(owner, limit=10):
+            jobs = (
+                self.store.compute_jobs_for_owner(
+                    self._workspace_key(frame_id), limit=10
+                )
+                if _worth_reading(candidates, "compute", frame_id)
+                else ()
+            )
+            for job in jobs:
                 if job.get("status") not in ("succeeded", "failed", "cancelled"):
                     continue
                 item = self._card(frame, source_kind="compute", source_id=str(job["job_id"]),
@@ -242,8 +284,12 @@ class AttentionService:
         except (AttributeError, KeyError, TypeError, ValueError):
             pass
         try:
-            artifacts = self.store.browse_artifacts(project_id=str(frame.get("project_id") or "all"), limit=10)
-            for artifact in artifacts:
+            project_id = str(frame.get("project_id") or "all")
+            if project_id not in newest:
+                newest[project_id] = self.store.browse_artifacts(
+                    project_id=project_id, limit=10
+                )
+            for artifact in newest[project_id]:
                 if artifact.get("root_frame_id") != frame_id or not artifact.get("latest_version_id") or artifact.get("is_user_upload"):
                     continue
                 item = self._card(frame, source_kind="running", source_id=str(artifact["artifact_id"]), state="ready",
@@ -253,6 +299,8 @@ class AttentionService:
                 items.append(item)
         except (AttributeError, KeyError, TypeError, ValueError):
             pass
+        if not _worth_reading(candidates, "review", frame_id):
+            return items
         try:
             review = latest_review(self.store, frame_id)
             if review.get("status") == "completed_with_issues":
@@ -390,7 +438,7 @@ class AttentionService:
                 )
             )
             return items
-        if state in {"failed", "partial"}:
+        if state in _RECOVERY_CARD_STATES:
             items.append(
                 self._card(
                     frame,
@@ -513,6 +561,13 @@ class AttentionService:
         return _public_item(item)
 
 
+def _worth_reading(
+    candidates: Mapping[str, set[str]], source: str, frame_id: str
+) -> bool:
+    known = candidates.get(source)
+    return known is None or frame_id in known
+
+
 def workspace_key_for(runner: Any, root_frame_id: str) -> str:
     """The compute ``owner_key`` for a session, without creating the directory.
 
@@ -533,6 +588,10 @@ def workspace_key_for(runner: Any, root_frame_id: str) -> str:
             branch_id = str(active(root_frame_id) or root_frame_id)
         except Exception:  # noqa: BLE001 — canonical path is the fallback
             branch_id = root_frame_id
+    return _branch_workspace(ws_root, root_frame_id, branch_id)
+
+
+def _branch_workspace(ws_root: Any, root_frame_id: str, branch_id: str) -> str:
     if branch_id == root_frame_id:
         return str(ws_root / root_frame_id)
     root_key = hashlib.sha256(root_frame_id.encode("utf-8")).hexdigest()[:24]
@@ -540,15 +599,77 @@ def workspace_key_for(runner: Any, root_frame_id: str) -> str:
     return str(ws_root / ".branches" / root_key / branch_key)
 
 
+def candidates_for(
+    runner: Any, root_frame_ids: Sequence[str]
+) -> dict[str, set[str]]:
+    """Find in a few queries the sessions any card could come from.
+
+    Reading every projection of every session took some twenty lookups each,
+    including the whole head checkpoint, on a route the dashboard polls every
+    four seconds. Nearly all of them found nothing.
+    """
+
+    from openai4s.permissions import broker
+    from openai4s.server.session_package import session_import_quarantine_key
+    from openai4s.storage.snapshots import revert_recovery_setting_key
+
+    store = runner.store
+    records = store.sessions_with_attention_records(root_frame_ids)
+    markers = {
+        **{session_import_quarantine_key(root): root for root in root_frame_ids},
+        **{revert_recovery_setting_key(root): root for root in root_frame_ids},
+    }
+    reviews = {f"osd.review.latest:{root}": root for root in root_frame_ids}
+    stored = store.existing_settings([*markers, *reviews])
+    # Asking for pending requests also times out the expired ones, as the
+    # per-session read does.
+    waiting = {
+        str(row.get("root_frame_id") or "")
+        for row in store.list_permission_requests(state="pending")
+    }
+    live = broker()
+    branches, owners = records["branches"], records["compute_owners"]
+    ws_root = getattr(runner, "_ws_root", None)
+    return {
+        "approval": {
+            root for root in root_frame_ids if root in waiting or live.is_pending(root)
+        },
+        "recovery": records["recovery"]
+        | {root for key, root in markers.items() if key in stored},
+        "compute": {
+            root
+            for root in root_frame_ids
+            if owners
+            and (
+                ws_root is None
+                or _branch_workspace(ws_root, root, branches.get(root) or root)
+                in owners
+            )
+        },
+        "delegation": records["delegation"],
+        "review": {root for key, root in reviews.items() if key in stored},
+    }
+
+
 def service_for(runner: Any) -> AttentionService:
     domain = getattr(runner, "session_domain", None)
+
+    def recovery_actions(frame_id: str) -> Mapping[str, Any]:
+        # The full projection loads the head checkpoint to say which buttons
+        # to offer. A session that gets no card does not need that.
+        status = domain.recovery_status(frame_id)
+        if status.get("view_only") or status.get("state") in _RECOVERY_CARD_STATES:
+            return domain.recovery_actions(frame_id)
+        return status
+
     return AttentionService(
         runner.store,
         workbench=runner.workbench,
         recovery_status=domain.recovery_status,
-        recovery_actions=domain.recovery_actions,
+        recovery_actions=recovery_actions,
         execution_snapshot=runner.executions.snapshot,
         workspace_key=lambda frame_id: workspace_key_for(runner, frame_id),
+        candidates=lambda frame_ids: candidates_for(runner, frame_ids),
     )
 
 

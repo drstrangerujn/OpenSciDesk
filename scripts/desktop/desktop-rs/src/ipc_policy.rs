@@ -81,7 +81,7 @@ impl IpcPolicy {
 
     /// Gate a message and atomically reserve privileged recovery actions.
     pub fn check(&self, origin: &str, message: &str) -> bool {
-        let mut state = self.inner.lock().unwrap();
+        let mut state = crate::config::lock_unpoisoned(&self.inner);
         if !ipc_allowed(origin, message, &state) {
             return false;
         }
@@ -92,23 +92,23 @@ impl IpcPolicy {
         true
     }
 
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
     pub fn set_splash(&self, active: bool) {
-        let mut state = self.inner.lock().unwrap();
+        let mut state = crate::config::lock_unpoisoned(&self.inner);
         state.splash_active = active;
     }
 
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
     pub fn set_app_origin(&self, url: &str) {
-        let mut state = self.inner.lock().unwrap();
+        let mut state = crate::config::lock_unpoisoned(&self.inner);
         state.app_origin = Some(url.to_string());
         state.splash_active = false;
         state.error_active = false;
     }
 
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
     pub fn set_error(&self, active: bool, show_wsl: bool, show_restart_wsl: bool) {
-        let mut state = self.inner.lock().unwrap();
+        let mut state = crate::config::lock_unpoisoned(&self.inner);
         state.splash_active = true;
         state.error_active = active;
         state.show_wsl = show_wsl;
@@ -116,9 +116,9 @@ impl IpcPolicy {
         state.wsl_busy = false;
     }
 
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
     pub fn clear_error(&self) {
-        let mut state = self.inner.lock().unwrap();
+        let mut state = crate::config::lock_unpoisoned(&self.inner);
         state.error_active = false;
         state.show_wsl = false;
         state.show_restart_wsl = false;
@@ -127,7 +127,7 @@ impl IpcPolicy {
 
     #[cfg(any(target_os = "windows", test))]
     pub fn set_wsl_busy(&self, busy: bool) {
-        self.inner.lock().unwrap().wsl_busy = busy;
+        crate::config::lock_unpoisoned(&self.inner).wsl_busy = busy;
     }
 }
 

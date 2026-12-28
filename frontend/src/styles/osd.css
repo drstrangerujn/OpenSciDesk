@@ -266,7 +266,10 @@ html:lang(zh) .d-row .d-meta { font-size: 13px; line-height: 1.5; }
 
 .osd-section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 18px 0; border-top: 1px solid var(--osd-rule); }
 .osd-section:first-child { border-top: 0; }
-.osd-section + :not(.osd-section) { margin-top: 8px; }
+/* The transcript and the Notebook never hold an `.osd-section`. Leaving them out of this
+   otherwise universal sibling rule (`:where` adds no specificity) keeps Blink from recalculating
+   a whole pane each time a cell or a message is inserted into the middle of it. */
+.osd-section + :not(.osd-section):where(:not(#messages *, #dock-notebook *)) { margin-top: 8px; }
 .osd-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); align-items: start; gap: 12px; }
 .osd-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 168px), 1fr)); gap: 10px; }
 .osd-row-between { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
@@ -805,7 +808,16 @@ html:lang(zh) .d-row .d-meta { font-size: 13px; line-height: 1.5; }
 #messages:has(.osd-reading-shell[data-nav-mode="compact"]:not([data-nav-suppressed="true"])) {
   padding-top: 0;
 }
-#messages:has(.osd-reading-shell[data-nav-mode="compact"]:not([data-nav-suppressed="true"])) > :first-child {
+/* Same match and specificity as `#messages:has(<shell>) > :first-child`, asked of the first child
+   itself: it is the shell, holds it, or has it among its later siblings. Written with `:has()` on
+   the parent and a universal child, every node inserted anywhere in the app (a streamed token, a
+   Notebook output line) made Blink recalculate the style of every element on the page. */
+#messages > .osd-reading-shell[data-nav-mode="compact"]:not([data-nav-suppressed="true"]):first-child,
+#messages > :first-child:has(
+  .osd-reading-shell[data-nav-mode="compact"]:not([data-nav-suppressed="true"]),
+  ~ .osd-reading-shell[data-nav-mode="compact"]:not([data-nav-suppressed="true"]),
+  ~ * .osd-reading-shell[data-nav-mode="compact"]:not([data-nav-suppressed="true"])
+) {
   margin-top: 16px;
 }
 
@@ -1756,4 +1768,194 @@ button.osd-host-card[aria-pressed="true"] {
 .osd-local-custom > .osd-actions > input {
   flex: 1 1 220px;
   min-width: 0;
+}
+
+/* ==========================================================================
+   v0.6.0 Lab Turnkey Components — Modern Web Guidance Compliant Styles
+   ========================================================================== */
+
+/* Native modal <dialog> scroll containment and top-layer animation */
+dialog.osd-dialog:modal {
+  overscroll-behavior: contain;
+}
+dialog.osd-dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background-color: rgb(0 0 0 / 0);
+  transition-property: background-color, display, overlay;
+  transition-duration: 0.22s;
+  transition-timing-function: ease-out;
+  transition-behavior: allow-discrete;
+}
+dialog.osd-dialog[open]::backdrop {
+  background-color: rgb(0 0 0 / 0.45);
+  @starting-style {
+    background-color: rgb(0 0 0 / 0);
+  }
+}
+dialog.osd-dialog {
+  opacity: 0;
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 0.22s;
+  transition-timing-function: var(--osd-ease-smooth, ease-out);
+  transition-behavior: allow-discrete;
+  @media (prefers-reduced-motion: no-preference) {
+    transform: translateY(8px) scale(0.98);
+  }
+}
+dialog.osd-dialog[open] {
+  opacity: 1;
+  @starting-style {
+    opacity: 0;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    transform: translateY(0) scale(1);
+    @starting-style {
+      transform: translateY(8px) scale(0.98);
+    }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  dialog.osd-dialog,
+  dialog.osd-dialog::backdrop {
+    transition-duration: 0.1s;
+  }
+}
+
+/* Responsive semantic tables */
+.osd-table-wrap {
+  overflow: auto;
+  max-inline-size: 100%;
+  max-block-size: min(460px, 70vh);
+  container-type: inline-size;
+  border: 1px solid var(--osd-rule);
+  border-radius: var(--osd-r-sm, 6px);
+  background: var(--osd-paper);
+}
+.osd-table-wrap table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: var(--osd-fs-xs, 12px);
+}
+.osd-table-wrap thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  background: var(--osd-canvas);
+}
+.osd-table-wrap tbody th {
+  position: sticky;
+  inset-inline-start: 0;
+  background: var(--osd-paper);
+}
+.osd-table-wrap th,
+.osd-table-wrap td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--osd-rule);
+  text-align: left;
+  white-space: nowrap;
+}
+@container (width < 600px) {
+  .osd-table-wrap table,
+  .osd-table-wrap thead,
+  .osd-table-wrap tbody,
+  .osd-table-wrap tr,
+  .osd-table-wrap th,
+  .osd-table-wrap td {
+    display: block;
+  }
+  .osd-table-wrap thead {
+    display: none;
+  }
+  .osd-table-wrap tr {
+    margin-block-end: 0.75rem;
+    border-bottom: 2px solid var(--osd-rule);
+  }
+  .osd-table-wrap tbody th {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 2;
+    background: var(--osd-canvas);
+  }
+}
+
+/* After-interaction form validation & screen-reader utility */
+.osd :is(input, select, textarea):is(:user-invalid, .user-invalid-fallback) {
+  border-color: var(--osd-danger);
+  background: var(--osd-danger-wash);
+}
+.osd :is(input, select, textarea):is(:user-valid, .user-valid-fallback) {
+  border-color: var(--osd-teal);
+}
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+/* Home starter task cards */
+.osd-home-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 10px;
+  margin: 0 0 18px;
+}
+.osd-home-cards > button {
+  display: grid;
+  gap: 6px;
+  text-align: left;
+  padding: 12px 14px;
+  border: 1px solid var(--osd-rule);
+  border-radius: var(--osd-r-md, 10px);
+  background: var(--osd-paper);
+  color: var(--osd-ink);
+  cursor: pointer;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
+}
+.osd-home-cards > button:hover,
+.osd-home-cards > button:focus-visible {
+  border-color: var(--osd-cobalt);
+  box-shadow: var(--focus-ring);
+  outline: none;
+}
+
+/* Usage pill, Doctor bar, Mode toggle, Stale banner */
+.osd-doctor-bar,
+.osd-usage-kpis {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.osd-usage-panel {
+  display: grid;
+  gap: 14px;
+}
+.osd-mode-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px;
+  border: 1px solid var(--osd-rule);
+  border-radius: var(--osd-r-sm, 6px);
+  background: var(--osd-canvas);
+}
+.osd-stale-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--osd-amber);
+  border-radius: var(--osd-r-sm, 6px);
+  background: var(--osd-amber-wash);
+  color: var(--osd-ink);
 }

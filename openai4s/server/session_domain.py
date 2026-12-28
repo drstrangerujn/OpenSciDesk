@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from openai4s.server.action_timeline import ActionTimelineService
+from openai4s.server.artifacts import ctime_proves_unchanged
 from openai4s.server.execution_sources import ExecutionSourcesService
 from openai4s.server.notebook_export import NotebookExportService
 from openai4s.server.recovery_control import RecoveryControlService
@@ -202,7 +203,10 @@ class SessionDomainService:
         self._before_revert_unlock = before_revert_unlock or (
             lambda _root, _branch, _checkpoint: None
         )
-        self.cas = WorkspaceCAS(Path(data_dir) / "workspace-cas")
+        self.cas = WorkspaceCAS(
+            Path(data_dir) / "workspace-cas",
+            metadata_is_reliable=ctime_proves_unchanged,
+        )
         self.recovery = RecoveryControlService(
             store,
             workspace_tree_exists=self._workspace_tree_exists,
@@ -811,8 +815,8 @@ class SessionDomainService:
             include_events=False,
         )
         artifacts = self.store.list_artifacts({"root_frame_id": root_frame_id})
-        cells = self._branch_cells(root_frame_id, branch_id)
         local_cells = self.store.list_cells(root_frame_id, branch_id=branch_id)
+        cells = self._branch_cells(root_frame_id, branch_id, local_cells=local_cells)
         cell_cursor = max(
             (
                 int(cell.get("state_revision") or cell.get("cell_index") or 0)
@@ -950,15 +954,26 @@ class SessionDomainService:
             },
         }
 
-    def _branch_cells(self, root_frame_id: str, branch_id: str) -> list[dict]:
-        """Return inherited Cell prefix plus branch-local Cells."""
+    def _branch_cells(
+        self,
+        root_frame_id: str,
+        branch_id: str,
+        *,
+        local_cells: list[dict] | None = None,
+    ) -> list[dict]:
+        """Return inherited Cell prefix plus branch-local Cells.
+
+        ``local_cells`` is this branch's own Cell list when the caller has
+        already read it, so the largest table of the session is read once.
+        """
         return project_branch_records(
             self.store,
             root_frame_id,
             branch_id,
-            list_local=lambda selected: self.store.list_cells(
-                root_frame_id,
-                branch_id=selected,
+            list_local=lambda selected: (
+                local_cells
+                if local_cells is not None and selected == branch_id
+                else self.store.list_cells(root_frame_id, branch_id=selected)
             ),
             record_position=lambda cell: int(
                 cell.get("state_revision") or cell.get("cell_index") or 0

@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Protocol
 
 from openai4s.artifact_paths import (
-    ignored_artifact_path,
+    ignored_artifact_segment,
     is_internal_plumbing_artifact as _is_internal_plumbing_path,
 )
 from openai4s.artifact_restore import (
@@ -101,6 +101,35 @@ def _mount_table() -> tuple[tuple[str, str], ...]:
     return tuple(sorted(entries, key=lambda item: len(item[0]), reverse=True))
 
 
+def _mount_type(path: Path) -> str | None:
+    """The filesystem type holding ``path``, or None when it is not known."""
+
+    text = str(path)
+    for point, fstype in _mount_table():
+        if text == point or text.startswith(point.rstrip("/") + "/"):
+            return fstype
+    return None
+
+
+#: Local filesystems that update ctime on every write, including one through a
+#: memory mapping once the page has been flushed. tmpfs does not do the latter.
+_RELIABLE_CTIME_FILESYSTEMS = frozenset(
+    {"ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "zfs", "bcachefs"}
+)
+
+
+def ctime_proves_unchanged(path: Path) -> bool:
+    """Whether equal ``stat`` identities under ``path`` mean equal bytes.
+
+    Stricter than the change detection below: a checkpoint that wrongly reused
+    old bytes would lose data, so an unknown or remote filesystem says no.
+    """
+
+    if ArtifactManager._content_fingerprints_required(path):
+        return False
+    return _mount_type(path) in _RELIABLE_CTIME_FILESYSTEMS
+
+
 def _on_overlay(path: Path) -> bool:
     """Whether ``path`` itself lives on overlayfs, by its own mount.
 
@@ -111,11 +140,7 @@ def _on_overlay(path: Path) -> bool:
     hash every file.
     """
 
-    text = str(path)
-    for point, fstype in _mount_table():
-        if text == point or text.startswith(point.rstrip("/") + "/"):
-            return fstype == "overlay"
-    return False
+    return _mount_type(path) == "overlay"
 
 
 _ARTIFACT_WRITER_LOCKS: dict[str, threading.RLock] = {}
@@ -132,6 +157,42 @@ def _shared_artifact_writer_lock(data_dir: Path) -> threading.RLock:
             lock = threading.RLock()
             _ARTIFACT_WRITER_LOCKS[key] = lock
         return lock
+
+
+def _capturable_paths(workspace: Path) -> Iterator[Path]:
+    """Every entry the Artifact sweep may record, except real directories.
+
+    This runs on both sides of every Cell. A tree the sweep never records is
+    therefore not entered at all: installed packages, virtual environments and
+    cloned repositories routinely hold thousands of times more files than the
+    results beside them. Symlinked directories are not followed.
+    """
+
+    # Spelled by pathlib, so that each key is what ``str(workspace / name)`` is.
+    pending = [str(workspace / "_")[:-1]]
+    while pending:
+        prefix = pending.pop()
+        # A Git checkout is its own record, whether `.git` is a directory or a
+        # worktree's file. pathlib decides what a dangling `.git` link means.
+        if os.path.lexists(prefix + ".git") and any(Path(prefix).glob(".git")):
+            continue
+        try:
+            with os.scandir(prefix or os.curdir) as scan:
+                entries = list(scan)
+        except OSError:
+            # Unreadable, or removed while a Cell's own processes still run.
+            continue
+        nested = []
+        for entry in entries:
+            name = entry.name
+            if ignored_artifact_segment(name):
+                continue
+            path = prefix + name
+            if entry.is_dir(follow_symlinks=False):
+                nested.append(path + os.sep)
+            elif not name.endswith((".pyc", ".pyo")):
+                yield Path(path)
+        pending.extend(reversed(nested))
 
 
 _TEXT_EDIT_EXT = (
@@ -3145,16 +3206,8 @@ class ArtifactManager:
         rather than to workspace bytes. Multi-gigabyte scientific inputs retain
         the constant-I/O metadata path everywhere.
         """
-        try:
-            repo_roots = {git_dir.parent for git_dir in workspace.rglob(".git")}
-        except OSError:
-            repo_roots = set()
         result: WorkspaceSnapshot = {}
-        for path in workspace.rglob("*"):
-            if ignored_artifact_path(path.relative_to(workspace)):
-                continue
-            if repo_roots and any(root in path.parents for root in repo_roots):
-                continue
+        for path in _capturable_paths(workspace):
             fingerprint = self._live_fingerprint(path)
             if fingerprint is not None:
                 result[str(path)] = fingerprint

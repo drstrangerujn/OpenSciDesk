@@ -458,7 +458,13 @@ def _http_error(
 
 #: Structured reasons that can only come from the connect phase. Prose is not
 #: one of them: a `URLError("connection refused")` is a string, not evidence.
-_CONNECT_PHASE_REASONS = (ConnectionRefusedError, socket.gaierror, TimeoutError)
+_CONNECT_PHASE_REASONS = (
+    ConnectionRefusedError,
+    ConnectionResetError,
+    BrokenPipeError,
+    socket.gaierror,
+    TimeoutError,
+)
 
 
 def _url_error(

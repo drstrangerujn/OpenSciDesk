@@ -27,6 +27,7 @@ import uuid
 import zipfile
 import zlib
 from collections.abc import Mapping
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
@@ -513,8 +514,71 @@ def _write_durable_snapshot(
             os.close(descriptor)
 
 
+#: Lower-case literals, one of which every credential match contains. A new
+#: pattern, or a new alternative in one, must be added here too. A match of the
+#: first two patterns begins at its literal, so the pattern itself is tried
+#: there. The other two name a credential and then assign to it.
+_SECRET_PREFIXES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("bearer", _BEARER_SECRET),
+    *(
+        (prefix, _TOKEN_SECRET)
+        for prefix in (
+            *("sk-", "sk_", "ark-", "ark_", "hf-", "hf_"),
+            *("ghp", "gho", "github_pat", "xox"),
+        )
+    ),
+)
+_SECRET_NAMED = (
+    *("api_key", "api-key", "apikey"),
+    *("private_key", "private-key", "privatekey"),
+    *("token", "secret", "password", "passwd", "credential"),
+)
+#: What must follow a credential name for either assignment pattern to match.
+_ASSIGNMENT = re.compile(r"[A-Za-z0-9_]*[\"']?\s*[=:]")
+#: The only non-ASCII characters that match an ASCII letter when a pattern
+#: ignores case: dotted and dotless I, long s and the Kelvin sign.
+_ASCII_LOOKALIKES = ("\u0130", "\u0131", "\u017f", "\u212a")
+
+
+def _may_hold_secret(text: str) -> bool:
+    """False only when no credential pattern can match anywhere in ``text``.
+
+    The patterns begin with open-ended runs, which makes trying them at every
+    offset slow. Finding the few literals first costs a substring search.
+    """
+
+    if "PRIVATE KEY-----" in text:
+        return True
+    if not text.isascii() and any(char in text for char in _ASCII_LOOKALIKES):
+        return True
+    # Without those characters lower-casing keeps every offset.
+    lowered = text.lower()
+    for literal, pattern in _SECRET_PREFIXES:
+        at = lowered.find(literal)
+        while at >= 0:
+            if pattern.match(text, at):
+                return True
+            at = lowered.find(literal, at + 1)
+    for name in _SECRET_NAMED:
+        at = lowered.find(name)
+        while at >= 0:
+            if _ASSIGNMENT.match(text, at + len(name)):
+                return True
+            at = lowered.find(name, at + 1)
+    return False
+
+
+@lru_cache(maxsize=4096)
+def _is_secret_key(key: str) -> bool:
+    return _SECRET_KEY.search(key) is not None
+
+
 def _safe_text(value: Any) -> str:
     text = str(value or "")
+    # A long session repeats its Cell sources in every checkpoint, so nearly
+    # all of an export's strings are ordinary text that needs no pattern run.
+    if not _may_hold_secret(text):
+        return text
     text = _PRIVATE_KEY_BLOCK.sub(_REDACTED, text)
     text = _BEARER_SECRET.sub(f"Bearer {_REDACTED}", text)
     text = _TOKEN_SECRET.sub(_REDACTED, text)
@@ -564,20 +628,36 @@ def _downgrade_imported_review_metadata(
     return downgraded
 
 
-def _sanitize(value: Any, *, depth: int = 0) -> Any:
+def _sanitize(value: Any, *, depth: int = 0, clean: set[str] | None = None) -> Any:
+    """Redact every string and secret-named field in ``value``.
+
+    ``clean`` holds strings this one call has already found unchanged. Each
+    checkpoint of a long session repeats the source of every Cell before it.
+    """
+
+    if clean is None:
+        clean = set()
     if depth > 48:
         return "[TRUNCATED]"
-    if isinstance(value, Mapping):
+    # Exact types first: a package holds about a million of these values.
+    if type(value) is str:
+        if value in clean:
+            return value
+        safe = _safe_text(value)
+        if safe == value:
+            clean.add(value)
+        return safe
+    if isinstance(value, (dict, Mapping)):
         output: dict[str, Any] = {}
         for raw_key, item in value.items():
             key = str(raw_key)
-            if _SECRET_KEY.search(key):
+            if _is_secret_key(key):
                 output[key] = _REDACTED
             else:
-                output[key] = _sanitize(item, depth=depth + 1)
+                output[key] = _sanitize(item, depth=depth + 1, clean=clean)
         return output
     if isinstance(value, (list, tuple)):
-        return [_sanitize(item, depth=depth + 1) for item in value]
+        return [_sanitize(item, depth=depth + 1, clean=clean) for item in value]
     if isinstance(value, str):
         return _safe_text(value)
     if value is None or isinstance(value, (bool, int, float)):

@@ -42,6 +42,10 @@ _ROUTES = {
     ("GET", "/ssh-hosts"),
     ("POST", "/ssh-hosts"),
     ("POST", "/ssh-hosts/test"),
+    ("POST", "/ssh-bootstrap"),
+    ("POST", "/ssh-probe"),
+    ("GET", "/env-presets"),
+    ("POST", "/env-presets/plan"),
     ("DELETE", "/ssh-hosts"),
     ("GET", "/runbook"),
     ("PUT", "/runbook"),
@@ -398,6 +402,61 @@ def handle(handler, method, rest, query, cfg, store, runner) -> bool:
                 "hosts": hosts_payload["hosts"],
                 "runbooks": hosts_payload["runbooks"],
             }
+        elif rest == "/ssh-bootstrap":
+            from .ssh_bootstrap import deploy_ssh_key_with_onetime_password
+
+            body = handler._body()
+            alias = validate_alias(body.get("alias"))
+            with _SSH_HOST_WRITE_LOCK:
+                try:
+                    deployed = deploy_ssh_key_with_onetime_password(
+                        alias=alias,
+                        hostname=body.get("hostname"),
+                        user=body.get("user"),
+                        password=body.get("password"),
+                        port=body.get("port", 22),
+                        proxy_jump=body.get("proxy_jump", ""),
+                    )
+                finally:
+                    _clear_ssh_probe_cache(alias)
+                hosts_payload = _ssh_hosts(store, cfg)
+            result = {
+                **deployed,
+                "hosts": hosts_payload["hosts"],
+                "runbooks": hosts_payload["runbooks"],
+            }
+        elif rest == "/ssh-probe":
+            from .ssh_bootstrap import probe_remote_research_env
+
+            body = handler._body()
+            alias = validate_alias(body.get("alias"))
+            result = probe_remote_research_env(alias)
+        elif rest == "/env-presets":
+            from .mirror_presets import list_presets
+
+            raw_mirror = (query.get("mirror") or ["tsinghua"])[0] or "tsinghua"
+            result = {
+                "mirror": raw_mirror,
+                "presets": list_presets(mirror=raw_mirror),
+            }
+        elif rest == "/env-presets/plan":
+            from openscidesk.conda_isolation import discover_conda_exe
+            from .mirror_presets import build_preset_install_plan
+
+            body = handler._body()
+            conda_exe, _flavor = discover_conda_exe(getattr(cfg, "data_dir", None))
+            uv_exe = shutil.which("uv")
+            include_r = body.get("include_r", False)
+            if not isinstance(include_r, bool):
+                raise ValueError("include_r must be a boolean")
+            result = build_preset_install_plan(
+                body.get("preset_id"),
+                mirror=body.get("mirror") or "tsinghua",
+                data_dir=getattr(cfg, "data_dir", None),
+                conda_exe=conda_exe,
+                uv_exe=uv_exe,
+                include_r=include_r,
+            )
         elif rest == "/runbook":
             values = query.get("provider") or [None]
             provider = values[0] if isinstance(values, list) else values

@@ -55,6 +55,8 @@ def _entry_size(entry) -> int:
 
     _meta, rows, _plate = entry
     size = 256
+    if isinstance(rows, wb.PreparedTable):
+        return size + rows.nbytes
     for row in rows:
         size += 56 + 8 * len(row)
         for cell in row:
@@ -464,15 +466,19 @@ def inspect_table(path, **kwargs):
         cache_key = _stat_source_key(path)
     sheet = kwargs.get("sheet")
     sheet_id = kwargs.get("sheet_id")
-    loader = lambda: _read_entry(  # noqa: E731 - closure over the exact kwargs
-        path, filename=kwargs.get("filename"), sheet=sheet, sheet_id=sheet_id
-    )
+
+    def loader():
+        meta, rows, plate = _read_entry(
+            path, filename=kwargs.get("filename"), sheet=sheet, sheet_id=sheet_id
+        )
+        return meta, wb.PreparedTable(rows), plate
+
     if cache_key is None:
         # An identity the cache cannot trust (unstat-able path): parse once.
-        meta, rows, plate = loader()
+        meta, table, plate = loader()
     else:
         selection = sheet_id if sheet_id not in (None, "") else sheet
-        meta, rows, plate = _table_cache().parsed_entry(
+        meta, table, plate = _table_cache().parsed_entry(
             (
                 str(cache_key[0]),
                 "" if selection is None else str(selection),
@@ -481,9 +487,9 @@ def inspect_table(path, **kwargs):
             ),
             loader,
             measure=_entry_size,
+            largest=wb.MAX_CACHED_TABLE_BYTES,
         )
-    page = wb.query_table(
-        rows,
+    page = table.query(
         sort=str(kwargs.get("sort") or ""),
         descending=str(kwargs.get("dir", "")).lower() == "desc"
         or kwargs.get("descending") in (True, "true", "1"),

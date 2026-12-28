@@ -7,7 +7,9 @@ use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(target_os = "windows"))]
+use std::time::Instant;
 
 /// Windows `CREATE_NO_WINDOW` process creation flag.
 #[cfg(target_os = "windows")]
@@ -53,38 +55,59 @@ pub fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     cmd
 }
 
+const MAX_CAPTURED_BYTES: usize = 2 * 1024 * 1024;
+
 fn spawn_reader<R: Read + Send + 'static>(mut reader: R) -> mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = reader.read_to_end(&mut buf);
-        let _ = tx.send(buf);
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if out.len() < MAX_CAPTURED_BYTES {
+                        let take = n.min(MAX_CAPTURED_BYTES - out.len());
+                        out.extend_from_slice(&chunk[..take]);
+                    }
+                }
+            }
+        }
+        let _ = tx.send(out);
     });
     rx
 }
 
-/// Run `cmd` with captured stdout/stderr, killing it after `timeout`.
+/// Run `cmd` with captured stdout/stderr, killing its process tree after `timeout`.
 pub fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> io::Result<CmdOutput> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd.spawn()?;
+    #[cfg(target_os = "windows")]
+    let _job = crate::win_util::JobHandle::new_kill_on_close().and_then(|job| {
+        job.assign_child(&child).ok()?;
+        Some(job)
+    });
     let out_rx = child.stdout.take().map(spawn_reader);
     let err_rx = child.stderr.take().map(spawn_reader);
 
-    let deadline = Instant::now() + timeout;
-    let mut timed_out = false;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break Some(status);
-        }
-        if Instant::now() >= deadline {
-            timed_out = true;
+    let (status, timed_out) = match wait_timeout(&mut child, timeout) {
+        Some(status) => (Some(status), false),
+        None => {
+            #[cfg(unix)]
+            {
+                let _ = send_sigkill(child.id());
+            }
             let _ = child.kill();
             let _ = child.wait();
-            break None;
+            (None, true)
         }
-        thread::sleep(Duration::from_millis(40));
     };
 
     // Grandchildren may keep the pipes open; never block forever on them.
@@ -101,13 +124,34 @@ pub fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> io::Result<CmdO
 }
 
 /// Wait for `child` up to `timeout`, returning its status if it exited.
+/// Uses `WaitForSingleObject` on Windows (zero polling) and exponential
+/// backoff (`1ms -> 25ms`) on Unix.
 pub fn wait_timeout(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
-            _ => return None,
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        let ms = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
+        let _ = unsafe { WaitForSingleObject(child.as_raw_handle() as _, ms) };
+        child.try_wait().ok().flatten()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let deadline = Instant::now() + timeout;
+        let mut sleep = Duration::from_millis(1);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return None;
+                    }
+                    thread::sleep(sleep.min(deadline.saturating_duration_since(now)));
+                    sleep = (sleep * 2).min(Duration::from_millis(25));
+                }
+                Err(_) => return None,
+            }
         }
     }
 }
@@ -135,12 +179,14 @@ impl ManagedChild {
         self.lifeline.take();
     }
 
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(any(unix, target_os = "windows"))]
+    #[allow(dead_code)]
     pub fn kill(&mut self) -> io::Result<()> {
         self.child.kill()
     }
 
     #[cfg(target_os = "windows")]
+    #[allow(dead_code)]
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
         self.child.wait()
     }
@@ -152,7 +198,6 @@ impl ManagedChild {
 
     /// Close the lifeline, SIGTERM the process group, wait `grace`, then
     /// SIGKILL the group.
-    #[cfg(any(target_os = "windows", target_os = "macos", test))]
     pub fn terminate(&mut self, grace: Duration) -> Option<ExitStatus> {
         if let Ok(Some(status)) = self.child.try_wait() {
             return Some(status);
@@ -167,13 +212,26 @@ impl ManagedChild {
             }
         }
         #[cfg(not(unix))]
-        let _ = grace;
+        {
+            if let Some(status) = wait_timeout(&mut self.child, grace) {
+                return Some(status);
+            }
+        }
         #[cfg(unix)]
         {
             let _ = send_sigkill(self.child.id());
         }
         let _ = self.child.kill();
         self.child.wait().ok()
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        self.close_lifeline();
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.terminate(Duration::from_millis(200));
+        }
     }
 }
 
@@ -234,7 +292,7 @@ pub fn send_sigterm(pid: u32) -> bool {
 }
 
 /// Send SIGKILL to a process (or its process group when it leads one).
-#[cfg(all(unix, any(target_os = "macos", test)))]
+#[cfg(unix)]
 pub fn send_sigkill(pid: u32) -> bool {
     signal_pid_or_group(pid, libc::SIGKILL)
 }
@@ -355,5 +413,37 @@ mod tests {
         assert!(!called.load(Ordering::SeqCst));
         let flag = AtomicBool::new(false);
         assert_eq!(spawn_if_running(&flag, || 7), Some(7));
+    }
+
+    #[test]
+    fn run_with_timeout_kills_grandchildren_without_pipe_hang() {
+        let start = Instant::now();
+        let out = run_with_timeout(
+            Command::new("sh").args(["-c", "sleep 30 & echo $!; wait"]),
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        assert!(out.timed_out);
+        assert!(start.elapsed() < Duration::from_secs(1), "took {:?}", start.elapsed());
+        let grandchild: i32 = out.stdout_lossy().lines().next().unwrap().trim().parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while unsafe { libc::kill(grandchild, 0) == 0 } {
+            assert!(Instant::now() < deadline, "grandchild {grandchild} survived timeout");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn dropping_managed_child_terminates_and_reaps() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30"]);
+        let child = spawn_managed(&mut cmd).unwrap();
+        let pid = child.id() as i32;
+        drop(child);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while unsafe { libc::kill(pid, 0) == 0 } {
+            assert!(Instant::now() < deadline, "dropped child {pid} still alive");
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }

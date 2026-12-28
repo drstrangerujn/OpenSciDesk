@@ -23,17 +23,21 @@ determines whether a skill is writable.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import math
+import os
 import re
+import threading
 import unicodedata
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from openai4s.capabilities import CapabilityStateService
 from openai4s.config import Config, get_config
+from openai4s.skills_loader import capabilities as _network_policy
 from openai4s.skills_loader.capabilities import (
     NetworkCapability,
     compose_readiness,
@@ -276,6 +280,127 @@ def _tokenize(*texts: str) -> set[str]:
     for t in texts:
         toks.update(_WORD.findall(t.lower()))
     return toks
+
+
+@dataclass(frozen=True)
+class _ParsedDocument:
+    """Everything ``discover()`` derives from one SKILL.md and nothing else.
+
+    A pure function of the file's bytes, its directory name, its discovery
+    source and collection, and the shipped network inventory. The sidecar, the
+    collision checks and the enablement state are deliberately not here: they
+    depend on other files and are worked out on every discovery.
+    """
+
+    raw_sha256: bytes
+    inventory: object
+    name: str
+    body: str
+    description: str
+    origin: str
+    keywords: set[str]
+    requirements: tuple[str, ...]
+    declared_version: str
+    document_sha256: str
+    network: NetworkCapability
+    directory_identity: str
+    name_identity: str
+
+
+#: Parsed documents by location. An entry is used only when the bytes just read
+#: from disk hash to the value it was built from, so there is no staleness
+#: window: an edit is seen by the very next discovery, exactly as before. What
+#: is saved is parsing and tokenizing ~600 unchanged recipes again, which every
+#: Host skill call and every system prompt paid for. Shared by all loaders of
+#: the process, so sessions also share one token set per Skill.
+#: Entries leave oldest first once there are more than the limit.
+_PARSED_DOCUMENTS: dict[tuple[str, str, str | None], _ParsedDocument] = {}
+_PARSED_DOCUMENTS_LOCK = threading.Lock()
+_PARSED_DOCUMENTS_MAX = 4096
+
+
+def _parse_document(
+    path: str, directory: str, source: str, collection: str | None
+) -> _ParsedDocument:
+    """Read one SKILL.md and return its parse, reusing it for equal bytes."""
+
+    with open(path, "rb", buffering=0) as handle:
+        data = handle.read()
+    digest = hashlib.sha256(data).digest()
+    inventory = _network_policy.load_bundled_inventory()
+    key = (path, source, collection)
+    known = _PARSED_DOCUMENTS.get(key)
+    if (
+        known is not None
+        and known.raw_sha256 == digest
+        and known.inventory is inventory
+    ):
+        return known
+
+    # The same decoder `Path.read_text("utf-8")` uses, newline translation
+    # included, over the bytes that were hashed.
+    raw = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8").read()
+    meta, body = _parse_frontmatter(raw)
+    origin = (meta.get("origin") or "unknown").lower()
+    if source in {"user", "project"}:
+        # User-space files cannot claim a trusted bundled origin.
+        # Preserve the host lifecycle's draft -> personal states;
+        # Web-authored documents use the separate ``user`` state.
+        origin = origin if origin in {"draft", "personal"} else "user"
+    elif origin not in _VALID_ORIGINS:
+        origin = "unknown"
+    description = meta.get("description") or _first_paragraph(body)
+    description = " ".join(description.split())  # collapse whitespace
+    if len(description) > 200:
+        description = description[:197] + "..."
+    name = meta.get("name") or directory
+    parsed = _ParsedDocument(
+        raw_sha256=digest,
+        inventory=inventory,
+        name=name,
+        body=body,
+        description=description,
+        origin=origin,
+        keywords=_tokenize(name, description, body),
+        requirements=_requirements(meta.get("requirements")),
+        declared_version=str(meta.get("version") or "").strip(),
+        document_sha256=hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+        network=resolve_network_capability(
+            raw_text=raw,
+            name=str(name),
+            directory=directory,
+            collection=collection,
+            source=source,
+        ),
+        directory_identity=_canonical_skill_name(directory),
+        name_identity=_canonical_skill_name(name),
+    )
+    with _PARSED_DOCUMENTS_LOCK:
+        _PARSED_DOCUMENTS[key] = parsed
+        while len(_PARSED_DOCUMENTS) > _PARSED_DOCUMENTS_MAX:
+            del _PARSED_DOCUMENTS[next(iter(_PARSED_DOCUMENTS))]
+    return parsed
+
+
+def _child_directory_names(base: Path) -> list[str]:
+    """Names of the directories in ``base``, links to directories included.
+
+    ``[c.name for c in sorted(base.iterdir()) if c.is_dir()]`` without a
+    ``Path`` and a ``stat`` for each of several hundred entries: the directory
+    listing already says which entries are plain directories.
+    """
+
+    names = []
+    with os.scandir(base) as entries:
+        for entry in entries:
+            try:
+                is_directory = entry.is_dir()
+            except OSError:
+                is_directory = False
+            if is_directory:
+                names.append(entry.name)
+    names.sort(key=os.path.normcase)
+    return names
 
 
 #: A query term found in a Skill's name or description is stronger evidence
@@ -967,6 +1092,31 @@ class _SearchIndex:
             },
         )
 
+    def rebound(self, corpus: dict[str, Skill]) -> "_SearchIndex | None":
+        """This index for ``corpus``, or None if any indexed text differs.
+
+        A rediscovery publishes a new map even when nothing changed. The
+        statistics depend only on each Skill's key, name, description and
+        token set, and an unchanged document keeps the very same token set.
+        """
+
+        if len(corpus) != len(self.corpus):
+            return None
+        for key, skill in corpus.items():
+            known = self.corpus.get(key)
+            if (
+                known is None
+                or known.keywords is not skill.keywords
+                or known.name != skill.name
+                or known.description != skill.description
+            ):
+                return None
+        return _SearchIndex(
+            corpus=corpus,
+            document_frequency=self.document_frequency,
+            summary_tokens=self.summary_tokens,
+        )
+
     def weight(self, token: str) -> float:
         """Smoothed inverse document frequency (the BM25 form).
 
@@ -1055,10 +1205,13 @@ class SkillLoader:
         found: dict[str, SkillCollection] = {}
         if not self.skills_dir.is_dir():
             return found
-        for child in sorted(self.skills_dir.iterdir()):
-            if not child.is_dir():
+        base = os.fspath(self.skills_dir)
+        for child_name in _child_directory_names(self.skills_dir):
+            # Hundreds of ordinary Skills, a handful of collections: ask for
+            # the marker by plain path before building any ``Path``.
+            if not os.path.isfile(os.path.join(base, child_name, COLLECTION_MARKER)):
                 continue
-            collection = _read_collection(child)
+            collection = _read_collection(self.skills_dir / child_name)
             if collection is None:
                 continue
             previous = found.get(collection.id)
@@ -1160,11 +1313,10 @@ class SkillLoader:
         # `discovered` would let a manually installed writable Skill claim its
         # import name and make the runtime gate ambiguous.
         bundled_directories = {
-            child.name
+            name
             for root, _collection in bundled
             if root.is_dir()
-            for child in root.iterdir()
-            if child.is_dir()
+            for name in _child_directory_names(root)
         }
         project_root = self.project_skills_dir()
         if project_root is not None:
@@ -1182,49 +1334,37 @@ class SkillLoader:
             isolated = is_writable and self.cfg.team_mode
             if isolated and base.is_symlink():
                 continue
-            for child in sorted(base.iterdir()):
-                if (
-                    not child.is_dir()
-                    or (is_writable and child.name.startswith("."))
-                    or (isolated and child.is_symlink())
+            base_path = os.fspath(base)
+            for directory in _child_directory_names(base):
+                child_path = os.path.join(base_path, directory)
+                if (is_writable and directory.startswith(".")) or (
+                    isolated and os.path.islink(child_path)
                 ):
                     continue
-                md = child / "SKILL.md"
-                if not md.is_file() or (isolated and md.is_symlink()):
+                md = os.path.join(child_path, "SKILL.md")
+                if not os.path.isfile(md) or (isolated and os.path.islink(md)):
                     continue
-                if not is_writable and child.name in collection_root_names:
+                child = base / directory
+                if not is_writable and directory in collection_root_names:
                     raise ValueError(
-                        f"bundled skill directory {child.name!r} collides with "
-                        f"collection root {collection_root_names[child.name]}: {child}"
+                        f"bundled skill directory {directory!r} collides with "
+                        f"collection root {collection_root_names[directory]}: {child}"
                     )
                 if is_writable and (
-                    child.name in discovered or child.name in bundled_directories
+                    directory in discovered or directory in bundled_directories
                 ):
                     continue  # bundled skill already claimed this name — keep it
-                if not is_writable and child.name in discovered:
-                    previous = discovered[child.name]
+                if not is_writable and directory in discovered:
+                    previous = discovered[directory]
                     raise ValueError(
-                        f"duplicate bundled skill directory {child.name!r}: "
+                        f"duplicate bundled skill directory {directory!r}: "
                         f"{previous.root} and {child}"
                     )
-                raw = md.read_text("utf-8")
-                meta, body = _parse_frontmatter(raw)
-                origin = (meta.get("origin") or "unknown").lower()
-                if is_writable:
-                    # User-space files cannot claim a trusted bundled origin.
-                    # Preserve the host lifecycle's draft -> personal states;
-                    # Web-authored documents use the separate ``user`` state.
-                    origin = origin if origin in {"draft", "personal"} else "user"
-                elif origin not in _VALID_ORIGINS:
-                    origin = "unknown"
-                description = meta.get("description") or _first_paragraph(body)
-                description = " ".join(description.split())  # collapse whitespace
-                if len(description) > 200:
-                    description = description[:197] + "..."
-                name = meta.get("name") or child.name
-                canonical_name = _canonical_skill_name(name)
+                parsed = _parse_document(md, directory, source, collection)
+                name = parsed.name
+                canonical_name = parsed.name_identity
                 current_identities = (
-                    ("directory", _canonical_skill_name(child.name), child.name),
+                    ("directory", parsed.directory_identity, directory),
                     ("declared name", canonical_name, str(name)),
                 )
                 conflict: (
@@ -1257,47 +1397,39 @@ class SkillLoader:
                         f"{previous_kind} {previous_spelling!r} at {previous_root} "
                         f"and {kind} {spelling!r} at {child}"
                     )
-                document_sha256 = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-                sidecar = child / "kernel.py"
+                document_sha256 = parsed.document_sha256
+                sidecar = os.path.join(child_path, "kernel.py")
                 # One stat, reused below for `has_kernel`. Across hundreds of
                 # skills, duplicating `(child / "kernel.py").exists()` added
                 # hundreds of syscalls on a path walked by every Host skill RPC.
-                has_sidecar = sidecar.is_file() and not (
-                    isolated and sidecar.is_symlink()
+                has_sidecar = os.path.isfile(sidecar) and not (
+                    isolated and os.path.islink(sidecar)
                 )
                 sidecar_sha256 = None
                 if has_sidecar:
                     try:
-                        sidecar_sha256 = hashlib.sha256(
-                            sidecar.read_bytes()
-                        ).hexdigest()
+                        with open(sidecar, "rb") as handle:
+                            sidecar_sha256 = hashlib.sha256(handle.read()).hexdigest()
                     except OSError:
                         sidecar_sha256 = None
-                version = str(meta.get("version") or "").strip()
+                version = parsed.declared_version
                 if not version:
                     version = (sidecar_sha256 or document_sha256)[:12]
-                network = resolve_network_capability(
-                    raw_text=raw,
-                    name=str(name),
-                    directory=child.name,
-                    collection=collection,
-                    source=source,
-                )
-                discovered[child.name] = Skill(
+                discovered[directory] = Skill(
                     name=name,
                     root=child,
-                    doc=body,
+                    doc=parsed.body,
                     has_kernel=has_sidecar,
-                    description=description,
-                    origin=origin,
+                    description=parsed.description,
+                    origin=parsed.origin,
                     source=source,
-                    keywords=_tokenize(name, description, body),
-                    requirements=_requirements(meta.get("requirements")),
+                    keywords=parsed.keywords,
+                    requirements=parsed.requirements,
                     version=version,
                     document_sha256=document_sha256,
                     sidecar_sha256=sidecar_sha256,
                     collection=collection,
-                    network=network,
+                    network=parsed.network,
                 )
                 for kind, identity, spelling in current_identities:
                     claimed_identities[identity] = (
@@ -1360,11 +1492,33 @@ class SkillLoader:
             self.discover()
         if include_disabled:
             return self._skills
+        skills = self._skills
+        enabled = self._enabled_flags(skills.values())
         return {
-            key: skill
-            for key, skill in self._skills.items()
-            if self.capabilities.is_enabled(self._enablement_kind(skill), skill.name)
+            key: skill for (key, skill), on in zip(skills.items(), enabled) if on
         }
+
+    def _enabled_flags(self, skills: "Iterable[Skill]") -> list[bool]:
+        """``capabilities.is_enabled`` for each Skill, in order.
+
+        Asks the repository once per capability kind instead of once per
+        Skill. Anything other than the stock service answers one at a time, as
+        it always has.
+        """
+
+        targets = [(self._enablement_kind(skill), skill.name) for skill in skills]
+        if type(self.capabilities) is not CapabilityStateService or not callable(
+            getattr(self.capabilities.repository, "snapshot", None)
+        ):
+            return [self.capabilities.is_enabled(kind, name) for kind, name in targets]
+        by_kind: dict[str, list[str]] = {}
+        for kind, name in targets:
+            by_kind.setdefault(kind, []).append(name)
+        states = {
+            kind: self.capabilities.snapshot(kind, names)
+            for kind, names in by_kind.items()
+        }
+        return [bool(states[kind][str(name)]["enabled"]) for kind, name in targets]
 
     def get(self, name: str, *, include_disabled: bool = False) -> Skill | None:
         skills = self.skills(include_disabled=include_disabled)
@@ -1604,7 +1758,7 @@ class SkillLoader:
         corpus = self._skills
         index = self._search_index
         if index is None or index.corpus is not corpus:
-            index = _SearchIndex.build(corpus)
+            index = (index and index.rebound(corpus)) or _SearchIndex.build(corpus)
             self._search_index = index
         # A fixed (sorted) token order makes every score the same sequence of
         # float additions, so two Skills matching the same tokens tie exactly
@@ -1660,7 +1814,8 @@ class SkillLoader:
     def catalog(self, *, include_disabled: bool = False) -> list[dict]:
         """Lightweight listing (name/description/origin) — no full docs."""
         rows = []
-        for s in self.skills(include_disabled=include_disabled).values():
+        skills = list(self.skills(include_disabled=include_disabled).values())
+        for s, enabled in zip(skills, self._enabled_flags(skills)):
             readiness = compose_readiness(s.requirements, s.network)
             rows.append(
                 {
@@ -1669,9 +1824,7 @@ class SkillLoader:
                     "origin": s.origin,
                     "distribution_scope": s.source,
                     "has_kernel": s.has_kernel,
-                    "enabled": self.capabilities.is_enabled(
-                        self._enablement_kind(s), s.name
-                    ),
+                    "enabled": enabled,
                     # Deliberately beside `enabled` and deliberately not folded
                     # into it. A disabled Skill can be perfectly ready and an
                     # enabled one can be missing its hardware; merging them means a

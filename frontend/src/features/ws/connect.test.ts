@@ -5,6 +5,7 @@ import { _seqSeen, _streamEpoch, ws as wsSignal } from "../../stores/stream";
 import {
   API,
   WS_PING_MS,
+  WS_PONG_TIMEOUT_MS,
   WS_RECONNECT_MS,
   clearWsPing,
   connectWS,
@@ -20,6 +21,7 @@ class FakeWebSocket implements WsSocket {
   url: string;
   readyState = 0;
   sent: string[] = [];
+  closed = false;
   onopen: ((ev?: unknown) => void) | null = null;
   onclose: ((ev?: unknown) => void) | null = null;
   onmessage: ((ev: { data: unknown }) => void) | null = null;
@@ -31,6 +33,11 @@ class FakeWebSocket implements WsSocket {
 
   send(data: string): void {
     this.sent.push(data);
+  }
+
+  close(): void {
+    this.closed = true;
+    this.readyState = 3;
   }
 
   open(): void {
@@ -223,5 +230,59 @@ describe("connectWS", () => {
     socket.emit(JSON.stringify({ type: "ok", root_frame_id: "fid", seq: 5 }));
     expect(applied).toEqual(["Infinity", "5"]);
     expect(_seqSeen.value.fid).toBe(5);
+  });
+
+  it("cancels pong watchdog when a message arrives and survives multiple ping cycles", () => {
+    connectWS();
+    const socket = FakeWebSocket.instances[0]!;
+    socket.open();
+    for (let i = 0; i < 3; i += 1) {
+      vi.advanceTimersByTime(WS_PING_MS);
+      socket.emit('{"type":"pong"}');
+      expect(socket.closed).toBe(false);
+    }
+    vi.advanceTimersByTime(WS_PONG_TIMEOUT_MS);
+    expect(socket.closed).toBe(false);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(socket.sent).toEqual(['{"type":"ping"}', '{"type":"ping"}', '{"type":"ping"}']);
+  });
+
+  it("closes a zombie socket when pong times out and schedules reconnect", () => {
+    connectWS();
+    const socket = FakeWebSocket.instances[0]!;
+    socket.open();
+    vi.advanceTimersByTime(WS_PING_MS);
+    expect(socket.sent).toEqual(['{"type":"ping"}']);
+    vi.advanceTimersByTime(WS_PONG_TIMEOUT_MS - 1);
+    expect(socket.closed).toBe(false);
+    vi.advanceTimersByTime(1);
+    expect(socket.closed).toBe(true);
+    vi.advanceTimersByTime(WS_RECONNECT_MS);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+  });
+
+  it("resets exponential backoff and reconnects immediately on online event", () => {
+    const listeners = new Map<string, () => void>();
+    vi.stubGlobal("window", {
+      addEventListener: (event: string, cb: () => void) => listeners.set(event, cb),
+      removeEventListener: (event: string) => listeners.delete(event),
+    });
+    const random = vi.spyOn(Math, "random").mockReturnValue(0);
+    try {
+      connectWS();
+      FakeWebSocket.instances[0]!.drop();
+      vi.advanceTimersByTime(WS_RECONNECT_MS);
+      expect(FakeWebSocket.instances).toHaveLength(2);
+      FakeWebSocket.instances[1]!.drop();
+      // Without online, backoff would wait 2 * WS_RECONNECT_MS.
+      listeners.get("online")?.();
+      expect(FakeWebSocket.instances).toHaveLength(3);
+      // Next drop starts back at the base delay because backoff was reset.
+      FakeWebSocket.instances[2]!.drop();
+      vi.advanceTimersByTime(WS_RECONNECT_MS);
+      expect(FakeWebSocket.instances).toHaveLength(4);
+    } finally {
+      random.mockRestore();
+    }
   });
 });

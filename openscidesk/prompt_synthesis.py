@@ -307,12 +307,28 @@ def _writing_profile_prompt(store: Any) -> str:
     if store is None:
         return ""
     try:
+        from openscidesk.lab_profile import DEFAULT_ACADEMIC_WRITING_PROFILE
         from openscidesk.review.writing_profile import (
+            WRITING_PROFILE_SETTING,
             load_writing_profile,
             render_writing_profile_prompt,
         )
 
+        get_setting = getattr(store, "get_setting", None)
+        raw = get_setting(WRITING_PROFILE_SETTING) if callable(get_setting) else None
+        if not raw:
+            return render_writing_profile_prompt(DEFAULT_ACADEMIC_WRITING_PROFILE)
         return render_writing_profile_prompt(load_writing_profile(store))
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _lab_system_prompt(store: Any) -> str:
+    if store is None or not callable(getattr(store, "get_setting", None)):
+        return ""
+    try:
+        raw = store.get_setting("osd.lab_profile.system_prompt")
+        return raw.strip() if isinstance(raw, str) and raw.strip() else ""
     except Exception:  # noqa: BLE001
         return ""
 
@@ -339,6 +355,32 @@ def build_turn_memory_addendum(
     )
 
 
+def _mcp_tool_guidance(store: Any) -> str:
+    if store is None:
+        return ""
+    enabled = False
+    get_connector = getattr(store, "get_connector", None)
+    if callable(get_connector):
+        row = get_connector("osd-mcp-tooluniverse")
+        enabled = bool(row and row.get("enabled"))
+    if not enabled:
+        try:
+            from openscidesk.mcp_registry.manager import MCPRegistryManager
+
+            server = MCPRegistryManager(store).get_server("tooluniverse")
+            enabled = bool(server and server.get("enabled"))
+        except Exception:  # noqa: BLE001 - optional registry guidance
+            enabled = False
+    if not enabled:
+        return ""
+    return (
+        "# ToolUniverse Scientific MCP (Compact Mode)\n"
+        "- The `osd-mcp-tooluniverse` MCP connector is enabled (2,700+ biomedical, chemistry, clinical, and genomics tools).\n"
+        "- Use `list_mcp_tools(\"osd-mcp-tooluniverse\")` once, then call its Compact Mode meta-tools via `mcp_call` "
+        "(e.g. `find_tools` / `get_tool_info` / `execute_tool`) for specialized queries beyond the 62 built-in connectors."
+    )
+
+
 def build_session_context_addendum(
     *,
     cfg: Any,
@@ -361,7 +403,13 @@ def build_session_context_addendum(
     runbooks = _summarize_runbooks(cfg, store).strip()
     if runbooks:
         parts.append(runbooks)
+    mcp_guidance = _mcp_tool_guidance(store).strip()
+    if mcp_guidance:
+        parts.append(mcp_guidance)
     parts.append(_SCIENTIFIC_PARTNER_PROTOCOL)
+    lab_prompt = _lab_system_prompt(store)
+    if lab_prompt:
+        parts.append(lab_prompt)
     writing = _writing_profile_prompt(store).strip()
     if writing:
         parts.append(writing)

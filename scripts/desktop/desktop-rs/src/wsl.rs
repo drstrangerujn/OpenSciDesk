@@ -232,7 +232,14 @@ pub fn is_localhost_forwarding_disabled(wslconfig_content: &str) -> bool {
             continue;
         }
         if line.starts_with('[') {
-            let section = line.trim_start_matches('[').trim_end_matches(']').trim();
+            let section = line
+                .split(['#', ';'])
+                .next()
+                .unwrap_or(line)
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim();
             in_wsl2 = section.eq_ignore_ascii_case("wsl2");
             continue;
         }
@@ -323,17 +330,17 @@ pub fn parse_passthrough_names(spec: &str) -> Vec<String> {
     names
 }
 
-/// Merge an existing `NO_PROXY` value with the loopback hosts the launcher
-/// always needs to bypass.
-pub fn merge_no_proxy(existing: Option<&str>) -> String {
-    let mut entries: Vec<String> = vec!["127.0.0.1".into(), "localhost".into(), "::1".into()];
-    for entry in existing.unwrap_or("").split(',') {
-        let entry = entry.trim();
-        if !entry.is_empty() && !entries.iter().any(|e| e.eq_ignore_ascii_case(entry)) {
-            entries.push(entry.to_string());
+pub use crate::config::merge_no_proxy;
+
+/// Parse `prepare-launch` stdout to determine whether a daemon PID is live.
+/// Returns `false` only when `running-pid=none` is explicitly reported.
+pub fn parse_prepare_launch_has_running_daemon(output: &str) -> bool {
+    for line in output.lines() {
+        if let Some(val) = line.trim().strip_prefix("running-pid=") {
+            return val.trim() != "none";
         }
     }
-    entries.join(",")
+    true
 }
 
 /// Collect optional WSL environment overrides from Windows-side variables
@@ -548,9 +555,21 @@ mod runtime {
         run_with_timeout(&mut cmd, timeout).map_err(|e| format!("cannot run wsl.exe: {e}"))
     }
 
-    /// Probe WSL availability (`--status`, `--list --verbose`) for `distro`.
+    /// Probe WSL availability (`--status`, `--list --verbose`) concurrently for `distro`.
     pub fn probe_wsl(distro: &str) -> WslProbeResult {
-        let status = match run_wsl(["--status"], PROBE_TIMEOUT) {
+        let (status_res, list_res) = std::thread::scope(|scope| {
+            let status_handle = scope.spawn(|| run_wsl(["--status"], PROBE_TIMEOUT));
+            let list_handle = scope.spawn(|| run_wsl(["--list", "--verbose"], PROBE_TIMEOUT));
+            (
+                status_handle
+                    .join()
+                    .unwrap_or_else(|_| Err("wsl --status thread panicked".to_string())),
+                list_handle
+                    .join()
+                    .unwrap_or_else(|_| Err("wsl --list thread panicked".to_string())),
+            )
+        });
+        let status = match status_res {
             Ok(out) => out,
             Err(e) => {
                 return WslProbeResult {
@@ -561,7 +580,7 @@ mod runtime {
                 }
             }
         };
-        let list = run_wsl(["--list", "--verbose"], PROBE_TIMEOUT).unwrap_or_default();
+        let list = list_res.unwrap_or_default();
         let status_text = wsl_text(&status);
         let list_text = wsl_text(&list);
         let distros = parse_distros(&list_text);
@@ -597,11 +616,6 @@ mod runtime {
                 state: Mutex::new(None),
                 shutting_down: AtomicBool::new(false),
             }
-        }
-
-        /// Mark the backend as shutting down so no late spawn can start.
-        pub fn begin_shutdown(&self) {
-            self.shutting_down.store(true, Ordering::SeqCst);
         }
 
         fn store_dir(&self) -> PathBuf {
@@ -691,19 +705,23 @@ mod runtime {
         }
 
         fn wsl_ipv4(&self) -> Option<String> {
-            let args: Vec<String> = ["-d", &self.distro, "--exec", "hostname", "-I"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect();
+            let args: Vec<String> = [
+                "-d",
+                &self.distro,
+                "--exec",
+                "sh",
+                "-c",
+                "hostname -I 2>/dev/null; ip -4 addr 2>/dev/null",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
             let out = run_wsl(&args, SHORT_TIMEOUT).ok()?;
-            extract_first_non_loopback_ipv4(&clean_wsl_output(&out.stdout)).or_else(|| {
-                let args: Vec<String> = ["-d", &self.distro, "--exec", "ip", "-4", "addr"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect();
-                let out = run_wsl(&args, SHORT_TIMEOUT).ok()?;
-                extract_first_non_loopback_ipv4(&clean_wsl_output(&out.stdout))
-            })
+            extract_first_non_loopback_ipv4(&clean_wsl_output(&out.stdout))
+        }
+
+        fn stop_cli(&self, state: &RunState, bundle: &str, timeout: Duration) {
+            let _ = self.bootstrap(state, false, &["cli", bundle, "stop"], timeout);
         }
 
         fn bootstrap(
@@ -748,6 +766,51 @@ mod runtime {
                 .unwrap_or(false)
         }
 
+        fn resolve_launch_url(
+            &self,
+            state: &RunState,
+            bundle: &str,
+            connect_host: &str,
+            port: u16,
+            force_host_rewrite: bool,
+            require_reported: bool,
+        ) -> Result<String, BackendError> {
+            let port_text = port.to_string();
+            let fast = self.bootstrap(
+                state,
+                false,
+                &["fast-url", bundle, connect_host, &port_text],
+                SHORT_TIMEOUT,
+            )?;
+            let url_out = if fast.code == Some(2) || !fast.success() {
+                self.bootstrap(state, false, &["cli", bundle, "url"], SHORT_TIMEOUT)?
+            } else {
+                fast
+            };
+            let reported = if url_out.success() {
+                url_policy::extract_http_url(&clean_wsl_output(&url_out.stdout))
+            } else {
+                None
+            };
+            let mut url = match reported {
+                Some(url) => url,
+                None if require_reported => {
+                    return Err(BackendError::new(
+                        "WSL did not report a launch URL for the running server",
+                    ));
+                }
+                None => format!("http://{}:{port}/", url_policy::url_host(connect_host)),
+            };
+            if let Some(parts) = url_policy::split_http_url(&url) {
+                let needs_rewrite = force_host_rewrite
+                    || matches!(parts.host.as_str(), "0.0.0.0" | "::");
+                if needs_rewrite {
+                    url = url_policy::rewrite_url_host(&url, connect_host).unwrap_or(url);
+                }
+            }
+            Ok(url)
+        }
+
         /// Full startup sequence; returns the URL the WebView should load.
         pub fn ensure_running_and_get_url(
             &self,
@@ -756,6 +819,55 @@ mod runtime {
             if self.shutting_down.load(Ordering::SeqCst) {
                 return Err(BackendError::new("OpenSciDesk is shutting down."));
             }
+            let preferred = self.config.preferred_port;
+            let nonce = health::generate_nonce();
+            let reuse_expected = HealthIdentity::expected(self.facts.version.clone(), None);
+            let spawn_expected = HealthIdentity::expected(self.facts.version.clone(), Some(&nonce));
+            let forwarding_disabled = self.wslconfig_disables_forwarding();
+
+            // Warm reuse fast path: skip wsl --status/--list, preflight and install
+            // when a healthy server of the exact same version is already answering.
+            // Falls through cleanly if WSL URL resolution fails (e.g., a non-WSL
+            // OpenSciDesk instance occupies the preferred port).
+            if !forwarding_disabled {
+                let client_host = self.config.client_host.clone();
+                if matches!(
+                    health::classify_identity(&client_host, preferred, &reuse_expected),
+                    HealthProbeResult::Healthy(_)
+                ) {
+                    let bundle = self.facts.bundle_dir.clone();
+                    let reused = self
+                        .bootstrap_windows_path()
+                        .and_then(|win| self.wslpath(&win))
+                        .and_then(|bootstrap_linux| {
+                            let state = RunState {
+                                bootstrap_linux,
+                                env: self.build_env(&self.config.bind_host, preferred, &nonce),
+                            };
+                            self.resolve_launch_url(&state, &bundle, &client_host, preferred, false, true)
+                                .map(|url| (state, url))
+                        });
+                    match reused {
+                        Ok((state, url)) => {
+                            config::save_last_port(&self.config.data_dir, preferred);
+                            *config::lock_unpoisoned(&self.state) = Some(state);
+                            progress(Progress::Status("Opening OpenSciDesk…".into(), 100));
+                            self.logger.log(&format!(
+                                "reusing running server (fast path) at {}",
+                                logging::redact_url(&url)
+                            ));
+                            return Ok(url);
+                        }
+                        Err(err) => {
+                            self.logger.log(&format!(
+                                "warm reuse fast path skipped ({}); falling back to full WSL startup",
+                                err.message
+                            ));
+                        }
+                    }
+                }
+            }
+
             progress(Progress::Status("Checking WSL…".into(), 5));
             let probe = probe_wsl(&self.distro);
             progress(Progress::Log(format!("WSL probe: {}", probe.kind.as_str())));
@@ -788,7 +900,7 @@ mod runtime {
                 }
             }
 
-            let nat_ip = if self.wslconfig_disables_forwarding() {
+            let mut nat_ip = if forwarding_disabled {
                 progress(Progress::Status("Resolving WSL network address…".into(), 30));
                 let ip = self.wsl_ipv4().ok_or_else(|| {
                     BackendError::new("localhostForwarding is disabled and the WSL IPv4 address could not be resolved.")
@@ -798,59 +910,106 @@ mod runtime {
             } else {
                 None
             };
-            let bind_host = if nat_ip.is_some() { "0.0.0.0".to_string() } else { self.config.bind_host.clone() };
+            let mut bind_host = if nat_ip.is_some() {
+                "0.0.0.0".to_string()
+            } else {
+                self.config.bind_host.clone()
+            };
             let connect_host = nat_ip.clone().unwrap_or_else(|| self.config.client_host.clone());
 
             progress(Progress::Status("Preparing Linux environment…".into(), 35));
             let bootstrap_win = self.bootstrap_windows_path()?;
             let bootstrap_linux = self.wslpath(&bootstrap_win)?;
             let payload_linux = self.wslpath(&self.facts.payload_path)?;
-            let preferred = self.config.preferred_port;
-            let nonce = health::generate_nonce();
-            let expected = HealthIdentity::expected(self.facts.version.clone(), Some(&nonce));
             let mut state = RunState {
                 bootstrap_linux,
                 env: self.build_env(&bind_host, preferred, &nonce),
             };
 
-            let mut pre = self.bootstrap(&state, false, &["preflight", "x86_64"], SHORT_TIMEOUT * 2)?;
-            if pre.code == Some(PREFLIGHT_NEEDS_PREPARE) {
-                progress(Progress::Status("Installing Linux prerequisites…".into(), 42));
-                let prep = self.bootstrap(&state, true, &["prepare"], LONG_TIMEOUT)?;
-                if !prep.success() {
-                    return Err(BackendError::new(format!(
-                        "Preparing the Linux environment failed:\n{}",
-                        tail(&wsl_text(&prep), 20)
-                    )));
-                }
-                pre = self.bootstrap(&state, false, &["preflight", "x86_64"], SHORT_TIMEOUT * 2)?;
-            }
-            if !pre.success() {
-                return Err(BackendError::new(format!(
-                    "Linux environment check failed:\n{}",
-                    tail(&wsl_text(&pre), 20)
-                )));
-            }
-
-            progress(Progress::Status(format!("Installing OpenSciDesk {}…", self.facts.version), 55));
-            let install = self.bootstrap(
+            let mut combined = self.bootstrap(
                 &state,
                 false,
-                &["install", &payload_linux, &self.facts.payload_digest, &self.facts.bundle_dir],
+                &[
+                    "prepare-launch",
+                    "x86_64",
+                    &payload_linux,
+                    &self.facts.payload_digest,
+                    &self.facts.bundle_dir,
+                ],
                 LONG_TIMEOUT,
             )?;
-            if !install.success() {
-                return Err(BackendError::new(format!(
-                    "Installing the OpenSciDesk payload failed:\n{}",
-                    tail(&wsl_text(&install), 20)
-                )));
-            }
+            let has_running_daemon = if combined.code == Some(2) {
+                // Compatibility fallback for a custom user-supplied bootstrap.sh.
+                let mut pre = self.bootstrap(&state, false, &["preflight", "x86_64"], SHORT_TIMEOUT * 2)?;
+                if pre.code == Some(PREFLIGHT_NEEDS_PREPARE) {
+                    progress(Progress::Status("Installing Linux prerequisites…".into(), 42));
+                    let prep = self.bootstrap(&state, true, &["prepare"], LONG_TIMEOUT)?;
+                    if !prep.success() {
+                        return Err(BackendError::new(format!(
+                            "Preparing the Linux environment failed:\n{}",
+                            tail(&wsl_text(&prep), 20)
+                        )));
+                    }
+                    pre = self.bootstrap(&state, false, &["preflight", "x86_64"], SHORT_TIMEOUT * 2)?;
+                }
+                if !pre.success() {
+                    return Err(BackendError::new(format!(
+                        "Linux environment check failed:\n{}",
+                        tail(&wsl_text(&pre), 20)
+                    )));
+                }
+                progress(Progress::Status(format!("Installing OpenSciDesk {}…", self.facts.version), 55));
+                let install = self.bootstrap(
+                    &state,
+                    false,
+                    &["install", &payload_linux, &self.facts.payload_digest, &self.facts.bundle_dir],
+                    LONG_TIMEOUT,
+                )?;
+                if !install.success() {
+                    return Err(BackendError::new(format!(
+                        "Installing the OpenSciDesk payload failed:\n{}",
+                        tail(&wsl_text(&install), 20)
+                    )));
+                }
+                true
+            } else {
+                if combined.code == Some(PREFLIGHT_NEEDS_PREPARE) {
+                    progress(Progress::Status("Installing Linux prerequisites…".into(), 42));
+                    let prep = self.bootstrap(&state, true, &["prepare"], LONG_TIMEOUT)?;
+                    if !prep.success() {
+                        return Err(BackendError::new(format!(
+                            "Preparing the Linux environment failed:\n{}",
+                            tail(&wsl_text(&prep), 20)
+                        )));
+                    }
+                    progress(Progress::Status(format!("Installing OpenSciDesk {}…", self.facts.version), 55));
+                    combined = self.bootstrap(
+                        &state,
+                        false,
+                        &[
+                            "prepare-launch",
+                            "x86_64",
+                            &payload_linux,
+                            &self.facts.payload_digest,
+                            &self.facts.bundle_dir,
+                        ],
+                        LONG_TIMEOUT,
+                    )?;
+                }
+                if !combined.success() {
+                    return Err(BackendError::new(format!(
+                        "Preparing or installing OpenSciDesk failed:\n{}",
+                        tail(&wsl_text(&combined), 20)
+                    )));
+                }
+                parse_prepare_launch_has_running_daemon(&wsl_text(&combined))
+            };
 
             let bundle = self.facts.bundle_dir.clone();
             progress(Progress::Status("Starting OpenSciDesk server…".into(), 70));
             let mut health_target = (connect_host.clone(), preferred);
             let mut already_running = false;
-            match health::classify_identity(&health_target.0, preferred, &expected) {
+            match health::classify_identity(&health_target.0, preferred, &reuse_expected) {
                 HealthProbeResult::Healthy(_) => {
                     already_running = true;
                     self.logger.log(&format!(
@@ -859,67 +1018,105 @@ mod runtime {
                     ));
                 }
                 HealthProbeResult::VersionMismatch(_) => {
-                    self.logger.log("stopping stale server with mismatched version/nonce");
-                    let _ = self.bootstrap(
-                        &state,
-                        false,
-                        &["cli", &bundle, "stop"],
-                        Duration::from_secs(10),
-                    );
+                    self.logger.log("stopping stale server with mismatched version");
+                    self.stop_cli(&state, &bundle, Duration::from_secs(10));
+                    let _ = config::wait_port_free_on(&bind_host, preferred, Duration::from_secs(2));
                 }
-                HealthProbeResult::Foreign | HealthProbeResult::Unreachable => {
+                HealthProbeResult::Foreign | HealthProbeResult::Unreachable if has_running_daemon => {
                     let status = self.bootstrap(&state, false, &["cli", &bundle, "status"], SHORT_TIMEOUT)?;
                     if status.success() {
                         let url_out = self.bootstrap(&state, false, &["cli", &bundle, "url"], SHORT_TIMEOUT)?;
                         if let Some(parts) = url_policy::extract_http_url(&clean_wsl_output(&url_out.stdout))
                             .and_then(|u| url_policy::split_http_url(&u))
                         {
-                            match health::classify_identity(&connect_host, parts.port, &expected) {
+                            match health::classify_identity(&connect_host, parts.port, &reuse_expected) {
                                 HealthProbeResult::Healthy(_) => {
                                     health_target.1 = parts.port;
                                     already_running = true;
                                 }
-                                HealthProbeResult::VersionMismatch(_) => {
-                                    let _ = self.bootstrap(
-                                        &state,
-                                        false,
-                                        &["cli", &bundle, "stop"],
-                                        Duration::from_secs(10),
-                                    );
-                                }
                                 _ => {
-                                    let _ = self.bootstrap(
-                                        &state,
-                                        false,
-                                        &["cli", &bundle, "stop"],
-                                        Duration::from_secs(10),
+                                    self.stop_cli(&state, &bundle, Duration::from_secs(10));
+                                    let _ = config::wait_port_free_on(
+                                        &bind_host,
+                                        parts.port,
+                                        Duration::from_secs(2),
                                     );
                                 }
                             }
                         }
                     }
                 }
+                HealthProbeResult::Foreign | HealthProbeResult::Unreachable => {}
             }
             if !already_running {
-                let port = config::allocate_loopback_port(preferred);
+                let port = config::allocate_port(&bind_host, preferred);
                 state.env.port = port;
                 health_target.1 = port;
                 self.spawn_serve(&state, &bind_host, port)?;
             }
 
             progress(Progress::Status("Waiting for OpenSciDesk to respond…".into(), 82));
-            let start = Instant::now();
+            let mut start = Instant::now();
             let mut deadline = ProgressDeadline::new(HEALTH_DEADLINE, HEALTH_HARD_DEADLINE);
             let mut slow_notice = false;
+            let mut tried_nat_fallback = false;
+            let active_expected = if already_running {
+                &reuse_expected
+            } else {
+                &spawn_expected
+            };
             loop {
-                if health::probe_identity(&health_target.0, health_target.1, &expected) {
+                if self.shutting_down.load(Ordering::SeqCst) {
+                    return Err(BackendError::new("OpenSciDesk is shutting down."));
+                }
+                if health::probe_identity(&health_target.0, health_target.1, active_expected) {
                     break;
                 }
-                if let Some(child) = self.serve_child.lock().unwrap().as_mut() {
+                if let Some(child) = config::lock_unpoisoned(&self.serve_child).as_mut() {
                     if let Ok(Some(exit)) = child.try_wait() {
                         return Err(BackendError::new(format!(
                             "The OpenSciDesk server exited early ({exit}). See the logs for details."
                         )));
+                    }
+                }
+                if !already_running
+                    && !tried_nat_fallback
+                    && bind_host == "127.0.0.1"
+                    && start.elapsed() >= Duration::from_secs(8)
+                {
+                    tried_nat_fallback = true;
+                    let port_text = health_target.1.to_string();
+                    let listening = self
+                        .bootstrap(&state, false, &["probe-local", &port_text], Duration::from_secs(5))
+                        .map(|out| out.success())
+                        .unwrap_or(false);
+                    if listening {
+                        if let Some(ip) = self.wsl_ipv4() {
+                            self.logger.log(&format!(
+                                "WSL localhost forwarding appears broken on port {}; switching to NAT IP {ip}",
+                                health_target.1
+                            ));
+                            progress(Progress::Log(format!(
+                                "localhost forwarding unavailable; retrying via {ip}"
+                            )));
+                            self.stop_cli(&state, &bundle, Duration::from_secs(10));
+                            if let Some(mut old) = config::lock_unpoisoned(&self.serve_child).take() {
+                                let _ = old.terminate(Duration::from_millis(500));
+                            }
+                            let _ = config::wait_port_free_on(
+                                &bind_host,
+                                health_target.1,
+                                Duration::from_secs(2),
+                            );
+                            bind_host = "0.0.0.0".to_string();
+                            state.env.host = bind_host.clone();
+                            nat_ip = Some(ip.clone());
+                            health_target.0 = ip;
+                            self.spawn_serve(&state, &bind_host, health_target.1)?;
+                            start = Instant::now();
+                            deadline = ProgressDeadline::new(HEALTH_DEADLINE, HEALTH_HARD_DEADLINE);
+                            continue;
+                        }
                     }
                 }
                 if !slow_notice && start.elapsed() >= Duration::from_secs(10) {
@@ -941,18 +1138,15 @@ mod runtime {
             }
             config::save_last_port(&self.config.data_dir, health_target.1);
 
-            let url_out = self.bootstrap(&state, false, &["cli", &bundle, "url"], SHORT_TIMEOUT)?;
-            let reported = url_policy::extract_http_url(&clean_wsl_output(&url_out.stdout));
-            let fallback = format!("http://{}:{}/", url_policy::url_host(&health_target.0), health_target.1);
-            let mut url = reported.unwrap_or(fallback);
-            if let Some(parts) = url_policy::split_http_url(&url) {
-                let needs_rewrite = nat_ip.is_some()
-                    || matches!(parts.host.as_str(), "0.0.0.0" | "::");
-                if needs_rewrite {
-                    url = url_policy::rewrite_url_host(&url, &health_target.0).unwrap_or(url);
-                }
-            }
-            *self.state.lock().unwrap() = Some(state);
+            let url = self.resolve_launch_url(
+                &state,
+                &bundle,
+                &health_target.0,
+                health_target.1,
+                nat_ip.is_some(),
+                false,
+            )?;
+            *config::lock_unpoisoned(&self.state) = Some(state);
             progress(Progress::Status("Opening OpenSciDesk…".into(), 100));
             self.logger.log(&format!(
                 "backend ready at {}",
@@ -979,7 +1173,7 @@ mod runtime {
                 Err(_) => (Stdio::null(), Stdio::null()),
             };
             let mut previous = {
-                let mut guard = self.serve_child.lock().unwrap();
+                let mut guard = config::lock_unpoisoned(&self.serve_child);
                 if self.shutting_down.load(Ordering::SeqCst) {
                     return Err(BackendError::new("OpenSciDesk is shutting down."));
                 }
@@ -993,7 +1187,7 @@ mod runtime {
             let child = spawn_managed(&mut cmd)
                 .map_err(|e| BackendError::new(format!("cannot start the server: {e}")))?;
             self.logger.log(&format!("spawned serve on {bind_host}:{port} (pid {})", child.id()));
-            let mut guard = self.serve_child.lock().unwrap();
+            let mut guard = config::lock_unpoisoned(&self.serve_child);
             if self.shutting_down.load(Ordering::SeqCst) {
                 let mut child = child;
                 let _ = child.terminate(Duration::from_millis(200));
@@ -1006,23 +1200,13 @@ mod runtime {
         /// Stop the server (`cli <bundle> stop`, <=5 s) and reap the serve child.
         pub fn stop_server(&self) {
             self.shutting_down.store(true, Ordering::SeqCst);
-            let mut child = self.serve_child.lock().unwrap().take();
+            let mut child = config::lock_unpoisoned(&self.serve_child).take();
             if let Some(child) = child.as_mut() {
                 child.close_lifeline();
             }
-            let state = self.state.lock().unwrap().clone();
+            let state = config::lock_unpoisoned(&self.state).clone();
             if let Some(state) = state {
-                let bundle = self.facts.bundle_dir.clone();
-                std::thread::scope(|scope| {
-                    scope.spawn(|| {
-                        let _ = self.bootstrap(
-                            &state,
-                            false,
-                            &["cli", &bundle, "stop"],
-                            Duration::from_secs(5),
-                        );
-                    });
-                });
+                self.stop_cli(&state, &self.facts.bundle_dir, Duration::from_secs(5));
             }
             if let Some(mut child) = child.take() {
                 if child.wait_timeout(Duration::from_secs(3)).is_none() {
@@ -1032,8 +1216,13 @@ mod runtime {
             }
         }
 
-        /// Recovery action: shut down the WSL VM so a wedged probe can restart.
+        /// Recovery action: drop tracked state and shut down the WSL VM so a
+        /// wedged probe or instance can restart cleanly.
         pub fn restart_wsl(&self) -> Result<(), String> {
+            if let Some(mut child) = config::lock_unpoisoned(&self.serve_child).take() {
+                let _ = child.terminate(Duration::from_millis(500));
+            }
+            *config::lock_unpoisoned(&self.state) = None;
             let out = run_wsl(["--shutdown"], Duration::from_secs(10))?;
             if out.success() {
                 Ok(())
@@ -1110,6 +1299,19 @@ mod tests {
   docker-desktop-data    Stopped         2\r\n\
   OpenSciDesk            Stopped         2\r\n\
   Legacy                 Stopped         1\r\n";
+
+    #[test]
+    fn parses_prepare_launch_running_pid_marker() {
+        assert!(!parse_prepare_launch_has_running_daemon(
+            "preflight-ok WSL2 bubblewrap-0.9.0\nalready-installed /x\nrunning-pid=none\n"
+        ));
+        assert!(parse_prepare_launch_has_running_daemon(
+            "preflight-ok WSL2 bubblewrap-0.9.0\nrunning-pid=12345\n"
+        ));
+        assert!(parse_prepare_launch_has_running_daemon(
+            "no marker present\n"
+        ));
+    }
 
     #[test]
     fn cleans_utf16_with_and_without_bom_and_utf8() {
@@ -1240,6 +1442,9 @@ mod tests {
         assert!(!is_localhost_forwarding_disabled(""));
         assert!(is_localhost_forwarding_disabled(
             "[wsl2]\nnetworkingMode=NAT\nlocalhostForwarding=no\n"
+        ));
+        assert!(is_localhost_forwarding_disabled(
+            "[wsl2] # comment\nlocalhostForwarding=false\n"
         ));
     }
 

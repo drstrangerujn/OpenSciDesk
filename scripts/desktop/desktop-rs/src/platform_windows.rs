@@ -2,29 +2,25 @@
 //! inside a dedicated WSL2 distribution.
 
 use crate::config::{self, Config};
-use crate::diagnostics::{self, DiagnosticsInfo};
-use crate::gui_common::{
-    self, NavPolicy, UserEvent, MENU_BROWSER, MENU_LOGS, MENU_OPEN, MENU_QUIT, MENU_RELOAD,
-};
-use crate::health::HealthIdentity;
+use crate::gui_common::{self, GuiHost, NavPolicy, ShellContext, UserEvent};
 use crate::ipc_policy::{IpcPolicy, IpcPolicyState};
 use crate::logging::{self, Logger};
 use crate::manifest::{self, PackageFacts};
+use crate::shell_state::{ShellFailure, ShellOptions, ShellState};
 use crate::single_instance::{self, InstanceRole};
-use crate::splash::{self, Locale, SplashAction, SplashError, SplashState};
-use crate::startup_trace;
+use crate::splash::{self, Locale};
 use crate::url_policy;
 use crate::win_util::wide;
-use crate::window_state::{self, MonitorRect, SavedWindowState};
-use crate::wsl::{self, BackendError, Progress, WslBackend, WslEnableOutcome};
+use crate::window_state::SavedWindowState;
+use crate::wsl::{self, BackendError, Progress, WslBackend};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use tao::event::{Event, StartCause, WindowEvent};
+use tao::dpi::LogicalSize;
+use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoop, EventLoopBuilder, EventLoopProxy};
 use tao::window::{Window, WindowBuilder};
 use tray_icon::TrayIcon;
@@ -33,14 +29,18 @@ use wry::{PageLoadEvent, WebContext, WebView, WebViewBuilder};
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(15);
 const SMOKE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const HARD_SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
-const SPLASH_FALLBACK: Duration = Duration::from_millis(400);
 
 /// Modal Win32 message box (used before/without a WebView).
 fn message_box(title: &str, text: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
     let (title, text) = (wide(title), wide(text));
     unsafe {
-        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
     }
 }
 
@@ -76,19 +76,7 @@ fn open_in_browser_app(url: &str) {
     let _ = url_policy::open_external(url);
 }
 
-fn icon_rgba(app_dir: &Path) -> (Vec<u8>, u32, u32) {
-    let ico = app_dir.join("OpenSciDesk.ico");
-    let png = app_dir.join("OpenSciDesk.png");
-    gui_common::load_icon_rgba(&[ico.as_path(), png.as_path()])
-}
-
-fn build_tray(app_dir: &Path) -> Result<TrayIcon, String> {
-    let ico = app_dir.join("OpenSciDesk.ico");
-    let png = app_dir.join("OpenSciDesk.png");
-    gui_common::build_tray(&[ico.as_path(), png.as_path()], "Quit and Stop Server")
-}
-
-fn failure_event(err: BackendError) -> UserEvent {
+fn failure_payload(err: BackendError) -> ShellFailure {
     let show_wsl = err.kind.is_some_and(|k| k.offers_enable());
     let show_restart_wsl = err.kind.is_some();
     let wsl_kind = err.kind.map(|k| k.as_str().to_string());
@@ -98,7 +86,7 @@ fn failure_event(err: BackendError) -> UserEvent {
         Some(wsl::WslProbeKind::Wsl1Only) => "WSL2 is required",
         _ => "OpenSciDesk could not start",
     };
-    UserEvent::Failed {
+    ShellFailure {
         title: title.to_string(),
         detail: err.message,
         show_wsl,
@@ -108,126 +96,82 @@ fn failure_event(err: BackendError) -> UserEvent {
     }
 }
 
-/// Run the backend start sequence on a worker thread.
-fn start_backend(
+fn spawn_wsl_backend(
     backend: Option<Arc<WslBackend>>,
-    busy: Arc<AtomicBool>,
+    generation: u64,
     proxy: EventLoopProxy<UserEvent>,
 ) {
     let Some(backend) = backend else {
         return;
     };
-    if busy.swap(true, Ordering::SeqCst) {
-        return;
-    }
     std::thread::spawn(move || {
         let report = |p: Progress| {
             let _ = proxy.send_event(match p {
-                Progress::Status(text, pct) => UserEvent::Status(text, pct),
-                Progress::Log(line) => UserEvent::Log(line),
+                Progress::Status(text, pct) => UserEvent::Status(generation, text, pct),
+                Progress::Log(line) => UserEvent::Log(generation, line),
             });
         };
         let event = match backend.ensure_running_and_get_url(&report) {
-            Ok(url) => UserEvent::Ready(url),
-            Err(err) => failure_event(err),
+            Ok(url) => UserEvent::Ready(generation, url),
+            Err(err) => UserEvent::Failed(generation, failure_payload(err)),
         };
-        busy.store(false, Ordering::SeqCst);
         let _ = proxy.send_event(event);
     });
 }
 
-fn capture_window_state(window: &Window, zoom: f64, fallback: &SavedWindowState) -> SavedWindowState {
-    let pos = window.outer_position().ok();
-    let size = window.inner_size();
-    SavedWindowState {
-        x: pos.map(|p| p.x).unwrap_or(fallback.x),
-        y: pos.map(|p| p.y).unwrap_or(fallback.y),
-        w: if size.width > 0 { size.width } else { fallback.w },
-        h: if size.height > 0 { size.height } else { fallback.h },
-        maximized: window.is_maximized(),
-        zoom,
-    }
+struct WindowsHost {
+    backend: Option<Arc<WslBackend>>,
+    icon_rgba: (Vec<u8>, u32, u32),
+    logger: Logger,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn quit_app(
-    window: &Window,
-    backend: &Option<Arc<WslBackend>>,
-    tray: &mut Option<TrayIcon>,
-    data_dir: &Path,
-    zoom: f64,
-    fallback: &SavedWindowState,
-    control_flow: &mut ControlFlow,
-) {
-    if let Some(backend) = backend {
-        backend.begin_shutdown();
-    }
-    window.set_visible(false);
-    tray.take();
-    let state = capture_window_state(window, zoom, fallback);
-    let _ = window_state::save(data_dir, &state);
-    // Hard-exit watchdog starts before any blocking shutdown work.
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_secs(8));
-        std::process::exit(0);
-    });
-    if let Some(backend) = backend {
-        backend.stop_server();
-    }
-    *control_flow = ControlFlow::Exit;
-}
-
-fn apply_splash_error(
-    eval: &dyn Fn(String),
-    splash_ready: bool,
-    splash_state: &mut SplashState,
-    ipc_policy: &IpcPolicy,
-    error: SplashError,
-) {
-    let show_wsl = error.show_wsl;
-    let show_browser = error.show_browser;
-    let show_restart_wsl = error.show_restart_wsl;
-    let title = error.title.clone();
-    let detail = error.detail.clone();
-    splash_state.fail(error);
-    ipc_policy.set_error(true, show_wsl, show_restart_wsl);
-    if splash_ready {
-        eval(splash::show_error_script(
-            &title,
-            &detail,
-            show_wsl,
-            show_browser,
-            show_restart_wsl,
-        ));
-    }
-}
-
-fn copy_diagnostics(
-    logs_dir: &Path,
-    shell_version: &str,
-    server_version: Option<&str>,
-    webview_version: Option<&str>,
-    app_url: Option<&str>,
-    wsl_kind: Option<&str>,
-    logger: &Logger,
-) {
-    let port = app_url
-        .and_then(url_policy::split_http_url)
-        .map(|p| p.port);
-    let info = DiagnosticsInfo {
-        logs_dir,
-        shell_version,
-        server_version,
-        webview_version,
-        wsl_kind,
-        port,
-    };
-    match diagnostics::write_diagnostics(&info) {
-        Ok(path) => {
-            logger.log(&format!("diagnostics written to {}", path.display()));
-            gui_common::reveal(&path);
+impl GuiHost for WindowsHost {
+    fn on_init(&mut self) -> Option<TrayIcon> {
+        let (rgba, w, h) = self.icon_rgba.clone();
+        match gui_common::build_tray_from_rgba(rgba, w, h, "Quit and Stop Server") {
+            Ok(icon) => Some(icon),
+            Err(err) => {
+                self.logger.log(&format!("tray icon unavailable: {err}"));
+                None
+            }
         }
-        Err(err) => logger.log(&format!("diagnostics failed: {err}")),
+    }
+
+    fn on_start_backend(&mut self, generation: u64, proxy: EventLoopProxy<UserEvent>) {
+        spawn_wsl_backend(self.backend.clone(), generation, proxy);
+    }
+
+    fn on_shutdown(&mut self) {
+        if let Some(backend) = &self.backend {
+            backend.stop_server();
+        }
+    }
+
+    fn on_open_browser_app(&mut self, url: &str) {
+        open_in_browser_app(url);
+    }
+
+    fn on_enable_wsl(&mut self, proxy: EventLoopProxy<UserEvent>) {
+        std::thread::spawn(move || {
+            let _ = proxy.send_event(UserEvent::EnableWslDone(wsl::enable_wsl2_elevated()));
+        });
+    }
+
+    fn on_restart_wsl(&mut self, proxy: EventLoopProxy<UserEvent>) {
+        let backend = self.backend.clone();
+        std::thread::spawn(move || {
+            let result = match backend {
+                Some(backend) => backend.restart_wsl(),
+                None => Err("WSL backend is unavailable.".into()),
+            };
+            let _ = proxy.send_event(UserEvent::RestartWslDone(result));
+        });
+    }
+
+    fn on_message_box(&mut self, title: &str, detail: &str) {
+        let title = title.to_string();
+        let detail = detail.to_string();
+        std::thread::spawn(move || message_box(&title, &detail));
     }
 }
 
@@ -290,80 +234,18 @@ fn run_app() -> i32 {
         .as_ref()
         .ok()
         .map(|f| Arc::new(WslBackend::new(config.clone(), f.clone(), logger.clone())));
-    let busy = Arc::new(AtomicBool::new(false));
 
     let event_loop: EventLoop<UserEvent> = EventLoopBuilder::with_user_event().build();
     let proxy = event_loop.create_proxy();
     if let Some(guard) = &guard {
-        let wake_proxy = std::sync::Mutex::new(proxy.clone());
+        let wake_proxy = Mutex::new(proxy.clone());
         guard.start_wake_listener(move || {
-            if let Ok(p) = wake_proxy.lock() {
-                let _ = p.send_event(UserEvent::Wake);
-            }
+            let p = config::lock_unpoisoned(&wake_proxy);
+            let _ = p.send_event(UserEvent::Wake);
         });
     }
     gui_common::forward_menu_events(&proxy);
     gui_common::forward_tray_events(&proxy);
-
-    // Start the backend worker before window/WebView creation.
-    match &facts {
-        Ok(_) => start_backend(backend.clone(), busy.clone(), proxy.clone()),
-        Err(err) => {
-            let _ = proxy.send_event(UserEvent::Failed {
-                title: "This installation is incomplete".into(),
-                detail: err.clone(),
-                show_wsl: false,
-                show_browser: false,
-                show_restart_wsl: false,
-                wsl_kind: None,
-            });
-        }
-    }
-
-    let monitors: Vec<MonitorRect> = event_loop
-        .available_monitors()
-        .map(|m| {
-            let pos = m.position();
-            let size = m.size();
-            MonitorRect {
-                x: pos.x,
-                y: pos.y,
-                w: size.width,
-                h: size.height,
-            }
-        })
-        .collect();
-    let restored = window_state::load(&config.data_dir)
-        .map(|saved| window_state::clamp_to_monitors(&saved, &monitors));
-
-    let (rgba, w, h) = icon_rgba(&config.app_dir);
-    let mut builder = WindowBuilder::new()
-        .with_title("OpenSciDesk")
-        .with_min_inner_size(LogicalSize::new(880.0, 620.0))
-        .with_window_icon(tao::window::Icon::from_rgba(rgba, w, h).ok())
-        .with_visible(false)
-        .with_background_color((0xf5, 0xf6, 0xf8, 255));
-    if let Some(saved) = &restored {
-        builder = builder
-            .with_inner_size(PhysicalSize::new(saved.w.max(1), saved.h.max(1)))
-            .with_position(PhysicalPosition::new(saved.x, saved.y))
-            .with_maximized(saved.maximized);
-    } else {
-        builder = builder.with_inner_size(LogicalSize::new(1320.0, 860.0));
-    }
-    let window = match builder.build(&event_loop) {
-        Ok(window) => window,
-        Err(err) => {
-            message_box("OpenSciDesk", &format!("Cannot create window: {err}"));
-            return 1;
-        }
-    };
-    let bg = gui_common::theme_background(window.theme());
-    window.set_background_color(Some(bg));
-    if restored.is_none() {
-        gui_common::center_window(&window);
-    }
-    startup_trace::mark("window");
 
     let locale = Locale::detect();
     let policy = NavPolicy::default();
@@ -371,12 +253,67 @@ fn run_app() -> i32 {
         splash_active: true,
         ..Default::default()
     });
+    let mut shell = ShellState::new(
+        ShellOptions {
+            locale,
+            browser_fallback: false,
+            has_tray: true,
+            has_backend: backend.is_some(),
+            offers_restart_wsl_on_loss: true,
+            initial_zoom: 1.0,
+            initial_state: SavedWindowState::default(),
+        },
+        ipc_policy.clone(),
+    );
+    // Start backend worker in parallel with window/WebView2 initialization.
+    match &facts {
+        Ok(_) => {
+            if let Some(generation) = shell.claim_initial_backend() {
+                spawn_wsl_backend(backend.clone(), generation, proxy.clone());
+            }
+        }
+        Err(err) => {
+            let _ = proxy.send_event(UserEvent::Failed(
+                0,
+                ShellFailure {
+                    title: "This installation is incomplete".into(),
+                    detail: err.clone(),
+                    show_wsl: false,
+                    show_browser: false,
+                    show_restart_wsl: false,
+                    wsl_kind: None,
+                },
+            ));
+        }
+    }
+
+    // Decode icon once and share between window icon and tray icon.
+    let ico = config.app_dir.join("OpenSciDesk.ico");
+    let png = config.app_dir.join("OpenSciDesk.png");
+    let icon_rgba = gui_common::load_icon_rgba(&[ico.as_path(), png.as_path()]);
+    let window_icon = tao::window::Icon::from_rgba(icon_rgba.0.clone(), icon_rgba.1, icon_rgba.2).ok();
+
+    let (window, restored, bg) = match gui_common::create_main_window(
+        &event_loop,
+        &config.data_dir,
+        (880.0, 620.0),
+        (1320.0, 860.0),
+        window_icon,
+    ) {
+        Ok(tuple) => tuple,
+        Err(err) => {
+            message_box("OpenSciDesk", &format!("Cannot create window: {err}"));
+            return 1;
+        }
+    };
+
     let wv2_dir = webview2_data_dir(&config);
     let _ = std::fs::create_dir_all(&wv2_dir);
     let mut web_context = WebContext::new(Some(wv2_dir));
     let page_proxy = proxy.clone();
-    let webview_version = wry::webview_version().ok();
-    let webview: Option<WebView> = match wry::webview_version() {
+    let wv2_result = wry::webview_version();
+    let webview_version = wv2_result.as_ref().ok().cloned();
+    let webview: Option<WebView> = match wv2_result {
         Ok(version) => {
             logger.log(&format!("WebView2 runtime {version}"));
             let builder = WebViewBuilder::with_web_context(&mut web_context)
@@ -407,11 +344,7 @@ fn run_app() -> i32 {
     if browser_fallback {
         gui_common::show_window(&window);
     } else {
-        let fallback_proxy = proxy.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(SPLASH_FALLBACK);
-            let _ = fallback_proxy.send_event(UserEvent::RevealSplash);
-        });
+        gui_common::spawn_splash_fallback(proxy.clone());
     }
     let current_zoom = restored.as_ref().map(|s| s.zoom).unwrap_or(1.0);
     if let Some(webview) = &webview {
@@ -420,15 +353,7 @@ fn run_app() -> i32 {
         }
     }
 
-    let logs_dir = config.logs_dir();
-    let mut tray: Option<TrayIcon> = None;
-    let mut app_url: Option<String> = None;
-    let mut splash_state = SplashState::new(locale);
-    let mut splash_ready = false;
-    let mut splash_shown = false;
-    let mut last_wsl_kind: Option<String> = None;
-    let mut dirty_since: Option<Instant> = None;
-    let mut state_fallback = restored.unwrap_or(SavedWindowState {
+    let initial_state = restored.unwrap_or(SavedWindowState {
         x: 0,
         y: 0,
         w: 1320,
@@ -436,358 +361,30 @@ fn run_app() -> i32 {
         maximized: false,
         zoom: current_zoom,
     });
-    let watchdog_started = Arc::new(AtomicBool::new(false));
-    let watchdog_stop = Arc::new(AtomicBool::new(false));
+    shell.set_window_init(browser_fallback, current_zoom, initial_state);
 
-    event_loop.run(move |event, _target, control_flow| {
-        *control_flow = ControlFlow::Wait;
-        // Keep these alive for the lifetime of the loop.
-        let _ = (&guard, &web_context);
-        if let Some(at) = dirty_since {
-            if Instant::now() >= at {
-                let state = capture_window_state(&window, current_zoom, &state_fallback);
-                let _ = window_state::save(&config.data_dir, &state);
-                state_fallback = state;
-                dirty_since = None;
-            }
-        }
-
-        let eval = |js: String| {
-            if let Some(webview) = &webview {
-                let _ = webview.evaluate_script(&js);
-            }
-        };
-        match event {
-            Event::NewEvents(StartCause::Init) => match build_tray(&config.app_dir) {
-                Ok(icon) => tray = Some(icon),
-                Err(err) => logger.log(&format!("tray icon unavailable: {err}")),
-            },
-            Event::WindowEvent { event, .. } => match event {
-                WindowEvent::CloseRequested => {
-                    if tray.is_some() && !browser_fallback {
-                        window.set_visible(false);
-                    } else {
-                        quit_app(
-                            &window,
-                            &backend,
-                            &mut tray,
-                            &config.data_dir,
-                            current_zoom,
-                            &state_fallback,
-                            control_flow,
-                        );
-                    }
-                }
-                WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
-                    dirty_since = Some(Instant::now() + Duration::from_millis(500));
-                    *control_flow =
-                        ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(500));
-                }
-                _ => {}
-            },
-            Event::LoopDestroyed => {
-                if let Some(backend) = &backend {
-                    backend.begin_shutdown();
-                }
-                startup_trace::flush(&logger);
-            }
-            Event::UserEvent(user_event) => match user_event {
-                UserEvent::Status(text, pct) => {
-                    logger.log(&text);
-                    splash_state.set_status(&text, pct);
-                    ipc_policy.clear_error();
-                    if splash_ready {
-                        eval(splash::update_status_script(&text, pct));
-                    }
-                }
-                UserEvent::Log(line) => {
-                    logger.log(&line);
-                    splash_state.push_log(&line);
-                    if splash_ready {
-                        eval(splash::append_log_script(&line));
-                    }
-                }
-                UserEvent::Ready(url) => {
-                    startup_trace::mark("server_ready");
-                    policy.set_app_url(&url);
-                    ipc_policy.set_app_origin(&url);
-                    app_url = Some(url.clone());
-                    match &webview {
-                        Some(webview) => {
-                            let _ = webview.load_url(&url);
-                        }
-                        None => open_in_browser_app(&url),
-                    }
-                    if let Some(parts) = url_policy::split_http_url(&url) {
-                        watchdog_stop.store(false, Ordering::SeqCst);
-                        let expected = HealthIdentity::expected(server_version.clone(), None);
-                        gui_common::start_health_watchdog(
-                            &watchdog_started,
-                            &parts.host,
-                            parts.port,
-                            expected,
-                            proxy.clone(),
-                            watchdog_stop.clone(),
-                        );
-                    }
-                }
-                UserEvent::Failed {
-                    title,
-                    detail,
-                    show_wsl,
-                    show_browser,
-                    show_restart_wsl,
-                    wsl_kind,
-                } => {
-                    logger.log(&format!("{title}: {detail}"));
-                    last_wsl_kind = wsl_kind;
-                    if browser_fallback {
-                        std::thread::spawn(move || message_box(&title, &detail));
-                    } else {
-                        let show_browser = show_browser || app_url.is_some();
-                        apply_splash_error(
-                            &eval,
-                            splash_ready,
-                            &mut splash_state,
-                            &ipc_policy,
-                            SplashError {
-                                title,
-                                detail,
-                                show_wsl,
-                                show_browser,
-                                show_restart_wsl,
-                            },
-                        );
-                    }
-                }
-                UserEvent::Ipc(message) => {
-                    if message == "splash_ready" {
-                        if !splash_ready {
-                            splash_ready = true;
-                            startup_trace::mark("splash_ready");
-                            eval(splash_state.replay_script());
-                            if !splash_shown {
-                                splash_shown = true;
-                                gui_common::show_window(&window);
-                            }
-                        }
-                        return;
-                    }
-                    if message == "app_ready" {
-                        startup_trace::mark("app_ready");
-                        startup_trace::flush(&logger);
-                        return;
-                    }
-                    if message == "focus_window" {
-                        gui_common::show_window(&window);
-                        return;
-                    }
-                    match SplashAction::parse(&message) {
-                        Some(SplashAction::Retry) => {
-                            ipc_policy.set_splash(true);
-                            ipc_policy.clear_error();
-                            watchdog_started.store(false, Ordering::SeqCst);
-                            watchdog_stop.store(false, Ordering::SeqCst);
-                            splash_ready = false;
-                            splash_state = SplashState::new(locale);
-                            if let Some(webview) = &webview {
-                                let _ = webview.load_html(&splash::splash_html(locale));
-                            }
-                            start_backend(backend.clone(), busy.clone(), proxy.clone());
-                        }
-                        Some(SplashAction::EnableWsl) => {
-                            eval(splash::update_status_script(
-                                "Waiting for administrator approval…",
-                                10,
-                            ));
-                            let proxy = proxy.clone();
-                            std::thread::spawn(move || {
-                                let _ = proxy.send_event(UserEvent::EnableWslDone(
-                                    wsl::enable_wsl2_elevated(),
-                                ));
-                            });
-                        }
-                        Some(SplashAction::RestartWsl) => {
-                            eval(splash::update_status_script("Restarting WSL…", 10));
-                            let proxy = proxy.clone();
-                            let backend = backend.clone();
-                            std::thread::spawn(move || {
-                                let result = match backend {
-                                    Some(backend) => backend.restart_wsl(),
-                                    None => Err("WSL backend is unavailable.".into()),
-                                };
-                                let _ = proxy.send_event(UserEvent::RestartWslDone(result));
-                            });
-                        }
-                        Some(SplashAction::OpenBrowser) => {
-                            if let Some(url) = &app_url {
-                                let _ = url_policy::open_external(url);
-                            }
-                        }
-                        Some(SplashAction::OpenLogs) => gui_common::reveal(&logs_dir),
-                        Some(SplashAction::CopyDiagnostics) => {
-                            copy_diagnostics(
-                                &logs_dir,
-                                env!("CARGO_PKG_VERSION"),
-                                Some(&server_version),
-                                webview_version.as_deref(),
-                                app_url.as_deref(),
-                                last_wsl_kind.as_deref(),
-                                &logger,
-                            );
-                        }
-                        None => {}
-                    }
-                }
-                UserEvent::EnableWslDone(result) => {
-                    ipc_policy.set_wsl_busy(false);
-                    match result {
-                        Ok(WslEnableOutcome::Success) => {
-                            eval(splash::update_status_script("WSL2 enabled. Retrying…", 5));
-                            start_backend(backend.clone(), busy.clone(), proxy.clone());
-                        }
-                        Ok(WslEnableOutcome::RebootRequired) => {
-                            apply_splash_error(
-                                &eval,
-                                splash_ready,
-                                &mut splash_state,
-                                &ipc_policy,
-                                SplashError {
-                                    title: "Restart Windows to finish enabling WSL2".into(),
-                                    detail: "WSL2 was enabled. Restart your PC, then open OpenSciDesk again.".into(),
-                                    show_wsl: false,
-                                    show_browser: false,
-                                    show_restart_wsl: false,
-                                },
-                            );
-                        }
-                        Err(err) => {
-                            apply_splash_error(
-                                &eval,
-                                splash_ready,
-                                &mut splash_state,
-                                &ipc_policy,
-                                SplashError {
-                                    title: "Enabling WSL2 failed".into(),
-                                    detail: err,
-                                    show_wsl: true,
-                                    show_browser: false,
-                                    show_restart_wsl: true,
-                                },
-                            );
-                        }
-                    }
-                }
-                UserEvent::RestartWslDone(result) => {
-                    ipc_policy.set_wsl_busy(false);
-                    match result {
-                        Ok(()) => {
-                            eval(splash::update_status_script("WSL restarted. Retrying…", 5));
-                            start_backend(backend.clone(), busy.clone(), proxy.clone());
-                        }
-                        Err(err) => {
-                            apply_splash_error(
-                                &eval,
-                                splash_ready,
-                                &mut splash_state,
-                                &ipc_policy,
-                                SplashError {
-                                    title: "Restarting WSL failed".into(),
-                                    detail: err,
-                                    show_wsl: false,
-                                    show_browser: false,
-                                    show_restart_wsl: true,
-                                },
-                            );
-                        }
-                    }
-                }
-                UserEvent::RevealSplash => {
-                    if !splash_shown && !browser_fallback {
-                        splash_shown = true;
-                        gui_common::show_window(&window);
-                    }
-                }
-                UserEvent::PageLoaded(url) => {
-                    if url.starts_with("http")
-                        && app_url
-                            .as_deref()
-                            .is_some_and(|app| url.starts_with(app))
-                    {
-                        startup_trace::mark("app_ready");
-                        startup_trace::flush(&logger);
-                    }
-                }
-                UserEvent::ServerLost => {
-                    logger.log("server health watchdog: server lost");
-                    let title = "OpenSciDesk server stopped";
-                    let detail = "The local OpenSciDesk server is no longer responding. Restart it or open the logs for details.";
-                    splash_state = SplashState::new(locale);
-                    splash_state.fail(SplashError {
-                        title: title.into(),
-                        detail: detail.into(),
-                        show_wsl: false,
-                        show_browser: false,
-                        show_restart_wsl: false,
-                    });
-                    ipc_policy.set_error(true, false, false);
-                    splash_ready = false;
-                    if let Some(webview) = &webview {
-                        let _ = webview.load_html(&splash::splash_html(locale));
-                    }
-                    splash_shown = true;
-                    gui_common::show_window(&window);
-                }
-                UserEvent::Wake | UserEvent::TrayActivate => {
-                    if browser_fallback {
-                        if let Some(url) = &app_url {
-                            open_in_browser_app(url);
-                        }
-                    } else {
-                        gui_common::show_window(&window);
-                    }
-                }
-                UserEvent::Navigate(url) => {
-                    if let Some(webview) = &webview {
-                        let _ = webview.load_url(&url);
-                    }
-                }
-                UserEvent::Menu(id) => match id.as_ref() {
-                    MENU_OPEN => {
-                        if browser_fallback {
-                            if let Some(url) = &app_url {
-                                open_in_browser_app(url);
-                            }
-                        } else {
-                            gui_common::show_window(&window);
-                        }
-                    }
-                    MENU_RELOAD => match (&webview, &app_url) {
-                        (Some(webview), Some(_)) => gui_common::reload_webview(webview),
-                        _ => start_backend(backend.clone(), busy.clone(), proxy.clone()),
-                    },
-                    MENU_BROWSER => {
-                        if let Some(url) = &app_url {
-                            let _ = url_policy::open_external(url);
-                        }
-                    }
-                    MENU_LOGS => gui_common::reveal(&logs_dir),
-                    MENU_QUIT => quit_app(
-                        &window,
-                        &backend,
-                        &mut tray,
-                        &config.data_dir,
-                        current_zoom,
-                        &state_fallback,
-                        control_flow,
-                    ),
-                    _ => {}
-                },
-                UserEvent::SmokeIpc(_) | UserEvent::SmokeTimeout => {}
-            },
-            _ => {}
-        }
-    })
+    let host = WindowsHost {
+        backend,
+        icon_rgba,
+        logger: logger.clone(),
+    };
+    let ctx = ShellContext {
+        config,
+        server_version,
+        webview_version,
+        logger,
+        policy,
+        proxy,
+    };
+    gui_common::run_gui_shell(
+        event_loop,
+        window,
+        webview,
+        shell,
+        ctx,
+        host,
+        (guard, web_context),
+    )
 }
 
 #[derive(Serialize)]
@@ -800,11 +397,11 @@ struct SmokeReport {
 }
 
 fn write_report(path: &Path, report: &SmokeReport) -> bool {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     match serde_json::to_string_pretty(report) {
-        Ok(json) => std::fs::write(path, json + "\n").is_ok(),
+        Ok(mut json) => {
+            json.push('\n');
+            config::write_file_atomic(path, json.as_bytes()).is_ok()
+        }
         Err(_) => false,
     }
 }
@@ -816,23 +413,20 @@ fn record_stage(
     start: Instant,
     name: &str,
 ) {
-    if let Ok(mut guard) = stage.lock() {
+    {
+        let mut guard = config::lock_unpoisoned(stage);
         guard.clear();
         guard.push_str(name);
     }
     let line = format!("{:.3}s {name}", start.elapsed().as_secs_f64());
-    if let Ok(mut lines) = trace.lock() {
-        lines.push(line);
-        let body = lines.join("\n") + "\n";
-        let _ = std::fs::write(log_path, body);
-    }
+    let mut lines = config::lock_unpoisoned(trace);
+    lines.push(line);
+    let body = lines.join("\n") + "\n";
+    let _ = std::fs::write(log_path, body);
 }
 
 fn get_stage(stage: &Arc<Mutex<String>>) -> String {
-    stage
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_else(|_| "unknown".to_string())
+    config::lock_unpoisoned(stage).clone()
 }
 
 fn run_smoke_test(report_path: &Path) -> i32 {
@@ -906,7 +500,8 @@ fn run_smoke_test(report_path: &Path) -> i32 {
         }
     }
 
-    let distro = config::env_first(&["OPENSCIDESK_WSL_DISTRO"]).unwrap_or_else(|| wsl::DEDICATED_DISTRO.into());
+    let distro = config::env_first(&["OPENSCIDESK_WSL_DISTRO"])
+        .unwrap_or_else(|| wsl::DEDICATED_DISTRO.into());
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(wsl::probe_wsl(&distro));
@@ -915,11 +510,23 @@ fn run_smoke_test(report_path: &Path) -> i32 {
         Ok(probe) => probe.kind.as_str().to_string(),
         Err(_) => "timeout".to_string(),
     };
-    record_stage(&stage, &trace, &log_path, start, &format!("wsl_probe_done:{wsl_state}"));
+    record_stage(
+        &stage,
+        &trace,
+        &log_path,
+        start,
+        &format!("wsl_probe_done:{wsl_state}"),
+    );
 
     let webview2_version = match wry::webview_version() {
         Ok(v) => {
-            record_stage(&stage, &trace, &log_path, start, &format!("webview_version:{v}"));
+            record_stage(
+                &stage,
+                &trace,
+                &log_path,
+                start,
+                &format!("webview_version:{v}"),
+            );
             Some(v)
         }
         Err(err) => {
@@ -929,7 +536,13 @@ fn run_smoke_test(report_path: &Path) -> i32 {
         }
     };
 
-    let mut report = SmokeReport { ok: false, version, webview2_version, wsl_state, errors };
+    let mut report = SmokeReport {
+        ok: false,
+        version,
+        webview2_version,
+        wsl_state,
+        errors,
+    };
     if report.webview2_version.is_none() {
         done.store(true, Ordering::SeqCst);
         let _ = write_report(report_path, &report);
@@ -988,7 +601,11 @@ fn run_smoke_test(report_path: &Path) -> i32 {
                                 let body = req.body().clone();
                                 let body_len = body.len();
                                 let send_res = ipc_proxy.send_event(UserEvent::SmokeIpc(body));
-                                let status = if send_res.is_ok() { "ipc_send_ok" } else { "ipc_send_err" };
+                                let status = if send_res.is_ok() {
+                                    "ipc_send_ok"
+                                } else {
+                                    "ipc_send_err"
+                                };
                                 record_stage(
                                     &ipc_stage,
                                     &ipc_trace,
@@ -1017,9 +634,19 @@ fn run_smoke_test(report_path: &Path) -> i32 {
                         let to_log_path = log_path.clone();
                         std::thread::spawn(move || {
                             std::thread::sleep(SMOKE_TIMEOUT);
-                            record_stage(&to_stage, &to_trace, &to_log_path, start, "timeout_sending");
+                            record_stage(
+                                &to_stage,
+                                &to_trace,
+                                &to_log_path,
+                                start,
+                                "timeout_sending",
+                            );
                             let res = timeout_proxy.send_event(UserEvent::SmokeTimeout);
-                            let label = if res.is_ok() { "timeout_send_ok" } else { "timeout_send_err" };
+                            let label = if res.is_ok() {
+                                "timeout_send_ok"
+                            } else {
+                                "timeout_send_err"
+                            };
                             record_stage(&to_stage, &to_trace, &to_log_path, start, label);
                         });
                     }
@@ -1044,10 +671,10 @@ fn run_smoke_test(report_path: &Path) -> i32 {
                         UserEvent::SmokeIpc(_) => "SmokeIpc",
                         UserEvent::SmokeTimeout => "SmokeTimeout",
                         UserEvent::Wake => "Wake",
-                        UserEvent::Status(_, _) => "Status",
-                        UserEvent::Log(_) => "Log",
-                        UserEvent::Ready(_) => "Ready",
-                        UserEvent::Failed { .. } => "Failed",
+                        UserEvent::Status(..) => "Status",
+                        UserEvent::Log(..) => "Log",
+                        UserEvent::Ready(..) => "Ready",
+                        UserEvent::Failed(..) => "Failed",
                         UserEvent::Menu(_) => "Menu",
                         UserEvent::TrayActivate => "TrayActivate",
                         UserEvent::Ipc(_) => "Ipc",
@@ -1067,7 +694,9 @@ fn run_smoke_test(report_path: &Path) -> i32 {
                     );
                 }
                 let finished = match event {
-                    Event::UserEvent(UserEvent::SmokeIpc(message)) if message == "smoke_ok" => Some(true),
+                    Event::UserEvent(UserEvent::SmokeIpc(message)) if message == "smoke_ok" => {
+                        Some(true)
+                    }
                     Event::UserEvent(UserEvent::SmokeTimeout) => Some(false),
                     _ => None,
                 };

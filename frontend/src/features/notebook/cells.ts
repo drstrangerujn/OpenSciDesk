@@ -25,7 +25,7 @@ import { currentId } from "../../stores/session";
 import { running } from "../../stores/stream";
 import { provMode } from "../../stores/ui";
 import { publicText } from "../scrub/scrub";
-import { appendLiveOutput } from "../stream/cap";
+import { LIVE_OUTPUT_TRUNCATION, appendLiveOutput, liveOutputIncrement } from "../stream/cap";
 import { API } from "../ws/connect";
 import type { WsMessage } from "../ws/types";
 import { nbRender } from "./scroll";
@@ -306,6 +306,42 @@ export function nbCellStart(event: WsMessage): void {
   nbRender();
 }
 
+type LiveText = {
+  text: string;
+  /** The last characters of `text`, where the next chunk could complete a marker. */
+  edge: string;
+  truncated: boolean;
+};
+const liveTexts = new WeakMap<NotebookCell, Partial<Record<"stdout" | "stderr", LiveText>>>();
+const MARKER_EDGE = LIVE_OUTPUT_TRUNCATION.length - 1;
+
+/**
+ * `appendLiveOutput` for a running cell's own output: the same result, but the
+ * truncation marker is looked for in the new chunk (and across its seam), not
+ * in the whole output, up to 1MB, on every chunk.
+ */
+function appendCellOutput(cell: NotebookCell, stream: "stdout" | "stderr", chunk: string): string {
+  let texts = liveTexts.get(cell);
+  if (!texts) liveTexts.set(cell, (texts = {}));
+  const current = String(cell[stream] || "");
+  let state = texts[stream];
+  if (!state || state.text !== current) {
+    state = texts[stream] = {
+      text: current,
+      edge: current.slice(-MARKER_EDGE),
+      truncated: current.includes(LIVE_OUTPUT_TRUNCATION),
+    };
+  }
+  const step = liveOutputIncrement(current.length, state.truncated, chunk);
+  if (step.added) {
+    const seam = state.edge + step.added;
+    state.text = current + step.added;
+    state.edge = seam.slice(-MARKER_EDGE);
+    state.truncated = step.truncated || seam.includes(LIVE_OUTPUT_TRUNCATION);
+  }
+  return (cell[stream] = state.text);
+}
+
 /**
  * app.js:9845-9856.
  * `_seenChunks` key is `stream + ":" + chunkId`. Duplicate replay is a no-op.
@@ -329,9 +365,8 @@ export function nbCellChunk(event: WsMessage): void {
     if (seen[seenKey]) return;
     seen[seenKey] = true;
   }
-  cell[stream] = appendLiveOutput(cell[stream], String(event.chunk || ""));
-  const rec = cellOutput(nbCellKey(cell));
-  rec[stream].value = String(cell[stream] || "");
+  const text = appendCellOutput(cell, stream, String(event.chunk || ""));
+  cellOutput(nbCellKey(cell))[stream].value = text;
 }
 
 /** app.js:9858-9876 */

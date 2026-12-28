@@ -1,4 +1,6 @@
 import { SshRunbook, BioNemoPanel } from "../../features/osd/ComputeSettings";
+import { osd } from "../../features/osd/api";
+import { SshBootstrapWizard } from "../../features/osd/SshBootstrapWizard";
 import { plainCopy } from "../../features/osd/plain-copy";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { t } from "../../i18n";
@@ -72,6 +74,7 @@ export function ComputeTab({ expert = true }: { expert?: boolean } = {}) {
   const [jobKind, setJobKind] = useState("bash");
   const [jobCmd, setJobCmd] = useState("");
   const [jobBusy, setJobBusy] = useState(false);
+  const [wizardOpen, setWizardOpen] = useState(false);
   const mountedExpertRef = useRef(expert);
 
   // One poll chain: each read supersedes the one before it and owns the next
@@ -228,6 +231,29 @@ export function ComputeTab({ expert = true }: { expert?: boolean } = {}) {
       <Hdr title={plainCopy("compute.title")} sub={plainCopy("compute.desc")} />
 
       <SshRunbook />
+
+      <details
+        class="osd-section"
+        onToggle={(event) => setWizardOpen((event.currentTarget as HTMLDetailsElement).open)}
+      >
+        <summary>零基础配置远程服务器 / 国内镜像科研环境向导</summary>
+        {wizardOpen ? (
+          <SshBootstrapWizard
+            onDeploy={(input) => osd.computeExtra.sshBootstrap(input)}
+            onProbe={(alias) => osd.computeExtra.sshProbe(alias)}
+            onInstallPreset={async (presetId, mirror, includeR) => {
+              const plan = await osd.computeExtra.envPresetPlan({
+                preset_id: presetId,
+                mirror,
+                include_r: includeR,
+              });
+              const count = Array.isArray(plan.steps) ? plan.steps.length : 0;
+              hint(`已生成 ${presetId}（${mirror}）安装方案，共 ${count} 步`);
+              return plan;
+            }}
+          />
+        ) : null}
+      </details>
 
       <section id="osd-local-packages" class="osd-section">
         <div class="osd-row-between">

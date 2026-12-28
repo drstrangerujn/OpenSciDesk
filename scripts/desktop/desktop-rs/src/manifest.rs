@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 /// File name of the optional WSL root filesystem image.
 pub const ROOTFS_NAME: &str = "openscidesk-wsl-rootfs-x86_64.tar.gz";
 const PAYLOAD_SUFFIX: &str = ".tar.gz";
-const CHUNK: usize = 64 * 1024;
+const CHUNK: usize = 256 * 1024;
 
 /// Facts about the packaged release next to the launcher.
 #[derive(Debug, Clone, PartialEq, Eq)]

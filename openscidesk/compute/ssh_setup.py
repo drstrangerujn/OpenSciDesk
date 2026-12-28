@@ -343,10 +343,23 @@ def upsert_ssh_host(
         block_lines.append(f"  IdentityFile {clean_identity}")
     if clean_jump:
         block_lines.append(f"  ProxyJump {clean_jump}")
+    ssh_options = [
+        "  ConnectTimeout 15",
+        "  ServerAliveInterval 30",
+        "  ServerAliveCountMax 3",
+        "  TCPKeepAlive yes",
+    ]
+    if os.name == "posix":
+        ssh_options.extend(
+            [
+                "  ControlMaster auto",
+                "  ControlPath ~/.ssh/cm-osd-%C",
+                "  ControlPersist 60s",
+            ]
+        )
     block_lines.extend(
         [
-            "  ServerAliveInterval 60",
-            "  ServerAliveCountMax 3",
+            *ssh_options,
             f"{_MANAGED_END}{clean_alias}",
         ]
     )

@@ -419,20 +419,33 @@ def _with_dependency_defaults(cell: dict) -> dict:
     projected = dict(cell)
     source = projected.get("code") or ""
     language = projected.get("language") or "python"
-    static = analyze_code(source, language)
-    projected["code_hash"] = projected.get("code_hash") or static.code_hash
-    for key, fallback in (
-        ("variable_reads", static.reads),
-        ("variable_writes", static.writes),
-        ("variable_deletes", static.deletes),
-    ):
-        value = projected.get(key)
-        projected[key] = list(
-            normalize_string_list(fallback if value is None else value)
+    # The store records this metadata beside the immutable source when a Cell
+    # is logged. Parsing the source again is only a fallback for rows that lack
+    # a field; doing it for every Cell made each Notebook read re-analyse the
+    # whole session.
+    static = (
+        analyze_code(source, language)
+        if not projected.get("code_hash")
+        or "mutation_uncertain" not in projected
+        or any(
+            projected.get(key) is None
+            for key in ("variable_reads", "variable_writes", "variable_deletes")
         )
-    projected["mutation_uncertain"] = bool(
-        projected.get("mutation_uncertain", static.uncertain)
+        else None
     )
+    if static is not None:
+        projected["code_hash"] = projected.get("code_hash") or static.code_hash
+        for key, fallback in (
+            ("variable_reads", static.reads),
+            ("variable_writes", static.writes),
+            ("variable_deletes", static.deletes),
+        ):
+            if projected.get(key) is None:
+                projected[key] = fallback
+        projected.setdefault("mutation_uncertain", static.uncertain)
+    for key in ("variable_reads", "variable_writes", "variable_deletes"):
+        projected[key] = list(normalize_string_list(projected[key]))
+    projected["mutation_uncertain"] = bool(projected["mutation_uncertain"])
     visibility = projected.get("visibility") or default_visibility(
         projected.get("origin")
     )

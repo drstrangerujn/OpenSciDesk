@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import urllib.parse
 from typing import Any, Mapping
 
@@ -59,7 +60,11 @@ def search_semanticscholar(
             ),
         }
     )
-    payload = request_json(f"{_S2}?{params}", transport=transport, timeout=timeout)
+    api_key = str(os.environ.get("SEMANTIC_SCHOLAR_API_KEY") or "").strip()
+    headers = {"x-api-key": api_key} if api_key else None
+    payload = request_json(
+        f"{_S2}?{params}", transport=transport, headers=headers, timeout=timeout
+    )
     rows = payload.get("data") if isinstance(payload, Mapping) else None
     if not isinstance(rows, list):
         raise ConnectorError("Semantic Scholar returned an unexpected schema")

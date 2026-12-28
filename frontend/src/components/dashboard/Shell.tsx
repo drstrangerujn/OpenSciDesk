@@ -15,8 +15,10 @@ import { dashT } from "./copy";
 import { DashHeroText, DashText } from "./DashHero";
 import { EffortSelect, ModelSelect } from "./ModelSelect";
 import { DualSlotBar } from "../../features/osd/DualSlotBar";
+import { LabHomeCards } from "../../features/osd/LabHomeCards";
 import { OsdInspector, OsdInspectorToolbar } from "../../features/osd/OsdInspector";
 import { osdOverlay, WorkbenchOverlays } from "../../features/osd/WorkbenchOverlays";
+import { showToast } from "../../features/chrome/toast";
 import { customizeExpertMode } from "../../features/customize/state";
 import "./dashboard.css";
 import "../../styles/osd.css";
@@ -113,6 +115,19 @@ export function Shell() {
           </div>
         </section>
         <DashRunStrip />
+        <LabHomeCards
+          onSelectPrompt={(prompt) => {
+            const box = document.getElementById("composer") as HTMLTextAreaElement | null;
+            if (box) {
+              box.value = prompt;
+              box.dispatchEvent(new Event("input", { bubbles: true }));
+            }
+            if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+              void navigator.clipboard.writeText(prompt).catch(() => {});
+            }
+            showToast("已填入科研模板提示词（并已复制）");
+          }}
+        />
         <div class="dash-grid">
           <section class="dash-col">
             <div class="col-title">

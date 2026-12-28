@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BINARY_SCAN_LIMIT, looksBinary } from "./api";
+import { BINARY_SCAN_LIMIT, growingOutputJudge, looksBinary } from "./api";
 
 /** Deterministic letters from `alphabet`, so a failure reproduces exactly. */
 function residues(alphabet: string, length: number, seed = 7): string {
@@ -82,5 +82,68 @@ describe("looksBinary cost (AUDIT P05)", () => {
     // A cell stream is at most 1,000,000 characters plus its truncation marker.
     expect(looksBinary(logs.slice(0, 1_000_000 - blob.length) + blob)).toBe(true);
     expect(looksBinary(logs + blob)).toBe(false);
+  });
+});
+
+describe("growingOutputJudge", () => {
+  /** A seeded picker, so a failure reproduces exactly. */
+  function picker(seed: number): (n: number) => number {
+    let x = seed;
+    return (n) => {
+      x = (Math.imul(x, 1103515245) + 12345) >>> 0;
+      return (x >>> 16) % n;
+    };
+  }
+
+  const PIECES: ((pick: (n: number) => number) => string)[] = [
+    () => "step=1 loss=0.5\n",
+    () => "\n",
+    (pick) => base64(pseudoRandomBytes(1 + pick(900))).replace(/=+$/, ""),
+    (pick) => residues("ACGTacgt", 1 + pick(900)),
+    (pick) => "\\x4f".repeat(1 + pick(250)),
+    // Escapes cut anywhere, so a chunk can end inside one.
+    (pick) => "\\x4f".repeat(1 + pick(250)).slice(pick(4), -1 - pick(3)),
+    (pick) => "\u0001".repeat(1 + pick(300)),
+    () => "\\",
+    () => "x4",
+    () => "=",
+  ];
+
+  it("answers as looksBinary does after every chunk", () => {
+    let binary = 0;
+    let text = 0;
+    let recovered = 0;
+    for (let seed = 1; seed <= 250; seed++) {
+      const pick = picker(seed);
+      const judge = growingOutputJudge();
+      const kinds = [PIECES[pick(PIECES.length)]!, PIECES[pick(PIECES.length)]!, PIECES[0]!];
+      let whole = "";
+      let last = false;
+      for (let step = 0; step < 14; step++) {
+        // Now and then the output starts over, as a replay does.
+        whole = pick(12) === 0 ? "" : whole + kinds[pick(kinds.length)]!(pick);
+        const expected = looksBinary(whole);
+        expect(judge(whole)).toBe(expected);
+        if (expected) binary++;
+        else text++;
+        if (last && !expected && whole) recovered++;
+        last = expected;
+      }
+    }
+    // Both answers, and a blob that stopped counting as one, were exercised.
+    expect(binary).toBeGreaterThan(100);
+    expect(text).toBeGreaterThan(100);
+    expect(recovered).toBeGreaterThan(0);
+  });
+
+  it("agrees across the scan limit", () => {
+    const judge = growingOutputJudge();
+    const blob = base64(pseudoRandomBytes(3000));
+    const line = "step=1 loss=0.5 acc=0.99\n";
+    let whole = line.repeat(Math.floor((BINARY_SCAN_LIMIT - 1300) / line.length));
+    for (const chunk of [blob.slice(0, 1100), blob.slice(1100, 1202), blob.slice(1202), line, blob]) {
+      whole += chunk;
+      expect(judge(whole)).toBe(looksBinary(whole));
+    }
   });
 });

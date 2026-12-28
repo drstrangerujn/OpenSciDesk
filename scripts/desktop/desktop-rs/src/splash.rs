@@ -2,9 +2,10 @@
 //! `SplashState` reducer and JavaScript snippets used to update it.
 
 use std::collections::VecDeque;
+use std::sync::OnceLock;
 
 /// Maximum number of technical log lines retained for replay.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 pub const LOG_RING_LIMIT: usize = 200;
 
 /// Splash UI language.
@@ -152,7 +153,7 @@ impl SplashState {
         self.error = None;
     }
 
-    #[cfg(any(target_os = "windows", test))]
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
     pub fn push_log(&mut self, line: impl Into<String>) {
         if self.log.len() >= LOG_RING_LIMIT {
             self.log.pop_front();
@@ -166,10 +167,13 @@ impl SplashState {
     }
 
     /// Combined script that brings a freshly loaded splash page up to date.
+    /// Technical log lines are batched into a single JS call.
     pub fn replay_script(&self) -> String {
-        let mut parts = vec![update_status_script(&self.status, self.pct)];
-        for line in &self.log {
-            parts.push(append_log_script(line));
+        let mut parts = Vec::with_capacity(3);
+        parts.push(update_status_script(&self.status, self.pct));
+        if !self.log.is_empty() {
+            let joined = self.log.iter().map(String::as_str).collect::<Vec<_>>().join("\n");
+            parts.push(append_log_script(&joined));
         }
         if let Some(error) = &self.error {
             parts.push(show_error_script(
@@ -288,9 +292,16 @@ const TEMPLATE: &str = r#"<!doctype html>
     document.getElementById('btn-browser').hidden = !showBrowser;
     setPercent(100);
   };
+  var readySent = false;
+  function notifyReady() {
+    if (readySent) return;
+    readySent = true;
+    post('splash_ready');
+  }
   requestAnimationFrame(function () {
-    requestAnimationFrame(function () { post('splash_ready'); });
+    requestAnimationFrame(notifyReady);
   });
+  setTimeout(notifyReady, 50);
 })();
 </script>
 </body>
@@ -321,21 +332,29 @@ fn i18n_json() -> String {
         .replace('\u{2029}', "\\u2029")
 }
 
-/// Render the splash page for `locale`.
-pub fn splash_html(locale: Locale) -> String {
-    let s = strings(locale);
-    TEMPLATE
-        .replace("{{LANG}}", s.lang)
-        .replace("{{TITLE}}", s.title)
-        .replace("{{STARTING}}", s.starting)
-        .replace("{{RETRY}}", s.retry)
-        .replace("{{ENABLE_WSL}}", s.enable_wsl)
-        .replace("{{RESTART_WSL}}", s.restart_wsl)
-        .replace("{{OPEN_BROWSER}}", s.open_browser)
-        .replace("{{OPEN_LOGS}}", s.open_logs)
-        .replace("{{COPY_DIAGNOSTICS}}", s.copy_diagnostics)
-        .replace("{{DETAILS}}", s.details)
-        .replace("{{I18N_JSON}}", &i18n_json())
+/// Render (and cache) the splash page for `locale`.
+pub fn splash_html(locale: Locale) -> &'static str {
+    static EN_HTML: OnceLock<String> = OnceLock::new();
+    static ZH_HTML: OnceLock<String> = OnceLock::new();
+    let render = |loc: Locale| {
+        let s = strings(loc);
+        TEMPLATE
+            .replace("{{LANG}}", s.lang)
+            .replace("{{TITLE}}", s.title)
+            .replace("{{STARTING}}", s.starting)
+            .replace("{{RETRY}}", s.retry)
+            .replace("{{ENABLE_WSL}}", s.enable_wsl)
+            .replace("{{RESTART_WSL}}", s.restart_wsl)
+            .replace("{{OPEN_BROWSER}}", s.open_browser)
+            .replace("{{OPEN_LOGS}}", s.open_logs)
+            .replace("{{COPY_DIAGNOSTICS}}", s.copy_diagnostics)
+            .replace("{{DETAILS}}", s.details)
+            .replace("{{I18N_JSON}}", &i18n_json())
+    };
+    match locale {
+        Locale::En => EN_HTML.get_or_init(|| render(Locale::En)).as_str(),
+        Locale::Zh => ZH_HTML.get_or_init(|| render(Locale::Zh)).as_str(),
+    }
 }
 
 fn js_string(text: &str) -> String {
@@ -462,8 +481,9 @@ mod tests {
         assert!(script.contains("Could not start"));
         assert!(script.contains("missing runtime"));
         assert!(script.contains("line 249"));
-        assert!(!script.contains("line 0\""));
+        assert!(!script.contains("line 0\\n"));
+        assert_eq!(script.matches("osdAppendLog").count(), 2);
         assert_eq!(state.pct, 100);
-        assert!(script.lines().count() >= 200);
+        assert_eq!(script.lines().count(), 3);
     }
 }

@@ -29,7 +29,7 @@ fn trace() -> &'static Trace {
 /// Start the timeline and record the `t0` milestone. Idempotent.
 pub fn init() {
     let tr = trace();
-    let mut marks = tr.marks.lock().unwrap();
+    let mut marks = crate::config::lock_unpoisoned(&tr.marks);
     if !marks.iter().any(|(name, _)| *name == "t0") {
         marks.insert(0, ("t0", 0));
     }
@@ -39,7 +39,7 @@ pub fn init() {
 pub fn mark(name: &'static str) {
     let tr = trace();
     let elapsed = tr.t0.elapsed().as_millis() as u64;
-    let mut marks = tr.marks.lock().unwrap();
+    let mut marks = crate::config::lock_unpoisoned(&tr.marks);
     if marks.iter().any(|(existing, _)| *existing == name) {
         return;
     }
@@ -51,7 +51,7 @@ pub fn mark(name: &'static str) {
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 pub fn summary() -> String {
     let tr = trace();
-    let marks = tr.marks.lock().unwrap();
+    let marks = crate::config::lock_unpoisoned(&tr.marks);
     format_summary(&marks)
 }
 

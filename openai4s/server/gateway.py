@@ -28,6 +28,7 @@ import mimetypes
 import os
 import queue
 import re
+import socket
 import struct
 import sys
 import tempfile
@@ -1658,6 +1659,42 @@ class WSHub:
         buf["event_bytes"] += size - previous_size
         return event, size
 
+    def _extend_live_chunk(
+        self, buf: dict, index: int, previous: dict, chunk: str
+    ) -> None:
+        """Append ``chunk`` to the buffered chunk event at ``index``.
+
+        Leaves the buffer exactly as replacing the event with a freshly merged
+        and measured one would.  The size is advanced by the appended text
+        alone: JSON escaping and UTF-8 are both decided character by character,
+        so the encoded length of a concatenation is the sum of its parts.
+        Re-encoding the merged text instead costs time proportional to all the
+        output so far, on every write and under the hub lock.
+        """
+
+        text = previous.get("chunk", "")
+        if isinstance(text, str) and isinstance(chunk, str):
+            self._ensure_live_accounting(buf)
+            added = len(json.dumps(chunk, ensure_ascii=False).encode("utf-8")) - 2
+            payload = ws_frames.payload_len_for_frame_size(buf["event_sizes"][index])
+            size = payload + added
+            size += ws_frames.frame_header_size(size)
+            if (
+                len(text) + len(chunk)
+                <= min(self._MAX_MERGED_CHUNK_CHARS, self._MAX_RESUME_FIELD_CHARS)
+                and size <= self._BUFFER_BYTE_CAP
+            ):
+                buf["event_bytes"] += size - buf["event_sizes"][index]
+                buf["event_sizes"][index] = size
+                buf["events"][index] = {**previous, "chunk": text + chunk}
+                return
+        # A cap is involved: rebuild and measure the bounded event in full.
+        self._replace_live_event(
+            buf,
+            index,
+            {**previous, "chunk": self._merge_resume_chunk(text, chunk)},
+        )
+
     def _remove_live_events(self, buf: dict, predicate) -> None:
         self._ensure_live_accounting(buf)
         kept_events: list[dict] = []
@@ -1820,16 +1857,7 @@ class WSHub:
         ):
             previous = buf["events"][-1] if buf["events"] else None
             if self._is_cell_tool_echo(previous, pending_echo[0]):
-                self._replace_live_event(
-                    buf,
-                    -1,
-                    {
-                        **previous,
-                        "chunk": self._merge_resume_chunk(
-                            previous.get("chunk", ""), obj.get("chunk", "")
-                        ),
-                    },
-                )
+                self._extend_live_chunk(buf, -1, previous, obj.get("chunk", ""))
             else:
                 self._append_live_event(buf, obj)
             buf["coalescible_cell_pair"] = (pending_echo[0], pending_echo[1])
@@ -1882,26 +1910,10 @@ class WSHub:
                 and isinstance(previous.get("chunk"), str)
                 and isinstance(chunk, str)
             ):
-                self._replace_live_event(
-                    buf,
-                    -1,
-                    {
-                        **previous,
-                        "chunk": self._merge_resume_chunk(previous["chunk"], chunk),
-                    },
-                )
+                self._extend_live_chunk(buf, -1, previous, chunk)
             elif pair_chunk_index is not None and isinstance(chunk, str):
                 paired = buf["events"][pair_chunk_index]
-                self._replace_live_event(
-                    buf,
-                    pair_chunk_index,
-                    {
-                        **paired,
-                        "chunk": self._merge_resume_chunk(
-                            paired.get("chunk", ""), chunk
-                        ),
-                    },
-                )
+                self._extend_live_chunk(buf, pair_chunk_index, paired, chunk)
             else:
                 self._append_live_event(buf, obj)
             self._trim_live_events(buf)
@@ -2017,6 +2029,11 @@ class WSHub:
         active = list((buf.get("active_cells") or {}).items())
         active_sizes = buf.get("active_cell_sizes") or {}
 
+        if self._drop_oldest_live_events(
+            buf, len(head_events), active, active_sizes, count_cap, byte_cap
+        ):
+            return
+
         # Keep the newest active starts that fit.  In normal operation there is
         # one FIFO execution owner, but this remains bounded under malformed or
         # future multi-runtime producers.
@@ -2072,6 +2089,49 @@ class WSHub:
         buf["events"] = head_events + start_events + [event for event, _ in tail]
         buf["event_sizes"] = head_sizes + start_sizes + [size for _, size in tail]
         buf["event_bytes"] = sum(buf["event_sizes"])
+
+    @staticmethod
+    def _drop_oldest_live_events(
+        buf: dict,
+        head: int,
+        active: list[tuple[str, dict]],
+        active_sizes: dict,
+        count_cap: int,
+        byte_cap: int,
+    ) -> bool:
+        """Trim a window whose anchors already lead it, or return ``False``.
+
+        Once a full trim has run, the window is ``head + active starts + tail``
+        and stays so while events are only appended.  Trimming it again keeps
+        the anchors and the longest tail that fits, which is the same as
+        dropping from the front of the tail.  That matters because a full
+        window is the steady state of a long turn: rebuilding it would cost
+        thousands of steps for every further token.
+        """
+
+        events = buf["events"]
+        sizes = buf["event_sizes"]
+        prefix = head + len(active)
+        if prefix >= count_cap or sum(sizes[:prefix]) >= byte_cap:
+            return False
+        for index, (cell_id, event) in enumerate(active, start=head):
+            # Identity, not equality: a Cell id started twice leaves an older
+            # start behind, which only the full trim removes.
+            if (
+                index >= len(events)
+                or events[index] is not event
+                or sizes[index] != active_sizes.get(cell_id)
+            ):
+                return False
+        excess = max(0, len(events) - count_cap)
+        dropped = sum(sizes[prefix : prefix + excess])
+        while buf["event_bytes"] - dropped > byte_cap and prefix + excess < len(events):
+            dropped += sizes[prefix + excess]
+            excess += 1
+        del events[prefix : prefix + excess]
+        del sizes[prefix : prefix + excess]
+        buf["event_bytes"] -= dropped
+        return True
 
     def broadcast(self, root_frame_id: str | None, obj: dict) -> None:
         if root_frame_id is None:
@@ -22874,6 +22934,7 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                     conn_sock.settimeout(None)
                 except (OSError, ValueError, AttributeError):
                     pass
+                _enable_tcp_keepalive(conn_sock)
             # Team mode (M1-7): the identity is RE-RESOLVED from the persisted
             # handshake headers on every message, not captured once. A member
             # who is disabled or whose password is reset (both delete their
@@ -23758,6 +23819,43 @@ def _format_annotations_block(annos: list) -> str:
     return "\n\n".join(parts)
 
 
+def _enable_tcp_keepalive(sock: Any) -> None:
+    """Enable OS TCP keepalive probes on an accepted socket (best effort)."""
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    except (OSError, AttributeError, ValueError):
+        return
+    if hasattr(socket, "TCP_KEEPIDLE"):
+        for opt_name, value in (
+            ("TCP_KEEPIDLE", 30),
+            ("TCP_KEEPINTVL", 10),
+            ("TCP_KEEPCNT", 3),
+        ):
+            opt = getattr(socket, opt_name, None)
+            if opt is None:
+                continue
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, opt, value)
+            except (OSError, AttributeError, ValueError):
+                pass
+    elif hasattr(socket, "TCP_KEEPALIVE"):
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPALIVE, 30)
+        except (OSError, AttributeError, ValueError):
+            pass
+
+
+def _max_connections() -> int:
+    raw = str(os.environ.get("OPENAI4S_MAX_CONNECTIONS") or "").strip()
+    if not raw:
+        return 256
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return 256
+    return min(max(value, 32), 2048)
+
+
 # --------------------------------------------------------------------------- #
 #  server bootstrap
 # --------------------------------------------------------------------------- #
@@ -23772,12 +23870,54 @@ class _GatewayHTTPServer(ThreadingHTTPServer):
         ConnectionResetError,
         BrokenPipeError,
         ConnectionAbortedError,
+        TimeoutError,
     )
     request_queue_size = 128
 
     def __init__(self, *args, runner: SessionRunner, **kwargs) -> None:
         self.runner = runner
+        self._conn_semaphore = threading.BoundedSemaphore(_max_connections())
         super().__init__(*args, **kwargs)
+
+    def get_request(self):
+        conn, addr = super().get_request()
+        _enable_tcp_keepalive(conn)
+        return conn, addr
+
+    def process_request(self, request, client_address) -> None:
+        sem = getattr(self, "_conn_semaphore", None)
+        if sem is not None and not sem.acquire(blocking=False):
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Retry-After: 2\r\n"
+                    b"Content-Length: 0\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            if sem is not None:
+                try:
+                    sem.release()
+                except ValueError:
+                    pass
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            sem = getattr(self, "_conn_semaphore", None)
+            if sem is not None:
+                try:
+                    sem.release()
+                except ValueError:
+                    pass
 
     def handle_error(self, request, client_address) -> None:
         if isinstance(sys.exc_info()[1], self._CLIENT_DISCONNECTS):
@@ -24037,7 +24177,9 @@ def build_app_server(cfg: Config | None = None) -> ThreadingHTTPServer:
         from openscidesk.mcp_registry.manager import MCPRegistryError, MCPRegistryManager
 
         try:
-            MCPRegistryManager(get_store(cfg.db_path)).migrate_legacy_secrets()
+            _mcp_registry = MCPRegistryManager(get_store(cfg.db_path))
+            _mcp_registry.migrate_legacy_secrets()
+            _mcp_registry.ensure_builtin_servers(data_dir=cfg.data_dir)
         except (SecretBrokerError, MCPRegistryError):
             print(
                 "[openai4s] MCP registry migration pending; check registry and secret store availability",

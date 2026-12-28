@@ -625,7 +625,7 @@ def default_replay_policy(visibility: str) -> str:
 
 
 def normalize_string_list(value: Any) -> tuple[str, ...]:
-    if not isinstance(value, (list, tuple, set, frozenset)):
+    if not value or not isinstance(value, (list, tuple, set, frozenset)):
         return ()
     return tuple(
         sorted(
@@ -690,6 +690,18 @@ def compute_stale_cells(cells: Sequence[Mapping[str, Any]]) -> list[dict[str, An
             uncertain_at.append(index)
 
     reasons: list[list[str]] = [[] for _ in range(count)]
+    # A reason names its invalidating Cell, so it normally occurs in one pass
+    # only and cannot already be listed. Search a Cell's reasons only when the
+    # same text was emitted before (legacy rows may share an identity).
+    emitted: set[str] = set()
+
+    def note(reason: str, targets: Iterable[int]) -> None:
+        repeated = reason in emitted
+        emitted.add(reason)
+        for current in targets:
+            if not repeated or reason not in reasons[current]:
+                reasons[current].append(reason)
+
     for roots, variable, invalidator, roots_are_consumers in invalidations:
         queue: list[int] = []
         seen: set[int] = set()
@@ -710,9 +722,7 @@ def compute_stale_cells(cells: Sequence[Mapping[str, Any]]) -> list[dict[str, An
         revision = cells[invalidator].get("state_revision")
         suffix = f" (S{revision})" if revision is not None else ""
         reason = f"variable '{variable}' was superseded by {by}{suffix}"
-        for current in sorted(seen):
-            if reason not in reasons[current]:
-                reasons[current].append(reason)
+        note(reason, sorted(seen))
 
     for invalidator in uncertain_at:
         if invalidator <= 0:
@@ -721,9 +731,7 @@ def compute_stale_cells(cells: Sequence[Mapping[str, Any]]) -> list[dict[str, An
         revision = cells[invalidator].get("state_revision")
         suffix = f" (S{revision})" if revision is not None else ""
         reason = f"{by}{suffix} may have mutated unknown namespace state"
-        for current in range(invalidator):
-            if reason not in reasons[current]:
-                reasons[current].append(reason)
+        note(reason, range(invalidator))
 
     return [{"stale": bool(items), "stale_reasons": items} for items in reasons]
 

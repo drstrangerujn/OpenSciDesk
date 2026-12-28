@@ -170,7 +170,7 @@ def llm_retry_outcome(exc: BaseException) -> str | None:
 # 408 request timeout, 429 rate limit, 5xx server-side. 5xx is retryable for a
 # *whole-response* POST because nothing was committed; a stream that already
 # emitted events is vetoed by output_committed instead of by status.
-_RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
+_RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504, 529})
 
 
 def status_is_retryable(status: int | None) -> bool:

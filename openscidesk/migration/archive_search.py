@@ -27,6 +27,7 @@ import re
 import sqlite3
 from contextlib import closing, contextmanager
 from pathlib import Path
+from typing import NamedTuple
 
 from openscidesk.migration.cjk_fts import cjk_index_text, cjk_query_groups
 from openscidesk.migration.evidence_memory import (
@@ -189,8 +190,12 @@ def search_archive(
                 scope,
                 include_profile=include_profile,
             )
+        scan = _Scan(
+            tokens=tuple(token.lower() for token in tokens),
+            projects=_source_projects(project_id, scope),
+        )
         return _search_like(
-            _documents(conn, native, kind),
+            _documents(conn, native, kind, scan=scan),
             tokens,
             project_id,
             kind,
@@ -245,6 +250,23 @@ def read_archive_entry(
         "truncated": offset + limit < len(text),
         "source_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
     }
+
+
+class _Scan(NamedTuple):
+    """What a full scan may skip early. ``_search_like`` still decides."""
+
+    #: Lower-cased query tokens; a document needs at least one.
+    tokens: tuple[str, ...]
+    #: Source project IDs that can match, or ``None`` for every project.
+    projects: tuple[str, ...] | None
+
+
+def _source_projects(project_id: str | None, scope: str) -> tuple[str, ...] | None:
+    if project_id is None:
+        return None
+    if scope == "workbench_project" and str(project_id).startswith("operon_"):
+        return (project_id, str(project_id)[len("operon_") :])
+    return (project_id, project_id)
 
 
 def _tokens(query: str) -> list[str]:
@@ -605,7 +627,9 @@ def _search_like(
 ) -> list[dict]:
     lowered = [token.lower() for token in tokens]
     phrase = " ".join(lowered)
-    hits = []
+    private_matters = scope == "workbench_project" and project_id is not None
+    hits: list[tuple[float, dict]] = []
+    cutoff = 0.0
     for doc in documents:
         if kind is not None and doc["kind"] != kind:
             continue
@@ -619,9 +643,36 @@ def _search_like(
             continue
         if phrase and phrase in text:
             score *= 2
-        hits.append(_result(doc, _snippet(doc["text"], lowered), float(score)))
-    hits.sort(key=lambda hit: hit["score"], reverse=True)
-    return hits[:limit]
+        if score <= cutoff:
+            # Equal scores keep their scan order, so this one comes too late.
+            continue
+        hits.append((float(score), doc))
+        if len(hits) >= 4 * limit:
+            # Cutting early keeps a common word from holding the whole archive.
+            hits = _best_hits(hits, limit, private_matters)
+            if len(hits) == limit:
+                cutoff = hits[-1][0]
+    return [
+        _result(doc, _snippet(doc["text"], lowered), score)
+        for score, doc in _best_hits(hits, limit, private_matters)
+    ]
+
+
+def _best_hits(hits: list[tuple[float, dict]], limit: int, private_matters: bool):
+    """The first ``limit`` hits by score that may be disclosed.
+
+    The privacy check parses a whole message envelope, so only a hit that would
+    otherwise be returned gets one.
+    """
+    best = []
+    for hit in sorted(hits, key=lambda hit: hit[0], reverse=True):
+        envelope = hit[1].pop("unchecked_messages", None) if private_matters else None
+        if envelope is not None and _has_private_messages(envelope):
+            continue
+        best.append(hit)
+        if len(best) == limit:
+            break
+    return best
 
 
 def _result(doc: dict, snippet: str, score: float) -> dict:
@@ -722,6 +773,27 @@ _KNOWLEDGE_ROWS = (
     ),
 )
 
+#: The artifact query joins every version of every artifact; one project's scan
+#: only needs the versions of that project's artifacts.
+_SCOPED_ARTIFACT_VERSIONS = """FROM osd_artifact_versions
+                  WHERE (source_origin, artifact_id) IN (
+                      SELECT source_origin, source_id FROM osd_artifacts
+                      WHERE project_id IN (?1, ?2))
+                  ORDER BY version_number, id)"""
+
+
+def _scoped_knowledge_query(query: str) -> str:
+    """The same rows in the same (table) order, for two source project IDs."""
+    # A row without a frame has no project either. CROSS JOIN also keeps SQLite
+    # reading the messages in table order, with one lookup in frames for each.
+    query = query.replace("LEFT JOIN osd_frames f", "CROSS JOIN osd_frames f")
+    query = query.replace(
+        "FROM osd_artifact_versions ORDER BY version_number, id)",
+        _SCOPED_ARTIFACT_VERSIONS,
+    )
+    return f"SELECT * FROM ({query}) WHERE project_id IN (?1, ?2) ORDER BY _id"
+
+
 _KNOWLEDGE_BY_PREFIX = {entry[0]: entry for entry in _KNOWLEDGE_ROWS}
 
 _KNOWLEDGE_SINGLE_QUERY = {
@@ -775,9 +847,31 @@ def _read_rows(conn, query, ref_id, *, imported=False):
     return conn.execute(f"SELECT * FROM ({query}) WHERE {key}=?", (ref_id,))
 
 
-def _knowledge_doc(row: sqlite3.Row, row_kind: str, fields):
-    """Map one source row to the document shape used for indexing and snippets."""
+def _cannot_match(raw: object, tokens: tuple[str, ...]) -> bool:
+    """Whether a message envelope certainly contains no token once parsed.
+
+    A token is a run of word characters, so it survives JSON encoding intact
+    unless a character was written as a ``\\u`` escape.
+    """
+    if not isinstance(raw, str) or "\\u" in raw:
+        return False
+    lowered = raw.lower()
+    return not any(token in lowered for token in tokens)
+
+
+def _knowledge_doc(
+    row: sqlite3.Row, row_kind: str, fields, *, scan: _Scan | None = None
+):
+    """Map one source row to the document shape used for indexing and snippets.
+
+    With ``scan`` a message envelope is parsed only if it can match, and the
+    check for private content is left to the caller, which needs it only for
+    the hits it would return.
+    """
     doc = dict(row)
+    if scan is not None and "msg_json" in doc:
+        if _cannot_match(doc["msg_json"], scan.tokens):
+            return None
     text = _joined(*(doc[field] for field in fields))
     source = text
     if "msg_json" in doc:
@@ -795,10 +889,12 @@ def _knowledge_doc(row: sqlite3.Row, row_kind: str, fields):
         # Never expose profile memories (including poisoned legacy rows) under project scope.
         project = None
         workbench_project = None
-    if ("msg_json" in doc or "messages" in doc) and _has_private_messages(source):
+    envelope = "msg_json" in doc or "messages" in doc
+    if scan is None and envelope and _has_private_messages(source):
         workbench_project = None
     if not text:
         return None
+    unchecked = {"unchecked_messages": source} if scan is not None and envelope else {}
     return dict(
         kind=row_kind,
         ref_id=doc["entry_ref"],
@@ -811,10 +907,11 @@ def _knowledge_doc(row: sqlite3.Row, row_kind: str, fields):
         evidence_tier=doc.get("evidence_tier"),
         workbench_project=workbench_project,
         scope=mem_scope,
+        **unchecked,
     )
 
 
-def _knowledge_documents(conn, kind=None, ref_id=None):
+def _knowledge_documents(conn, kind=None, ref_id=None, *, scan: _Scan | None = None):
     if conn is None:
         # A missing knowledge database has no knowledge rows; the native store
         # may still answer a cell or compaction query.
@@ -823,13 +920,18 @@ def _knowledge_documents(conn, kind=None, ref_id=None):
         if kind is not None and kind != row_kind:
             continue
         try:
-            rows = _read_rows(conn, query, ref_id, imported=True).fetchall()
+            if scan is not None and scan.projects is not None:
+                rows = conn.execute(
+                    _scoped_knowledge_query(query), scan.projects
+                ).fetchall()
+            else:
+                rows = _read_rows(conn, query, ref_id, imported=True).fetchall()
         except sqlite3.Error:
             # A partially initialized database has no rows of this kind, and a
             # read-only search must not repair it.
             continue
         for row in rows:
-            doc = _knowledge_doc(row, row_kind, fields)
+            doc = _knowledge_doc(row, row_kind, fields, scan=scan)
             if doc is not None:
                 yield doc
 
@@ -906,6 +1008,11 @@ def _native_table_spec(conn: sqlite3.Connection, table: str):
     return dict(
         query=query,
         single_query=single_query,
+        scoped_query=(
+            f"{select_from} WHERE "
+            + " AND ".join([*conditions, f"{project} IN (?1, ?2)"])
+            + " ORDER BY r.rowid"
+        ),
         ident_is_int=ident_is_int,
         fields=fields,
         row_kind=row_kind,
@@ -914,12 +1021,15 @@ def _native_table_spec(conn: sqlite3.Connection, table: str):
     )
 
 
-def _native_doc(row: sqlite3.Row, spec: dict):
+def _native_doc(row: sqlite3.Row, spec: dict, *, scan: _Scan | None = None):
     parts = [row[f"part{i}"] for i in range(len(spec["fields"]))]
     text = _joined(*parts)
     if not text:
         return None
     is_archive = spec["is_archive"]
+    unchecked = (
+        {"unchecked_messages": parts[0]} if scan is not None and is_archive else {}
+    )
     return dict(
         kind=spec["row_kind"],
         ref_id=row["ref_id"],
@@ -927,7 +1037,7 @@ def _native_doc(row: sqlite3.Row, spec: dict):
         project_id=row["project_id"],
         workbench_project=(
             None
-            if is_archive and _has_private_messages(parts[0])
+            if scan is None and is_archive and _has_private_messages(parts[0])
             else row["project_id"]
         ),
         frame_id=row["frame_id"],
@@ -935,10 +1045,23 @@ def _native_doc(row: sqlite3.Row, spec: dict):
         text=text,
         source_text=parts[0] if is_archive and parts[0] is not None else text,
         evidence_tier=None,
+        **unchecked,
     )
 
 
-def _native_documents(conn, kind=None, ref_id=None, table=None):
+def _native_rows(conn, spec: dict, scan: _Scan | None):
+    if scan is not None and scan.projects is not None:
+        try:
+            return conn.execute(spec["scoped_query"], scan.projects).fetchall()
+        except sqlite3.Error:
+            # A foreign table without a rowid: read all of it, as unscoped.
+            pass
+    return conn.execute(spec["query"]).fetchall()
+
+
+def _native_documents(
+    conn, kind=None, ref_id=None, table=None, *, scan: _Scan | None = None
+):
     if conn is None or kind not in (None, "cell", "compaction"):
         return
     for name in ("execution_log", "cells", "execution_cells", "compaction_archives"):
@@ -956,11 +1079,11 @@ def _native_documents(conn, kind=None, ref_id=None, table=None):
                     param = int(ref_id)
                 rows = conn.execute(spec["single_query"], (param,)).fetchall()
             else:
-                rows = _read_rows(conn, spec["query"], ref_id).fetchall()
+                rows = _native_rows(conn, spec, scan)
         except sqlite3.Error:
             continue
         for row in rows:
-            doc = _native_doc(row, spec)
+            doc = _native_doc(row, spec, scan=scan)
             if doc is not None:
                 yield doc
 
@@ -1052,9 +1175,9 @@ def _source_document(conn, native, entry_ref, kind):
     return None
 
 
-def _documents(conn, native, kind=None, ref_id=None):
-    yield from _knowledge_documents(conn, kind, ref_id)
-    yield from _native_documents(native, kind, ref_id)
+def _documents(conn, native, kind=None, ref_id=None, *, scan: _Scan | None = None):
+    yield from _knowledge_documents(conn, kind, ref_id, scan=scan)
+    yield from _native_documents(native, kind, ref_id, scan=scan)
 
 
 def _has_private_messages(source) -> bool:

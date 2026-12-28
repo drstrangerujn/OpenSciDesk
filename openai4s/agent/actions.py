@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import ast
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, TypeAlias
 
@@ -117,6 +118,11 @@ def is_completion_only_cell(cell: CodeCell | str, language: str = "python") -> b
     else:
         code = cell
     if language != "python" or not isinstance(code, str):
+        return False
+    # Without the name the call below cannot exist, so skip the parse. Python
+    # NFKC-folds identifiers, so non-ASCII source is folded before looking.
+    folded = code if code.isascii() else unicodedata.normalize("NFKC", code)
+    if "submit_output" not in folded:
         return False
     try:
         tree = ast.parse(code)

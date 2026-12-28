@@ -654,6 +654,54 @@ describe("connector settings", () => {
     expect(root.querySelector('textarea[aria-label="tavily API 密钥"]')).toBeTruthy();
   });
 
+  it("renders ToolUniverse card in Simple mode and handles install and ready controls", async () => {
+    const tuPreset = (ready: boolean, enabled: boolean, phase = "idle") => ({
+      presets: [
+        {
+          id: "tooluniverse",
+          name: "ToolUniverse",
+          description: "Compact Mode 2,700+ tools",
+          estimated_size_mb: 586,
+          optional_env_keys: ["NCBI_API_KEY"],
+          runtime: {
+            status: ready ? "managed_venv" : "not_installed",
+            ready,
+            platform_supported: true,
+            managed_installed: ready,
+            estimated_size_mb: 586,
+          },
+          install_status: { phase, message: phase === "installing" ? "正在安装…" : "", log_tail: [] },
+          installed: ready,
+          enabled,
+          server_id: "tooluniverse",
+          server: ready ? { id: "tooluniverse", env: { NCBI_API_KEY: "***" } } : null,
+        },
+      ],
+    });
+    let installed = false;
+    const requests = mockRoutes({
+      "/mcp/presets": () => tuPreset(installed, installed),
+      "/mcp/presets/tooluniverse/install": () => {
+        installed = true;
+        return { ok: true, preset_id: "tooluniverse", runtime: { status: "managed_venv", ready: true, platform_supported: true }, install_status: { phase: "ready" }, server: { id: "tooluniverse" } };
+      },
+      "/mcp/presets/tooluniverse/status": () => ({ preset: tuPreset(true, true).presets[0], runtime: { status: "managed_venv", ready: true, platform_supported: true }, install_status: { phase: "ready" }, server: { id: "tooluniverse" } }),
+      "/mcp/servers/tooluniverse/probe": { ok: true, tools: [{ name: "find_tools" }, { name: "execute_tool" }] },
+      "/mcp/servers/tooluniverse": (init?: RequestInit) => ({ server: { id: "tooluniverse", enabled: init?.method === "PATCH" ? false : true } }),
+    });
+    await act(() => render(<ConnectorSettings expert={false} />, root));
+    await vi.waitFor(() => expect(root.querySelector("#osd-tooluniverse-card")).toBeTruthy());
+    expect(root.textContent).toContain("待一键安装（约 586 MB）");
+    await act(() => button("一键安装并启用").click());
+    await vi.waitFor(() => expect(requests).toHaveBeenCalledWith("/api/v1/osd/mcp/presets/tooluniverse/install", expect.objectContaining({ method: "POST" })));
+    await vi.waitFor(() => expect(root.querySelector('[aria-label="ToolUniverse 开关"]')).toBeTruthy());
+    expect(root.textContent).toContain("已就绪 · Compact Mode");
+    await act(() => button("测试连接").click());
+    await vi.waitFor(() => expect(root.textContent).toContain("find_tools、execute_tool"));
+    await act(() => root.querySelector<HTMLButtonElement>('[aria-label="ToolUniverse 开关"]')!.click());
+    await vi.waitFor(() => expect(requests).toHaveBeenCalledWith("/api/v1/osd/mcp/servers/tooluniverse", expect.objectContaining({ method: "PATCH", body: JSON.stringify({ enabled: false }) })));
+  });
+
   it("loads and saves critical review prompt settings and project redlines", async () => {
     const promptPayload = {
       ok: true,

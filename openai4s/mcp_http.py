@@ -16,6 +16,7 @@ import json
 import math
 import re
 import socket
+import ssl
 import threading
 import time
 import urllib.error
@@ -58,8 +59,64 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+_IDEMPOTENT_METHODS = frozenset(
+    {
+        "initialize",
+        "tools/list",
+        "resources/list",
+        "resources/read",
+        "prompts/list",
+        "prompts/get",
+    }
+)
+_RETRYABLE_IDEMPOTENT_STATUSES = frozenset({429, 502, 503, 504})
+_RETRYABLE_MUTATING_STATUSES = frozenset({429, 503})
+_HTTP_RETRY_DELAYS = (0.3, 1.0)
+_HTTP_MAX_RETRIES = 2
+
+
 class _SessionExpired(Exception):
     """Internal signal for the one permitted re-initialization attempt."""
+
+
+class _TransientHTTPFailure(MCPError):
+    """Internal retryable HTTP/connect failure carrying replay-safety metadata."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None = None,
+        retry_after: float | None = None,
+        pre_send: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
+        self.pre_send = pre_send
+
+
+def _parse_retry_after(headers: Any) -> float | None:
+    if not headers:
+        return None
+    raw: Any = None
+    try:
+        items = headers.items()
+    except Exception:  # noqa: BLE001
+        return None
+    for key, value in items:
+        if str(key).lower() == "retry-after":
+            raw = value
+            break
+    if raw is None:
+        return None
+    try:
+        parsed = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed) or parsed <= 0:
+        return None
+    return max(0.2, min(3.0, parsed))
 
 
 def _validated_url(value: Any) -> str:
@@ -480,6 +537,13 @@ class MCPHTTPConnection:
                             return None
                         raise MCPError("MCP server returned 202 for a JSON-RPC request")
                     if status != 200:
+                        if int(status) in _RETRYABLE_IDEMPOTENT_STATUSES:
+                            raise _TransientHTTPFailure(
+                                f"MCP HTTP request failed with status {int(status)}",
+                                status=int(status),
+                                retry_after=_parse_retry_after(response.headers),
+                                pre_send=(int(status) in _RETRYABLE_MUTATING_STATUSES),
+                            )
                         raise MCPError(
                             f"MCP HTTP request failed with status {int(status)}"
                         )
@@ -504,6 +568,13 @@ class MCPHTTPConnection:
                 pass
             if status == 404 and self._session is not None:
                 raise _SessionExpired from None
+            if status in _RETRYABLE_IDEMPOTENT_STATUSES:
+                raise _TransientHTTPFailure(
+                    f"MCP HTTP request failed with status {status}",
+                    status=status,
+                    retry_after=_parse_retry_after(exc.headers),
+                    pre_send=(status in _RETRYABLE_MUTATING_STATUSES),
+                ) from None
             if 300 <= status < 400:
                 raise MCPError(
                     f"MCP HTTP redirect was refused (status {status})"
@@ -514,6 +585,18 @@ class MCPHTTPConnection:
         except urllib.error.URLError as exc:
             if isinstance(exc.reason, (socket.timeout, TimeoutError)):
                 raise MCPTimeout(f"MCP HTTP request exceeded {budget:g}s") from None
+            if isinstance(exc.reason, (ConnectionRefusedError, socket.gaierror)):
+                raise _TransientHTTPFailure(
+                    f"MCP HTTP transport failed ({type(exc.reason).__name__})",
+                    pre_send=True,
+                ) from None
+            if isinstance(
+                exc.reason, (ConnectionResetError, BrokenPipeError, ssl.SSLEOFError)
+            ):
+                raise _TransientHTTPFailure(
+                    f"MCP HTTP transport failed ({type(exc.reason).__name__})",
+                    pre_send=False,
+                ) from None
             raise MCPError(
                 f"MCP HTTP transport failed ({type(exc.reason).__name__})"
             ) from None
@@ -540,6 +623,7 @@ class MCPHTTPConnection:
     ) -> dict[str, Any]:
         with self._lock:
             retried = False
+            transient_retries = 0
             while True:
                 mid = self._next_id()
                 try:
@@ -553,6 +637,24 @@ class MCPHTTPConnection:
                         expected_id=mid,
                     )
                     break
+                except _TransientHTTPFailure as exc:
+                    can_retry = (method in _IDEMPOTENT_METHODS) or exc.pre_send
+                    if not can_retry or transient_retries >= _HTTP_MAX_RETRIES:
+                        raise MCPError(str(exc)) from None
+                    delay = (
+                        exc.retry_after
+                        if exc.retry_after is not None
+                        else _HTTP_RETRY_DELAYS[
+                            min(transient_retries, len(_HTTP_RETRY_DELAYS) - 1)
+                        ]
+                    )
+                    if (
+                        self._deadline is not None
+                        and (self._deadline - time.monotonic()) <= delay + 0.05
+                    ):
+                        raise MCPError(str(exc)) from None
+                    time.sleep(delay)
+                    transient_retries += 1
                 except _SessionExpired:
                     if not recover_session or retried:
                         raise MCPError(
@@ -584,10 +686,13 @@ class MCPHTTPConnection:
 
     def _notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         with self._lock:
-            self._post(
-                {"jsonrpc": "2.0", "method": method, "params": params or {}},
-                expected_id=None,
-            )
+            try:
+                self._post(
+                    {"jsonrpc": "2.0", "method": method, "params": params or {}},
+                    expected_id=None,
+                )
+            except _TransientHTTPFailure as exc:
+                raise MCPError(str(exc)) from None
 
     def _initialize(self) -> None:
         result = self._request(

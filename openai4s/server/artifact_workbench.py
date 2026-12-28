@@ -12,9 +12,13 @@ import hashlib
 import html
 import io
 import json
+import marshal
 import math
 import os
 import re
+import threading
+from array import array
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from html.parser import HTMLParser
 from pathlib import Path
@@ -212,16 +216,17 @@ def parse_delimited(text: str, filename: str = "") -> list[list[str]]:
     return rows
 
 
+_INTEGER_CELL = re.compile(r"[+-]?\d+")
+_NUMBER_CELL = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
+
+
 def infer_column_type(values: Sequence[str]) -> str:
-    nonempty = [item.strip() for item in values if str(item).strip() != ""]
+    nonempty = [text for text in [item.strip() for item in values] if text]
     if not nonempty:
         return "text"
-    if all(re.fullmatch(r"[+-]?\d+", item) for item in nonempty):
+    if all(map(_INTEGER_CELL.fullmatch, nonempty)):
         return "integer"
-    if all(
-        re.fullmatch(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", item)
-        for item in nonempty
-    ):
+    if all(map(_NUMBER_CELL.fullmatch, nonempty)):
         return "number"
     return "text"
 
@@ -363,6 +368,172 @@ def query_table(
         "descending": prepared["descending"],
         "filters": prepared["filters"],
     }
+
+
+#: Row orders kept per table: the last few combinations of sort and filters.
+_MAX_ROW_ORDERS = 4
+
+
+class PreparedTable:
+    """One parsed table that answers ``query_table`` for page after page.
+
+    ``query_table`` pads the whole table, infers the type of every column
+    from every cell, filters and sorts it, and then returns up to 500 rows.
+    Scrolling repeated all of that for each page. The rows of a cached parse
+    never change, so header and types are worked out once here, and the order
+    of the rows once per combination of sort and filters.
+
+    Rows are packed in small blocks. That takes a fraction of the memory of
+    lists of strings, and a page unpacks only the blocks it touches.
+    """
+
+    def __init__(self, rows: Sequence[Sequence[str]]) -> None:
+        self.empty = not rows
+        self.columns: list[str] = []
+        self.column_types: list[str] = []
+        self._count = 0
+        self._block_rows = 1
+        self._blocks: list[bytes] = []
+        self._orders: OrderedDict[tuple, Sequence[int]] = OrderedDict()
+        self._lock = threading.Lock()
+        if self.empty:
+            return
+        self.columns = [str(name or f"col_{index}") for index, name in enumerate(rows[0])]
+        width = len(self.columns)
+        self._count = len(rows) - 1
+        self._block_rows = max(1, min(64, 512 // max(1, width)))
+        columns: list[list[str]] = [[] for _ in range(width)]
+        for start in range(1, len(rows), self._block_rows):
+            block = [
+                (list(row) + [""] * max(0, width - len(row)))[:width]
+                for row in rows[start : start + self._block_rows]
+            ]
+            self._blocks.append(marshal.dumps(block))
+            for values, cells in zip(columns, zip(*block)):
+                values.extend(cells)
+        self.column_types = [infer_column_type(values) for values in columns]
+
+    @property
+    def nbytes(self) -> int:
+        """Resident size, with room for the row orders still to come."""
+
+        return (
+            1024
+            + sum(len(block) + 48 for block in self._blocks)
+            + sum(len(name) + 128 for name in self.columns)
+            + 4 * self._count * _MAX_ROW_ORDERS
+        )
+
+    def query(
+        self,
+        *,
+        sort: str = "",
+        descending: bool = False,
+        filters: Mapping[str, str] | None = None,
+        offset: int = 0,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """The same answer as ``query_table`` for the rows given."""
+
+        if self.empty:
+            return query_table(
+                [], sort=sort, descending=descending, filters=filters, limit=limit
+            )
+        applied = self.applied_filters(filters)
+        sort_name = sort if sort in self.columns else None
+        backwards = bool(descending) if sort_name else False
+        order = self._order(sort_name, backwards, applied)
+        start = max(0, int(offset))
+        size = max(1, min(int(limit), 500))
+        return {
+            "columns": list(self.columns),
+            "column_types": list(self.column_types),
+            "rows": self._pick(order[start : start + size]),
+            "total_rows": len(order),
+            "offset": start,
+            "limit": size,
+            "sorted_by": sort_name,
+            "descending": backwards,
+            "filters": applied,
+        }
+
+    def filtered(self, filters: Mapping[str, str] | None = None) -> dict[str, Any]:
+        """The same answer as ``materialize_table`` without sorting."""
+
+        if self.empty:
+            return materialize_table([])
+        applied = self.applied_filters(filters)
+        rows = self._pick(self._order(None, False, applied))
+        return {
+            "columns": list(self.columns),
+            "column_types": list(self.column_types),
+            "rows": rows,
+            "total_rows": len(rows),
+            "sorted_by": None,
+            "descending": False,
+            "filters": applied,
+        }
+
+    def applied_filters(self, filters: Mapping[str, str] | None) -> dict[str, str]:
+        """The filters that name a column and are not empty."""
+
+        return {
+            name: str(needle)
+            for name, needle in dict(filters or {}).items()
+            if name in self.columns and needle != ""
+        }
+
+    def _pick(self, order: Sequence[int]) -> list[list[str]]:
+        opened: dict[int, list[list[str]]] = {}
+        picked = []
+        for row in order:
+            at, inside = divmod(row, self._block_rows)
+            block = opened.get(at)
+            if block is None:
+                block = opened[at] = marshal.loads(self._blocks[at])
+            picked.append(block[inside])
+        return picked
+
+    def _column(self, name: str) -> list[str]:
+        index = self.columns.index(name)
+        return [
+            row[index] for block in self._blocks for row in marshal.loads(block)
+        ]
+
+    def _order(
+        self, sort_name: str | None, descending: bool, applied: Mapping[str, str]
+    ) -> Sequence[int]:
+        """Positions of the matching rows, in the order they are shown."""
+
+        if sort_name is None and not applied:
+            return range(self._count)
+        key = (sort_name, descending, tuple(applied.items()))
+        with self._lock:
+            known = self._orders.get(key)
+            if known is not None:
+                self._orders.move_to_end(key)
+                return known
+        order: Sequence[int] = range(self._count)
+        for name, needle in applied.items():
+            cells = self._column(name)
+            kind = self.column_types[self.columns.index(name)]
+            if kind in {"integer", "number"}:
+                wanted = needle.strip()
+                order = [row for row in order if cells[row].strip() == wanted]
+            else:
+                hay = needle.lower()
+                order = [row for row in order if hay in cells[row].lower()]
+        if sort_name is not None:
+            kind = self.column_types[self.columns.index(sort_name)]
+            keys = [_coerce(cell, kind) for cell in self._column(sort_name)]
+            order = sorted(order, key=keys.__getitem__, reverse=descending)
+        order = array("I", order)
+        with self._lock:
+            self._orders[key] = order
+            self._orders.move_to_end(key)
+            while len(self._orders) > _MAX_ROW_ORDERS:
+                self._orders.popitem(last=False)
+        return order
 
 
 def _metadata_int(value: Any) -> int | None:
@@ -522,6 +693,9 @@ _DIFF_CACHE = PreviewCache(max_entries=256, max_bytes=32 << 20)
 WORKBENCH_TABLE_CACHE = TableMaterializationCache(
     max_entries=32, max_bytes=64 << 20, query_cache_entries=128
 )
+#: A packed table may take half of that cache: the cell and byte budgets above
+#: admit few larger ones, and re-reading one for every page costs far more.
+MAX_CACHED_TABLE_BYTES = 32 << 20
 
 
 def _table_parse_bounds() -> tuple[int, ...]:
@@ -542,10 +716,12 @@ def _table_parse_bounds() -> tuple[int, ...]:
 
 
 def _table_entry_size(entry) -> int:
-    """Rough resident size of one ``_table_rows`` result."""
+    """Rough resident size of one ``_table_rows`` result, packed or not."""
 
     _resolved, _name, rows, _checksum, _info = entry
     size = 256
+    if isinstance(rows, PreparedTable):
+        return size + rows.nbytes
     for row in rows:
         size += 56 + 8 * len(row)
         for cell in row:
@@ -1245,6 +1421,28 @@ class ArtifactWorkbenchService:
             }
         return resolved, name, rows, checksum, table_info
 
+    def _prepared_table(
+        self,
+        artifact: Mapping[str, Any],
+        version_id: str,
+        selection: str | None,
+    ) -> tuple[str, str, PreparedTable, str, dict]:
+        """``_table_rows`` with the rows prepared for queries, cached."""
+
+        def load() -> tuple[str, str, PreparedTable, str, dict]:
+            resolved, name, rows, checksum, info = self._table_rows(
+                artifact, version_id, selection
+            )
+            return resolved, name, PreparedTable(rows), checksum, info
+
+        version = version_id or str(artifact.get("latest_version_id") or "")
+        return WORKBENCH_TABLE_CACHE.parsed_entry(
+            (f"ver:{version}", str(selection or "0"), _table_parse_bounds()),
+            load,
+            measure=_table_entry_size,
+            largest=MAX_CACHED_TABLE_BYTES,
+        )
+
     def table_meta(self, artifact_id, *, version_id=None, sheet=None):
         from openscidesk.preview.tabular import table_meta
 
@@ -1275,31 +1473,37 @@ class ArtifactWorkbenchService:
         # the artifact's current latest. Immutable snapshots make the parse
         # reusable, so repeat pages/sorts/filters skip the decode entirely.
         requested = str(version_id or "")
-        resolved_hint = requested or str(artifact.get("latest_version_id") or "")
-        cacheable = bool(resolved_hint)
-        if cacheable:
-            entry = WORKBENCH_TABLE_CACHE.parsed_entry(
-                (
-                    f"ver:{resolved_hint}",
-                    str(selection or "0"),
-                    _table_parse_bounds(),
-                ),
-                lambda: self._table_rows(artifact, version_id, selection),
-                measure=_table_entry_size,
+        if requested:
+            # A cached parse answers before ``_version_snapshot`` could refuse
+            # a version that belongs to another artifact.
+            meta = self.store.version_meta(requested)
+            if not meta or meta.get("artifact_id") != artifact.get("artifact_id"):
+                raise WorkbenchError(
+                    404, "artifact version not found", "artifact_version_not_found"
+                )
+        if requested or artifact.get("latest_version_id"):
+            resolved, name, prepared, _checksum, info = self._prepared_table(
+                artifact, requested, selection
             )
-            resolved, name, rows, _checksum, info = entry
+            result = prepared.query(
+                sort=sort,
+                descending=descending,
+                filters=filters,
+                offset=offset,
+                limit=limit,
+            )
         else:
             resolved, name, rows, _checksum, info = self._table_rows(
                 artifact, version_id, selection
             )
-        result = query_table(
-            rows,
-            sort=sort,
-            descending=descending,
-            filters=filters,
-            offset=offset,
-            limit=limit,
-        )
+            result = query_table(
+                rows,
+                sort=sort,
+                descending=descending,
+                filters=filters,
+                offset=offset,
+                limit=limit,
+            )
         result.update(info)
         result["artifact_id"] = artifact_id
         result["version_id"] = resolved
@@ -1325,12 +1529,14 @@ class ArtifactWorkbenchService:
         if not requested:
             raise WorkbenchError(400, "version_id is required", "invalid_query")
         artifact = self._artifact(artifact_id)
-        resolved, _name, rows, checksum, info = self._table_rows(
-            artifact, requested, _selected_sheet(sheet, filters)
+        selection = _selected_sheet(sheet, filters)
+        # Refuses a foreign version or a missing snapshot, cached or not.
+        self._version_snapshot(artifact, requested)
+        resolved, _name, table, checksum, info = self._prepared_table(
+            artifact, requested, selection
         )
-        prepared = materialize_table(rows, filters=filters)
         cache_key = canonical_profile_key(
-            checksum, prepared["filters"], info["sheet_id"]
+            checksum, table.applied_filters(filters), info["sheet_id"]
         )
         cached = profile_cache_get(cache_key)
         if cached is not None:
@@ -1339,7 +1545,7 @@ class ArtifactWorkbenchService:
             payload["version_id"] = resolved
             payload["checksum"] = checksum
             return _table_payload(payload)
-        stats = profile_from_prepared(prepared)
+        stats = profile_from_prepared(table.filtered(filters))
         payload = {
             "artifact_id": artifact_id,
             "version_id": resolved,

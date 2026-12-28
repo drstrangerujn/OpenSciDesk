@@ -389,13 +389,23 @@ function ScienceExportButton({ scope, review }: { scope: Scope; review?: ReviewR
         }} />{plainCopy(label)}
       </label>)}
     </fieldset>
-    <button type="button" disabled={!scope.session_id || exported.busy || !Object.values(include).some(Boolean)}
-      onClick={async () => {
-        const ready = await exported.run(() => osd.docs.exportScience({
-          ...scope, review_receipt: include.review_receipt && review?.status !== "not_reviewed" ? review : undefined, include,
-        }));
-        if (ready) showToast(plainCopy("osd.export.toast"));
-      }}>{plainCopy("osd.export.button")}</button>
+    <div class="osd-actions">
+      <button type="button" disabled={!scope.session_id || exported.busy || !Object.values(include).some(Boolean)}
+        onClick={async () => {
+          const ready = await exported.run(() => osd.docs.exportScience({
+            ...scope, review_receipt: include.review_receipt && review?.status !== "not_reviewed" ? review : undefined, include,
+          }));
+          if (ready) showToast(plainCopy("osd.export.toast"));
+        }}>{plainCopy("osd.export.button")}</button>
+      <button type="button" class="outline-btn" disabled={!scope.session_id}
+        onClick={() => {
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(new CustomEvent("osd:overlay", { detail: "deliverable" }));
+          }
+        }}>
+        一键导出交付包
+      </button>
+    </div>
     <Feedback busy={exported.busy} error={exported.error} />
     {result && !exported.error && <p role="status">{download
       ? <a href={download} download={result.filename ?? "session.science.zip"}>{plainCopy("osd.export.download")}</a>

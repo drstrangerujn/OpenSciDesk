@@ -18,8 +18,10 @@ import ast
 import builtins
 import hashlib
 import re
-from collections.abc import Mapping, Sequence
-from typing import Any
+import threading
+from collections import OrderedDict
+from collections.abc import Callable, Hashable, Mapping, Sequence
+from typing import Any, TypeVar
 
 from openai4s.execution.dependencies import normalize_string_list
 from openai4s.kernel.recovery import BootstrapManifest, replay_safety_error
@@ -118,6 +120,32 @@ _NONDETERMINISTIC_CALLS = frozenset(
     }
 )
 
+# A checkpoint is captured after every message and every Cell, and each capture
+# compiles the whole Cell history again.  What the source scanners below report
+# depends only on the source text and its language, and a recorded Cell's source
+# never changes, so each distinct source is parsed once per process.  Entries
+# hold a digest and the short answers, never the source; the least recently used
+# are dropped first.
+_SOURCE_FACTS_LIMIT = 32_768
+_source_facts: OrderedDict[Hashable, Any] = OrderedDict()
+_source_facts_lock = threading.Lock()
+_Facts = TypeVar("_Facts")
+
+
+def _once_per_source(key: Hashable, scan: Callable[[], _Facts]) -> _Facts:
+    """Return ``scan()``, remembered under a ``key`` naming the exact source."""
+
+    with _source_facts_lock:
+        if key in _source_facts:
+            _source_facts.move_to_end(key)
+            return _source_facts[key]
+    facts = scan()
+    with _source_facts_lock:
+        _source_facts[key] = facts
+        while len(_source_facts) > _SOURCE_FACTS_LIMIT:
+            _source_facts.popitem(last=False)
+    return facts
+
 
 def build_recovery_recipe(
     cells: Sequence[Mapping[str, Any]],
@@ -176,7 +204,10 @@ def build_recovery_recipe(
             for name in required
             if name not in runtime_symbols and not language_producers.get(name)
         )
-        host_methods, host_shape_error = _python_host_usage(code, language)
+        host_methods, host_shape_error = _once_per_source(
+            ("host usage", language, actual_hash),
+            lambda: _python_host_usage(code, language),
+        )
         reasons = _manual_reasons(
             cell,
             language=language,
@@ -284,14 +315,19 @@ def _manual_reasons(
         reasons.append("unresolved input symbols: " + ", ".join(unresolved))
     if host_shape_error:
         reasons.append(host_shape_error)
-    safety = replay_safety_error(
-        code,
-        language=language,
-        declared_host_methods=host_methods,
+    safety, determinism = _once_per_source(
+        ("replay", language, actual_hash, tuple(host_methods)),
+        lambda: (
+            replay_safety_error(
+                code,
+                language=language,
+                declared_host_methods=host_methods,
+            ),
+            _determinism_error(code, language),
+        ),
     )
     if safety:
         reasons.append(safety)
-    determinism = _determinism_error(code, language)
     if determinism:
         reasons.append(determinism)
     # Stable ordering and deduplication make checkpoint hashes deterministic.

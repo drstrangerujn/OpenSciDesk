@@ -24,6 +24,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any, Callable
 
 from openai4s.mcp_protocol import (
@@ -898,6 +899,14 @@ class MCPManager:
         if transport != "stdio":
             raise MCPError("unsupported MCP connector transport")
         env = _connector_environment(config.get("env"))
+        cmd = config.get("command")
+        first = (
+            cmd[0]
+            if isinstance(cmd, list) and cmd
+            else (cmd.split()[0] if isinstance(cmd, str) and cmd.split() else "")
+        )
+        if first == OPENAI4S_PYTHON and "PYTHONPATH" not in env:
+            env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
         # Honour a config deadline here the way the HTTP branch above already
         # does. Without it a stdio connector was pinned to `_deadline_default()`
         # -- 60 s, and clamped to 600 s even via the env var -- so a server

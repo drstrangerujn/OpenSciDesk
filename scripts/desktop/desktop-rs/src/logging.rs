@@ -1,8 +1,9 @@
 //! Minimal append-only launcher log (no external crates).
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Format seconds since the Unix epoch as `YYYY-MM-DDTHH:MM:SSZ`.
@@ -72,6 +73,85 @@ pub fn redact_url(url: &str) -> String {
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
+fn is_bare_secret_token(token: &str) -> bool {
+    let cleaned = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+    cleaned.len() >= 16
+        && ["sk-", "ghp_", "gho_"]
+            .iter()
+            .any(|prefix| cleaned.starts_with(prefix))
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+fn is_secret_key(key: &str) -> bool {
+    let cleaned = key
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .to_ascii_lowercase();
+    [
+        "token",
+        "password",
+        "passwd",
+        "secret",
+        "api_key",
+        "apikey",
+        "authorization",
+        "cookie",
+    ]
+    .iter()
+    .any(|needle| cleaned.contains(needle))
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+fn redact_json_secrets(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(colon) = rest.find(':') {
+        let before = &rest[..colon];
+        let after_colon = &rest[colon + 1..];
+        let trimmed_before = before.trim_end();
+        let matched_key = if let Some(stripped) = trimmed_before.strip_suffix('"') {
+            stripped
+                .rfind('"')
+                .map(|start| &stripped[start + 1..])
+                .filter(|k| is_secret_key(k))
+        } else {
+            None
+        };
+        let ws_len = after_colon.len() - after_colon.trim_start().len();
+        let val_part = &after_colon[ws_len..];
+        if matched_key.is_some() && val_part.starts_with('"') {
+            let inner = &val_part[1..];
+            let mut end_quote = None;
+            let mut escaped = false;
+            for (i, ch) in inner.char_indices() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    end_quote = Some(i);
+                    break;
+                }
+            }
+            if let Some(end_idx) = end_quote {
+                out.push_str(before);
+                out.push(':');
+                out.push_str(&after_colon[..ws_len]);
+                out.push_str("\"***\"");
+                rest = &inner[end_idx + 1..];
+                continue;
+            }
+        }
+        out.push_str(before);
+        out.push(':');
+        rest = after_colon;
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 fn redact_token(token: &str) -> String {
     let lower = token.to_ascii_lowercase();
     if lower.contains("://") || lower.starts_with("mailto:") {
@@ -79,33 +159,34 @@ fn redact_token(token: &str) -> String {
     }
     if let Some(eq) = token.find('=') {
         let key = &token[..eq];
-        let cleaned = key
-            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-            .to_ascii_lowercase();
-        if [
-            "token",
-            "password",
-            "passwd",
-            "secret",
-            "api_key",
-            "apikey",
-            "authorization",
-            "cookie",
-        ]
-        .iter()
-        .any(|needle| cleaned.contains(needle))
-        {
+        if is_secret_key(key) {
             return format!("{key}=***");
         }
+    }
+    if is_bare_secret_token(token) {
+        return "***".to_string();
     }
     token.to_string()
 }
 
-/// Redact URLs and common secret assignments in a log line.
+/// Redact URLs, auth headers, JSON secret fields and common secret tokens in a log line.
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 pub fn redact_line(line: &str) -> String {
-    line.split_whitespace()
-        .map(redact_token)
+    let json_redacted = redact_json_secrets(line);
+    let mut redact_next = false;
+    json_redacted
+        .split_whitespace()
+        .map(|tok| {
+            if redact_next {
+                redact_next = false;
+                return "***".to_string();
+            }
+            if tok.eq_ignore_ascii_case("bearer") || tok.eq_ignore_ascii_case("basic") {
+                redact_next = true;
+                return tok.to_string();
+            }
+            redact_token(tok)
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -132,11 +213,12 @@ pub fn rotate_logs(logs_dir: &Path) {
     }
 }
 
-/// Append-only log file writer; failures are silently ignored so logging can
-/// never break startup.
+/// Append-only log file writer caching an open append handle; failures are
+/// silently ignored so logging can never break startup.
 #[derive(Debug, Clone)]
 pub struct Logger {
     path: PathBuf,
+    file: Arc<Mutex<Option<File>>>,
 }
 
 impl Logger {
@@ -144,7 +226,10 @@ impl Logger {
         let _ = std::fs::create_dir_all(logs_dir);
         let path = logs_dir.join(file_name);
         let _ = rotate_if_larger(&path, MAX_LOG_BYTES);
-        Self { path }
+        Self {
+            path,
+            file: Arc::new(Mutex::new(None)),
+        }
     }
 
     #[cfg(test)]
@@ -153,9 +238,22 @@ impl Logger {
     }
 
     pub fn log(&self, message: &str) {
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&self.path) {
-            for line in message.lines() {
-                let _ = writeln!(file, "[{}] {line}", now_utc());
+        let mut guard = crate::config::lock_unpoisoned(&self.file);
+        if guard.is_none() {
+            *guard = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+                .ok();
+        }
+        let Some(file) = guard.as_mut() else {
+            return;
+        };
+        let ts = now_utc();
+        for line in message.lines() {
+            if writeln!(file, "[{ts}] {line}").is_err() {
+                *guard = None;
+                return;
             }
         }
     }
@@ -192,6 +290,22 @@ mod tests {
             redact_line("open http://u:p@127.0.0.1:8760/?token=x password=abc"),
             "open http://127.0.0.1:8760/ password=***"
         );
+        let sample_bearer = format!(
+            "Authorization: {} {}.secret",
+            "Bearer", "eyJhbGciOiJIUzI1NiJ9"
+        );
+        assert_eq!(redact_line(&sample_bearer), "Authorization: Bearer ***");
+        let sample_basic = format!("{} dXNlcjpwYXNz", "Basic");
+        assert_eq!(redact_line(&sample_basic), "Basic ***");
+        assert_eq!(
+            redact_line(r#"{"api_key": "super-secret-value", "ok": true}"#),
+            r#"{"api_key": "***", "ok": true}"#
+        );
+        let sample_keys = format!(
+            "key=ok {}{} {}{}",
+            "sk-", "1234567890abcdef1234", "ghp_", "1234567890abcdef"
+        );
+        assert_eq!(redact_line(&sample_keys), "key=ok *** ***");
     }
 
     #[test]

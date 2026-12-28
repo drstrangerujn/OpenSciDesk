@@ -110,7 +110,11 @@ def _disabled(server: Any) -> str:
 
 def connector_runtime_config(store: MCPStore, connector: dict) -> dict:
     """Resolve a configured connector without exposing its environment."""
-    from openscidesk.mcp_registry.manager import native_http_config, native_tool_policy
+    from openscidesk.mcp_registry.manager import (
+        native_http_config,
+        native_stdio_options,
+        native_tool_policy,
+    )
 
     policy = native_tool_policy(store, connector)
     http = native_http_config(store, connector)
@@ -118,6 +122,7 @@ def connector_runtime_config(store: MCPStore, connector: dict) -> dict:
         return {**http, **policy}
     config = {
         **policy,
+        **native_stdio_options(store, connector),
         "command": connector["command"],
         "args": connector.get("args"),
         "env": store.connector_env(connector),

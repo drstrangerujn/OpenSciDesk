@@ -18,10 +18,14 @@ mod logging;
 mod manifest;
 mod process_util;
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
+mod shell_state;
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 mod single_instance;
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 mod splash;
 mod startup_trace;
+#[cfg(unix)]
+mod unix_runtime;
 mod url_policy;
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 mod window_state;

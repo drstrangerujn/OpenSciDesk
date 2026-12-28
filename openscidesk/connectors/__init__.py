@@ -13,6 +13,10 @@ from __future__ import annotations
 import gzip
 import io
 import json
+import os
+import ssl
+import threading
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -38,6 +42,10 @@ USER_AGENT = "OpenSciDesk/1.0 (+https://github.com/openscidesk)"
 
 class ConnectorError(RuntimeError):
     """A connector could not produce a trustworthy normalized answer."""
+
+
+class _TransientConnectorError(ConnectorError):
+    """Internal retryable network/read error raised by the default transport."""
 
 
 class ConnectorHTTPError(ConnectorError):
@@ -71,6 +79,25 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+_OPENER_LOCK = threading.Lock()
+_OPENER_CACHE: dict[tuple[str, str], urllib.request.OpenerDirector] = {}
+
+
+def _get_default_opener() -> urllib.request.OpenerDirector:
+    key = (os.environ.get("SSL_CERT_FILE", ""), os.environ.get("SSL_CERT_DIR", ""))
+    with _OPENER_LOCK:
+        opener = _OPENER_CACHE.get(key)
+        if opener is None:
+            if len(_OPENER_CACHE) >= 16:
+                _OPENER_CACHE.clear()
+            opener = urllib.request.build_opener(
+                _NoRedirect,
+                urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+            )
+            _OPENER_CACHE[key] = opener
+        return opener
+
+
 def default_transport(
     url: str,
     *,
@@ -85,14 +112,19 @@ def default_transport(
 
     data = body.encode("utf-8") if isinstance(body, str) else body
     merged = {"User-Agent": USER_AGENT, "Accept": "*/*", **(headers or {})}
+    if not any(name.lower() == "accept-encoding" for name in merged):
+        merged["Accept-Encoding"] = "gzip"
     can_redirect = (
         method in {"GET", "HEAD"}
         and data is None
-        and all(name.lower() in {"user-agent", "accept"} for name in merged)
+        and all(
+            name.lower() in {"user-agent", "accept", "accept-encoding"}
+            for name in merged
+        )
     )
     if not webtools.network_allowed():
         raise ConnectorError("network is disabled")
-    opener = urllib.request.build_opener(_NoRedirect)
+    opener = _get_default_opener()
     for _ in range(6):
         try:
             egress.check_url(url)
@@ -107,7 +139,7 @@ def default_transport(
         except urllib.error.HTTPError as error:
             response = error
         except OSError as error:
-            raise ConnectorError(
+            raise _TransientConnectorError(
                 f"upstream connection failed ({type(error).__name__})"
             ) from error
         with response:
@@ -121,13 +153,16 @@ def default_transport(
             try:
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
             except OSError as error:
-                raise ConnectorError("upstream response could not be read") from error
+                raise _TransientConnectorError(
+                    "upstream response could not be read"
+                ) from error
             if len(raw) > MAX_RESPONSE_BYTES:
                 raise ConnectorError(
                     "upstream response exceeded the connector byte budget"
                 )
             # Some public data APIs return a gzip file even without negotiation.
-            if raw.startswith(b"\x1f\x8b"):
+            encoding = str(response.headers.get("Content-Encoding", "") or "").lower()
+            if raw.startswith(b"\x1f\x8b") or (raw and encoding == "gzip"):
                 try:
                     with gzip.GzipFile(fileobj=io.BytesIO(raw)) as archive:
                         raw = archive.read(MAX_RESPONSE_BYTES + 1)
@@ -179,6 +214,23 @@ def _coerce(value: Any, url: str = "") -> HTTPResponse:
     raise ConnectorError(f"transport returned an unsupported response type: {type(value).__name__}")
 
 
+_RETRYABLE_HTTP_STATUSES = frozenset({429, 502, 503, 504})
+_DEFAULT_RETRY_DELAYS = (0.5, 1.5)
+
+
+def _retry_after_delay(headers: Mapping[str, str], attempt: int) -> float:
+    for key, value in headers.items():
+        if str(key).lower() == "retry-after":
+            try:
+                parsed = float(str(value).strip())
+            except (TypeError, ValueError):
+                break
+            if parsed > 0:
+                return max(0.25, min(3.0, parsed))
+            break
+    return _DEFAULT_RETRY_DELAYS[min(attempt, len(_DEFAULT_RETRY_DELAYS) - 1)]
+
+
 def request(
     url: str,
     *,
@@ -188,21 +240,42 @@ def request(
     body: bytes | str | None = None,
     timeout: float = 30.0,
     accept_statuses: tuple[int, ...] = (),
+    retries: int | None = None,
 ) -> HTTPResponse:
     """Fetch one URL and reject non-success statuses except those accepted."""
 
-    try:
-        received = (transport or default_transport)(
-            url, method=method, headers=dict(headers or {}), body=body, timeout=timeout
-        )
-    except OSError as error:
-        raise ConnectorError(
-            f"upstream request failed ({type(error).__name__})"
-        ) from error
-    response = _coerce(received, url)
-    if response.status >= 400 and response.status not in accept_statuses:
-        raise ConnectorHTTPError(response.status)
-    return response
+    max_retries = (2 if transport is None else 0) if retries is None else max(0, int(retries))
+    caller = transport or default_transport
+    req_headers = dict(headers or {})
+    idempotent = method.upper() in {"GET", "HEAD"}
+    for attempt in range(max_retries + 1):
+        try:
+            received = caller(
+                url, method=method, headers=req_headers, body=body, timeout=timeout
+            )
+        except (_TransientConnectorError, OSError) as error:
+            if idempotent and attempt < max_retries:
+                time.sleep(
+                    _DEFAULT_RETRY_DELAYS[min(attempt, len(_DEFAULT_RETRY_DELAYS) - 1)]
+                )
+                continue
+            if isinstance(error, ConnectorError):
+                raise
+            raise ConnectorError(
+                f"upstream request failed ({type(error).__name__})"
+            ) from error
+        response = _coerce(received, url)
+        if (
+            response.status in _RETRYABLE_HTTP_STATUSES
+            and response.status not in accept_statuses
+            and attempt < max_retries
+        ):
+            time.sleep(_retry_after_delay(response.headers, attempt))
+            continue
+        if response.status >= 400 and response.status not in accept_statuses:
+            raise ConnectorHTTPError(response.status)
+        return response
+    raise ConnectorError("upstream request exhausted retries")
 
 
 def request_json(
@@ -214,6 +287,7 @@ def request_json(
     body: bytes | str | None = None,
     timeout: float = 30.0,
     accept_statuses: tuple[int, ...] = (),
+    retries: int | None = None,
 ) -> Any:
     response = request(
         url,
@@ -223,6 +297,7 @@ def request_json(
         body=body,
         timeout=timeout,
         accept_statuses=accept_statuses,
+        retries=retries,
     )
     return response.json()
 

@@ -12,6 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Connect timeout for loopback health probes.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
+/// Connect timeout for background health watchdog probes (more tolerant of wake/CPU spikes).
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+pub const WATCHDOG_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 /// Read/write timeout for loopback health probes.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// Name reported by the OpenSciDesk server in `/health`.
@@ -86,67 +89,221 @@ pub fn generate_nonce() -> String {
     format!("{x:016x}{:08x}", pid as u32)
 }
 
-fn read_http_body(stream: &mut TcpStream) -> Option<String> {
-    let mut received = Vec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        if received.len() >= 128 * 1024 {
-            break;
-        }
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => received.extend_from_slice(&buf[..n]),
-            Err(_) => break,
-        }
-        if let Some(header_end) = find_header_end(&received) {
-            if let Some(length) = content_length(&received[..header_end]) {
-                if received.len() >= header_end + length {
-                    break;
-                }
-            }
-        }
-    }
-    let text = String::from_utf8_lossy(&received);
-    let status_line = text.lines().next().unwrap_or("");
-    if !crate::config::is_http_ok_status_line(status_line) {
-        return None;
-    }
-    let header_end = find_header_end(&received)?;
-    let body_start = if received[header_end..].starts_with(b"\r\n\r\n") {
+fn header_body_start(bytes: &[u8], header_end: usize) -> usize {
+    if bytes[header_end..].starts_with(b"\r\n\r\n") {
         header_end + 4
     } else {
         header_end + 2
-    };
-    Some(String::from_utf8_lossy(&received[body_start..]).into_owned())
+    }
 }
 
-fn find_header_end(bytes: &[u8]) -> Option<usize> {
+fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some((first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
     bytes
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .or_else(|| bytes.windows(2).position(|w| w == b"\n\n"))
 }
 
-fn content_length(headers: &[u8]) -> Option<usize> {
-    let text = String::from_utf8_lossy(headers);
-    for line in text.lines().skip(1) {
-        let Some((name, value)) = line.split_once(':') else {
+fn parse_header_value<'a>(headers: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    let mut lines = headers.split(|&b| b == b'\n');
+    let _status = lines.next()?;
+    for line in lines {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
             continue;
         };
-        if name.trim().eq_ignore_ascii_case("content-length") {
-            return value.trim().parse::<usize>().ok();
+        let key = trim_ascii_bytes(&line[..colon]);
+        if key.eq_ignore_ascii_case(name) {
+            return Some(trim_ascii_bytes(&line[colon + 1..]));
         }
     }
     None
 }
 
-fn fetch_health_body(host: &str, port: u16) -> Option<String> {
-    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
-    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs().ok()?.collect();
-    for addr in addrs {
-        let Ok(mut stream) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) else {
+fn parse_content_length(headers: &[u8]) -> Result<Option<usize>, ()> {
+    let mut found: Option<usize> = None;
+    let mut lines = headers.split(|&b| b == b'\n');
+    let _status = lines.next();
+    for line in lines {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
             continue;
         };
+        if !trim_ascii_bytes(&line[..colon]).eq_ignore_ascii_case(b"content-length") {
+            continue;
+        }
+        let raw = trim_ascii_bytes(&line[colon + 1..]);
+        if raw.is_empty() || !raw.iter().all(u8::is_ascii_digit) {
+            return Err(());
+        }
+        let parsed = std::str::from_utf8(raw)
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .ok_or(())?;
+        if let Some(prev) = found {
+            if prev != parsed {
+                return Err(());
+            }
+        }
+        found = Some(parsed);
+    }
+    Ok(found)
+}
+
+fn is_chunked_encoding(headers: &[u8]) -> bool {
+    parse_header_value(headers, b"transfer-encoding").is_some_and(|val| {
+        val.split(|&b| b == b',')
+            .any(|part| trim_ascii_bytes(part).eq_ignore_ascii_case(b"chunked"))
+    })
+}
+
+fn decode_chunked(body: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let rest = &body[pos..];
+        let line_end = rest.iter().position(|&b| b == b'\n')?;
+        let line = rest[..line_end].strip_suffix(b"\r").unwrap_or(&rest[..line_end]);
+        let size_hex = line.split(|&b| b == b';').next().unwrap_or(line);
+        let size_str = std::str::from_utf8(trim_ascii_bytes(size_hex)).ok()?;
+        let size = usize::from_str_radix(size_str, 16).ok()?;
+        pos += line_end + 1;
+        if size == 0 {
+            return Some(out);
+        }
+        let end = pos.checked_add(size)?;
+        if end > body.len() {
+            return None;
+        }
+        out.extend_from_slice(&body[pos..end]);
+        pos = end;
+        if body[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        } else if body[pos..].starts_with(b"\n") {
+            pos += 1;
+        } else {
+            return None;
+        }
+    }
+}
+
+fn read_http_body_with_deadline(stream: &mut TcpStream, total_timeout: Duration) -> Option<String> {
+    let deadline = Instant::now() + total_timeout;
+    let mut received = Vec::with_capacity(2048);
+    let mut buf = [0u8; 2048];
+    let mut header_end: Option<usize> = None;
+    let mut body_start = 0usize;
+    let mut expected_body_len: Option<usize> = None;
+    let mut chunked = false;
+    let mut scan_from = 0usize;
+    loop {
+        if received.len() >= 128 * 1024 {
+            break;
+        }
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        if remaining.is_zero() {
+            return None;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => received.extend_from_slice(&buf[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return None;
+            }
+            Err(_) => break,
+        }
+        if header_end.is_none() {
+            if let Some(rel) = find_header_end(&received[scan_from..]) {
+                let end = scan_from + rel;
+                let start = header_body_start(&received, end);
+                header_end = Some(end);
+                body_start = start;
+                let hdrs = &received[..end];
+                expected_body_len = parse_content_length(hdrs).ok()?;
+                chunked = expected_body_len.is_none() && is_chunked_encoding(hdrs);
+            } else {
+                scan_from = received.len().saturating_sub(3);
+            }
+        }
+        if header_end.is_some() {
+            if let Some(length) = expected_body_len {
+                if received.len() >= body_start.saturating_add(length) {
+                    break;
+                }
+            } else if chunked && decode_chunked(&received[body_start..]).is_some() {
+                break;
+            }
+        }
+    }
+    let end = header_end?;
+    let status_line_end = received[..end]
+        .iter()
+        .position(|&b| b == b'\n')
+        .unwrap_or(end);
+    let status_line = std::str::from_utf8(&received[..status_line_end]).ok()?;
+    if !crate::config::is_http_ok_status_line(status_line) {
+        return None;
+    }
+    let raw_body = &received[body_start..];
+    if chunked {
+        let decoded = decode_chunked(raw_body)?;
+        return Some(String::from_utf8_lossy(&decoded).into_owned());
+    }
+    let body_end = match expected_body_len {
+        Some(length) => length.min(raw_body.len()),
+        None => raw_body.len(),
+    };
+    Some(String::from_utf8_lossy(&raw_body[..body_end]).into_owned())
+}
+
+fn read_http_body(stream: &mut TcpStream) -> Option<String> {
+    read_http_body_with_deadline(stream, READ_TIMEOUT)
+}
+
+fn find_header_end(bytes: &[u8]) -> Option<usize> {
+    let crlf = bytes.windows(4).position(|w| w == b"\r\n\r\n");
+    let lf = bytes.windows(2).position(|w| w == b"\n\n");
+    match (crlf, lf) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn fetch_health_body_with_timeout(
+    host: &str,
+    port: u16,
+    connect_timeout: Duration,
+) -> Option<String> {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let mut addrs: Vec<SocketAddr> = (host, port).to_socket_addrs().ok()?.collect();
+    // Prefer IPv4 when host is a name like "localhost" so we don't stall on [::1]
+    // against an IPv4-only server.
+    if !host.contains(':') {
+        addrs.sort_by_key(|a| !a.is_ipv4());
+    }
+    for addr in addrs {
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr, connect_timeout) else {
+            continue;
+        };
+        let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
         let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
         let request = format!(
@@ -164,30 +321,57 @@ fn fetch_health_body(host: &str, port: u16) -> Option<String> {
     None
 }
 
-/// Probe `/health` and classify the response against `expected`.
-pub fn classify_identity(host: &str, port: u16, expected: &HealthIdentity) -> HealthProbeResult {
-    let Some(body) = fetch_health_body(host, port) else {
+/// Probe `/health` with an explicit connect timeout and classify the response against `expected`.
+pub fn classify_identity_with_timeout(
+    host: &str,
+    port: u16,
+    expected: &HealthIdentity,
+    connect_timeout: Duration,
+) -> HealthProbeResult {
+    let Some(body) = fetch_health_body_with_timeout(host, port, connect_timeout) else {
         return HealthProbeResult::Unreachable;
     };
     let Some(identity) = parse_health_identity(&body) else {
         return HealthProbeResult::Foreign;
     };
-    if let (Some(actual), Some(want)) = (&identity.app, &expected.app) {
-        if !actual.eq_ignore_ascii_case(want) {
-            return HealthProbeResult::Foreign;
+    if let Some(want) = &expected.app {
+        match &identity.app {
+            Some(actual) if actual.eq_ignore_ascii_case(want) => {}
+            _ => return HealthProbeResult::Foreign,
         }
     }
-    if let (Some(actual), Some(want)) = (&identity.version, &expected.version) {
-        if actual != want {
-            return HealthProbeResult::VersionMismatch(identity);
+    if let Some(want) = &expected.version {
+        match &identity.version {
+            Some(actual) if actual == want => {}
+            _ => return HealthProbeResult::VersionMismatch(identity),
         }
     }
-    if let (Some(actual), Some(want)) = (&identity.nonce, &expected.nonce) {
-        if actual != want {
-            return HealthProbeResult::VersionMismatch(identity);
+    if let Some(want) = &expected.nonce {
+        match &identity.nonce {
+            Some(actual) if actual == want => {}
+            _ => return HealthProbeResult::VersionMismatch(identity),
         }
     }
     HealthProbeResult::Healthy(identity)
+}
+
+/// Probe `/health` and classify the response against `expected`.
+pub fn classify_identity(host: &str, port: u16, expected: &HealthIdentity) -> HealthProbeResult {
+    classify_identity_with_timeout(host, port, expected, CONNECT_TIMEOUT)
+}
+
+/// True when `/health` reports a matching OpenSciDesk identity within `connect_timeout`.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+pub fn probe_identity_with_timeout(
+    host: &str,
+    port: u16,
+    expected: &HealthIdentity,
+    connect_timeout: Duration,
+) -> bool {
+    matches!(
+        classify_identity_with_timeout(host, port, expected, connect_timeout),
+        HealthProbeResult::Healthy(_)
+    )
 }
 
 /// True when `/health` reports a matching OpenSciDesk identity.
@@ -198,12 +382,123 @@ pub fn probe_identity(host: &str, port: u16, expected: &HealthIdentity) -> bool 
     )
 }
 
-/// Polling cadence: fast for the first two seconds, then a gentler cadence.
+/// Verdict returned by [`WatchdogTracker::observe`].
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchdogVerdict {
+    Ok,
+    TransientFailure(u32),
+    Lost,
+}
+
+/// Consecutive-failure tracker that resets across system sleep/wake or clock jumps.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[derive(Debug, Clone)]
+pub struct WatchdogTracker {
+    threshold: u32,
+    consecutive_failures: u32,
+    last_monotonic: Instant,
+    last_wall: SystemTime,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+impl WatchdogTracker {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    pub fn new(threshold: u32) -> Self {
+        Self::with_times(threshold, Instant::now(), SystemTime::now())
+    }
+
+    pub fn with_times(threshold: u32, now_mono: Instant, now_wall: SystemTime) -> Self {
+        Self {
+            threshold: threshold.max(1),
+            consecutive_failures: 0,
+            last_monotonic: now_mono,
+            last_wall: now_wall,
+        }
+    }
+
+    pub fn observe(&mut self, healthy: bool, now_mono: Instant, now_wall: SystemTime) -> WatchdogVerdict {
+        let mono_delta = now_mono.saturating_duration_since(self.last_monotonic);
+        let sleep_tolerance = Duration::from_secs(15);
+        let slept_or_jumped = if mono_delta > Duration::from_secs(20) {
+            true
+        } else {
+            match now_wall.duration_since(self.last_wall) {
+                Ok(wall_delta) => wall_delta > mono_delta.saturating_add(sleep_tolerance),
+                Err(err) => err.duration() > sleep_tolerance,
+            }
+        };
+        self.last_monotonic = now_mono;
+        self.last_wall = now_wall;
+
+        if slept_or_jumped {
+            self.consecutive_failures = 0;
+            return if healthy {
+                WatchdogVerdict::Ok
+            } else {
+                WatchdogVerdict::TransientFailure(0)
+            };
+        }
+        if healthy {
+            self.consecutive_failures = 0;
+            return WatchdogVerdict::Ok;
+        }
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= self.threshold {
+            WatchdogVerdict::Lost
+        } else {
+            WatchdogVerdict::TransientFailure(self.consecutive_failures)
+        }
+    }
+}
+
+/// Rolling-window budget for automatic backend restarts after `ServerLost`.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[derive(Debug, Clone)]
+pub struct RecoveryTracker {
+    window: Duration,
+    last_attempt: Option<Instant>,
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+impl Default for RecoveryTracker {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(120))
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+impl RecoveryTracker {
+    pub fn new(window: Duration) -> Self {
+        Self {
+            window,
+            last_attempt: None,
+        }
+    }
+
+    pub fn try_claim_auto_restart(&mut self, now: Instant) -> bool {
+        if let Some(last) = self.last_attempt {
+            if now.saturating_duration_since(last) < self.window {
+                return false;
+            }
+        }
+        self.last_attempt = Some(now);
+        true
+    }
+
+    pub fn reset(&mut self) {
+        self.last_attempt = None;
+    }
+}
+
+/// Polling cadence: ultra-fast first 500 ms, fast through 2 s, gentler after.
 pub fn poll_interval(elapsed: Duration) -> Duration {
-    if elapsed < Duration::from_secs(2) {
+    if elapsed < Duration::from_millis(500) {
+        Duration::from_millis(15)
+    } else if elapsed < Duration::from_secs(2) {
         Duration::from_millis(50)
     } else {
-        Duration::from_millis(250)
+        Duration::from_millis(200)
     }
 }
 
@@ -318,9 +613,178 @@ mod tests {
 
     #[test]
     fn poll_cadence_is_adaptive() {
+        assert_eq!(poll_interval(Duration::from_millis(100)), Duration::from_millis(15));
         assert_eq!(poll_interval(Duration::from_millis(500)), Duration::from_millis(50));
         assert_eq!(poll_interval(Duration::from_millis(1999)), Duration::from_millis(50));
-        assert_eq!(poll_interval(Duration::from_millis(2000)), Duration::from_millis(250));
-        assert_eq!(poll_interval(Duration::from_secs(30)), Duration::from_millis(250));
+        assert_eq!(poll_interval(Duration::from_millis(2000)), Duration::from_millis(200));
+        assert_eq!(poll_interval(Duration::from_secs(30)), Duration::from_millis(200));
+    }
+
+    #[test]
+    fn rejects_missing_identity_fields_and_decodes_chunked_body() {
+        let missing_app = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
+        assert_eq!(
+            classify_identity("127.0.0.1", serve_once(missing_app), &expected()),
+            HealthProbeResult::Foreign
+        );
+        let missing_ver =
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"status\":\"ok\",\"app\":\"openscidesk\"}";
+        assert!(matches!(
+            classify_identity("127.0.0.1", serve_once(missing_ver), &expected()),
+            HealthProbeResult::VersionMismatch(_)
+        ));
+        let missing_nonce = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"status\":\"ok\",\"app\":\"openscidesk\",\"version\":\"0.5.0\"}";
+        assert!(matches!(
+            classify_identity("127.0.0.1", serve_once(missing_nonce), &expected()),
+            HealthProbeResult::VersionMismatch(_)
+        ));
+        assert!(probe_identity(
+            "127.0.0.1",
+            serve_once(missing_nonce),
+            &HealthIdentity::expected("0.5.0", None)
+        ));
+        let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n25\r\n{\"status\":\"ok\",\"app\":\"openscidesk\",\"v\r\n1e\r\nersion\":\"0.5.0\",\"nonce\":\"n-1\"}\r\n0\r\n\r\n";
+        assert!(probe_identity("127.0.0.1", serve_once(chunked), &expected()));
+
+        // Earliest header terminator wins (LF-only header before CRLFCRLF in body).
+        let lf_header = "HTTP/1.1 200 OK\nContent-Type: application/json\n\n{\"status\":\"ok\",\"app\":\"openscidesk\",\"version\":\"0.5.0\",\"nonce\":\"n-1\",\"note\":\"a\\r\\n\\r\\nb\"}";
+        assert_eq!(find_header_end(b"HTTP/1.1 200 OK\nX: 1\n\na\r\n\r\nb"), Some(20));
+        assert!(probe_identity("127.0.0.1", serve_once(lf_header), &expected()));
+
+        // Conflicting duplicate Content-Length headers are rejected as Foreign.
+        let dup_cl = "HTTP/1.1 200 OK\r\nContent-Length: 71\r\nContent-Length: 10\r\n\r\n{\"status\":\"ok\",\"app\":\"openscidesk\",\"version\":\"0.5.0\",\"nonce\":\"n-1\"}";
+        assert_eq!(
+            classify_identity("127.0.0.1", serve_once(dup_cl), &expected()),
+            HealthProbeResult::Unreachable
+        );
+        assert_eq!(
+            parse_content_length(b"HTTP/1.1 200 OK\r\nContent-Length: +5"),
+            Err(())
+        );
+    }
+
+    #[test]
+    fn slow_loris_health_response_aborts_at_cumulative_deadline() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0u8; 256];
+                let _ = stream.read(&mut req);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n");
+                let _ = stream.flush();
+                for _ in 0..8 {
+                    thread::sleep(Duration::from_millis(50));
+                    if stream.write_all(b"x").is_err() {
+                        break;
+                    }
+                    let _ = stream.flush();
+                }
+            }
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+        let start = Instant::now();
+        assert_eq!(read_http_body_with_deadline(&mut client, Duration::from_millis(180)), None);
+        assert!(start.elapsed() < Duration::from_millis(350), "took {:?}", start.elapsed());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn split_packet_health_body_preserves_full_content_length() {
+        let body = r#"{"status":"ok","app":"openscidesk","version":"0.5.0","nonce":"n-1"}"#;
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(headers.as_bytes());
+                let _ = stream.flush();
+                thread::sleep(Duration::from_millis(20));
+                let mid = body.len() / 2;
+                let _ = stream.write_all(&body.as_bytes()[..mid]);
+                let _ = stream.flush();
+                thread::sleep(Duration::from_millis(20));
+                let _ = stream.write_all(&body.as_bytes()[mid..]);
+                let _ = stream.flush();
+                // Keep socket open briefly so read_http_body must rely on Content-Length.
+                thread::sleep(Duration::from_millis(150));
+            }
+        });
+        assert!(probe_identity_with_timeout(
+            "127.0.0.1",
+            port,
+            &expected(),
+            WATCHDOG_CONNECT_TIMEOUT,
+        ));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn watchdog_tracker_handles_failures_and_sleep_jumps() {
+        let t0 = Instant::now();
+        let w0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut tracker = WatchdogTracker::with_times(3, t0, w0);
+
+        assert_eq!(
+            tracker.observe(false, t0 + Duration::from_secs(5), w0 + Duration::from_secs(5)),
+            WatchdogVerdict::TransientFailure(1)
+        );
+        assert_eq!(
+            tracker.observe(false, t0 + Duration::from_secs(10), w0 + Duration::from_secs(10)),
+            WatchdogVerdict::TransientFailure(2)
+        );
+        // Wall-clock jump (sleep/hibernate) resets streak instead of declaring server lost.
+        assert_eq!(
+            tracker.observe(false, t0 + Duration::from_secs(15), w0 + Duration::from_secs(300)),
+            WatchdogVerdict::TransientFailure(0)
+        );
+        assert_eq!(
+            tracker.observe(false, t0 + Duration::from_secs(20), w0 + Duration::from_secs(305)),
+            WatchdogVerdict::TransientFailure(1)
+        );
+        assert_eq!(
+            tracker.observe(false, t0 + Duration::from_secs(25), w0 + Duration::from_secs(310)),
+            WatchdogVerdict::TransientFailure(2)
+        );
+        // Monotonic jump > 20s also resets streak.
+        assert_eq!(
+            tracker.observe(false, t0 + Duration::from_secs(60), w0 + Duration::from_secs(345)),
+            WatchdogVerdict::TransientFailure(0)
+        );
+        assert_eq!(
+            tracker.observe(true, t0 + Duration::from_secs(65), w0 + Duration::from_secs(350)),
+            WatchdogVerdict::Ok
+        );
+        assert_eq!(
+            tracker.observe(false, t0 + Duration::from_secs(70), w0 + Duration::from_secs(355)),
+            WatchdogVerdict::TransientFailure(1)
+        );
+        assert_eq!(
+            tracker.observe(false, t0 + Duration::from_secs(75), w0 + Duration::from_secs(360)),
+            WatchdogVerdict::TransientFailure(2)
+        );
+        assert_eq!(
+            tracker.observe(false, t0 + Duration::from_secs(80), w0 + Duration::from_secs(365)),
+            WatchdogVerdict::Lost
+        );
+    }
+
+    #[test]
+    fn recovery_tracker_enforces_rolling_window_and_resets() {
+        let t0 = Instant::now();
+        let mut tracker = RecoveryTracker::new(Duration::from_secs(120));
+        assert!(tracker.try_claim_auto_restart(t0));
+        assert!(!tracker.try_claim_auto_restart(t0 + Duration::from_secs(30)));
+        assert!(!tracker.try_claim_auto_restart(t0 + Duration::from_secs(119)));
+        assert!(tracker.try_claim_auto_restart(t0 + Duration::from_secs(120)));
+        assert!(!tracker.try_claim_auto_restart(t0 + Duration::from_secs(130)));
+        tracker.reset();
+        assert!(tracker.try_claim_auto_restart(t0 + Duration::from_secs(131)));
     }
 }

@@ -163,7 +163,8 @@ mod windows_impl {
         let name = wide(&pipe_name(key));
         unsafe {
             AllowSetForegroundWindow(ASFW_ANY);
-            for _ in 0..3 {
+            let mut sleep_ms = 10u64;
+            for _ in 0..8 {
                 let handle = CreateFileW(
                     name.as_ptr(),
                     GENERIC_WRITE,
@@ -175,10 +176,11 @@ mod windows_impl {
                 );
                 if handle == INVALID_HANDLE_VALUE {
                     if GetLastError() == ERROR_PIPE_BUSY {
-                        WaitNamedPipeW(name.as_ptr(), 2000);
+                        WaitNamedPipeW(name.as_ptr(), 1000);
                         continue;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+                    sleep_ms = (sleep_ms * 2).min(200);
                     continue;
                 }
                 let byte = [WAKE_BYTE];
@@ -274,11 +276,13 @@ mod unix_impl {
         /// Ask the primary instance for `data_dir` to show its window.
         pub fn notify_existing(data_dir: &Path) -> bool {
             let path = data_dir.join(SOCKET_NAME);
+            let mut sleep_ms = 10u64;
             for _ in 0..10 {
                 if let Ok(mut stream) = UnixStream::connect(&path) {
                     return stream.write_all(&[WAKE_BYTE]).is_ok();
                 }
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(sleep_ms));
+                sleep_ms = (sleep_ms * 2).min(200);
             }
             false
         }

@@ -9,6 +9,7 @@ import { currentId } from "../../stores/session";
 import { osd, type ModelProfile, type ModelSlots, type ReviewMode, type SessionSpecialistPayload, type SlotResponse } from "./api";
 import { plainCopy } from "./plain-copy";
 import { useRead } from "./ui";
+import { UsagePill } from "./UsagePanel";
 
 /** Labels resolve through plainCopy at call time, so a language switch repaints them. */
 export function reviewModeLabels(): Record<ReviewMode, string> {
@@ -337,6 +338,7 @@ export function SpecialistPill() {
 export function DualSlotBar() {
   const expert = customizeExpertMode.value;
   const slots = useSlots();
+  const sessionId = currentId.value;
   const reviewerConfigured = Boolean(slots.data?.slots.reviewer_profile_id || slots.data?.reviewer);
   if (!expert && !reviewerConfigured) return null;
   return (
@@ -344,6 +346,36 @@ export function DualSlotBar() {
       <SpecialistPill />
       <FastReviewPillContent slots={slots} />
       <AsyncReviewPill />
+      {sessionId ? (
+        <UsagePill
+          sessionId={sessionId}
+          loadSession={async (sid) => {
+            const payload = await osd.usage.session(sid);
+            if (!payload || typeof payload.total_tokens !== "number") {
+              return {
+                session_id: sid,
+                input_tokens: 0,
+                cached_tokens: 0,
+                output_tokens: 0,
+                total_tokens: 0,
+                event_count: 0,
+                estimated_cost_usd: null,
+                unpriced_tokens: 0,
+                by_model: {},
+                by_role: {},
+                by_billing_mode: {},
+                daily_series: [],
+              };
+            }
+            return payload;
+          }}
+          onOpenPanel={() => {
+            if (typeof window !== "undefined") {
+              window.dispatchEvent(new CustomEvent("osd:overlay", { detail: "usage" }));
+            }
+          }}
+        />
+      ) : null}
     </div>
   );
 }

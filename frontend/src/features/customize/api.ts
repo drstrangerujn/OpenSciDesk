@@ -3,6 +3,7 @@
  * Port of app.js:83-119. Path must be a single leading slash (no scheme, no //host).
  */
 
+import { fetchWithTimeout } from "../../lib/http";
 import { invalidateDiagnostics } from "./state";
 import { CUST_LOAD_TIMEOUT_MS } from "./load";
 
@@ -38,14 +39,19 @@ export function apiErrorText(e: unknown): string {
 export async function api(
   p: string,
   o: RequestInit = {},
+  timeoutMs?: number,
 ): Promise<Record<string, unknown>> {
   if (typeof p !== "string" || p[0] !== "/" || p[1] === "/") {
     throw new Error("invalid api path");
   }
-  const r = await fetch(API + p, {
+  const init: RequestInit = {
     headers: { "content-type": "application/json" },
     ...o,
-  });
+  };
+  const r =
+    o.signal && timeoutMs === undefined
+      ? await fetch(API + p, init)
+      : await fetchWithTimeout(API + p, init, timeoutMs);
   const text = await r.text();
   let j: unknown = null;
   try {

@@ -80,6 +80,18 @@ _SECRET_DIR_SEGMENTS = frozenset(
 #: `notes/.config/gcloud-migration-plan.md`.
 _SECRET_DIR_SEQUENCES = ((".config", "gcloud"), (".config", "gh"))
 
+#: Private directories inside this app's own state roots. Every sequence built
+#: from them ends in one of these names, already in normalized spelling.
+_INSTANCE_SECRET_DIRS = (
+    "chatgpt-plan",
+    "backups",
+    "updates",
+    "private-domain-packs",
+    "user-skills",
+    "imported_skills",
+)
+_INSTANCE_SECRET_DIR_NAMES = frozenset(_INSTANCE_SECRET_DIRS)
+
 #: Names credential-bearing often enough to refuse when *no human will ever
 #: see the path*, and not often enough to refuse when one will.
 #:
@@ -145,16 +157,32 @@ def _secret_directory_sequences() -> tuple[tuple[str, ...], ...]:
     sequences = list(_SECRET_DIR_SEQUENCES)
     for root in roots:
         for spelling in (root, root.resolve()):
-            for name in ("chatgpt-plan", "backups", "updates", "private-domain-packs", "user-skills", "imported_skills"):
+            for name in _INSTANCE_SECRET_DIRS:
                 sequences.append(_path_segments(str(spelling / name)))
     return tuple(sequences)
+
+
+def _sequences_possible_in(
+    segments: tuple[str, ...],
+) -> tuple[tuple[str, ...], ...]:
+    """The credential sequences that could occur in normalized ``segments``.
+
+    An instance sequence ends in one of six fixed names, so a path without any
+    of them cannot contain one. Resolving the state roots to find that out used
+    to be nearly the whole cost of classifying a file, and a workspace scan
+    classifies every segment of every file. Nothing is cached: a path that does
+    hold such a name is still checked against freshly resolved roots.
+    """
+    if _INSTANCE_SECRET_DIR_NAMES.isdisjoint(segments):
+        return _SECRET_DIR_SEQUENCES
+    return _secret_directory_sequences()
 
 
 def _has_secret_directory(segments: tuple[str, ...]) -> bool:
     """Whether any segment (or adjacent run) names a credential directory."""
     if any(segment in _SECRET_DIR_SEGMENTS for segment in segments):
         return True
-    for sequence in _secret_directory_sequences():
+    for sequence in _sequences_possible_in(segments):
         span = len(sequence)
         for start in range(len(segments) - span + 1):
             if segments[start : start + span] == sequence:
@@ -462,10 +490,11 @@ class _SecretAliasSnapshot:
         """Length through the first credential-directory run in ``parts``."""
 
         normalized = tuple(_normalize_policy_segment(part) for part in parts)
+        sequences = _sequences_possible_in(normalized)
         for start, segment in enumerate(normalized):
             if segment in _SECRET_DIR_SEGMENTS:
                 return start + 1
-            for sequence in _secret_directory_sequences():
+            for sequence in sequences:
                 span = len(sequence)
                 if normalized[start : start + span] == sequence:
                     return start + span

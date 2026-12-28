@@ -77,6 +77,35 @@ pub fn truncate_file_name(name: &str) -> String {
     format!("{stem}{ext}")
 }
 
+fn is_windows_reserved_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end().to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// Make a download name safe for any file system.
 pub fn sanitize_file_name(name: &str) -> String {
     let cleaned: String = name
@@ -90,6 +119,11 @@ pub fn sanitize_file_name(name: &str) -> String {
         })
         .collect();
     let cleaned = cleaned.trim().trim_matches('.').trim().to_string();
+    let cleaned = if is_windows_reserved_device(&cleaned) {
+        format!("_{cleaned}")
+    } else {
+        cleaned
+    };
     let cleaned = truncate_file_name(&cleaned);
     if cleaned.is_empty() {
         "download".to_string()
@@ -160,6 +194,13 @@ mod tests {
         assert_eq!(sanitize_file_name("  .. "), "download");
         assert_eq!(sanitize_file_name("a:b*c?.csv"), "a_b_c_.csv");
         assert_eq!(sanitize_file_name("结果 表.xlsx"), "结果 表.xlsx");
+        assert_eq!(sanitize_file_name("CON"), "_CON");
+        assert_eq!(sanitize_file_name("nul.txt"), "_nul.txt");
+        assert_eq!(sanitize_file_name("com1.csv"), "_com1.csv");
+        assert_eq!(
+            file_name_from_url("http://127.0.0.1:8760/files/..%2F..%2Fetc%2Fpasswd").as_deref(),
+            Some("_.._etc_passwd")
+        );
     }
 
     #[test]

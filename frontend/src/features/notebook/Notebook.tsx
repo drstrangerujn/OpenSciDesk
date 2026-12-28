@@ -28,6 +28,7 @@ import { cellOutput, nbCellKey, notebookViewEntries, paintStreamedText } from ".
 import {
   notebookArtifactState,
   el,
+  growingOutputJudge,
   highlightCellSource,
   highlightTraceback,
   looksBinary,
@@ -116,11 +117,15 @@ function BinaryElided({ length }: { length: number }) {
 export function CellOutput({ text, isError, live }: { text: string; isError: boolean; live: boolean }) {
   const preRef = useRef<HTMLPreElement>(null);
   const seen = useRef(0);
+  const judge = useRef<((text: string) => boolean) | null>(null);
   useLayoutEffect(() => {
     seen.current = paintStreamedText(preRef.current, seen.current, text, !live);
   }, [text, live]);
+  // A running cell's output only grows, and an empty one starts it over; the
+  // final record is judged afresh.
+  const binary = live ? (judge.current ??= growingOutputJudge())(text) : looksBinary(text);
   if (!text) return null;
-  if (looksBinary(text)) return <BinaryElided length={text.length} />;
+  if (binary) return <BinaryElided length={text.length} />;
   return (
     <details class={"nbc-disclosure" + (isError ? " error" : "")}>
       <summary>output</summary>

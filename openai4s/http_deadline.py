@@ -20,7 +20,9 @@ from __future__ import annotations
 import functools
 import http.client
 import math
+import os
 import socket
+import ssl
 import threading
 import time
 import urllib.error
@@ -31,6 +33,22 @@ from typing import Any, Callable
 
 class HTTPExchangeTimeout(TimeoutError):
     """One HTTP exchange exceeded its absolute wall-clock deadline."""
+
+
+_SSL_CONTEXT_LOCK = threading.Lock()
+_SSL_CONTEXT_CACHE: dict[tuple[str, str], ssl.SSLContext] = {}
+
+
+def _default_ssl_context() -> ssl.SSLContext:
+    key = (os.environ.get("SSL_CERT_FILE", ""), os.environ.get("SSL_CERT_DIR", ""))
+    with _SSL_CONTEXT_LOCK:
+        ctx = _SSL_CONTEXT_CACHE.get(key)
+        if ctx is None:
+            if len(_SSL_CONTEXT_CACHE) >= 16:
+                _SSL_CONTEXT_CACHE.clear()
+            ctx = ssl.create_default_context()
+            _SSL_CONTEXT_CACHE[key] = ctx
+        return ctx
 
 
 def _socket_retired(sock: Any) -> bool:
@@ -496,22 +514,31 @@ class HTTPExchangeDeadline:
         del timeout
         host, port = address
         last_error: OSError | None = None
-        addresses: Iterable[tuple[Any, ...]] = socket.getaddrinfo(
-            host, port, 0, socket.SOCK_STREAM
-        )
-        for family, socktype, proto, _canonname, sockaddr in addresses:
+        addr_list = list(socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM))
+        for idx, (family, socktype, proto, _canonname, sockaddr) in enumerate(
+            addr_list
+        ):
             sock: socket.socket | None = None
             try:
                 remaining = self.io_timeout()
+                connect_timeout = (
+                    min(remaining, 8.0)
+                    if len(addr_list) > 1 and idx < len(addr_list) - 1
+                    else remaining
+                )
                 if self.before_send is not None:
                     self.before_send("connect")
                 sock = socket.socket(family, socktype, proto)
                 self._register_socket(sock)
-                sock.settimeout(remaining)
+                sock.settimeout(connect_timeout)
                 if source_address:
                     sock.bind(source_address)
                 sock.connect(sockaddr)
                 sock.settimeout(self.io_timeout())
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except (OSError, AttributeError):
+                    pass
                 return sock
             except HTTPExchangeTimeout:
                 if sock is not None:
@@ -731,7 +758,7 @@ class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
         *,
         connection_class: type[http.client.HTTPSConnection],
     ) -> None:
-        super().__init__()
+        super().__init__(context=_default_ssl_context())
         self._deadline = deadline
         self._connection_class = connection_class
 

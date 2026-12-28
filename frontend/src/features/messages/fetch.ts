@@ -5,6 +5,7 @@
  * (load-earlier / export) should import these rather than re-fetch.
  */
 
+import { fetchWithTimeout } from "../../lib/http";
 import { API } from "../ws/connect";
 import { candidateIdentity } from "./identity";
 import { ApiError } from "../sessions/api";
@@ -45,11 +46,11 @@ function assertApiPath(p: string): void {
   }
 }
 
-export async function apiGet(p: string): Promise<unknown> {
+export async function apiGet(p: string, timeoutMs?: number): Promise<unknown> {
   assertApiPath(p);
-  const r = await fetch(API + p, {
+  const r = await fetchWithTimeout(API + p, {
     headers: { "content-type": "application/json" },
-  });
+  }, timeoutMs);
   const raw = await r.text();
   let body: unknown = null;
   try {

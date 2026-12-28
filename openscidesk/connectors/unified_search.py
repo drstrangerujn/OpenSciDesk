@@ -9,6 +9,7 @@ from openai4s.host.science import ScienceConnectorError, ScienceConnectorService
 
 from . import ConnectorError, Transport, request_json
 from .bio_extra import lookup_alphafold, search_gtex, search_gwas, search_reactome
+from .cache import ConnectorResultCache, make_cache_key, shared_cache_for_store
 from .crossref_retraction import normalize_doi, verify_doi
 from .extended_catalog import (
     CATEGORIES,
@@ -129,6 +130,8 @@ class UnifiedScienceConnector:
         connector: Any | None = None,
         transport: Transport | None = None,
         timeout: float = 30.0,
+        cache: ConnectorResultCache | None = None,
+        use_cache: bool = True,
     ) -> None:
         self._connector = connector if connector is not None else ScienceConnectorService(stage10=True)
         self._store = store
@@ -139,6 +142,12 @@ class UnifiedScienceConnector:
             raise ConnectorError("preset must be 'recommended' or 'all'")
         self._transport = transport
         self._timeout = float(timeout)
+        if cache is not None:
+            self._cache: ConnectorResultCache | None = cache
+        elif use_cache and transport is None:
+            self._cache = shared_cache_for_store(store)
+        else:
+            self._cache = None
 
     def _default_enabled(self, identifier: str) -> bool:
         return identifier in ALL_CONNECTOR_IDS and (
@@ -204,6 +213,18 @@ class UnifiedScienceConnector:
         if self._enforce_preferences and not enabled:
             raise ConnectorError(f"connector '{identifier}' is disabled in Settings")
 
+        cache_key = (
+            make_cache_key("search", identifier, text, requested, values)
+            if self._cache is not None
+            else None
+        )
+        if cache_key is not None and self._cache is not None:
+            hit = self._cache.get(cache_key)
+            if hit is not None:
+                hit["enabled"] = enabled
+                hit["cached"] = True
+                return hit
+
         if identifier in DELEGATED_DATABASES:
             result = self._connector.search(
                 identifier,
@@ -215,6 +236,8 @@ class UnifiedScienceConnector:
             result = dict(result)
             result["enabled"] = enabled
             result["delegated"] = True
+            if cache_key is not None and self._cache is not None:
+                self._cache.set(cache_key, result, ttl_s=900.0)
             return result
 
         if identifier in EXTENDED_IDS:
@@ -231,7 +254,7 @@ class UnifiedScienceConnector:
             label = next(
                 item["label"] for item in RICH_DATABASES if item["id"] == identifier
             )
-        return {
+        payload = {
             "database": identifier,
             "source": label,
             "query": text,
@@ -240,6 +263,9 @@ class UnifiedScienceConnector:
             "enabled": enabled,
             "delegated": False,
         }
+        if cache_key is not None and self._cache is not None:
+            self._cache.set(cache_key, payload, ttl_s=900.0)
+        return payload
 
     def _search_rich(
         self,
@@ -351,14 +377,35 @@ class UnifiedScienceConnector:
         identifier = str(value or "").strip()
         if not identifier:
             raise ConnectorError("citation value must not be empty")
-        if kind == "doi":
+        if kind in {"pmid", "pubmed"}:
+            norm_kind = "pmid"
+        elif kind == "doi":
+            norm_kind = "doi"
+        else:
+            raise ConnectorError("id_type must be 'doi' or 'pmid'")
+
+        cache_key = (
+            make_cache_key("verify_citation", norm_kind, identifier)
+            if self._cache is not None
+            else None
+        )
+        if cache_key is not None and self._cache is not None:
+            hit = self._cache.get(cache_key)
+            if hit is not None:
+                hit["cached"] = True
+                return hit
+
+        if norm_kind == "doi":
             try:
                 record = verify_doi(identifier, transport=self._transport, timeout=self._timeout)
             except ConnectorError as exc:
                 if str(exc).startswith("DOI not found:"):
-                    return {"exists": False, "verified": False, "is_retracted": False, "id_type": "doi", "value": identifier}
+                    missing = {"exists": False, "verified": False, "is_retracted": False, "id_type": "doi", "value": identifier}
+                    if cache_key is not None and self._cache is not None:
+                        self._cache.set(cache_key, missing, ttl_s=300.0)
+                    return missing
                 raise
-        elif kind in {"pmid", "pubmed"}:
+        else:
             records = search_pubmed(
                 f"{identifier}[uid]" if identifier.isdigit() else identifier,
                 limit=1,
@@ -366,13 +413,15 @@ class UnifiedScienceConnector:
                 timeout=self._timeout,
             )
             if not records:
-                return {"exists": False, "verified": False, "is_retracted": False, "id_type": "pmid", "value": identifier}
+                missing = {"exists": False, "verified": False, "is_retracted": False, "id_type": "pmid", "value": identifier}
+                if cache_key is not None and self._cache is not None:
+                    self._cache.set(cache_key, missing, ttl_s=300.0)
+                return missing
             record = records[0]
-            kind = "pmid"
-        else:
-            raise ConnectorError("id_type must be 'doi' or 'pmid'")
         result = dict(record)
-        result.update({"exists": True, "verified": True, "id_type": kind, "value": identifier})
+        result.update({"exists": True, "verified": True, "id_type": norm_kind, "value": identifier})
+        if cache_key is not None and self._cache is not None:
+            self._cache.set(cache_key, result, ttl_s=86400.0)
         return result
 
 

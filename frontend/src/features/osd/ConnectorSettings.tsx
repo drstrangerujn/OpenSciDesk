@@ -1,6 +1,6 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { setCustomizeExpertMode } from "../customize/state";
-import { osd, type LiteratureRecord, type McpExport, type McpServer, type ConnectorPreference, type WebProviderInput } from "./api";
+import { osd, type LiteratureRecord, type McpExport, type McpPreset, type McpServer, type ConnectorPreference, type WebProviderInput } from "./api";
 import { downloadText, Feedback, jsonObject, publicHref, Section, useAction, useRead } from "./ui";
 
 export function ConnectorSettings({ expert = true }: { expert?: boolean } = {}) {
@@ -87,8 +87,200 @@ export function ConnectorSettings({ expert = true }: { expert?: boolean } = {}) 
       </> : null}
       <WebPoolEditor data={web.data?.web_pool} busy={web.busy} error={web.error} reload={web.reload} defaultOpen={!expert} />
     </Section>
+    <ToolUniverseCard />
     {expert ? <McpRegistry /> : null}
   </>;
+}
+
+const TOOLUNIVERSE_DEFAULT_KEYS = [
+  "NCBI_API_KEY",
+  "SEMANTIC_SCHOLAR_API_KEY",
+  "NVIDIA_API_KEY",
+  "HF_TOKEN",
+  "BIOGRID_API_KEY",
+  "DISGENET_API_KEY",
+  "OMIM_API_KEY",
+  "ONCOKB_API_TOKEN",
+];
+
+function toolUniverseBadge(preset: McpPreset): string {
+  const { runtime, install_status } = preset;
+  if (!runtime.platform_supported) return "需 macOS 14+";
+  if (install_status.phase === "installing") return "安装中…";
+  if (runtime.status === "uvx") return "uvx 就绪 · Compact Mode";
+  if (runtime.ready) return "已就绪 · Compact Mode";
+  return `待一键安装（约 ${runtime.estimated_size_mb ?? preset.estimated_size_mb ?? 586} MB）`;
+}
+
+function ToolUniverseCard() {
+  const [preset, setPreset] = useState<McpPreset | null>(null);
+  const [envDraft, setEnvDraft] = useState<Record<string, string>>({});
+  const [savedNote, setSavedNote] = useState("");
+  const action = useAction<unknown>();
+  const probe = useAction<Awaited<ReturnType<typeof osd.mcp.probe>>>();
+  const timerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
+  const stopPolling = () => {
+    if (timerRef.current !== null) {
+      window.clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+  };
+
+  const refresh = async (signal?: AbortSignal) => {
+    try {
+      const payload = await osd.mcp.presets(signal);
+      if (!mountedRef.current) return;
+      const found = (payload?.presets ?? []).find((item) => item.id === "tooluniverse") ?? null;
+      setPreset(found);
+      if (found && found.install_status?.phase !== "installing") stopPolling();
+    } catch {
+      if (mountedRef.current) setPreset(null);
+    }
+  };
+
+  const startPolling = () => {
+    stopPolling();
+    timerRef.current = window.setInterval(async () => {
+      try {
+        const res = await osd.mcp.presetStatus("tooluniverse");
+        if (!mountedRef.current) return;
+        if (res?.preset) setPreset(res.preset);
+        if (res?.install_status?.phase !== "installing") stopPolling();
+      } catch {
+        stopPolling();
+      }
+    }, 2000);
+  };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const controller = new AbortController();
+    void refresh(controller.signal);
+    return () => {
+      mountedRef.current = false;
+      controller.abort();
+      stopPolling();
+    };
+  }, []);
+
+  if (!preset) return null;
+  const runtime = preset.runtime;
+  const install = preset.install_status;
+  const installing = install.phase === "installing";
+  const serverId = preset.server_id || "tooluniverse";
+  const envKeys = preset.optional_env_keys?.length ? preset.optional_env_keys : TOOLUNIVERSE_DEFAULT_KEYS;
+  const existingEnv = preset.server?.env ?? {};
+
+  const ensureEnabledServer = async (enabled: boolean) => {
+    if (preset.installed) {
+      await osd.mcp.updateServer(serverId, { enabled });
+    } else {
+      await osd.mcp.addServer({ preset: "tooluniverse", id: "tooluniverse", enabled });
+    }
+  };
+
+  return <Section id="osd-tooluniverse-card" title="ToolUniverse 科研工具集 (MCP)">
+    <div class="osd-actions">
+      <span class="osd-badge">{toolUniverseBadge(preset)}</span>
+      {runtime.ready && <button
+        type="button"
+        role="switch"
+        aria-checked={preset.enabled}
+        aria-label="ToolUniverse 开关"
+        disabled={action.busy || installing}
+        onClick={async () => {
+          setSavedNote("");
+          if (await action.run(() => ensureEnabledServer(!preset.enabled))) await refresh();
+        }}
+      >{preset.enabled ? "开启" : "关闭"}</button>}
+      {!runtime.ready && runtime.platform_supported && <button
+        type="button"
+        class="osd-primary"
+        disabled={action.busy || installing}
+        onClick={async () => {
+          setSavedNote("");
+          const res = await action.run(() => osd.mcp.installPreset("tooluniverse"));
+          if (res) {
+            await refresh();
+            startPolling();
+          }
+        }}
+      >{installing ? "安装中…" : "一键安装并启用"}</button>}
+      {runtime.ready && <button
+        type="button"
+        class="outline-btn small"
+        disabled={probe.busy || action.busy || installing}
+        onClick={async () => {
+          setSavedNote("");
+          const ok = await probe.run(async () => {
+            if (!preset.installed) {
+              await osd.mcp.addServer({ preset: "tooluniverse", id: "tooluniverse", enabled: true });
+            }
+            return osd.mcp.probe(serverId);
+          });
+          if (ok) await refresh();
+        }}
+      >测试连接</button>}
+      {runtime.managed_installed && <button
+        type="button"
+        class="outline-btn small"
+        disabled={action.busy || installing}
+        onClick={async () => {
+          if (!window.confirm("卸载 ToolUniverse 独立环境？不会影响 OpenSciDesk 本体。")) return;
+          setSavedNote("");
+          if (await action.run(() => osd.mcp.uninstallPresetRuntime("tooluniverse"))) await refresh();
+        }}
+      >卸载独立环境</button>}
+    </div>
+    <p class="osd-muted">{preset.description ?? "通过 Compact Mode 仅暴露 4–5 个核心元工具即可检索并调用 2,700+ 生信、药化、临床与文献工具，不增大桌面安装包体积。"}</p>
+    {!runtime.platform_supported && runtime.unsupported_reason && <p role="alert" class="osd-muted">{runtime.unsupported_reason}</p>}
+    {(installing || install.message) && <p role="status" class="osd-muted">{install.message}</p>}
+    <Feedback busy={action.busy || probe.busy} error={action.error || probe.error || probe.data?.error || (install.phase === "error" ? install.error : undefined)} />
+    {probe.data?.ok && <p role="status" class="osd-muted">连接正常：已发现 {probe.data.tools?.length ?? 0} 个 Compact Mode 元工具{probe.data.tools?.length ? `（${probe.data.tools.map((t) => t.name).join("、")}）` : ""}</p>}
+    {savedNote && <p role="status" class="osd-muted">{savedNote}</p>}
+    {!!install.log_tail?.length && (installing || install.phase === "error") && <details open={install.phase === "error"}><summary>安装日志</summary><pre class="osd-data">{install.log_tail.join("\n")}</pre></details>}
+    <details><summary>可选数据库 API 密钥</summary>
+      <form onSubmit={async (event) => {
+        event.preventDefault();
+        setSavedNote("");
+        const patchEnv: Record<string, string> = {};
+        for (const key of envKeys) {
+          const val = (envDraft[key] ?? "").trim();
+          if (val) patchEnv[key] = val;
+        }
+        if (!Object.keys(patchEnv).length) return;
+        const ok = await action.run(async () => {
+          if (!preset.installed) {
+            await osd.mcp.addServer({ preset: "tooluniverse", id: "tooluniverse", enabled: runtime.ready });
+          }
+          return osd.mcp.updateServer(serverId, { env: patchEnv });
+        });
+        if (ok) {
+          setEnvDraft({});
+          setSavedNote("API 密钥已保存");
+          await refresh();
+        }
+      }}>
+        <p class="osd-muted">留空将保留已保存密钥；未填写也可直接调用免密数据库工具。</p>
+        <div class="osd-columns">{envKeys.map((key) => <label key={key}>
+          {key}{existingEnv[key] ? "（已配置）" : ""}
+          <input
+            type="password"
+            aria-label={`ToolUniverse ${key}`}
+            autoComplete="off"
+            placeholder="留空保留原有配置"
+            value={envDraft[key] ?? ""}
+            onInput={(event) => setEnvDraft({ ...envDraft, [key]: event.currentTarget.value })}
+          />
+        </label>)}</div>
+        <div class="osd-actions">
+          <button type="submit" disabled={action.busy || !Object.values(envDraft).some((v) => v.trim())}>保存密钥</button>
+        </div>
+      </form>
+    </details>
+  </Section>;
 }
 
 function McpRegistry() {

@@ -1,3 +1,4 @@
+import { fetchWithTimeout } from "../../lib/http";
 import { ApiError } from "../artifacts/api";
 import { createAsideApi } from "../aside/api";
 
@@ -268,6 +269,45 @@ export type McpConfig = {
 };
 export type McpServer = McpConfig & { id: string; name?: string; label?: string; status?: string; enabled?: boolean; enabled_tools?: string[] | null; tools?: { name: string; enabled?: boolean }[] };
 export type McpExport = { mcpServers: Record<string, McpConfig> };
+export type McpPresetRuntime = {
+  status: "managed_venv" | "system" | "uvx" | "not_installed" | "unsupported" | string;
+  ready: boolean;
+  platform_supported: boolean;
+  unsupported_reason?: string;
+  executable?: string | null;
+  managed_dir?: string | null;
+  managed_installed?: boolean;
+  uv_available?: boolean;
+  estimated_size_mb?: number;
+  mode?: string;
+};
+export type McpInstallStatus = {
+  phase: "idle" | "installing" | "ready" | "error" | string;
+  message?: string;
+  started_at?: number | null;
+  finished_at?: number | null;
+  log_tail?: string[];
+  error?: string;
+};
+export type McpPreset = {
+  id: string;
+  name: string;
+  label?: string;
+  description?: string;
+  description_en?: string;
+  repository?: string;
+  license?: string;
+  compact_mode?: boolean;
+  tool_catalog_size?: number;
+  estimated_size_mb?: number;
+  optional_env_keys?: string[];
+  runtime: McpPresetRuntime;
+  install_status: McpInstallStatus;
+  installed: boolean;
+  enabled: boolean;
+  server_id: string;
+  server?: McpServer | null;
+};
 
 export type Scheduler = "ssh_detached" | "at" | "slurm" | "pbs";
 export type Runbook = {
@@ -450,30 +490,30 @@ export type GitHubBundle = {
   }[];
 };
 
-async function request<T>(path: string, options: { method?: Method; body?: object; query?: Query; signal?: AbortSignal } = {}): Promise<T> {
+async function request<T>(path: string, options: { method?: Method; body?: object; query?: Query; signal?: AbortSignal; timeoutMs?: number } = {}): Promise<T> {
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries(options.query ?? {})) {
     if (value != null && value !== "") params.set(key, String(value));
   }
   const suffix = params.size ? `?${params}` : "";
-  const response = await fetch(`/api/v1/osd${path}${suffix}`, {
+  const response = await fetchWithTimeout(`/api/v1/osd${path}${suffix}`, {
     method: options.method ?? "GET",
     credentials: "same-origin",
     signal: options.signal,
     headers: options.body ? { "Content-Type": "application/json" } : undefined,
     body: options.body ? JSON.stringify(options.body) : undefined,
-  });
+  }, options.timeoutMs);
   const payload: unknown = await response.json().catch(() => null);
   if (!response.ok) throw new ApiError(payload, response.status);
   if (payload === null) throw new Error("服务器未返回有效的 JSON");
   return payload as T;
 }
 
-function get<T>(path: string, signal?: AbortSignal, query?: Query) {
-  return request<T>(path, { signal, query });
+function get<T>(path: string, signal?: AbortSignal, query?: Query, timeoutMs?: number) {
+  return request<T>(path, { signal, query, timeoutMs });
 }
-function send<T>(path: string, body: object, method: Method = "POST", query?: Query) {
-  return request<T>(path, { method, body, query });
+function send<T>(path: string, body: object, method: Method = "POST", query?: Query, timeoutMs?: number) {
+  return request<T>(path, { method, body, query, timeoutMs });
 }
 
 export const osd = {
@@ -495,15 +535,15 @@ export const osd = {
     profiles: (signal?: AbortSignal) => get<{ profiles: ModelProfile[] }>("/models/profiles", signal),
     slots: (signal?: AbortSignal) => get<SlotResponse>("/models/slots", signal),
     setSlots: (slots: Partial<ModelSlots>) => send<SlotResponse>("/models/slots", slots, "PUT"),
-    discover: (body: ModelEndpoint) => send<{ models: string[] }>("/models/discover", body),
-    probe: (body: { profile_id: string } | (ModelEndpoint & { model: string })) => send<ModelResult>("/models/probe", body),
-    compare: (profileIds: [string, string], prompt: string) => send<{ results: ModelResult[] }>("/models/compare", { profile_ids: profileIds, prompt }),
+    discover: (body: ModelEndpoint) => send<{ models: string[] }>("/models/discover", body, "POST", undefined, 90_000),
+    probe: (body: { profile_id: string } | (ModelEndpoint & { model: string })) => send<ModelResult>("/models/probe", body, "POST", undefined, 90_000),
+    compare: (profileIds: [string, string], prompt: string) => send<{ results: ModelResult[] }>("/models/compare", { profile_ids: profileIds, prompt }, "POST", undefined, 180_000),
   },
   review: {
     sessionLatest: (sessionId: string, signal?: AbortSignal) =>
       get<ReviewReceipt>("/review/session-latest", signal, { session_id: sessionId }),
     check: (body: Scope & { candidate_text: string; declared_artifacts: string[]; domain_pack?: string; user_prompt?: string; author_tokens?: number }) =>
-      send<ReviewReceipt>("/review/check", body),
+      send<ReviewReceipt>("/review/check", body, "POST", undefined, 180_000),
     lintStyle: (text: string) => send<{ violations: StyleViolation[]; passed?: boolean }>("/review/lint-style", { text }),
     freezePlan: (scope: Scope, plan: JsonObject) => send<{ record?: FrozenPlan; plan?: FrozenPlan }>("/review/freeze-plan", { ...scope, plan }),
     plans: (scope: Scope, signal?: AbortSignal) => get<{ plans: FrozenPlan[]; valid?: boolean; verified?: boolean }>("/review/plans", signal, scope),
@@ -519,21 +559,37 @@ export const osd = {
       get<AsyncReviewConfig>("/review/async-config", signal),
     setAsyncConfig: (patch: { enabled?: boolean; reviewer_model?: string | null }) =>
       send<AsyncReviewConfig>("/review/async-config", patch, "PUT"),
-    run: (body: AsyncReviewRunInput) => send<AsyncReviewRunResult>("/review/run", body),
+    run: (body: AsyncReviewRunInput) => send<AsyncReviewRunResult>("/review/run", body, "POST", undefined, 240_000),
   },
   connectors: {
     catalog: (signal?: AbortSignal) => get<{ count: number; enabled_count: number; categories: ConnectorCategory[]; databases: Database[] }>("/connectors/catalog", signal),
     setPreference: (preference: ConnectorPreference) => send<{ databases: Database[] }>("/connectors/preferences", preference, "PUT"),
-    search: (database: string, query: string) => send<{ count: number; results: LiteratureRecord[] }>("/connectors/search", { database, query }),
-    verifyCitation: (body: { doi: string } | { pmid: string }) => send<JsonObject>("/connectors/verify-citation", body),
-    literatureReview: (query: string, scope: Scope) => send<LiteratureLedger>("/connectors/literature-review", { query, ...scope }),
+    search: (database: string, query: string) => send<{ count: number; results: LiteratureRecord[] }>("/connectors/search", { database, query }, "POST", undefined, 60_000),
+    verifyCitation: (body: { doi: string } | { pmid: string }) => send<JsonObject>("/connectors/verify-citation", body, "POST", undefined, 60_000),
+    literatureReview: (query: string, scope: Scope) => send<LiteratureLedger>("/connectors/literature-review", { query, ...scope }, "POST", undefined, 120_000),
     webPool: (signal?: AbortSignal) => get<{ web_pool: WebPool | WebProvider[] }>("/connectors/web-pool", signal),
     setWebPool: (webPool: { providers: WebProviderInput[]; keyless_fallback: boolean }) => send<{ web_pool: WebPool }>("/connectors/web-pool", { web_pool: webPool }, "PUT"),
-    testWebPool: (query: string, limit = 5) => send<{ count?: number; results: LiteratureRecord[] }>("/connectors/web-pool/test", { query, limit }),
+    testWebPool: (query: string, limit = 5) => send<{ count?: number; results: LiteratureRecord[] }>("/connectors/web-pool/test", { query, limit }, "POST", undefined, 60_000),
   },
   mcp: {
+    presets: (signal?: AbortSignal) => get<{ presets: McpPreset[]; templates?: McpPreset[]; count?: number }>("/mcp/presets", signal),
+    presetStatus: (id: string, signal?: AbortSignal) =>
+      get<{ preset: McpPreset | null; runtime: McpPresetRuntime; install_status: McpInstallStatus; server: McpServer | null }>(
+        `/mcp/presets/${encodeURIComponent(id)}/status`,
+        signal,
+      ),
+    installPreset: (id: string) =>
+      send<{ ok: boolean; preset_id: string; runtime: McpPresetRuntime; install_status: McpInstallStatus; server: McpServer | null }>(
+        `/mcp/presets/${encodeURIComponent(id)}/install`,
+        {},
+      ),
+    uninstallPresetRuntime: (id: string) =>
+      request<{ ok: boolean; removed: boolean; runtime: McpPresetRuntime; install_status: McpInstallStatus; server: McpServer | null }>(
+        `/mcp/presets/${encodeURIComponent(id)}/runtime`,
+        { method: "DELETE" },
+      ),
     servers: (signal?: AbortSignal) => get<{ servers: McpServer[] }>("/mcp/servers", signal),
-    addServer: (server: McpServer | { preset: string; id: string }) => send<{ server: McpServer }>("/mcp/servers", server),
+    addServer: (server: McpServer | { preset: string; id?: string; enabled?: boolean }) => send<{ server: McpServer }>("/mcp/servers", server),
     updateServer: (id: string, patch: Partial<McpServer>) => send<{ server: McpServer }>(`/mcp/servers/${encodeURIComponent(id)}`, patch, "PATCH"),
     deleteServer: (id: string) => request<{ deleted: boolean }>(`/mcp/servers/${encodeURIComponent(id)}`, { method: "DELETE" }),
     toggleTool: (server: McpServer, name: string, enabled: boolean) => {
@@ -543,7 +599,7 @@ export const osd = {
     },
     importJson: (config: McpExport) => send<{ imported?: unknown; servers?: McpServer[] }>("/mcp/import-json", config),
     exportJson: () => get<McpExport>("/mcp/export-json"),
-    probe: (id: string) => send<{ ok?: boolean; status?: string; error?: string; tools?: { name: string }[] }>(`/mcp/servers/${encodeURIComponent(id)}/probe`, {}),
+    probe: (id: string) => send<{ ok?: boolean; status?: string; error?: string; tools?: { name: string }[] }>(`/mcp/servers/${encodeURIComponent(id)}/probe`, {}, "POST", undefined, 260_000),
   },
   compute: {
     localHost: (signal?: AbortSignal) => get<LocalHostInfo>("/compute/local-host", signal),
@@ -552,8 +608,8 @@ export const osd = {
     createSshKey: () => send<SshKeyInfo>("/compute/ssh-key", {}),
     sshHosts: (signal?: AbortSignal) => get<{ hosts: SshHost[]; runbooks?: Runbook[] }>("/compute/ssh-hosts", signal),
     addSshHost: (body: SshHostUpsertInput) =>
-      send<{ ok: boolean; host: SshHost; test?: SshTestResult | null; hosts: SshHost[]; runbooks?: Runbook[] }>("/compute/ssh-hosts", body),
-    testSshHost: (alias: string) => send<SshTestResult>("/compute/ssh-hosts/test", { alias }),
+      send<{ ok: boolean; host: SshHost; test?: SshTestResult | null; hosts: SshHost[]; runbooks?: Runbook[] }>("/compute/ssh-hosts", body, "POST", undefined, 60_000),
+    testSshHost: (alias: string) => send<SshTestResult>("/compute/ssh-hosts/test", { alias }, "POST", undefined, 60_000),
     deleteSshHost: (alias: string) =>
       request<{ ok: boolean; alias: string; hosts?: SshHost[]; runbooks?: Runbook[] }>("/compute/ssh-hosts", {
         method: "DELETE",
@@ -563,7 +619,7 @@ export const osd = {
     saveRunbook: (book: Omit<Runbook, "memory_rev">) => send<{ runbook?: Runbook } & Partial<Runbook>>("/compute/runbook", { ...book, mode: "update" }, "PUT", { provider: book.provider }),
     nimCatalog: (signal?: AbortSignal) => get<{ models?: NimModel[]; catalog?: NimModel[]; key_status?: NimStatus }>("/compute/bionemo/catalog", signal),
     nimKey: (apiKey: string) => send<NimStatus & { key_status?: NimStatus }>("/compute/bionemo/key", { api_key: apiKey }, "PUT"),
-    nimInvoke: (body: Scope & { model: string; inputs?: JsonObject; request_id?: string }) => send<NimResult>("/compute/bionemo/invoke", body),
+    nimInvoke: (body: Scope & { model: string; inputs?: JsonObject; request_id?: string }) => send<NimResult>("/compute/bionemo/invoke", body, "POST", undefined, 180_000),
   },
   docs: {
     inspectDocx: (body: DocumentInput) => send<{ paragraphs: Paragraph[] }>("/docs/docx/inspect", body),
@@ -575,9 +631,9 @@ export const osd = {
       expected_version_id?: string;
       in_place?: boolean;
     }) =>
-      send<{ ok?: boolean; path?: string; output_path?: string; version_id?: string }>("/docs/docx/edit", body),
+      send<{ ok?: boolean; path?: string; output_path?: string; version_id?: string }>("/docs/docx/edit", body, "POST", undefined, 90_000),
     compileLatex: (body: DocumentInput & { source?: string }) =>
-      send<LatexCompileResult>("/docs/latex/compile", body),
+      send<LatexCompileResult>("/docs/latex/compile", body, "POST", undefined, 180_000),
     pdfPageImageUrl: (doc: DocumentInput, page: number, scale?: number): string => {
       const params = new URLSearchParams();
       params.set("path", doc.path);
@@ -592,10 +648,10 @@ export const osd = {
     pdfPages: (body: DocumentInput) => send<{ pages: PdfPage[] }>("/docs/pdf/pages", body),
     findPdfQuote: (body: DocumentInput & { quote: string }) =>
       send<{ matches?: PdfMatch[]; found?: boolean; page_number?: number }>("/docs/pdf/find-quote", body),
-    exportScience: (body: Scope & JsonObject & { include?: ScienceExportInclude }) => send<ScienceExport>("/docs/export-rocrate", body),
+    exportScience: (body: Scope & JsonObject & { include?: ScienceExportInclude }) => send<ScienceExport>("/docs/export-rocrate", body, "POST", undefined, 120_000),
   },
   migration: {
-    importOperon: (dbPath: string) => send<{ result: ImportCounts }>("/migration/import-operon", { db_path: dbPath }),
+    importOperon: (dbPath: string) => send<{ result: ImportCounts }>("/migration/import-operon", { db_path: dbPath }, "POST", undefined, 120_000),
     stats: (signal?: AbortSignal) => get<{ exists: boolean; counts?: MigrationCounts }>("/migration/stats", signal),
     memories: (query: { tier?: Tier; project_id?: string; include_superseded?: boolean; scope?: MemoryScope }, signal?: AbortSignal) =>
       get<{ memories: EvidenceMemory[] }>("/migration/memories", signal, query),
@@ -614,16 +670,16 @@ export const osd = {
     ),
     activate: (packId: string, scope: Scope = {}) => send<{ binding: { pack_id: string; scope: string } }>("/packs/active", { pack_id: packId, ...scope }, "PUT"),
     skills: (signal?: AbortSignal) => get<{ skills: ImportedSkill[] }>("/packs/skills", signal),
-    importGithub: (repo: string) => send<{ imported: ImportedSkill[] }>("/packs/skills/import-github", { repo }),
+    importGithub: (repo: string) => send<{ imported: ImportedSkill[] }>("/packs/skills/import-github", { repo }, "POST", undefined, 90_000),
   },
   skills: {
     bundles: (signal?: AbortSignal) => get<{ ok: boolean; bundles: GitHubBundle[] }>("/skills/github/bundles", signal),
     previewGithub: (repo: string, ref?: string) =>
-      send<{ ok: boolean; repo: string; ref: string; skills: GitHubPreviewSkill[] }>("/skills/github/preview", { repo, ...(ref ? { ref } : {}) }),
+      send<{ ok: boolean; repo: string; ref: string; skills: GitHubPreviewSkill[] }>("/skills/github/preview", { repo, ...(ref ? { ref } : {}) }, "POST", undefined, 90_000),
     installGithub: (body: { repo: string; ref?: string; skill_names: string[]; overwrite?: boolean }) =>
-      send<{ ok: boolean; installed: ImportedSkill[] }>("/skills/github/install", body),
+      send<{ ok: boolean; installed: ImportedSkill[] }>("/skills/github/install", body, "POST", undefined, 120_000),
     checkUpdates: (repo?: string) =>
-      send<{ ok: boolean; bundles: GitHubBundle[]; updates_count: number }>("/skills/github/check-updates", repo ? { repo } : {}),
+      send<{ ok: boolean; bundles: GitHubBundle[]; updates_count: number }>("/skills/github/check-updates", repo ? { repo } : {}, "POST", undefined, 90_000),
   },
   specialists: {
     session: (sessionId: string, signal?: AbortSignal) =>
@@ -634,6 +690,50 @@ export const osd = {
         { session_id: sessionId, name, ...(reason ? { reason } : {}) },
         "PUT",
       ),
+  },
+  usage: {
+    summary: (window: "day" | "week" | "month" | "all" = "month", signal?: AbortSignal) =>
+      get<import("./UsagePanel").UsageSummaryPayload>("/usage/summary", signal, { window }),
+    session: (sessionId: string, signal?: AbortSignal) =>
+      get<import("./UsagePanel").SessionUsagePayload>("/usage/session", signal, { session_id: sessionId }),
+    pricing: (signal?: AbortSignal) =>
+      get<import("./UsagePanel").PricingPayload>("/usage/pricing", signal),
+    setPricing: (custom_pricing: import("./UsagePanel").PricingMap) =>
+      send<import("./UsagePanel").PricingPayload>("/usage/pricing", { custom_pricing }, "PUT"),
+  },
+  labProfile: {
+    exportProfile: () => get<import("./LabProfileCard").LabProfileBundle>("/lab-profile/export"),
+    importProfile: (payload: Record<string, unknown>) =>
+      send<import("./LabProfileCard").LabProfileImportResult>("/lab-profile/import", payload),
+    writingPreset: (signal?: AbortSignal) =>
+      get<{ ok: boolean; default_profile: WritingProfile; current_profile: WritingProfile; bundled_skill: import("./LabProfileCard").WritingPresetStatus }>("/lab-profile/writing-preset", signal),
+    applyWritingPreset: (force = false) =>
+      send<{ ok: boolean; profile: WritingProfile; seeded: boolean }>("/lab-profile/writing-preset/apply", { force }),
+  },
+  doctor: {
+    status: (signal?: AbortSignal) => get<{ ok: boolean } & import("./EnvDoctorBar").DoctorReport>("/doctor", signal),
+    translateError: (error: string, lang: "zh" | "en" = "zh") =>
+      send<{ ok: boolean } & import("./EnvDoctorBar").TranslatedError>("/doctor/translate-error", { error, lang }),
+  },
+  preview: {
+    dataHealth: (query: Scope & { path?: string; artifact_id?: string; version_id?: string }, signal?: AbortSignal) =>
+      get<{ ok: boolean } & import("./DataHealthModal").DataHealthReport>("/preview/data-health", signal, query),
+    anonymize: (body: { session_id: string; path: string; out_filename?: string; columns?: string[] }) =>
+      send<{ ok: boolean; out_path: string; mapping_sha256: string; anonymized_columns: string[]; row_count: number; unique_values_mapped: number }>("/preview/anonymize", body),
+  },
+  computeExtra: {
+    sshBootstrap: (body: import("./SshBootstrapWizard").SshDeployInput) =>
+      send<import("./SshBootstrapWizard").SshDeployResult>("/compute/ssh-bootstrap", body, "POST", undefined, 60_000),
+    sshProbe: (alias: string) =>
+      send<import("./SshBootstrapWizard").RemoteEnvProbe>("/compute/ssh-probe", { alias }, "POST", undefined, 60_000),
+    envPresets: (mirror: import("./SshBootstrapWizard").MirrorId = "tsinghua", signal?: AbortSignal) =>
+      get<{ mirror: string; presets: import("./SshBootstrapWizard").EnvPreset[] }>("/compute/env-presets", signal, { mirror }),
+    envPresetPlan: (body: { preset_id: string; mirror?: import("./SshBootstrapWizard").MirrorId; include_r?: boolean }) =>
+      send<Record<string, unknown>>("/compute/env-presets/plan", body),
+  },
+  deliverables: {
+    exportBundle: (body: Scope & { title?: string; bundle_name?: string; files?: string[]; table_csv_paths?: string[]; make_zip?: boolean }) =>
+      send<{ ok: boolean } & import("./DeliverableExportModal").DeliverableExportResult>("/docs/export-deliverable", body, "POST", undefined, 120_000),
   },
 };
 

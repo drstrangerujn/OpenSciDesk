@@ -19,6 +19,8 @@ import {
 } from "../../features/customize/state";
 import { useAlive } from "./use-timer-lease";
 import { CustRow, Hdr } from "./ui";
+import { osd } from "../../features/osd/api";
+import { EnvDoctorBar } from "../../features/osd/EnvDoctorBar";
 
 const COPY = {
   en: {
@@ -166,6 +168,14 @@ export function DiagnosticsTab() {
   return (
     <div class="cust-diagnostics" data-diagnostics="1">
       <Hdr title={text.title} sub={text.sub} />
+      <EnvDoctorBar
+        loadReport={() => osd.doctor.status()}
+        onAction={(action) => {
+          if (action === "open_model_settings") custTab("models");
+          else if (action === "open_env_wizard") custTab("compute");
+          else if (action === "open_mcp_settings") custTab("connectors");
+        }}
+      />
       {errorText ? <div class="cust-sub" role="alert" data-diagnostics-error="1">{errorText}</div> : null}
       {posture ? <CustRow name={text.title} desc={posture} /> : null}
       <CustRow name={text.requestId} desc={requestId || "—"}>

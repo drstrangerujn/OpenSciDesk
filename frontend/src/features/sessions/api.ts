@@ -1,5 +1,7 @@
 /** Versioned API root, ApiError, and the stdlib-style `api()` helper. app.js:84-119. */
 
+import { fetchWithTimeout } from "../../lib/http";
+
 export const API = "/api/v1";
 
 export class ApiError extends Error {
@@ -25,11 +27,11 @@ export function apiErrorText(e: unknown): string {
   return err && err.requestId ? `${msg} [${err.requestId}]` : msg;
 }
 
-export async function api(p: string, o: RequestInit = {}): Promise<unknown> {
+export async function api(p: string, o: RequestInit = {}, timeoutMs?: number): Promise<unknown> {
   if (typeof p !== "string" || p[0] !== "/" || p[1] === "/") {
     throw new Error("invalid api path");
   }
-  const r = await fetch(API + p, { headers: { "content-type": "application/json" }, ...o });
+  const r = await fetchWithTimeout(API + p, { headers: { "content-type": "application/json" }, ...o }, timeoutMs);
   const text = await r.text();
   let j: unknown = null;
   try {

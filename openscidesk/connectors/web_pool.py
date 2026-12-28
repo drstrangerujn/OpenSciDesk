@@ -265,10 +265,19 @@ class WebSearchPool:
             raise WebSearchPoolError("web search limit must be between 1 and 50")
         with self._lock:
             providers = list(self._providers)
-        for provider in providers:
-            if not provider.enabled:
-                continue
-            hits = self._search_provider(provider, text, requested, deadline)
+        enabled_providers = [p for p in providers if p.enabled and p.keys]
+        for idx, provider in enumerate(enabled_providers):
+            remaining_stages = len(enabled_providers) - idx + (
+                1 if self._keyless_enabled else 0
+            )
+            stage_cap = (
+                max(5.0, float(timeout) / max(2, remaining_stages))
+                if remaining_stages > 1
+                else None
+            )
+            hits = self._search_provider(
+                provider, text, requested, deadline, stage_cap=stage_cap
+            )
             if hits:
                 return hits
         if self._keyless_enabled:
@@ -278,11 +287,24 @@ class WebSearchPool:
         raise WebSearchPoolError("all web search providers failed")
 
     def _search_provider(
-        self, provider: _Provider, query: str, limit: int, deadline: float
+        self,
+        provider: _Provider,
+        query: str,
+        limit: int,
+        deadline: float,
+        *,
+        stage_cap: float | None = None,
     ) -> list[dict[str, Any]]:
         if not provider.keys:
             return []
         count = len(provider.keys)
+        now = self._clock()
+        with self._lock:
+            remaining_keys = sum(
+                1
+                for k in provider.keys
+                if self._cooldown.get((provider.name, k), 0.0) <= now
+            )
         for _ in range(count):
             with self._lock:
                 position = provider.index % count
@@ -294,7 +316,13 @@ class WebSearchPool:
                 remaining = deadline - self._clock()
                 if remaining <= 0:
                     break
-                hits = self._call(provider.name, key, query, limit, remaining)
+                budget = remaining if stage_cap is None else min(remaining, stage_cap)
+                if remaining_keys > 1:
+                    call_timeout = min(budget, max(2.0, budget / remaining_keys))
+                else:
+                    call_timeout = budget
+                remaining_keys = max(0, remaining_keys - 1)
+                hits = self._call(provider.name, key, query, limit, call_timeout)
             except ConnectorHTTPError as error:
                 if error.status in _RETRYABLE_STATUSES or error.status >= 500:
                     with self._lock:

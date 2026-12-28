@@ -1,46 +1,40 @@
-//! Pieces shared by the Windows and macOS WebView shells.
+//! Shared GUI shell helpers and unified event loop for macOS and Windows.
 
+use crate::config::{self, Config};
+use crate::diagnostics::{self, DiagnosticsInfo};
 use crate::health::{self, HealthIdentity};
 use crate::ipc_policy::IpcPolicy;
+use crate::logging::Logger;
+use crate::shell_state::{ShellEffect, ShellFailure, ShellState};
+use crate::startup_trace;
 use crate::url_policy;
+use crate::window_state::{self, MonitorRect, SavedWindowState};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tao::dpi::PhysicalPosition;
-use tao::event_loop::EventLoopProxy;
-use tao::window::{Theme, Window};
+use std::time::{Duration, Instant, SystemTime};
+use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use tao::event::{Event, StartCause, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoop, EventLoopProxy};
+use tao::window::{Theme, Window, WindowBuilder};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, MenuId, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use wry::{WebView, WebViewBuilder};
 
-pub const MENU_OPEN: &str = "open";
-pub const MENU_RELOAD: &str = "reload";
-pub const MENU_BROWSER: &str = "open_browser";
-pub const MENU_LOGS: &str = "open_logs";
-pub const MENU_QUIT: &str = "quit";
+pub use crate::shell_state::{MENU_BROWSER, MENU_LOGS, MENU_OPEN, MENU_QUIT, MENU_RELOAD};
 #[cfg(target_os = "macos")]
-pub const MENU_ZOOM_IN: &str = "zoom_in";
-#[cfg(target_os = "macos")]
-pub const MENU_ZOOM_OUT: &str = "zoom_out";
-#[cfg(target_os = "macos")]
-pub const MENU_ZOOM_RESET: &str = "zoom_reset";
+pub use crate::shell_state::{MENU_ZOOM_IN, MENU_ZOOM_OUT, MENU_ZOOM_RESET};
+
+const SPLASH_FALLBACK: Duration = Duration::from_millis(400);
 
 /// Events delivered to the UI thread.
 #[derive(Debug)]
 pub enum UserEvent {
-    Status(String, u8),
+    Status(u64, String, u8),
     #[cfg(target_os = "windows")]
-    Log(String),
-    Ready(String),
-    Failed {
-        title: String,
-        detail: String,
-        show_wsl: bool,
-        show_browser: bool,
-        show_restart_wsl: bool,
-        wsl_kind: Option<String>,
-    },
+    Log(u64, String),
+    Ready(u64, String),
+    Failed(u64, ShellFailure),
     Wake,
     Menu(MenuId),
     TrayActivate,
@@ -57,6 +51,21 @@ pub enum UserEvent {
     EnableWslDone(Result<crate::wsl::WslEnableOutcome, String>),
     #[cfg(target_os = "windows")]
     RestartWslDone(Result<(), String>),
+}
+
+/// Platform-specific hooks plugged into [`run_gui_shell`].
+pub trait GuiHost: 'static {
+    fn on_init(&mut self) -> Option<TrayIcon>;
+    fn on_start_backend(&mut self, generation: u64, proxy: EventLoopProxy<UserEvent>);
+    fn on_shutdown(&mut self);
+    #[cfg(target_os = "windows")]
+    fn on_open_browser_app(&mut self, url: &str);
+    #[cfg(target_os = "windows")]
+    fn on_enable_wsl(&mut self, proxy: EventLoopProxy<UserEvent>);
+    #[cfg(target_os = "windows")]
+    fn on_restart_wsl(&mut self, proxy: EventLoopProxy<UserEvent>);
+    #[cfg(target_os = "windows")]
+    fn on_message_box(&mut self, title: &str, detail: &str);
 }
 
 /// Thread-safe holder for the navigation policy; updated once the app URL
@@ -76,12 +85,12 @@ impl NavPolicy {
             if !hosts.iter().any(|h| h.eq_ignore_ascii_case(&parts.host)) {
                 hosts.push(parts.host.clone());
             }
-            *self.inner.lock().unwrap() = (hosts, parts.port);
+            *config::lock_unpoisoned(&self.inner) = (hosts, parts.port);
         }
     }
 
     pub fn is_external(&self, url: &str) -> bool {
-        let guard = self.inner.lock().unwrap();
+        let guard = config::lock_unpoisoned(&self.inner);
         let hosts: Vec<&str> = guard.0.iter().map(String::as_str).collect();
         url_policy::is_external_url(url, &hosts, guard.1)
     }
@@ -129,14 +138,34 @@ pub fn with_policy_handlers<'a>(
 pub fn forward_menu_events(proxy: &EventLoopProxy<UserEvent>) {
     let proxy = Mutex::new(proxy.clone());
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-        if let Ok(proxy) = proxy.lock() {
-            let _ = proxy.send_event(UserEvent::Menu(event.id));
+        let proxy = config::lock_unpoisoned(&proxy);
+        let _ = proxy.send_event(UserEvent::Menu(event.id));
+    }));
+}
+
+/// Forward left clicks on the tray icon as [`UserEvent::TrayActivate`].
+pub fn forward_tray_events(proxy: &EventLoopProxy<UserEvent>) {
+    let proxy = Mutex::new(proxy.clone());
+    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+        let activate = matches!(
+            event,
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            }
+        );
+        if activate {
+            let proxy = config::lock_unpoisoned(&proxy);
+            let _ = proxy.send_event(UserEvent::TrayActivate);
         }
     }));
 }
 
-/// RGBA icon pixels: a shipped PNG/ICO when present, otherwise a generated
-/// neutral mark so the launcher never depends on extra files.
+/// RGBA icon pixels: a shipped PNG/ICO when present, otherwise a generated mark.
 pub fn load_icon_rgba(candidates: &[&Path]) -> (Vec<u8>, u32, u32) {
     for path in candidates {
         if let Ok(img) = image::open(path) {
@@ -177,8 +206,13 @@ pub fn reveal(path: &Path) {
     let _ = open::that_detached(path);
 }
 
-/// Tray / menu-bar icon with the standard launcher actions.
-pub fn build_tray(icon_candidates: &[&Path], quit_label: &str) -> Result<TrayIcon, String> {
+/// Build a tray icon from already-decoded RGBA pixels.
+pub fn build_tray_from_rgba(
+    rgba: Vec<u8>,
+    w: u32,
+    h: u32,
+    quit_label: &str,
+) -> Result<TrayIcon, String> {
     let menu = Menu::new();
     menu.append_items(&[
         &MenuItem::with_id(MENU_OPEN, "Open OpenSciDesk", true, None),
@@ -189,7 +223,6 @@ pub fn build_tray(icon_candidates: &[&Path], quit_label: &str) -> Result<TrayIco
         &MenuItem::with_id(MENU_QUIT, quit_label, true, None),
     ])
     .map_err(|e| e.to_string())?;
-    let (rgba, w, h) = load_icon_rgba(icon_candidates);
     let icon = tray_icon::Icon::from_rgba(rgba, w, h).map_err(|e| e.to_string())?;
     TrayIconBuilder::new()
         .with_menu(Box::new(menu))
@@ -199,27 +232,11 @@ pub fn build_tray(icon_candidates: &[&Path], quit_label: &str) -> Result<TrayIco
         .map_err(|e| e.to_string())
 }
 
-/// Forward left clicks on the tray icon as [`UserEvent::TrayActivate`].
-pub fn forward_tray_events(proxy: &EventLoopProxy<UserEvent>) {
-    let proxy = Mutex::new(proxy.clone());
-    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-        let activate = matches!(
-            event,
-            TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } | TrayIconEvent::DoubleClick {
-                button: MouseButton::Left,
-                ..
-            }
-        );
-        if activate {
-            if let Ok(proxy) = proxy.lock() {
-                let _ = proxy.send_event(UserEvent::TrayActivate);
-            }
-        }
-    }));
+/// Tray / menu-bar icon loading pixels from `icon_candidates`.
+#[cfg(target_os = "macos")]
+pub fn build_tray(icon_candidates: &[&Path], quit_label: &str) -> Result<TrayIcon, String> {
+    let (rgba, w, h) = load_icon_rgba(icon_candidates);
+    build_tray_from_rgba(rgba, w, h, quit_label)
 }
 
 /// Theme-matched page/window background colour.
@@ -249,50 +266,370 @@ pub fn center_window(window: &Window) {
     }
 }
 
+/// Tuple returned by [`create_main_window`].
+pub type CreatedWindow = (Window, Option<SavedWindowState>, (u8, u8, u8, u8));
+
+/// Create the main hidden window restoring clamped geometry when available.
+pub fn create_main_window(
+    event_loop: &EventLoop<UserEvent>,
+    data_dir: &Path,
+    min_size: (f64, f64),
+    default_size: (f64, f64),
+    icon: Option<tao::window::Icon>,
+) -> Result<CreatedWindow, String> {
+    let monitors: Vec<MonitorRect> = event_loop
+        .available_monitors()
+        .map(|m| {
+            let pos = m.position();
+            let size = m.size();
+            MonitorRect {
+                x: pos.x,
+                y: pos.y,
+                w: size.width,
+                h: size.height,
+            }
+        })
+        .collect();
+    let restored = window_state::load(data_dir)
+        .map(|saved| window_state::clamp_to_monitors(&saved, &monitors));
+    let mut builder = WindowBuilder::new()
+        .with_title("OpenSciDesk")
+        .with_min_inner_size(LogicalSize::new(min_size.0, min_size.1))
+        .with_visible(false)
+        .with_background_color((0xf5, 0xf6, 0xf8, 255));
+    if let Some(icon) = icon {
+        builder = builder.with_window_icon(Some(icon));
+    }
+    if let Some(saved) = &restored {
+        builder = builder
+            .with_inner_size(PhysicalSize::new(saved.w.max(1), saved.h.max(1)))
+            .with_position(PhysicalPosition::new(saved.x, saved.y))
+            .with_maximized(saved.maximized);
+    } else {
+        builder = builder.with_inner_size(LogicalSize::new(default_size.0, default_size.1));
+    }
+    let window = builder.build(event_loop).map_err(|e| e.to_string())?;
+    let bg = theme_background(window.theme());
+    window.set_background_color(Some(bg));
+    if restored.is_none() {
+        center_window(&window);
+    }
+    startup_trace::mark("window");
+    Ok((window, restored, bg))
+}
+
+/// Snapshot current window geometry and zoom with `fallback` for missing values.
+/// When minimized, preserve the last non-minimized rectangle so Win32 `-32000`
+/// coordinates are never persisted.
+pub fn capture_window_state(
+    window: &Window,
+    zoom: f64,
+    fallback: &SavedWindowState,
+) -> SavedWindowState {
+    if window.is_minimized() {
+        return SavedWindowState {
+            maximized: false,
+            zoom,
+            ..*fallback
+        };
+    }
+    let pos = window.outer_position().ok();
+    let size = window.inner_size();
+    SavedWindowState {
+        x: pos.map(|p| p.x).unwrap_or(fallback.x),
+        y: pos.map(|p| p.y).unwrap_or(fallback.y),
+        w: if size.width > 0 { size.width } else { fallback.w },
+        h: if size.height > 0 { size.height } else { fallback.h },
+        maximized: window.is_maximized(),
+        zoom,
+    }
+}
+
 /// Reload the current page without dropping the current route.
 pub fn reload_webview(webview: &WebView) {
-    // wry 0.47 does not expose WebView::reload on every engine; reloading via
-    // the page keeps the current route and works on both WebView2 and WKWebView.
     let _ = webview.evaluate_script("window.location.reload();");
 }
 
-/// Probe `/health` every 5 s after the app is ready; after two consecutive
-/// failures emit [`UserEvent::ServerLost`].
+/// Fallback timer so early splash errors are never stuck hidden.
+pub fn spawn_splash_fallback(proxy: EventLoopProxy<UserEvent>) {
+    let _ = std::thread::Builder::new()
+        .name("openscidesk-splash".into())
+        .spawn(move || {
+            std::thread::sleep(SPLASH_FALLBACK);
+            let _ = proxy.send_event(UserEvent::RevealSplash);
+        });
+}
+
+/// Write redacted diagnostics to `logs/diagnostics.txt` and reveal it.
+pub fn write_and_reveal_diagnostics(info: &DiagnosticsInfo<'_>, logger: &Logger) {
+    match diagnostics::write_diagnostics(info) {
+        Ok(path) => {
+            logger.log(&format!("diagnostics written to {}", path.display()));
+            reveal(&path);
+        }
+        Err(err) => logger.log(&format!("diagnostics failed: {err}")),
+    }
+}
+
+/// Generation-scoped handle for a running health watchdog thread.
+pub struct WatchdogHandle {
+    stop: Arc<AtomicBool>,
+}
+
+impl WatchdogHandle {
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for WatchdogHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Probe `/health` every 5 s after the app is ready; after three consecutive
+/// non-sleep failures emit [`UserEvent::ServerLost`].
 pub fn start_health_watchdog(
-    started: &Arc<AtomicBool>,
     host: &str,
     port: u16,
     expected: HealthIdentity,
     proxy: EventLoopProxy<UserEvent>,
-    stop: Arc<AtomicBool>,
-) {
-    if started.swap(true, Ordering::SeqCst) {
-        return;
-    }
+) -> WatchdogHandle {
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = stop.clone();
     let host = host.to_string();
     let _ = std::thread::Builder::new()
         .name("openscidesk-health".into())
         .spawn(move || {
-            let mut failures = 0u32;
+            let mut tracker = health::WatchdogTracker::new(3);
             loop {
                 for _ in 0..50 {
-                    if stop.load(Ordering::SeqCst) {
+                    if thread_stop.load(Ordering::SeqCst) {
                         return;
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                if stop.load(Ordering::SeqCst) {
+                if thread_stop.load(Ordering::SeqCst) {
                     return;
                 }
-                if health::probe_identity(&host, port, &expected) {
-                    failures = 0;
-                } else {
-                    failures += 1;
-                    if failures >= 2 {
+                let healthy = health::probe_identity_with_timeout(
+                    &host,
+                    port,
+                    &expected,
+                    health::WATCHDOG_CONNECT_TIMEOUT,
+                );
+                let verdict = tracker.observe(healthy, Instant::now(), SystemTime::now());
+                if matches!(verdict, health::WatchdogVerdict::Lost) {
+                    if !thread_stop.load(Ordering::SeqCst) {
                         let _ = proxy.send_event(UserEvent::ServerLost);
-                        return;
                     }
+                    return;
                 }
             }
         });
+    WatchdogHandle { stop }
+}
+
+/// Parameters for [`run_gui_shell`].
+pub struct ShellContext {
+    pub config: Config,
+    pub server_version: String,
+    pub webview_version: Option<String>,
+    pub logger: Logger,
+    pub policy: NavPolicy,
+    pub proxy: EventLoopProxy<UserEvent>,
+}
+
+/// Unified event loop executing [`ShellEffect`]s emitted by [`ShellState`].
+pub fn run_gui_shell<H: GuiHost, K: 'static>(
+    event_loop: EventLoop<UserEvent>,
+    window: Window,
+    webview: Option<WebView>,
+    mut shell: ShellState,
+    ctx: ShellContext,
+    mut host: H,
+    keep_alive: K,
+) -> ! {
+    let logs_dir = ctx.config.logs_dir();
+    let mut tray: Option<TrayIcon> = None;
+    let mut watchdog: Option<WatchdogHandle> = None;
+    let mut shutdown_done = false;
+
+    event_loop.run(move |event, _target, control_flow| {
+        let _ = &keep_alive;
+        let now = Instant::now();
+        let mut effects = shell.poll_dirty(now);
+
+        match event {
+            Event::NewEvents(StartCause::Init) => {
+                tray = host.on_init();
+                shell.set_has_tray(tray.is_some());
+            }
+            Event::WindowEvent { event, .. } => match event {
+                WindowEvent::CloseRequested => effects.extend(shell.on_close_requested()),
+                WindowEvent::Moved(_) | WindowEvent::Resized(_) => shell.on_moved_or_resized(now),
+                _ => {}
+            },
+            #[cfg(target_os = "macos")]
+            Event::Reopen { .. } => show_window(&window),
+            Event::LoopDestroyed => {
+                watchdog.take();
+                if !shutdown_done {
+                    shutdown_done = true;
+                    host.on_shutdown();
+                }
+                startup_trace::flush(&ctx.logger);
+            }
+            Event::UserEvent(user_event) => match user_event {
+                UserEvent::Status(generation, text, pct) => {
+                    effects.extend(shell.on_status(generation, text, pct))
+                }
+                #[cfg(target_os = "windows")]
+                UserEvent::Log(generation, line) => effects.extend(shell.on_log(generation, line)),
+                UserEvent::Ready(generation, url) => effects.extend(shell.on_ready(generation, url)),
+                UserEvent::Failed(generation, failure) => {
+                    effects.extend(shell.on_failed(generation, failure))
+                }
+                UserEvent::Wake | UserEvent::TrayActivate => effects.extend(shell.on_wake()),
+                UserEvent::Navigate(url) => effects.push(ShellEffect::LoadUrl(url)),
+                UserEvent::Menu(id) => effects.extend(shell.on_menu(id.as_ref())),
+                UserEvent::Ipc(msg) => effects.extend(shell.on_ipc(&msg)),
+                UserEvent::RevealSplash => effects.extend(shell.on_reveal_splash()),
+                UserEvent::PageLoaded(url) => effects.extend(shell.on_page_loaded(&url)),
+                UserEvent::ServerLost => effects.extend(shell.on_server_lost(now)),
+                #[cfg(target_os = "windows")]
+                UserEvent::EnableWslDone(res) => {
+                    let mapped = res.map(|out| matches!(out, crate::wsl::WslEnableOutcome::Success));
+                    effects.extend(shell.on_enable_wsl_done(mapped));
+                }
+                #[cfg(target_os = "windows")]
+                UserEvent::RestartWslDone(res) => effects.extend(shell.on_restart_wsl_done(res)),
+                #[cfg(target_os = "windows")]
+                UserEvent::SmokeIpc(_) | UserEvent::SmokeTimeout => {}
+            },
+            _ => {}
+        }
+
+        for effect in effects {
+            match effect {
+                ShellEffect::Log(line) => ctx.logger.log(&line),
+                ShellEffect::EvalSplash(js) => {
+                    if let Some(wv) = &webview {
+                        let _ = wv.evaluate_script(&js);
+                    }
+                }
+                ShellEffect::LoadSplashHtml(html) => {
+                    if let Some(wv) = &webview {
+                        let _ = wv.load_html(html);
+                    }
+                }
+                ShellEffect::LoadUrl(url) => {
+                    if let Some(wv) = &webview {
+                        let _ = wv.load_url(&url);
+                    }
+                }
+                ShellEffect::ReloadWebview => {
+                    if let Some(wv) = &webview {
+                        reload_webview(wv);
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                ShellEffect::SetZoom(zoom) => {
+                    if let Some(wv) = &webview {
+                        let _ = wv.zoom(zoom);
+                    }
+                }
+                ShellEffect::OpenBrowserApp(_url) => {
+                    #[cfg(target_os = "windows")]
+                    host.on_open_browser_app(&_url);
+                }
+                ShellEffect::OpenExternal(url) => {
+                    let _ = url_policy::open_external(&url);
+                }
+                ShellEffect::RevealLogs => reveal(&logs_dir),
+                ShellEffect::CopyDiagnostics { app_url, wsl_kind } => {
+                    let port = app_url
+                        .as_deref()
+                        .and_then(url_policy::split_http_url)
+                        .map(|p| p.port);
+                    write_and_reveal_diagnostics(
+                        &DiagnosticsInfo {
+                            logs_dir: &logs_dir,
+                            shell_version: env!("CARGO_PKG_VERSION"),
+                            server_version: Some(&ctx.server_version),
+                            webview_version: ctx.webview_version.as_deref(),
+                            wsl_kind: wsl_kind.as_deref(),
+                            port,
+                        },
+                        &ctx.logger,
+                    );
+                }
+                ShellEffect::ShowWindow => show_window(&window),
+                ShellEffect::HideWindow => window.set_visible(false),
+                ShellEffect::ShowMessageBox { title: _t, detail: _d } => {
+                    #[cfg(target_os = "windows")]
+                    host.on_message_box(&_t, &_d);
+                }
+                ShellEffect::SaveWindowState { zoom, fallback } => {
+                    let state = capture_window_state(&window, zoom, &fallback);
+                    let _ = window_state::save(&ctx.config.data_dir, &state);
+                    shell.update_saved_fallback(state);
+                }
+                ShellEffect::SetNavOrigin(url) => ctx.policy.set_app_url(&url),
+                ShellEffect::StartWatchdog { host: wh, port } => {
+                    let expected = HealthIdentity::expected(ctx.server_version.clone(), None);
+                    watchdog = Some(start_health_watchdog(
+                        &wh,
+                        port,
+                        expected,
+                        ctx.proxy.clone(),
+                    ));
+                }
+                ShellEffect::StopWatchdog => {
+                    watchdog.take();
+                }
+                ShellEffect::StartBackend { generation } => {
+                    host.on_start_backend(generation, ctx.proxy.clone());
+                }
+                ShellEffect::StartEnableWsl => {
+                    #[cfg(target_os = "windows")]
+                    host.on_enable_wsl(ctx.proxy.clone());
+                }
+                ShellEffect::StartRestartWsl => {
+                    #[cfg(target_os = "windows")]
+                    host.on_restart_wsl(ctx.proxy.clone());
+                }
+                ShellEffect::MarkStartup(name) => startup_trace::mark(name),
+                ShellEffect::FlushStartupTrace => startup_trace::flush(&ctx.logger),
+                ShellEffect::Quit => {
+                    watchdog.take();
+                    window.set_visible(false);
+                    tray.take();
+                    let state = capture_window_state(
+                        &window,
+                        shell.current_zoom,
+                        &shell.state_fallback,
+                    );
+                    let _ = window_state::save(&ctx.config.data_dir, &state);
+                    if !shutdown_done {
+                        shutdown_done = true;
+                        std::thread::spawn(|| {
+                            std::thread::sleep(Duration::from_secs(8));
+                            std::process::exit(0);
+                        });
+                        host.on_shutdown();
+                    }
+                    *control_flow = ControlFlow::Exit;
+                }
+            }
+        }
+
+        if *control_flow != ControlFlow::Exit {
+            *control_flow = match shell.next_control_deadline() {
+                Some(at) => ControlFlow::WaitUntil(at),
+                None => ControlFlow::Wait,
+            };
+        }
+    })
 }

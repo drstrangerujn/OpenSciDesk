@@ -19,6 +19,12 @@ from typing import Any, Callable, Iterable
 
 _SCOPES = frozenset({"global", "project", "session"})
 
+#: Scope precedence for one capability, highest wins.
+_PRECEDENCE = {"global": 1, "project": 2, "session": 3}
+
+#: Names per snapshot query. SQLite allowed 999 bound values before 3.32.
+_SNAPSHOT_CHUNK = 500
+
 
 def _normalized(value: str) -> str:
     value = str(value or "").strip()
@@ -180,16 +186,58 @@ class CapabilityStateRepository:
         been toggled are represented truthfully with ``scope='default'``.
         """
 
-        return {
-            str(name): self.resolve(
-                kind,
-                str(name),
-                project_id=project_id,
-                session_id=session_id,
-                default=default,
-            )
-            for name in names
-        }
+        requested = [str(name) for name in names]
+        kind = str(kind or "").strip().lower()
+        normalized = {name: _normalized(name) for name in requested}
+        clauses = ["(scope='global' AND scope_id='')"]
+        scope_params: list[Any] = []
+        if project_id:
+            clauses.append("(scope='project' AND scope_id=?)")
+            scope_params.append(str(project_id))
+        if session_id:
+            clauses.append("(scope='session' AND scope_id=?)")
+            scope_params.append(str(session_id))
+        scopes = " OR ".join(clauses)
+        wanted = list(dict.fromkeys(normalized.values()))
+        effective: dict[str, sqlite3.Row] = {}
+        with self._lock:
+            # By name through the primary key, so rows other sessions stored
+            # for the same kind are never visited.
+            for start in range(0, len(wanted), _SNAPSHOT_CHUNK):
+                chunk = wanted[start : start + _SNAPSHOT_CHUNK]
+                rows = self._connection.execute(
+                    "SELECT normalized_name,kind,name,scope,scope_id,enabled,"
+                    "metadata,created_at,updated_at FROM capability_states "
+                    f"WHERE kind=? AND normalized_name IN ({','.join('?' * len(chunk))})"
+                    f" AND ({scopes})",
+                    (kind, *chunk, *scope_params),
+                ).fetchall()
+                for row in rows:
+                    current = effective.get(row["normalized_name"])
+                    if (
+                        current is None
+                        or _PRECEDENCE[row["scope"]] > _PRECEDENCE[current["scope"]]
+                    ):
+                        effective[row["normalized_name"]] = row
+        output: dict[str, dict] = {}
+        for name in requested:
+            row = effective.get(normalized[name])
+            if row is None:
+                output[name] = {
+                    "kind": kind,
+                    "name": name,
+                    "enabled": bool(default),
+                    "scope": "default",
+                    "scope_id": "",
+                    "metadata": {},
+                }
+                continue
+            result = dict(row)
+            del result["normalized_name"]
+            result["enabled"] = bool(result["enabled"])
+            result["metadata"] = _decode_json(result.get("metadata"), {})
+            output[name] = result
+        return output
 
     def explicit_states(
         self,

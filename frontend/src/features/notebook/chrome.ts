@@ -39,7 +39,7 @@ export function iconEl(name: string, size: number): HTMLElement {
  * One binary-output heuristic for the whole workbench: the Files viewer and
  * the Notebook must agree on what a protein or DNA sequence is.
  */
-export { looksBinary } from "../artifacts/api";
+export { growingOutputJudge, looksBinary } from "../artifacts/api";
 
 /** app.js:10480-10481 */
 export function stripAnsi(s: unknown): string {

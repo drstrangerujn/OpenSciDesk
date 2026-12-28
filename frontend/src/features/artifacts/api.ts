@@ -180,6 +180,8 @@ export function bytes(b: number | null | undefined): string {
   return (b / 1048576).toFixed(1) + " MB";
 }
 
+/** Characters `controlDense` samples. */
+const CONTROL_SAMPLE = 4096;
 /** Shortest unbroken `[A-Za-z0-9+/=]` run that can be an encoded blob. */
 const BLOB_RUN = 1200;
 /** Consecutive `\xNN` escapes that make an escape dump. */
@@ -214,21 +216,31 @@ function isHexDigit(c: number): boolean {
  * at 1% or more of its length; a dump of zero bytes ("AAAA...") stays text,
  * as a poly-A tract must.
  */
-function encodedSpan(s: string): boolean {
-  const end = Math.min(s.length, BINARY_SCAN_LIMIT);
-  let run = 0;
-  let upper = false;
-  let lower = false;
-  let marks = 0;
-  let escapes = 0;
-  let escapeEnd = -1;
-  for (let i = 0; i <= end; i++) {
-    const c = i < end ? s.charCodeAt(i) : -1;
+type SpanScan = {
+  /** Characters consumed so far. */
+  at: number;
+  run: number;
+  upper: boolean;
+  lower: boolean;
+  marks: number;
+  escapes: number;
+  escapeEnd: number;
+};
+
+function newSpanScan(): SpanScan {
+  return { at: 0, run: 0, upper: false, lower: false, marks: 0, escapes: 0, escapeEnd: -1 };
+}
+
+/** Advance `scan` to `to`, or return true at the first blob or escape dump. */
+function scanSpan(s: string, scan: SpanScan, to: number): boolean {
+  let { run, upper, lower, marks, escapes, escapeEnd } = scan;
+  for (let i = scan.at; i < to; i++) {
+    const c = s.charCodeAt(i);
     if (c >= 97 && c <= 122) lower = true;
     else if (c >= 65 && c <= 90) upper = true;
     else if ((c >= 48 && c <= 57) || c === 43 || c === 47) marks++;
     else if (c !== 61) {
-      if (run >= BLOB_RUN && upper && lower && marks * 100 >= run) return true;
+      if (isBlobRun(run, upper, lower, marks)) return true;
       run = 0;
       upper = lower = false;
       marks = 0;
@@ -241,7 +253,25 @@ function encodedSpan(s: string): boolean {
     }
     run++;
   }
+  scan.at = Math.max(scan.at, to);
+  scan.run = run;
+  scan.upper = upper;
+  scan.lower = lower;
+  scan.marks = marks;
+  scan.escapes = escapes;
+  scan.escapeEnd = escapeEnd;
   return false;
+}
+
+function isBlobRun(run: number, upper: boolean, lower: boolean, marks: number): boolean {
+  return run >= BLOB_RUN && upper && lower && marks * 100 >= run;
+}
+
+/** Whether `s` holds such a span, given the part `scan` already consumed. */
+function encodedSpan(s: string, scan: SpanScan = newSpanScan()): boolean {
+  if (scanSpan(s, scan, Math.min(s.length, BINARY_SCAN_LIMIT))) return true;
+  // The end of the window closes the run that reaches it.
+  return isBlobRun(scan.run, scan.upper, scan.lower, scan.marks);
 }
 
 /**
@@ -250,7 +280,7 @@ function encodedSpan(s: string): boolean {
  * whole test for JSON, whose long string values look like encoded blobs.
  */
 export function controlDense(text: string): boolean {
-  const sample = text.slice(0, 4096);
+  const sample = text.slice(0, CONTROL_SAMPLE);
   let ctrl = 0;
   for (let i = 0; i < sample.length; i++) {
     const c = sample.charCodeAt(i);
@@ -267,6 +297,37 @@ export function controlDense(text: string): boolean {
 export function looksBinary(s: string | null | undefined): boolean {
   if (!s) return false;
   return controlDense(s) || encodedSpan(s);
+}
+
+/**
+ * `looksBinary` for one output that only grows: same answer, but each call
+ * examines the added characters instead of the whole output, which a printing
+ * cell repaints after every chunk. A shorter text starts over.
+ */
+export function growingOutputJudge(): (s: string) => boolean {
+  let scan = newSpanScan();
+  let found = false;
+  let head: boolean | null = null;
+  let length = 0;
+  return (s) => {
+    if (s.length < length) {
+      scan = newSpanScan();
+      found = false;
+      head = null;
+    }
+    length = s.length;
+    if (!s) return false;
+    // `controlDense` reads the first 4 KiB, which later output cannot change.
+    const dense = head ?? controlDense(s);
+    if (s.length >= CONTROL_SAMPLE) head = dense;
+    if (!found) {
+      // An escape is four characters, so the last three are not settled yet:
+      // consume up to them, then judge the rest on a copy.
+      const settled = Math.min(s.length - 3, BINARY_SCAN_LIMIT);
+      found = settled > scan.at && scanSpan(s, scan, settled);
+    }
+    return dense || found || encodedSpan(s, { ...scan });
+  };
 }
 
 /** The element helper for this lane and islands/dom.ts. */

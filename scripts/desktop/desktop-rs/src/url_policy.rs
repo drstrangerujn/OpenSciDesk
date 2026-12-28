@@ -38,9 +38,17 @@ fn strip_tabs_newlines(url: &str) -> String {
         .collect()
 }
 
+fn has_disallowed_control(url: &str) -> bool {
+    url.chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+}
+
 /// Split an absolute `http`/`https` URL. Returns `None` for other schemes or
 /// malformed authorities (empty host, invalid port).
 pub fn split_http_url(url: &str) -> Option<HttpUrlParts> {
+    if has_disallowed_control(url) {
+        return None;
+    }
     let cleaned = strip_tabs_newlines(url);
     let url = cleaned.trim();
     let scheme = url_scheme(url)?;
@@ -85,6 +93,15 @@ pub fn split_http_url(url: &str) -> Option<HttpUrlParts> {
         port,
         rest,
     })
+}
+
+/// True when `a` and `b` are absolute `http(s)` URLs with the same scheme, host and port.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+pub fn is_same_origin(a: &str, b: &str) -> bool {
+    let (Some(a), Some(b)) = (split_http_url(a), split_http_url(b)) else {
+        return false;
+    };
+    a.scheme == b.scheme && a.port == b.port && a.host.eq_ignore_ascii_case(&b.host)
 }
 
 /// True when `url` must open outside the WebView.
@@ -135,6 +152,9 @@ fn parse_external_schemes(spec: &str) -> Vec<String> {
 /// Strict external-opener allowlist: `https`, `http`, `mailto` and any extra
 /// schemes explicitly configured via `OPENSCIDESK_EXTERNAL_SCHEMES`.
 pub fn is_safe_to_open_externally_with(url: &str, extra_schemes: &[String]) -> bool {
+    if has_disallowed_control(url) {
+        return false;
+    }
     let cleaned = strip_tabs_newlines(url);
     let url = cleaned.trim();
     // Network shares such as `\\host\share` have no scheme and must not be
@@ -179,7 +199,7 @@ impl OpenRateLimiter {
     }
 
     pub fn allow_at(&self, now: Instant) -> bool {
-        let mut opens = self.opens.lock().unwrap();
+        let mut opens = crate::config::lock_unpoisoned(&self.opens);
         while let Some(front) = opens.front().copied() {
             if now.saturating_duration_since(front) >= self.window {
                 opens.pop_front();
@@ -223,7 +243,9 @@ pub fn url_host(host: &str) -> String {
 pub fn extract_http_url(output: &str) -> Option<String> {
     output
         .split_whitespace()
-        .map(|token| token.trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>' | ',')))
+        .map(|token| {
+            token.trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>' | ',' | '(' | ')' | '[' | ']'))
+        })
         .find(|token| split_http_url(token).is_some())
         .map(str::to_string)
 }
@@ -358,6 +380,8 @@ mod tests {
             HOSTS,
             8760
         ));
+        assert!(split_http_url("http://127.0.0.1:8760/\x00evil").is_none());
+        assert!(!is_safe_to_open_externally_with("https://example.org/\x1b[31m", &[]));
     }
 
     #[test]
@@ -381,7 +405,32 @@ mod tests {
             extract_http_url("OpenSciDesk running at\n  http://127.0.0.1:8760/?token=x\n").as_deref(),
             Some("http://127.0.0.1:8760/?token=x")
         );
+        assert_eq!(
+            extract_http_url("open (http://127.0.0.1:8760/?token=y) [ready]").as_deref(),
+            Some("http://127.0.0.1:8760/?token=y")
+        );
         assert_eq!(extract_http_url("not running"), None);
         assert_eq!(url_host("127.0.0.1"), "127.0.0.1");
+    }
+
+    #[test]
+    fn same_origin_matches_across_redirects_and_queries() {
+        assert!(is_same_origin(
+            "http://127.0.0.1:8760/",
+            "http://127.0.0.1:8760/?token=abc"
+        ));
+        assert!(is_same_origin(
+            "http://LOCALHOST:8760/app/chat",
+            "http://localhost:8760/?token=abc"
+        ));
+        assert!(!is_same_origin(
+            "http://127.0.0.1:8761/",
+            "http://127.0.0.1:8760/"
+        ));
+        assert!(!is_same_origin(
+            "http://localhost:8760/",
+            "http://127.0.0.1:8760/"
+        ));
+        assert!(!is_same_origin("about:blank", "http://127.0.0.1:8760/"));
     }
 }

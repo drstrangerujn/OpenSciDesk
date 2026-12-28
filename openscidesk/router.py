@@ -122,6 +122,43 @@ def handle(
             store,
             runner,
         )
+    if sub.startswith("/osd/usage/"):
+        from openscidesk import usage_stats
+
+        return usage_stats.handle(
+            handler,
+            method,
+            sub.removeprefix("/osd/usage"),
+            query,
+            cfg,
+            store,
+            runner,
+        )
+    if sub.startswith("/osd/lab-profile/"):
+        from openscidesk import lab_profile
+
+        return lab_profile.handle(
+            handler,
+            method,
+            sub.removeprefix("/osd/lab-profile"),
+            query,
+            cfg,
+            store,
+            runner,
+        )
+    if sub == "/osd/doctor" or sub.startswith("/osd/doctor/"):
+        from openscidesk import env_doctor
+
+        rest = "/doctor" if sub == "/osd/doctor" else sub.removeprefix("/osd/doctor")
+        return env_doctor.handle(
+            handler,
+            method,
+            rest,
+            query,
+            cfg,
+            store,
+            runner,
+        )
 
     prefix, slash, rest = sub.removeprefix("/osd/").partition("/")
     pkg = _PACKAGES.get(prefix)

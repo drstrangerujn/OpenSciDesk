@@ -813,9 +813,14 @@ class EvidenceMemory:
                         else " OR ".join(f'"{term}"' for term in terms)
                     )
                 if match:
+                    # ``LIMIT -1`` keeps every hit but stops SQLite flattening the
+                    # subquery into the outer join. Flattened, the whole MATCH is
+                    # rescanned for each memory row (quadratic in the archive);
+                    # unflattened, it runs once and is probed by an automatic index.
                     join = (
-                        " LEFT JOIN (SELECT rowid,rank AS score FROM osd_memory_text "
-                        " WHERE osd_memory_text MATCH ?) AS hit ON hit.rowid=m.id "
+                        " LEFT JOIN (SELECT rowid AS memory_id,rank AS score"
+                        " FROM osd_memory_text WHERE osd_memory_text MATCH ? LIMIT -1)"
+                        " AS hit ON hit.memory_id=m.id "
                     )
                     args.append(match)
                     rank = "coalesce(hit.score,0)"

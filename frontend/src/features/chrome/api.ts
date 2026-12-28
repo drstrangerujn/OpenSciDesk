@@ -3,6 +3,8 @@
  * Lives in this lane so upload / notes / palette do not wait on a shared client.
  */
 
+import { fetchWithTimeout } from "../../lib/http";
+
 export const API = "/api/v1";
 
 export class ApiError extends Error {
@@ -28,14 +30,14 @@ export function apiErrorText(e: unknown): string {
   return err && err.requestId ? `${msg} [${err.requestId}]` : msg;
 }
 
-export async function api(path: string, opts: RequestInit = {}): Promise<unknown> {
+export async function api(path: string, opts: RequestInit = {}, timeoutMs?: number): Promise<unknown> {
   if (typeof path !== "string" || path[0] !== "/" || path[1] === "/") {
     throw new Error("invalid api path");
   }
-  const r = await fetch(API + path, {
+  const r = await fetchWithTimeout(API + path, {
     headers: { "content-type": "application/json" },
     ...opts,
-  });
+  }, timeoutMs);
   const text = await r.text();
   let parsed: unknown = null;
   try {

@@ -846,9 +846,11 @@ class _BranchStore:
         self,
         get_branch: Callable[[str], dict[str, Any] | None],
         get_checkpoint: Callable[[str], dict[str, Any] | None],
+        get_checkpoint_link: Callable[[str], dict[str, Any] | None] | None = None,
     ) -> None:
         self._get_branch = get_branch
         self._get_checkpoint = get_checkpoint
+        self.get_session_checkpoint_link = get_checkpoint_link or get_checkpoint
 
     def get_session_branch(self, branch_id: str) -> dict[str, Any] | None:
         return self._get_branch(branch_id)
@@ -868,6 +870,7 @@ class AutoModeRepository:
         clock_ms: Callable[[], int],
         get_branch: Callable[[str], dict[str, Any] | None] | None = None,
         get_checkpoint: Callable[[str], dict[str, Any] | None] | None = None,
+        get_checkpoint_link: Callable[[str], dict[str, Any] | None] | None = None,
         checkpoint_is_restorable: Callable[[str], bool] | None = None,
         get_action_group: Callable[[str], Mapping[str, Any] | None] | None = None,
     ) -> None:
@@ -876,6 +879,7 @@ class AutoModeRepository:
         self._clock_ms = clock_ms
         self._get_branch = get_branch
         self._get_checkpoint = get_checkpoint
+        self._get_checkpoint_link = get_checkpoint_link
         self._checkpoint_is_restorable = checkpoint_is_restorable
         self._get_action_group = get_action_group
 
@@ -4804,7 +4808,11 @@ class AutoModeRepository:
             else:
                 projected = list(
                     project_branch_records(
-                        _BranchStore(self._get_branch, self._get_checkpoint),
+                        _BranchStore(
+                            self._get_branch,
+                            self._get_checkpoint,
+                            self._get_checkpoint_link,
+                        ),
                         root_frame_id,
                         branch_id,
                         list_local=local,

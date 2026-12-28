@@ -23,6 +23,7 @@ import sqlite3
 import stat
 import tempfile
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
@@ -85,6 +86,13 @@ CREATE INDEX IF NOT EXISTS ix_snapshot_operation_branch
     ON snapshot_operations(root_frame_id, branch_id, created_at);
 """
 
+#: Separate because an older session_checkpoints gains these columns first.
+CHECKPOINT_SOURCE_INDEX = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS ux_session_checkpoint_source "
+    "ON session_checkpoints(root_frame_id,source_kind,source_id) "
+    "WHERE source_kind IS NOT NULL AND source_id IS NOT NULL"
+)
+
 
 _DEFAULT_EXCLUDED_DIRS = frozenset(
     {".git", ".openai4s", ".venv", "__pycache__", "node_modules"}
@@ -124,8 +132,33 @@ def _canonical_json(value: Any) -> bytes:
     ).encode("utf-8")
 
 
-def _read_regular_no_follow(path: Path, expected: os.stat_result) -> bytes:
-    """Read the exact file `lstat` described, or raise.
+#: Below this, reading a file costs about as much as proving it unchanged.
+_REUSE_MIN_BYTES = 64 << 10
+#: How long a file must have been left alone before it is remembered. Two writes
+#: within one clock tick of the filesystem leave identical times, so a recent
+#: file is read every time. A minute, rather than a second or two, also lets the
+#: system write the file out by itself (Linux does within about 35 seconds), so
+#: that the flush below never makes a Cell wait for a large new output.
+_REUSE_MIN_AGE_NS = 60_000_000_000
+_REUSE_MAX_FILES = 20_000
+
+#: Device, inode, size, mtime and ctime. The kernel sets ctime on every change
+#: to a file, and a program cannot set it back.
+_FileIdentity = tuple[int, int, int, int, int]
+
+
+def _identity(info: os.stat_result) -> _FileIdentity:
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+def _open_regular_no_follow(path: Path, expected: os.stat_result) -> int:
+    """Open the exact file `lstat` described, or raise.
 
     `lstat` proves the entry was a regular file at that instant; a plain
     `read_bytes()` then follows whatever the name points at *now*. A child
@@ -146,15 +179,43 @@ def _read_regular_no_follow(path: Path, expected: os.stat_result) -> bytes:
             raise OSError(errno.EINVAL, f"not a regular file: {path}")
         if (actual.st_ino, actual.st_dev) != (expected.st_ino, expected.st_dev):
             raise OSError(errno.ESTALE, f"file replaced between stat and read: {path}")
-        chunks: list[bytes] = []
-        while True:
-            chunk = os.read(fd, 1 << 20)
-            if not chunk:
-                break
-            chunks.append(chunk)
-        return b"".join(chunks)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_all(fd: int) -> bytes:
+    chunks: list[bytes] = []
+    while True:
+        chunk = os.read(fd, 1 << 20)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _read_regular_no_follow(path: Path, expected: os.stat_result) -> bytes:
+    """Read the exact file `lstat` described, or raise."""
+
+    fd = _open_regular_no_follow(path, expected)
+    try:
+        return _read_all(fd)
     finally:
         os.close(fd)
+
+
+def _digest_file(fd: int, *, limit: int) -> tuple[str, int]:
+    """SHA-256 and size, read through one small buffer and not past ``limit``."""
+
+    digest = hashlib.sha256()
+    buffer = memoryview(bytearray(256 << 10))
+    size = 0
+    with os.fdopen(os.dup(fd), "rb", buffering=0) as handle:
+        while size <= limit and (count := handle.readinto(buffer)):
+            digest.update(buffer[:count])
+            size += count
+    return digest.hexdigest(), size
 
 
 def _digest(data: bytes) -> str:
@@ -194,13 +255,26 @@ def _is_secret(relative: str) -> bool:
 class WorkspaceCAS:
     """Immutable blob/tree storage with conflict-aware materialization."""
 
-    def __init__(self, root: str | Path, *, max_file_bytes: int = 64 << 20) -> None:
+    def __init__(
+        self,
+        root: str | Path,
+        *,
+        max_file_bytes: int = 64 << 20,
+        metadata_is_reliable: Callable[[Path], bool] | None = None,
+    ) -> None:
+        """``metadata_is_reliable`` says whether, for a workspace directory, an
+        unchanged ctime proves unchanged bytes. Without it every capture reads
+        every file.
+        """
+
         if max_file_bytes < 1:
             raise ValueError("max_file_bytes must be positive")
         self.root = Path(root).expanduser().resolve()
         self.blobs_dir = self.root / "blobs"
         self.trees_dir = self.root / "trees"
         self.max_file_bytes = int(max_file_bytes)
+        self._metadata_is_reliable = metadata_is_reliable
+        self._captured: dict[str, tuple[_FileIdentity, str]] = {}
         self._lock = threading.RLock()
         self.blobs_dir.mkdir(parents=True, exist_ok=True)
         self.trees_dir.mkdir(parents=True, exist_ok=True)
@@ -223,21 +297,39 @@ class WorkspaceCAS:
         workspace: str | Path,
         *,
         exclude: Iterable[str] = (),
+        reuse_unchanged: bool = True,
     ) -> WorkspaceTree:
+        """Snapshot a workspace.
+
+        ``reuse_unchanged=False`` reads every file even where the metadata
+        would prove it unchanged since the last capture.
+        """
+
         with self._lock:
-            return self._capture_locked(workspace, exclude=exclude)
+            return self._capture_locked(
+                workspace, exclude=exclude, reuse_unchanged=reuse_unchanged
+            )
 
     def _capture_locked(
         self,
         workspace: str | Path,
         *,
         exclude: Iterable[str] = (),
+        reuse_unchanged: bool = True,
     ) -> WorkspaceTree:
         """Capture regular non-secret files without following symlinks."""
 
         base = Path(workspace).expanduser().resolve()
         if not base.is_dir():
             raise ValueError(f"workspace is not a directory: {base}")
+        # Another filesystem mounted inside the workspace was not asked about.
+        reuse_device = (
+            base.stat().st_dev
+            if reuse_unchanged
+            and self._metadata_is_reliable is not None
+            and self._metadata_is_reliable(base)
+            else None
+        )
         extra = {_safe_relative(item).rstrip("/") for item in exclude}
         entries: list[TreeEntry] = []
         skipped: list[dict[str, str]] = []
@@ -280,27 +372,93 @@ class WorkspaceCAS:
                     skipped.append({"path": relative, "reason": "too_large"})
                     continue
                 try:
-                    data = _read_regular_no_follow(path, info)
+                    blob, size = self._capture_file(
+                        path,
+                        info,
+                        reuse=info.st_dev == reuse_device,
+                    )
                 except OSError as error:
                     skipped.append({"path": relative, "reason": f"read: {error}"})
                     continue
                 # A file that grew past the bound between stat and read is not
                 # silently admitted.
-                if len(data) > self.max_file_bytes:
+                if blob is None:
                     skipped.append({"path": relative, "reason": "too_large"})
                     continue
-                blob = self.put_blob(data)
                 entries.append(
                     {
                         "path": _safe_relative(relative),
                         "blob": blob,
-                        "size": len(data),
+                        "size": size,
                         "mode": stat.S_IMODE(info.st_mode),
                     }
                 )
         entries.sort(key=lambda item: item["path"])
         skipped.sort(key=lambda item: (item["path"], item["reason"]))
         return self.put_tree(entries, skipped=skipped)
+
+    def _capture_file(
+        self, path: Path, info: os.stat_result, *, reuse: bool
+    ) -> tuple[str | None, int]:
+        """Store one file and return its blob, or None if it is now too large.
+
+        A checkpoint follows every message and Cell, so re-reading unchanged
+        data files each time would dominate a session that has large ones.
+        """
+
+        if info.st_size < _REUSE_MIN_BYTES:
+            data = _read_regular_no_follow(path, info)
+            if len(data) > self.max_file_bytes:
+                return None, len(data)
+            return self.put_blob(data), len(data)
+        # A recent file is read as it always was, and not flushed.
+        reuse = reuse and time.time_ns() - info.st_ctime_ns > _REUSE_MIN_AGE_NS
+        fd = _open_regular_no_follow(path, info)
+        try:
+            key = str(path)
+            if reuse:
+                try:
+                    # Writes through a memory mapping reach the ctime only when
+                    # the page is next written after being flushed.
+                    os.fsync(fd)
+                except OSError:
+                    reuse = False
+            before = _identity(os.fstat(fd))
+            if reuse:
+                known = self._captured.get(key)
+                if (
+                    known is not None
+                    and known[0] == before
+                    and self._blob_path(known[1]).is_file()
+                ):
+                    return known[1], before[2]
+            if before[2] > self.max_file_bytes:
+                return None, before[2]
+            blob, size = _digest_file(fd, limit=self.max_file_bytes)
+            if size <= self.max_file_bytes and not self._blob_path(blob).is_file():
+                os.lseek(fd, 0, os.SEEK_SET)
+                data = _read_all(fd)
+                size = len(data)
+                if size <= self.max_file_bytes:
+                    # Names the bytes it stores, should they have just changed.
+                    blob = self.put_blob(data)
+            if size > self.max_file_bytes:
+                return None, size
+            settled = (
+                reuse
+                and size == before[2]
+                and _identity(os.fstat(fd)) == before
+                and time.time_ns() - before[4] > _REUSE_MIN_AGE_NS
+            )
+        finally:
+            os.close(fd)
+        if settled:
+            if len(self._captured) >= _REUSE_MAX_FILES:
+                self._captured.clear()
+            self._captured[key] = (before, blob)
+        else:
+            self._captured.pop(key, None)
+        return blob, size
 
     def release_trees(
         self,
@@ -529,7 +687,8 @@ class WorkspaceCAS:
             if baseline_tree_id is not None
             else {}
         )
-        current_tree = self.capture(workspace)
+        # A restore overwrites files, so what it compares is always read.
+        current_tree = self.capture(workspace, reuse_unchanged=False)
         current = self._entry_map(current_tree)
         writes: list[dict[str, Any]] = []
         deletes: list[str] = []
@@ -846,11 +1005,7 @@ class SessionSnapshotRepository:
                 self._connection.execute(
                     f"ALTER TABLE session_checkpoints ADD COLUMN {name} {declaration}"
                 )
-        self._connection.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS ux_session_checkpoint_source "
-            "ON session_checkpoints(root_frame_id,source_kind,source_id) "
-            "WHERE source_kind IS NOT NULL AND source_id IS NOT NULL"
-        )
+        self._connection.execute(CHECKPOINT_SOURCE_INDEX)
 
     def ensure_branch(
         self,
@@ -1079,6 +1234,28 @@ class SessionSnapshotRepository:
                 (checkpoint_id,),
             ).fetchone()
         return self._decode_checkpoint(row) if row else None
+
+    def get_checkpoint_link(self, checkpoint_id: str) -> dict[str, Any] | None:
+        """The parts of a checkpoint that place it in its branch's history.
+
+        ``metadata`` is decoded only for a checkpoint that redirects history;
+        for any other it is returned empty. The recovery recipe and the rest of
+        the captured state, which grow with the session, are not read.
+        """
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT checkpoint_id,root_frame_id,branch_id,parent_checkpoint_id,"
+                "action_cursor,message_cursor,cell_cursor,auto_event_cursor,metadata "
+                "FROM session_checkpoints WHERE checkpoint_id=?",
+                (checkpoint_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        link = dict(row)
+        raw = link["metadata"] or ""
+        redirects = '"history_projection"' in raw or '"reverted_to"' in raw
+        link["metadata"] = self._load(raw, {}) if redirects else {}
+        return link
 
     def get_checkpoint_for_source(
         self,

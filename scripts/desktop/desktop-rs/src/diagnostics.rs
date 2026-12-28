@@ -1,7 +1,11 @@
 //! Redacted diagnostics bundle written to `logs/diagnostics.txt`.
 
 use crate::logging;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+
+const TAIL_WINDOW_BYTES: u64 = 64 * 1024;
 
 /// Inputs for a diagnostics report.
 pub struct DiagnosticsInfo<'a> {
@@ -14,11 +18,23 @@ pub struct DiagnosticsInfo<'a> {
 }
 
 fn tail_lines(path: &Path, max_lines: usize) -> Vec<String> {
-    let Ok(bytes) = std::fs::read(path) else {
+    let Ok(mut file) = File::open(path) else {
         return Vec::new();
     };
-    let slice = if bytes.len() > 64 * 1024 {
-        &bytes[bytes.len() - 64 * 1024..]
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let seeked = len > TAIL_WINDOW_BYTES;
+    if seeked && file.seek(SeekFrom::End(-(TAIL_WINDOW_BYTES as i64))).is_err() {
+        return Vec::new();
+    }
+    let mut bytes = Vec::with_capacity(len.min(TAIL_WINDOW_BYTES) as usize);
+    if file.take(TAIL_WINDOW_BYTES).read_to_end(&mut bytes).is_err() {
+        return Vec::new();
+    }
+    let slice = if seeked {
+        match bytes.iter().position(|&b| b == b'\n') {
+            Some(pos) => &bytes[pos + 1..],
+            None => &bytes[..],
+        }
     } else {
         &bytes[..]
     };
@@ -100,5 +116,25 @@ mod tests {
         assert!(text.contains("http://127.0.0.1:8760/"));
         assert!(!text.contains("token=secret"));
         assert!(!text.contains("u:p@"));
+    }
+
+    #[test]
+    fn tail_lines_seeks_large_files_without_splitting_lines() {
+        let tmp = TempDir::new("diag-large");
+        let path = tmp.path().join("big.log");
+        let mut content = String::new();
+        for i in 0..4000 {
+            content.push_str(&format!(
+                "line-{i:04} padding-padding-padding-padding-padding token=sec{i}\n"
+            ));
+        }
+        assert!(content.len() > 200 * 1024);
+        std::fs::write(&path, &content).unwrap();
+        let lines = tail_lines(&path, 5);
+        assert_eq!(lines.len(), 5);
+        assert!(lines[0].starts_with("line-3995 "));
+        assert!(lines[4].starts_with("line-3999 "));
+        assert!(lines.iter().all(|l| !l.contains("sec399")));
+        assert!(lines.iter().all(|l| l.contains("token=***")));
     }
 }

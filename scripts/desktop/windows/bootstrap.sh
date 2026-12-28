@@ -5,7 +5,7 @@ set -eu
 
 ACTION="${1:-}"
 if [ -z "$ACTION" ]; then
-  echo "usage: bootstrap.sh <preflight|install|serve|cli> ..." >&2
+  echo "usage: bootstrap.sh <preflight|install|prepare-launch|fast-url|probe-local|serve|cli> ..." >&2
   exit 2
 fi
 shift
@@ -167,7 +167,11 @@ configure_fake_ip_dns() {
         RESOLVER="$(awk '/^[[:space:]]*nameserver[[:space:]]+/ {print $2; exit}' "$RESOLV_CONF")"
       fi
       if is_fake_ip_address "$RESOLVER" && command -v getent >/dev/null 2>&1; then
-        PROBE="$(getent ahostsv4 api.openalex.org 2>/dev/null | awk 'NR == 1 {print $1; exit}')"
+        if command -v timeout >/dev/null 2>&1; then
+          PROBE="$(timeout 2 getent ahostsv4 api.openalex.org 2>/dev/null | awk 'NR == 1 {print $1; exit}')"
+        else
+          PROBE="$(getent ahostsv4 api.openalex.org 2>/dev/null | awk 'NR == 1 {print $1; exit}')"
+        fi
       fi
       if is_fake_ip_address "$RESOLVER" && is_fake_ip_address "$PROBE"; then
         OPENAI4S_ALLOW_FAKE_IP_DNS=1
@@ -254,47 +258,29 @@ select_install() {
   install_cli_link "$SELECTED"
 }
 
-running_app() {
+running_pid() {
   PIDFILE="$DATA_DIR/openai4s.pid"
   [ -r "$PIDFILE" ] || return 0
-  RUNNING_PID="$(cat "$PIDFILE" 2>/dev/null || true)"
-  case "$RUNNING_PID" in ''|*[!0-9]*) return 0 ;; esac
+  CAND_PID="$(cat "$PIDFILE" 2>/dev/null || true)"
+  case "$CAND_PID" in ''|*[!0-9]*) return 0 ;; esac
+  if [ -r "/proc/$CAND_PID/cmdline" ]; then
+    CMDLINE="$(tr '\0' ' ' < "/proc/$CAND_PID/cmdline" 2>/dev/null || true)"
+    case "$CMDLINE" in
+      *python*|*openscidesk*|*openai4s*) printf '%s\n' "$CAND_PID" ;;
+    esac
+  fi
+}
+
+running_app() {
+  RUNNING_PID="$(running_pid)"
+  [ -n "$RUNNING_PID" ] || return 0
   readlink "/proc/$RUNNING_PID/exe" 2>/dev/null || true
 }
 
-prune_installs() {
-  KEEP="$1"
-  IN_USE="$(running_app)"
-  for CANDIDATE in "$APP_ROOT"/OpenSciDesk-*; do
-    [ -d "$CANDIDATE" ] || continue
-    [ "$CANDIDATE" != "$KEEP" ] || continue
-    case "$IN_USE" in "$CANDIDATE"/*) continue ;; esac
-    rm -rf -- "$CANDIDATE"
-  done
-}
-
-case "$ACTION" in
-prepare)
-  if [ "$(id -u)" != 0 ] || ! command -v apt-get >/dev/null 2>&1; then
-    echo "automatic preparation requires a Debian/Ubuntu WSL distribution and root" >&2
-    exit 1
-  fi
-  apt-get update
-  DEBIAN_FRONTEND=noninteractive apt-get install -y bubblewrap openssh-client
-  ;;
-
-preflight)
-  if [ -n "${1:-}" ] && [ "$(uname -m)" != "$1" ]; then
-    echo "this package is for $1, but the WSL distribution uses $(uname -m)" >&2
-    exit 1
-  fi
-  run_preflight
-  ;;
-
-install)
-  TARBALL="${1:?install needs the payload path}"
-  EXPECTED="${2:?install needs the expected sha256}"
-  DIRNAME="${3:?install needs the bundle directory name}"
+run_install() {
+  TARBALL="$1"
+  EXPECTED="$2"
+  DIRNAME="$3"
   case "$DIRNAME" in
     OpenSciDesk-*) ;;
     *) echo "invalid bundle directory name" >&2; exit 1 ;;
@@ -312,8 +298,9 @@ install)
     configure_network "$APP" 0
     select_install "$APP"
     prune_installs "$APP"
+    exec 9>&-
     echo "already-installed $APP"
-    exit 0
+    return 0
   fi
 
   if [ ! -f "$TARBALL" ]; then
@@ -357,9 +344,144 @@ install)
     rm -rf -- "$APP"
   fi
   mv "$STAGED_APP" "$APP"
+  cleanup_install
+  STAGING=""
+  trap - EXIT HUP INT TERM
   select_install "$APP"
   prune_installs "$APP"
+  exec 9>&-
   echo "installed $APP"
+}
+
+is_truthy_sh() {
+  case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+prune_installs() {
+  KEEP="$1"
+  IN_USE="$(running_app)"
+  for CANDIDATE in "$APP_ROOT"/OpenSciDesk-*; do
+    [ -d "$CANDIDATE" ] || continue
+    [ "$CANDIDATE" != "$KEEP" ] || continue
+    case "$IN_USE" in "$CANDIDATE"/*) continue ;; esac
+    rm -rf -- "$CANDIDATE"
+  done
+}
+
+case "$ACTION" in
+prepare)
+  if [ "$(id -u)" != 0 ] || ! command -v apt-get >/dev/null 2>&1; then
+    echo "automatic preparation requires a Debian/Ubuntu WSL distribution and root" >&2
+    exit 1
+  fi
+  apt-get update
+  DEBIAN_FRONTEND=noninteractive apt-get install -y bubblewrap openssh-client
+  ;;
+
+preflight)
+  if [ -n "${1:-}" ] && [ "$(uname -m)" != "$1" ]; then
+    echo "this package is for $1, but the WSL distribution uses $(uname -m)" >&2
+    exit 1
+  fi
+  run_preflight
+  ;;
+
+install)
+  TARBALL="${1:?install needs the payload path}"
+  EXPECTED="${2:?install needs the expected sha256}"
+  DIRNAME="${3:?install needs the bundle directory name}"
+  run_install "$TARBALL" "$EXPECTED" "$DIRNAME"
+  ;;
+
+prepare-launch)
+  ARCH="${1:-}"
+  TARBALL="${2:?prepare-launch needs the payload path}"
+  EXPECTED="${3:?prepare-launch needs the expected sha256}"
+  DIRNAME="${4:?prepare-launch needs the bundle directory name}"
+  if [ -n "$ARCH" ] && [ "$(uname -m)" != "$ARCH" ]; then
+    echo "this package is for $ARCH, but the WSL distribution uses $(uname -m)" >&2
+    exit 1
+  fi
+  run_preflight
+  run_install "$TARBALL" "$EXPECTED" "$DIRNAME"
+  PID="$(running_pid)"
+  if [ -n "$PID" ]; then
+    echo "running-pid=$PID"
+  else
+    echo "running-pid=none"
+  fi
+  ;;
+
+fast-url)
+  DIRNAME="${1:?fast-url needs the bundle directory name}"
+  HOST="${2:-127.0.0.1}"
+  PORT="${3:-8760}"
+  USE_FAST=1
+  if is_truthy_sh "${OPENAI4S_TEAM_MODE:-}"; then
+    USE_FAST=0
+  fi
+  if [ "$USE_FAST" = "1" ] && [ -r "$DATA_DIR/daemon.json" ]; then
+    if grep -Eq '"team_mode"[[:space:]]*:[[:space:]]*true' "$DATA_DIR/daemon.json" 2>/dev/null; then
+      USE_FAST=0
+    fi
+  fi
+  case "$PORT" in
+    ''|*[!0-9]*) USE_FAST=0 ;;
+    *) [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || USE_FAST=0 ;;
+  esac
+  if [ "$USE_FAST" = "1" ] && [ -r "$DATA_DIR/access-token" ]; then
+    TOKEN="$(tr -d '\r\n' < "$DATA_DIR/access-token" 2>/dev/null || true)"
+    case "$TOKEN" in
+      ''|*[!A-Za-z0-9._~-]*) ;;
+      *)
+        case "$HOST" in
+          ''|0.0.0.0) URL_HOST="127.0.0.1" ;;
+          ::|'[::]') URL_HOST="[::1]" ;;
+          \[*\]) URL_HOST="$HOST" ;;
+          *:*) URL_HOST="[$HOST]" ;;
+          *) URL_HOST="$HOST" ;;
+        esac
+        printf 'http://%s:%s/?token=%s\n' "$URL_HOST" "$PORT" "$TOKEN"
+        exit 0
+        ;;
+    esac
+  fi
+  APP="$(resolve_app "$DIRNAME")"
+  if [ ! -x "$APP/bin/openscidesk" ]; then
+    echo "not installed: $APP" >&2
+    exit 1
+  fi
+  export OPENAI4S_DATA_DIR="$DATA_DIR"
+  export OPENSCIDESK_DATA_DIR="$DATA_DIR"
+  exec "$APP/bin/openscidesk" url
+  ;;
+
+probe-local)
+  PORT="${1:?probe-local needs a port}"
+  case "$PORT" in
+    ''|*[!0-9]*) exit 2 ;;
+  esac
+  [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || exit 2
+  HEX_PORT="$(printf '%04X' "$PORT")"
+  FILES=""
+  for F in /proc/net/tcp /proc/net/tcp6; do
+    [ -r "$F" ] && FILES="$FILES $F"
+  done
+  [ -n "$FILES" ] || exit 1
+  # shellcheck disable=SC2086
+  awk -v target=":$HEX_PORT" '
+    FNR > 1 && toupper($4) == "0A" {
+      n = length($2)
+      if (n >= length(target) && toupper(substr($2, n - length(target) + 1)) == target) {
+        found = 1
+        exit 0
+      }
+    }
+    END { exit(found ? 0 : 1) }
+  ' $FILES
   ;;
 
 serve)

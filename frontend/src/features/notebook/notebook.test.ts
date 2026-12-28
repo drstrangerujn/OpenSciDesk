@@ -32,7 +32,7 @@ import { branchState, securityState } from "../../stores/timeline";
 import { activeTab, dock } from "../../stores/ui";
 import { t } from "../../i18n/runtime";
 import { copyFailedText } from "../chrome/clipboard";
-import { LIVE_OUTPUT_CHAR_CAP, LIVE_OUTPUT_TRUNCATION } from "../stream/cap";
+import { appendLiveOutput, LIVE_OUTPUT_CHAR_CAP, LIVE_OUTPUT_TRUNCATION } from "../stream/cap";
 import { registerBuiltinHandlers, setArtifactCreatedSideEffects } from "../ws/handlers";
 import { onEvent, resetWsHandlers } from "../ws/registry";
 import {
@@ -257,6 +257,44 @@ describe("F-14 Notebook", () => {
       nbCellChunk({ producing_cell_id: "c1", chunk_id: 1, chunk: "x" });
       flushRaf(rafs);
       expect(paints).toBe(0);
+    });
+
+    it("builds the same output as the whole-string cap, chunk by chunk", () => {
+      const big = "x".repeat(LIVE_OUTPUT_CHAR_CAP / 4);
+      const runs = [
+        ["a", "", "b\n", "a"],
+        [big, big, big, big.slice(1), "y", "z", "tail"],
+        [big, big, big, big, "", "more"],
+        [big + big, big + big + "over", "more"],
+        ["cell printed" + LIVE_OUTPUT_TRUNCATION, "ignored"],
+        ["marker inside" + LIVE_OUTPUT_TRUNCATION + "a chunk", "ignored"],
+        ["marker in two" + LIVE_OUTPUT_TRUNCATION.slice(0, 9), LIVE_OUTPUT_TRUNCATION.slice(9), "x"],
+      ];
+      runs.forEach((chunks, run) => {
+        const id = "cap" + run;
+        start(id);
+        let expected = "";
+        for (const chunk of chunks) {
+          nbCellChunk({ producing_cell_id: id, chunk });
+          expected = appendLiveOutput(expected, chunk);
+          expect(nbFindCell(id)!.stdout === expected).toBe(true);
+          expect(cellOutput(id).stdout.value === expected).toBe(true);
+        }
+      });
+    });
+
+    it("does not search earlier output again for every chunk", () => {
+      start("c1");
+      const includes = vi.spyOn(String.prototype, "includes");
+      let searched = 0;
+      try {
+        for (let i = 0; i < 200; i++) nbCellChunk({ producing_cell_id: "c1", chunk: "line\n" });
+        searched = includes.mock.contexts.reduce<number>((sum, text) => sum + String(text).length, 0);
+      } finally {
+        includes.mockRestore();
+      }
+      expect(nbFindCell("c1")!.stdout).toBe("line\n".repeat(200));
+      expect(searched).toBeLessThan(200 * 100);
     });
 
     it("caps live output at 1MB", () => {

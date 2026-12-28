@@ -12,9 +12,15 @@ import uuid
 from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
 
-__all__ = ["MCPRegistryError", "MCPRegistryManager", "native_http_config"]
+__all__ = [
+    "MCPRegistryError",
+    "MCPRegistryManager",
+    "native_http_config",
+    "native_stdio_options",
+]
 
 _SETTINGS_KEY = "osd.mcp_servers"
+_DISMISSED_BUILTINS_KEY = "osd.mcp_dismissed_builtins"
 _MEMORY: dict[str, str] = {}
 _SCOPE = "mcp-registry"
 _MASK = "***"
@@ -42,6 +48,29 @@ def native_http_config(store: Any, connector: dict) -> dict | None:
         "timeout": connection.get("timeout"),
         "cache_scope": f"store:{id(store)}",
     }
+
+
+def native_stdio_options(store: Any, connector: dict) -> dict:
+    """Carry registry-owned stdio timeout and cwd into host and gateway calls."""
+    connector_id = str(connector.get("connector_id") or "")
+    if (
+        not connector_id.startswith(_NATIVE_PREFIX)
+        or connector.get("command") == _HTTP_COMMAND
+    ):
+        return {}
+    registry = MCPRegistryManager(store)
+    with registry._lock:
+        rows, _ = registry._record()
+        server_id = connector_id[len(_NATIVE_PREFIX):]
+        for row in rows:
+            if row.get("id") == server_id and row.get("transport") == "stdio":
+                options: dict[str, Any] = {}
+                if row.get("timeout") is not None:
+                    options["timeout"] = float(row["timeout"])
+                if row.get("cwd"):
+                    options["cwd"] = str(row["cwd"])
+                return options
+    return {}
 
 
 def native_tool_policy(store: Any, connector: dict) -> dict:
@@ -468,13 +497,166 @@ class MCPRegistryManager:
             )
             return self._masked(updated)
 
+    def _dismissed_builtins(self) -> set[str]:
+        raw = self._get_setting(_DISMISSED_BUILTINS_KEY)
+        if not raw:
+            return set()
+        try:
+            items = json.loads(raw)
+        except (TypeError, ValueError):
+            return set()
+        if not isinstance(items, list):
+            return set()
+        return {str(item) for item in items if item}
+
+    def _set_dismissed_builtins(self, dismissed: set[str]) -> None:
+        self._set_setting(_DISMISSED_BUILTINS_KEY, json.dumps(sorted(dismissed)))
+
+    def _effective_data_dir(self, data_dir: Any = None) -> str | None:
+        if data_dir:
+            return str(data_dir)
+        db_path = getattr(self._store, "db_path", None) if self._store is not None else None
+        if db_path:
+            from pathlib import Path
+
+            return str(Path(db_path).expanduser().parent)
+        return None
+
+    def ensure_builtin_servers(self, data_dir: Any = None) -> list[str]:
+        """Idempotently register built-in MCP presets unless dismissed by the user."""
+        from openai4s.mcp_protocol import OPENAI4S_PYTHON
+
+        from .presets import BUILTIN_PRESETS, TOOLUNIVERSE_PRESET_ID, detect_tooluniverse_runtime
+
+        resolved_dir = self._effective_data_dir(data_dir)
+        added: list[str] = []
+        with self._lock:
+            rows = self._load()
+            existing_ids = {str(row.get("id") or "") for row in rows}
+            dismissed = self._dismissed_builtins()
+            for preset_id, meta in BUILTIN_PRESETS.items():
+                if preset_id in existing_ids or preset_id in dismissed:
+                    continue
+                if preset_id != TOOLUNIVERSE_PRESET_ID:
+                    continue
+                runtime = detect_tooluniverse_runtime(resolved_dir)
+                command = [
+                    OPENAI4S_PYTHON,
+                    "-m",
+                    "openscidesk.mcp_registry.tooluniverse_launcher",
+                ]
+                if resolved_dir:
+                    command.extend(["--data-dir", resolved_dir])
+                row = self._normalize(
+                    {
+                        "id": preset_id,
+                        "name": meta["name"],
+                        "label": meta["label"],
+                        "description": meta["description"],
+                        "transport": "stdio",
+                        "command": command,
+                        "timeout": meta.get("timeout", 240.0),
+                        "source": "builtin",
+                        "enabled": bool(runtime["ready"]),
+                        "env": {},
+                    }
+                )
+                self._validate(row)
+                rows = [*rows, row]
+                self._save_and_sync(rows, rows[:-1])
+                existing_ids.add(preset_id)
+                added.append(preset_id)
+        return added
+
+    def apply_preset(
+        self,
+        preset_id: str,
+        *,
+        data_dir: Any = None,
+        overrides: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Install or re-enable a built-in MCP preset while preserving user secrets."""
+        from openai4s.mcp_protocol import OPENAI4S_PYTHON
+
+        from .presets import BUILTIN_PRESETS, TOOLUNIVERSE_PRESET_ID, detect_tooluniverse_runtime
+
+        pid = str(preset_id or "").strip().lower()
+        meta = BUILTIN_PRESETS.get(pid)
+        if meta is None or pid != TOOLUNIVERSE_PRESET_ID:
+            raise MCPRegistryError(
+                f"unknown MCP preset {preset_id!r}", code="unknown_preset"
+            )
+        resolved_dir = self._effective_data_dir(data_dir)
+        extra = dict(overrides or {})
+        runtime = detect_tooluniverse_runtime(resolved_dir)
+        command = [
+            OPENAI4S_PYTHON,
+            "-m",
+            "openscidesk.mcp_registry.tooluniverse_launcher",
+        ]
+        if resolved_dir:
+            command.extend(["--data-dir", resolved_dir])
+
+        with self._lock:
+            dismissed = self._dismissed_builtins()
+            if pid in dismissed:
+                dismissed.discard(pid)
+                self._set_dismissed_builtins(dismissed)
+
+            rows = self._load()
+            current = self._find(rows, pid)
+            desired_enabled = bool(
+                extra.get("enabled", True if runtime["ready"] else False)
+            )
+            if current is not None:
+                patch: dict[str, Any] = {
+                    "enabled": desired_enabled,
+                    "command": command,
+                    "timeout": extra.get("timeout", current.get("timeout") or meta.get("timeout", 240.0)),
+                    "source": current.get("source") or "builtin",
+                }
+                if isinstance(extra.get("env"), Mapping):
+                    patch["env"] = dict(extra["env"])
+                if "enabled_tools" in extra:
+                    patch["enabled_tools"] = extra["enabled_tools"]
+                return self.update_server(current["id"], patch)
+
+            env: dict[str, str] = {}
+            if isinstance(extra.get("env"), Mapping):
+                for key, val in self._string_map(extra["env"]).items():
+                    if val != _MASK:
+                        env[key] = val
+            row = self._normalize(
+                {
+                    "id": pid,
+                    "name": meta["name"],
+                    "label": meta["label"],
+                    "description": meta["description"],
+                    "transport": "stdio",
+                    "command": command,
+                    "timeout": extra.get("timeout", meta.get("timeout", 240.0)),
+                    "source": "builtin",
+                    "enabled": desired_enabled,
+                    "env": env,
+                }
+            )
+            self._validate(row)
+            self._save_and_sync([*rows, row], rows)
+            return self._masked(row)
+
     def delete_server(self, server_id: str) -> bool:
+        from .presets import BUILTIN_PRESETS
+
         with self._lock:
             rows = self._load()
             row = self._find(rows, server_id)
             if row is None:
                 return False
             self._save_and_sync([item for item in rows if item is not row], rows)
+            if row.get("source") == "builtin" or row.get("id") in BUILTIN_PRESETS:
+                dismissed = self._dismissed_builtins()
+                dismissed.add(str(row["id"]))
+                self._set_dismissed_builtins(dismissed)
             return True
 
     # --- import / export -------------------------------------------------

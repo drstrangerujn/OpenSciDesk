@@ -296,7 +296,7 @@ def test_the_wsl_masks_keep_a_resolver_and_a_writable_temp(monkeypatch, tmp_path
     denials = (("subpath", str(tmp_path / "run")), ("subpath", "/tmp"))
     monkeypatch.setattr(wsl, "is_wsl", lambda: True)
     monkeypatch.setattr(wsl, "read_denials", lambda: denials)
-    monkeypatch.setattr(wsl.os.path, "realpath", lambda _: str(resolver))
+    monkeypatch.setattr(wsl.os.path, "realpath", lambda *_args, **_kwargs: str(resolver))
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     command = wrap_bwrap_command(

@@ -376,7 +376,8 @@ def test_connector_and_mcp_routes_answer_expected_shapes(tmp_path):
     store = Store(tmp_path / "mcp-routes.db")
     handler = FakeHandler()
     assert mcp_routes.handle(handler, "GET", "/presets", {}, None, store, None) is True
-    assert handler.payload == {"presets": [], "templates": [], "count": 0}
+    assert handler.payload["count"] >= 1
+    assert handler.payload["presets"][0]["id"] == "tooluniverse"
     handler = FakeHandler({"preset": "pubmed-mcp"})
     assert mcp_routes.handle(handler, "POST", "/servers", {}, None, store, None)
     assert handler.payload["code"] == "unknown_preset"

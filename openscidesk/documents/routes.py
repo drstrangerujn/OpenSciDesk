@@ -40,6 +40,7 @@ _ROUTES = {
     "/pdf/find-quote",
     "/latex/compile",
     "/export-rocrate",
+    "/export-deliverable",
 }
 
 #: Bounded cache & single-flight executor for rasterized PDF page PNGs.
@@ -664,6 +665,40 @@ def handle(handler, method, rest, query, cfg, store, runner) -> bool:
         )
         if rest == "/export-rocrate":
             result = _export(body, session, target, roots, cfg, store, runner)
+        elif rest == "/export-deliverable":
+            from .deliverable_bundle import export_deliverable_bundle
+
+            workspace_dir = target.workspace if target else roots[0]
+            bundle_name = body.get("bundle_name") or "deliverables"
+            if not isinstance(bundle_name, str) or not re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", bundle_name
+            ):
+                raise ValueError("invalid bundle_name")
+            out_dir = workspace_dir / f".{bundle_name}_bundle"
+            cells = body.get("cells")
+            if cells is None and target is not None:
+                branch = store.active_session_branch(target.root_frame_id)
+                cells = NotebookExportService(store)._branch_cells(
+                    target.root_frame_id, branch
+                )
+            make_zip = body.get("make_zip", True)
+            if not isinstance(make_zip, bool):
+                raise ValueError("make_zip must be a boolean")
+            bundle_res = export_deliverable_bundle(
+                workspace_dir,
+                out_dir,
+                title=str(body.get("title") or "Research Deliverables"),
+                files=body.get("files"),
+                cells=cells,
+                table_csv_paths=body.get("table_csv_paths"),
+                make_zip=make_zip,
+            )
+            published = (
+                _publish(runner, target, Path(bundle_res["zip_path"]))
+                if target is not None and bundle_res.get("zip_path")
+                else {}
+            )
+            result = {**bundle_res, **published}
         elif rest == "/latex/compile":
             result = _compile_latex(
                 body, session_id, target, roots, cfg, store, runner

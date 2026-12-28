@@ -9,6 +9,7 @@ import { activePack, DomainPackSelect } from "./DomainPacks";
 import { reviewModeLabels, sameModel, SameModelNote, saveSlots, useSlots } from "./DualSlotBar";
 import { plainCopy } from "./plain-copy";
 import { Feedback, Section, useAction, useRead } from "./ui";
+import { LabProfileCard } from "./LabProfileCard";
 
 /** Resolved at call time so a language switch repaints the hint under the select. */
 function reviewModeHint(mode: ReviewMode): string {
@@ -430,6 +431,29 @@ export function ReviewStyleTab({ expert = true }: { expert?: boolean } = {}) {
           </div>
         </details>
       </Section>
+
+      <LabProfileCard
+        onExport={() => osd.labProfile.exportProfile()}
+        onImport={async (payload, options) => {
+          const result = await osd.labProfile.importProfile({
+            ...payload,
+            apply_writing: options.applyWriting,
+          });
+          if (result.ok) {
+            writingRead.reload();
+            setWritingSaved(undefined);
+            setWritingDraft({});
+          }
+          return result;
+        }}
+        onApplyWritingPreset={async (force) => {
+          const res = await osd.labProfile.applyWritingPreset(force);
+          writingRead.reload();
+          setWritingSaved(undefined);
+          setWritingDraft({});
+          return res;
+        }}
+      />
 
       {expert ? (
         <Section id="osd-style-test" title={plainCopy("osd.lint.section")}>

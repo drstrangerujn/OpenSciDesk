@@ -28,6 +28,7 @@ from openai4s.server.preview_engine import (
 
 from .budget import bounded_payload
 from .chemistry import inspect_chemistry
+from .data_health import anonymize_tabular_file, inspect_data_health
 from .figures import inspect_figure
 from .matrix import inspect_matrix
 from .references import inspect_references
@@ -42,6 +43,7 @@ _ROUTES = {
     "/tree": (inspect_tree, ()),
     "/figure-preflight": (inspect_figure, ()),
     "/references": (inspect_references, ()),
+    "/data-health": (inspect_data_health, ()),
 }
 
 #: Bounded LRU of rendered preview bodies, keyed by :class:`PreviewKey`.
@@ -155,7 +157,79 @@ def _target(params, cfg, store, runner, identity):
     raise FileNotFoundError()
 
 
+def _handle_anonymize(handler, cfg, store, runner) -> bool:
+    import re as _re
+
+    try:
+        body = handler._body()
+        if not isinstance(body, dict):
+            raise ValueError("request body must be a JSON object")
+        session_id = body.get("session_id")
+        if not isinstance(session_id, str) or not _re.fullmatch(
+            r"[A-Za-z0-9_-]+", session_id
+        ):
+            raise GatewayError(400, "session_id is required")
+        identity = getattr(handler, "_team_identity", None)
+        frame = store.get_frame(session_id)
+        if (
+            not frame
+            or frame.get("root_frame_id") not in (None, session_id)
+            or not team_policy.may_use_session(store, identity, session_id)
+            or not team_policy.may_control_session(store, identity, session_id)
+        ):
+            raise FileNotFoundError()
+        raw_path = body.get("path")
+        if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path:
+            raise ValueError("path is required")
+        root = Path(runner.active_workspace_for(session_id)).resolve()
+        src = (Path(raw_path) if Path(raw_path).is_absolute() else root / raw_path).resolve()
+        if src == root or not src.is_relative_to(root) or not src.is_file():
+            raise FileNotFoundError()
+        out_name = body.get("out_filename") or f"{src.stem}_anonymized{src.suffix}"
+        if (
+            not isinstance(out_name, str)
+            or "/" in out_name
+            or "\\" in out_name
+            or ".." in out_name
+            or "\x00" in out_name
+        ):
+            raise ValueError("invalid out_filename")
+        out_path = (src.parent / out_name).resolve()
+        if not out_path.is_relative_to(root):
+            raise ValueError("output path escapes workspace")
+        # Strictly outside workspace so re-identification keys can never be uploaded.
+        mapping_dir = (Path(cfg.data_dir) / "pii-mappings" / session_id).resolve()
+        columns = body.get("columns")
+        if columns is not None and (
+            not isinstance(columns, list) or any(not isinstance(c, str) for c in columns)
+        ):
+            raise ValueError("columns must be a list of column names")
+        result = anonymize_tabular_file(
+            src, out_path, mapping_dir, columns=columns
+        )
+        handler._json(
+            {
+                "ok": True,
+                "out_path": str(out_path.relative_to(root)),
+                "mapping_sha256": result["mapping_sha256"],
+                "anonymized_columns": result["anonymized_columns"],
+                "row_count": result["row_count"],
+                "unique_values_mapped": result["unique_values_mapped"],
+            },
+            200,
+        )
+    except GatewayError as error:
+        handler._json({"error": error.message}, error.code)
+    except FileNotFoundError:
+        handler._json({"error": "source file or session not found"}, 404)
+    except (ValueError, OSError) as error:
+        handler._json({"error": str(error) or "anonymization failed"}, 400)
+    return True
+
+
 def handle(handler, method, rest, query, cfg, store, runner) -> bool:
+    if method == "POST" and rest == "/anonymize":
+        return _handle_anonymize(handler, cfg, store, runner)
     if method != "GET" or rest not in _ROUTES:
         return False
     inspect, accepted = _ROUTES[rest]

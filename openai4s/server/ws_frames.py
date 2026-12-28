@@ -50,6 +50,16 @@ def frame_header_size(payload_len: int) -> int:
     return 10
 
 
+def payload_len_for_frame_size(frame_size: int) -> int:
+    """Inverse of ``payload_len + frame_header_size(payload_len)``."""
+
+    if frame_size < 126 + 2:
+        return frame_size - 2
+    if frame_size <= 0xFFFF + 4:
+        return frame_size - 4
+    return frame_size - 10
+
+
 def _mask(payload: bytes, mask: bytes) -> bytes:
     if not payload:
         return payload
@@ -185,6 +195,7 @@ __all__ = [
     "DEFAULT_MAX_FRAME",
     "WS_GUID",
     "frame_header_size",
+    "payload_len_for_frame_size",
     "ws_accept",
     "ws_client_key",
     "ws_encode",

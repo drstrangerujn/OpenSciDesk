@@ -1647,8 +1647,12 @@ class FrameRepository:
                 "variable_writes",
                 "variable_deletes",
             ):
+                raw = cell.get(key)
+                if not raw or raw == "[]":
+                    cell[key] = []
+                    continue
                 try:
-                    cell[key] = json.loads(cell.get(key) or "[]")
+                    cell[key] = json.loads(raw)
                 except (TypeError, ValueError):
                     cell[key] = []
             for key in (

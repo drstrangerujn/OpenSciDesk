@@ -7,6 +7,7 @@ comparison below is against a leading-slash suffix such as ``/catalog``.
 from __future__ import annotations
 
 import re
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Mapping
@@ -225,15 +226,34 @@ def handle(
         path = _scope_path(store, scope)
         ledger = LiteratureLedger(path) if path is not None else LiteratureLedger()
         connector = UnifiedScienceConnector(store=store, enforce_preferences=True)
+        names = [
+            name
+            for name in (str(database or "").strip().lower() for database in requested)
+            if name
+        ]
         by_source: dict[str, Any] = {}
-        for database in requested:
-            name = str(database or "").strip().lower()
-            if not name:
-                continue
+        fetched: dict[int, tuple[str, dict[str, Any] | None, str | None]] = {}
+
+        def _query_one(index: int, name: str) -> tuple[int, str, dict[str, Any] | None, str | None]:
             try:
-                result = connector.search(name, text, limit=limit)
+                return index, name, connector.search(name, text, limit=limit), None
             except (ConnectorError, ScienceConnectorError) as error:
-                by_source[name] = {"count": 0, "error": str(error)}
+                return index, name, None, str(error)
+
+        if len(names) > 1:
+            with ThreadPoolExecutor(max_workers=min(5, len(names))) as pool:
+                futures = [pool.submit(_query_one, idx, name) for idx, name in enumerate(names)]
+                for future in futures:
+                    idx, name, result, err = future.result()
+                    fetched[idx] = (name, result, err)
+        elif names:
+            idx, name, result, err = _query_one(0, names[0])
+            fetched[idx] = (name, result, err)
+
+        for idx in range(len(names)):
+            name, result, err = fetched[idx]
+            if err is not None or result is None:
+                by_source[name] = {"count": 0, "error": err or "search failed"}
                 continue
             ledger.add_result(result, source=name)
             by_source[name] = {"count": len(result.get("results") or [])}

@@ -6,6 +6,7 @@ import type { WsMessage } from "./types";
 
 export const API = "/api/v1";
 export const WS_PING_MS = 25000;
+export const WS_PONG_TIMEOUT_MS = 15_000;
 export const WS_RECONNECT_MS = 1500;
 export const WS_RECONNECT_MAX_MS = 30_000;
 export const WS_RECONNECT_JITTER_MS = 500;
@@ -133,6 +134,7 @@ export function handleIncomingMessage(data: unknown): void {
 }
 
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let pongTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectAttempt = 0;
 let hasConnected = false;
 let removeReconnectListeners: (() => void) | null = null;
@@ -141,6 +143,13 @@ function clearReconnectTimer(): void {
   if (reconnectTimer != null) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
+  }
+}
+
+function clearPongTimer(): void {
+  if (pongTimer != null) {
+    clearTimeout(pongTimer);
+    pongTimer = null;
   }
 }
 
@@ -175,7 +184,11 @@ function reconnectNow(): void {
 function ensureReconnectListeners(): void {
   if (removeReconnectListeners) return;
   const offs: Array<() => void> = [];
-  const onOnline = () => reconnectNow();
+  const onOnline = () => {
+    reconnectAttempt = 0;
+    reconnectNow();
+  };
+  const onPageshow = () => reconnectNow();
   const onVisibility = () => {
     const state = typeof document !== "undefined" ? document.visibilityState : undefined;
     if (state === "hidden") return;
@@ -188,7 +201,11 @@ function ensureReconnectListeners(): void {
     typeof win.removeEventListener === "function"
   ) {
     win.addEventListener("online", onOnline);
-    offs.push(() => win.removeEventListener("online", onOnline));
+    win.addEventListener("pageshow", onPageshow);
+    offs.push(() => {
+      win.removeEventListener("online", onOnline);
+      win.removeEventListener("pageshow", onPageshow);
+    });
   }
   if (
     doc && typeof doc.addEventListener === "function" &&
@@ -202,6 +219,7 @@ function ensureReconnectListeners(): void {
 
 export const connectWS: ConnectWS = () => {
   clearReconnectTimer();
+  clearPongTimer();
   ensureReconnectListeners();
   const previous = wsSignal.value as WsSocket | null;
   if (previous) {
@@ -234,18 +252,36 @@ export const connectWS: ConnectWS = () => {
   socket.onclose = () => {
     if (wsSignal.value !== socket) return;
     conn(false);
+    clearPongTimer();
     clearInterval(connectWS._p);
     connectWS._p = undefined;
     scheduleReconnect(socket);
   };
   socket.onmessage = (e) => {
     if (wsSignal.value !== socket) return;
+    clearPongTimer();
     handleIncomingMessage(e.data);
   };
   clearInterval(connectWS._p);
   connectWS._p = setInterval(() => {
     try {
-      socket.readyState === 1 && socket.send('{"type":"ping"}');
+      if (socket.readyState !== 1) return;
+      socket.send('{"type":"ping"}');
+      if (pongTimer == null) {
+        pongTimer = setTimeout(() => {
+          pongTimer = null;
+          if (wsSignal.value !== socket) return;
+          conn(false);
+          clearInterval(connectWS._p);
+          connectWS._p = undefined;
+          try {
+            socket.close?.();
+          } catch {
+            /* already closed */
+          }
+          scheduleReconnect(socket);
+        }, WS_PONG_TIMEOUT_MS);
+      }
     } catch {
       /* ignore ping failure */
     }
@@ -255,6 +291,7 @@ export const connectWS: ConnectWS = () => {
 export function clearWsPing(): void {
   clearInterval(connectWS._p);
   connectWS._p = undefined;
+  clearPongTimer();
   clearReconnectTimer();
   reconnectAttempt = 0;
   hasConnected = false;

@@ -1036,6 +1036,44 @@ def record_session_llm_usage(
         from openai4s.llm.usage import measured_usage
 
         counters = measured_usage(usage)
+        try:
+            db_path = getattr(store, "db_path", None)
+            if db_path is not None and str(db_path) != ":memory:":
+                from pathlib import Path
+
+                from openscidesk.usage_stats import UsageTracker
+
+                data_dir = Path(db_path).parent
+                if data_dir.is_dir():
+                    role = (
+                        "reviewer"
+                        if unmeasured_kind == "llm_review_unmeasured"
+                        else (
+                            "screening"
+                            if kind_prefix == "llm_screening"
+                            else "author"
+                        )
+                    )
+                    model = usage.get("model") if isinstance(usage, dict) else None
+                    provider = usage.get("provider") if isinstance(usage, dict) else None
+                    billing_mode = (
+                        usage.get("billing_mode")
+                        if isinstance(usage, dict) and usage.get("billing_mode")
+                        else "api_key"
+                    )
+                    scope_info = store.resolve_frame_scope(root_frame_id)
+                    with UsageTracker(data_dir) as tracker:
+                        tracker.record(
+                            session_id=scope_info.get("root_frame_id") or root_frame_id,
+                            project_id=scope_info.get("project_id"),
+                            provider=provider,
+                            model=model,
+                            role=role,
+                            billing_mode=str(billing_mode),
+                            usage=usage if isinstance(usage, dict) else counters,
+                        )
+        except Exception:  # noqa: BLE001 — desktop metering never breaks calls
+            pass
         governance = getattr(store, "governance", None)
         team = getattr(store, "team", None)
         if governance is None or team is None:

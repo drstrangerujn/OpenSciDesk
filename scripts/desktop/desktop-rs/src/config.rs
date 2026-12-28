@@ -1,14 +1,11 @@
 //! Launcher configuration shared by every platform: directories, host/port
 //! resolution, loopback port allocation and a dependency-free `/health` probe.
 
-#[cfg(test)]
-use std::io::{Read, Write};
-#[cfg(test)]
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 /// Port used when neither `OPENSCIDESK_PORT` nor `OPENAI4S_PORT` is set.
 pub const DEFAULT_PORT: u16 = 8760;
@@ -20,10 +17,48 @@ pub const SLIM_RUNTIME_ENV: &str = "OPENSCIDESK_SLIM_RUNTIME";
 const DATA_DIR_ENV: &[&str] = &["OPENSCIDESK_DATA_DIR", "OPENAI4S_DATA_DIR"];
 const HOST_ENV: &[&str] = &["OPENSCIDESK_HOST", "OPENAI4S_HOST"];
 const PORT_ENV: &[&str] = &["OPENSCIDESK_PORT", "OPENAI4S_PORT"];
-#[cfg(test)]
-const HEALTH_CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
-#[cfg(test)]
-const HEALTH_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Lock a mutex recovering cleanly if a previous holder panicked.
+pub fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Atomically write `bytes` to `path` via a unique sibling temp file, cleaning
+/// up on failure and retrying briefly on transient Windows sharing violations.
+pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    if let Err(err) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    let mut attempt = 0u8;
+    loop {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if cfg!(windows)
+                    && err.kind() == std::io::ErrorKind::PermissionDenied
+                    && attempt < 4 =>
+            {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(10 * u64::from(attempt)));
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err);
+            }
+        }
+    }
+}
 
 /// Fully resolved launcher configuration.
 #[derive(Debug, Clone)]
@@ -175,16 +210,13 @@ pub fn save_last_port(data_dir: &Path, port: u16) {
     if port == 0 {
         return;
     }
-    let _ = std::fs::create_dir_all(data_dir);
     let path = data_dir.join("runtime.json");
     let body = serde_json::json!({"port": port});
-    let Ok(text) = serde_json::to_string_pretty(&body) else {
+    let Ok(mut text) = serde_json::to_string_pretty(&body) else {
         return;
     };
-    let tmp = data_dir.join("runtime.json.tmp");
-    if std::fs::write(&tmp, text + "\n").is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
+    text.push('\n');
+    let _ = write_file_atomic(&path, text.as_bytes());
 }
 
 /// Version of the packaged app (from `VERSION` when present, else the crate).
@@ -203,16 +235,111 @@ pub fn app_version(app_dir: &Path) -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
-/// Return `preferred` if it is free on the IPv4 loopback, otherwise an
-/// OS-assigned free port (or `preferred` if even that fails).
-pub fn allocate_loopback_port(preferred: u16) -> u16 {
-    if preferred != 0 && TcpListener::bind(("127.0.0.1", preferred)).is_ok() {
+/// Merge an existing `NO_PROXY` value with the loopback hosts the launcher
+/// always needs to bypass.
+pub fn merge_no_proxy(existing: Option<&str>) -> String {
+    let mut entries: Vec<String> = vec!["127.0.0.1".into(), "localhost".into(), "::1".into()];
+    for entry in existing.unwrap_or("").split(',') {
+        let entry = entry.trim();
+        if !entry.is_empty() && !entries.iter().any(|e| e.eq_ignore_ascii_case(entry)) {
+            entries.push(entry.to_string());
+        }
+    }
+    entries.join(",")
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn is_truthy_env(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Build `http://<host>:<port>/?token=<token>` directly from `access-token`
+/// without spawning Python. Returns `None` when team mode is active or the
+/// token file is missing/unusable so callers fall back to `openscidesk url`.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub fn build_direct_launch_url(data_dir: &Path, client_host: &str, port: u16) -> Option<String> {
+    build_direct_launch_url_with(data_dir, client_host, port, |name| std::env::var(name).ok())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub fn build_direct_launch_url_with(
+    data_dir: &Path,
+    client_host: &str,
+    port: u16,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if lookup("OPENAI4S_TEAM_MODE")
+        .as_deref()
+        .is_some_and(is_truthy_env)
+    {
+        return None;
+    }
+    if let Ok(text) = std::fs::read_to_string(data_dir.join("daemon.json")) {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+            if value.get("team_mode").and_then(serde_json::Value::as_bool) == Some(true) {
+                return None;
+            }
+        }
+    }
+    let token = std::fs::read_to_string(data_dir.join("access-token")).ok()?;
+    let token = token.trim();
+    if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    Some(format!(
+        "http://{}:{port}/?token={token}",
+        crate::url_policy::url_host(client_host)
+    ))
+}
+
+/// Wait until `port` on `bind_host` (wildcard normalized to loopback) can be bound.
+pub fn wait_port_free_on(bind_host: &str, port: u16, timeout: Duration) -> bool {
+    if port == 0 {
+        return false;
+    }
+    let host = client_host_for(bind_host);
+    let deadline = Instant::now() + timeout;
+    let mut sleep = Duration::from_millis(5);
+    loop {
+        if TcpListener::bind((host.as_str(), port)).is_ok() {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        std::thread::sleep(sleep.min(deadline.saturating_duration_since(now)));
+        sleep = (sleep * 2).min(Duration::from_millis(40));
+    }
+}
+
+/// Wait until IPv4 loopback `port` can be bound again after stopping a stale server.
+#[cfg(test)]
+pub fn wait_port_free(port: u16, timeout: Duration) -> bool {
+    wait_port_free_on("127.0.0.1", port, timeout)
+}
+
+/// Return `preferred` if it is free on `bind_host`, otherwise an OS-assigned
+/// free port on that interface (or `preferred` if even that fails).
+pub fn allocate_port(bind_host: &str, preferred: u16) -> u16 {
+    let host = client_host_for(bind_host);
+    if preferred != 0 && TcpListener::bind((host.as_str(), preferred)).is_ok() {
         return preferred;
     }
-    TcpListener::bind(("127.0.0.1", 0))
+    TcpListener::bind((host.as_str(), 0))
         .and_then(|listener| listener.local_addr())
         .map(|addr| addr.port())
         .unwrap_or(preferred)
+}
+
+/// Return `preferred` if it is free on the IPv4 loopback, otherwise an
+/// OS-assigned free port (or `preferred` if even that fails).
+#[cfg(test)]
+pub fn allocate_loopback_port(preferred: u16) -> u16 {
+    allocate_port("127.0.0.1", preferred)
 }
 
 /// True when an HTTP status line reports `200`.
@@ -223,40 +350,6 @@ pub fn is_http_ok_status_line(line: &str) -> bool {
         (parts.next(), parts.next()),
         (Some(version), Some("200")) if version.starts_with("HTTP/1.")
     )
-}
-
-/// Pure-stdlib `GET /health` probe that succeeds only on an HTTP 200 answer.
-#[cfg(test)]
-pub fn probe_http_health(host: &str, port: u16) -> bool {
-    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
-    let addrs: Vec<SocketAddr> = match (host, port).to_socket_addrs() {
-        Ok(addrs) => addrs.collect(),
-        Err(_) => return false,
-    };
-    addrs.iter().any(probe_addr)
-}
-
-#[cfg(test)]
-fn probe_addr(addr: &SocketAddr) -> bool {
-    let Ok(mut stream) = TcpStream::connect_timeout(addr, HEALTH_CONNECT_TIMEOUT) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(HEALTH_READ_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(HEALTH_READ_TIMEOUT));
-    let request = b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
-    if stream.write_all(request).is_err() {
-        return false;
-    }
-    let mut buf = [0u8; 256];
-    let mut received = Vec::new();
-    while !received.contains(&b'\n') && received.len() < 1024 {
-        match stream.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => received.extend_from_slice(&buf[..n]),
-        }
-    }
-    let text = String::from_utf8_lossy(&received);
-    text.lines().next().is_some_and(is_http_ok_status_line)
 }
 
 /// True when the launcher should export `OPENSCIDESK_SLIM_RUNTIME=1`, i.e. the
@@ -381,55 +474,37 @@ mod tests {
         assert!(!is_http_ok_status_line(""));
     }
 
-    fn serve_once(response: &'static str) -> u16 {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 512];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let request = String::from_utf8_lossy(&buf[..n]).to_string();
-                assert!(request.starts_with("GET /health HTTP/1.1\r\n"));
-                let _ = stream.write_all(response.as_bytes());
-            }
-        });
-        port
+    #[test]
+    fn atomic_write_and_lock_unpoisoned() {
+        let tmp = crate::manifest::test_support::TempDir::new("atomic");
+        let path = tmp.path().join("nested").join("state.json");
+        write_file_atomic(&path, b"{\"ok\":true}\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"ok\":true}\n");
+        let entries: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1);
+
+        let mutex = std::sync::Arc::new(Mutex::new(1u32));
+        let m2 = mutex.clone();
+        let _ = thread::spawn(move || {
+            let mut g = m2.lock().unwrap();
+            *g = 42;
+            panic!("poison test");
+        })
+        .join();
+        assert_eq!(*lock_unpoisoned(&mutex), 42);
     }
 
     #[test]
-    fn health_probe_accepts_200_and_rejects_others() {
-        let ok = serve_once("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
-        assert!(probe_http_health("127.0.0.1", ok));
-        let bad = serve_once("HTTP/1.1 500 Internal Server Error\r\n\r\n");
-        assert!(!probe_http_health("127.0.0.1", bad));
-    }
-
-    #[test]
-    fn health_probe_fails_on_closed_port() {
-        let port = {
-            let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            l.local_addr().unwrap().port()
-        };
-        assert!(!probe_http_health("127.0.0.1", port));
-    }
-
-    #[test]
-    fn health_probe_fast_fail_on_closed_port() {
-        let port = {
-            let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            l.local_addr().unwrap().port()
-        };
-        let start = std::time::Instant::now();
-        assert!(!probe_http_health("127.0.0.1", port));
-        assert!(
-            start.elapsed() < Duration::from_millis(300),
-            "probe took {:?}",
-            start.elapsed()
-        );
-        let expected = crate::health::HealthIdentity::expected("0.4.0", Some("n"));
-        let start = std::time::Instant::now();
-        assert!(!crate::health::probe_identity("127.0.0.1", port, &expected));
-        assert!(start.elapsed() < Duration::from_millis(300));
+    fn allocate_port_respects_taken_ports() {
+        let held = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let taken = held.local_addr().unwrap().port();
+        let got = allocate_port("0.0.0.0", taken);
+        assert_ne!(got, taken);
+        assert_ne!(got, 0);
+        drop(held);
     }
 
     #[test]
@@ -456,5 +531,62 @@ mod tests {
             PathBuf::from(r"\\server\share")
         );
         assert_eq!(strip_verbatim_prefix(Path::new("/opt/x")), PathBuf::from("/opt/x"));
+    }
+
+    #[test]
+    fn direct_launch_url_reads_token_and_respects_team_mode() {
+        let tmp = crate::manifest::test_support::TempDir::new("direct-url");
+        let dir = tmp.path();
+        assert_eq!(build_direct_launch_url_with(dir, "127.0.0.1", 8760, |_| None), None);
+
+        std::fs::write(dir.join("access-token"), "tok_abc123\n").unwrap();
+        assert_eq!(
+            build_direct_launch_url_with(dir, "127.0.0.1", 8760, |_| None).as_deref(),
+            Some("http://127.0.0.1:8760/?token=tok_abc123")
+        );
+        assert_eq!(
+            build_direct_launch_url_with(dir, "::1", 9001, |_| None).as_deref(),
+            Some("http://[::1]:9001/?token=tok_abc123")
+        );
+        assert_eq!(
+            build_direct_launch_url_with(dir, "127.0.0.1", 8760, |k| {
+                (k == "OPENAI4S_TEAM_MODE").then(|| "1".to_string())
+            }),
+            None
+        );
+
+        std::fs::write(dir.join("daemon.json"), r#"{"team_mode": false}"#).unwrap();
+        assert_eq!(
+            build_direct_launch_url_with(dir, "127.0.0.1", 8760, |_| None).as_deref(),
+            Some("http://127.0.0.1:8760/?token=tok_abc123")
+        );
+        std::fs::write(dir.join("daemon.json"), r#"{"team_mode": true}"#).unwrap();
+        assert_eq!(build_direct_launch_url_with(dir, "127.0.0.1", 8760, |_| None), None);
+
+        std::fs::remove_file(dir.join("daemon.json")).unwrap();
+        std::fs::write(dir.join("access-token"), "bad token\n").unwrap();
+        assert_eq!(build_direct_launch_url_with(dir, "127.0.0.1", 8760, |_| None), None);
+    }
+
+    #[test]
+    fn wait_port_free_succeeds_after_listener_drops() {
+        let held = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        assert!(!wait_port_free(port, Duration::from_millis(80)));
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            drop(held);
+        });
+        assert!(wait_port_free(port, Duration::from_secs(1)));
+        releaser.join().unwrap();
+    }
+
+    #[test]
+    fn merge_no_proxy_deduplicates_loopback_hosts() {
+        assert_eq!(
+            merge_no_proxy(Some("LOCALHOST, .corp.local , 127.0.0.1, ::1, internal")),
+            "127.0.0.1,localhost,::1,.corp.local,internal"
+        );
+        assert_eq!(merge_no_proxy(None), "127.0.0.1,localhost,::1");
     }
 }

@@ -35,13 +35,18 @@ def is_internal_plumbing_artifact(path: str) -> bool:
     return _is_ephemeral_job_log(path) or bool(_INTERNAL_JSON_NAME.fullmatch(name))
 
 
+def ignored_artifact_segment(name: str) -> bool:
+    """Whether a directory of this name hides everything beneath it."""
+
+    return (
+        name.startswith(".")
+        or name in JUNK_DIR_SEGMENTS
+        or name.endswith((".egg-info", ".dist-info"))
+    )
+
+
 def ignored_artifact_path(path: Path) -> bool:
-    if any(part.startswith(".") for part in path.parts):
-        return True
-    if any(
-        part in JUNK_DIR_SEGMENTS or part.endswith((".egg-info", ".dist-info"))
-        for part in path.parts
-    ):
+    if any(ignored_artifact_segment(part) for part in path.parts):
         return True
     return path.name.endswith((".pyc", ".pyo"))
 
