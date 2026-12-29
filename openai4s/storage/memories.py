@@ -103,6 +103,7 @@ class MemoryRepository:
         content: str,
         block: str = "general",
         project_id: str = "default",
+        root_frame_id: str | None = None,
     ) -> dict:
         """Insert one memory, or refuse before inserting anything.
 
@@ -132,6 +133,9 @@ class MemoryRepository:
                 "remember where it is",
                 code="memory_too_long",
             )
+        owner_frame = (
+            str(root_frame_id).strip() or None if root_frame_id is not None else None
+        )
         now = self._clock_ms()
         memory_id = f"mem_{uuid.uuid4().hex[:12]}"
         cutoff = now - RETENTION_MS
@@ -170,9 +174,9 @@ class MemoryRepository:
                     code="memory_scope_full_expired",
                 )
             self._connection.execute(
-                "INSERT INTO memories(memory_id,project_id,block,content,created_at) "
-                "VALUES(?,?,?,?,?)",
-                (memory_id, scope, block, text, now),
+                "INSERT INTO memories(memory_id,project_id,block,content,created_at,"
+                "root_frame_id) VALUES(?,?,?,?,?,?)",
+                (memory_id, scope, block, text, now, owner_frame),
             )
             self._connection.commit()
         return {
@@ -191,6 +195,39 @@ class MemoryRepository:
     ) -> list[dict]:
         """The memories in effect for a scope -- what a prompt would carry."""
         return self.resolve(project_id, block)["memories"]
+
+    def list_for_session(
+        self,
+        project_id: str,
+        root_frame_id: str,
+    ) -> list[dict]:
+        """Project memories visible to one session root (shared NULL + own).
+
+        Matches ``CheckpointStateRepository._capture_state`` so exporting a
+        session never includes sibling sessions' scoped memories.
+        """
+        scope = _scope(project_id)
+        if scope in (ALL_PROJECTS, GLOBAL_SCOPE):
+            return []
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT memory_id,project_id,block,content,created_at,updated_at "
+                "FROM memories WHERE project_id=? "
+                "AND (root_frame_id IS NULL OR root_frame_id=?) "
+                "ORDER BY COALESCE(updated_at, created_at) DESC",
+                (scope, root_frame_id),
+            ).fetchall()
+        return [
+            {
+                "memory_id": row["memory_id"],
+                "project_id": row["project_id"],
+                "block": row["block"],
+                "content": row["content"],
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            }
+            for row in rows
+        ]
 
     def resolve(
         self,

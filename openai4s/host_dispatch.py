@@ -3399,14 +3399,19 @@ class HostDispatcher:
         if not content:
             return {"error": "remember: empty content"}
         pid = "default"
+        root_fid: str | None = None
         try:
             fr = self.store.get_frame(self.frame_id) if self.frame_id else None
             pid = (fr or {}).get("project_id") or "default"
+            root_fid = (fr or {}).get("root_frame_id") or self.frame_id or None
         except Exception:  # noqa: BLE001
             pass
         try:
             rec = self.store.add_memory(
-                content=content, block=spec.get("block") or "general", project_id=pid
+                content=content,
+                block=spec.get("block") or "general",
+                project_id=pid,
+                root_frame_id=root_fid,
             )
         except MemoryLimitError as error:
             # Soft-fail, so the cell gets a RuntimeError it can act on. Letting

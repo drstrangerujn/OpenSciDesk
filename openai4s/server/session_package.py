@@ -1359,14 +1359,16 @@ class SessionPackageService:
             for item in annotations
             if str(item.get("artifact_id") or "") in safe_artifact_ids
         ]
+        session_memories = getattr(self.store, "list_session_memories", None)
         memories = self._bounded_records(
             "memories",
-            # What this project owns, not what it inherits. A scoped read now
-            # merges the global tier in, and packaging those would hand the
-            # recipient the exporting installation's cross-project background
-            # re-scoped as this session's own -- a promotion nobody asked for,
-            # and a duplicate on every re-import.
-            [
+            # What this project and session root own, not inherited globals or
+            # sibling sessions' scoped memories. Packaging either would promote
+            # unrelated background into the imported session's live scope and
+            # diverge from checkpoint_state_snapshots.
+            session_memories(project_id, root_frame_id)
+            if callable(session_memories)
+            else [
                 item
                 for item in self.store.list_memories(project_id=project_id)
                 if item.get("project_id") == project_id
@@ -4789,6 +4791,7 @@ class SessionPackageService:
                     project_id=new_project,
                     block=str(item.get("block") or "general"),
                     content=str(item.get("content") or ""),
+                    root_frame_id=new_root,
                 )
             except MemoryLimitError:
                 # An imported package is someone else's data and may carry rows

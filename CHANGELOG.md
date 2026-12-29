@@ -4,9 +4,14 @@ All notable changes to OpenSciDesk are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.6.0] - 2026-12-28 (Unreleased / Lab Turnkey Desktop Edition)
+## [0.6.0] - 2026-12-29
 
 ### Added
+- **Offline biomedical Research Toolkit & Lab MCP Templates (`openscidesk/research_toolkit_routes.py`, `openscidesk/research_templates.py`, `openscidesk/mcp_registry/lab_templates.py`, `ResearchToolkitModal.tsx`, `LabMcpTemplatesCard.tsx`)**:
+  - Added pure-stdlib clinical sample size & power calculators (`sample_size.py`), statistical test advisor (`stat_advisor.py`), journal figure specs & preflight auditor (`journal_specs.py`), EQUATOR reporting checklist auditor (`reporting_checklists.py`), offline BibTeX/RIS citation auditor & deduplicator (`bib_audit.py`), Python/R reproducibility script auditor (`repro_audit.py`), curated biomedical starter templates, and redacted `.mcp.json` lab template exports.
+- **Database Schema Migrations 45 & 46 (`openai4s/storage/migrations.py`, `openai4s/store.py`, `openai4s/storage/checkpoint_state.py`)**:
+  - Migration 45 (`session_scope_indexes`): additive indexes on `artifacts`, `artifact_versions`, `frames`, and `host_call_log` eliminating full-table scans under the Store lock.
+  - Migration 46 (`memories_session_scope`): adds nullable `memories.root_frame_id` + `ix_memories_project_frame` so session-scoped memories (written from `host.remember`, `POST /memory` with `frame_id`, session import, and project-scoped evidence mirrors) are protected when another session in the same project reverts or undoes a checkpoint, while keeping legacy/project-wide rows (`NULL`) and the 6-key memory response contract unchanged.
 - **Lab Turnkey quickstart docs**:
   - Added [docs/lab-quickstart.md](docs/lab-quickstart.md) and [docs/lab-quickstart_zh.md](docs/lab-quickstart_zh.md) for non-CS lab members, covering Windows `.exe` / macOS `.dmg` installation, model login, usage costs, Python / R environments, self-configured SSH servers, clinical data PII checks, Lab Profile sharing, deliverable export, and the four-light doctor.
 - **Transparent token and cost ledger (`openscidesk/usage_stats.py`, `osd_usage.db`)**:
@@ -28,6 +33,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added `GET /api/v1/osd/doctor` with Model & Auth, Runtime, Scholarly Tools, and Storage lights and `POST /api/v1/osd/doctor/translate-error` plain-language translations for SSH auth, missing Python / R packages, encoding, memory, disk, 401/403/429, network timeout, and file-not-found errors, surfaced through `EnvDoctorBar.tsx` in Diagnostics.
 - **Desktop lab UI and learned-research entry points**:
   - Added `LabHomeCards.tsx`, `ResearchModeBar.tsx`, `DataHealthModal.tsx`, `DeliverableExportModal.tsx`, `LabProfileCard.tsx`, `UsagePanel.tsx`, `EnvDoctorBar.tsx`, and `SshBootstrapWizard.tsx`, and rebuilt the bundled frontend assets.
+
+### Fixed
+- **Security, connector accuracy, and coarse-clock filesystem reliability**:
+  - Hardened web URL host extraction via shared stdlib `openai4s/tools/web_fetch.py::url_domain` (rejecting control characters before `urlsplit` and authority-confusion backslashes) and mapped unknown `revert_checkpoint_id` on `POST /frames/{id}/revert/undo` to HTTP `404`.
+  - Fixed Linux `<6.13` coarse `st_ctime_ns` tick handling in `_SecretAliasSnapshot._list_directory`, secret-key scrubbing in `lab_profile.py`, malformed-byte handling beyond the 64 KiB sample in `data_health.py`, and connector/literature parsing bugs (ClinVar `germline_classification`/`review_status`, PMC BioC nested `documents`, Crossref exact DOI `/works/{doi}`, bioRxiv `journal` unwrap, UCSC `html.unescape`, NCBI Gene relevance/species ranking, and DOI/arXiv normalization).
 
 ### Changed
 - **Phase 1 full-stack performance optimizations (24 merged changes)**:

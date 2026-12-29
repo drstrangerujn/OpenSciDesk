@@ -179,6 +179,8 @@ def test_a_new_store_is_stamped_and_recorded(tmp_path):
         # Composer speed beside the effort; historical rows read as the
         # provider default.
         "frame_service_tier",
+        "session_scope_indexes",
+        "memories_session_scope",
     ]
     assert state["applied"][0]["checksum"]
     assert state["applied"][0]["applied_at"] > 0

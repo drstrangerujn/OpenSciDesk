@@ -503,7 +503,9 @@ class CheckpointStateRepository:
                 self._restore_review_steps(review["steps"], root_frame_id)
                 self._restore_annotations(review["annotations"], root_frame_id)
                 self._restore_review_settings(review["settings"], root_frame_id)
-                self._restore_memories(state["memory"]["entries"], project_id)
+                self._restore_memories(
+                    state["memory"]["entries"], project_id, root_frame_id
+                )
             except Exception:
                 if commit:
                     self._connection.rollback()
@@ -674,6 +676,10 @@ class CheckpointStateRepository:
             item = self._remap_refs(dict(raw), replacements)
             item["memory_id"] = memory_map[old_memory_id]
             item["project_id"] = project_id
+            if raw.get("root_frame_id") is not None:
+                item["root_frame_id"] = root_frame_id
+            elif "root_frame_id" in item:
+                item["root_frame_id"] = None
             memories.append(item)
 
         now = self._clock_ms()
@@ -810,17 +816,27 @@ class CheckpointStateRepository:
                 label="review annotations",
             )
         ]
-        memories = [
-            dict(row)
-            for row in self._bounded_rows(
-                "SELECT memory_id,project_id,block,content,created_at,updated_at "
-                "FROM memories WHERE project_id=? ORDER BY created_at,memory_id "
-                "LIMIT ?",
-                (project_id, MAX_MEMORIES + 1),
-                limit=MAX_MEMORIES,
-                label="memories",
-            )
-        ]
+        memories = []
+        for row in self._bounded_rows(
+            "SELECT memory_id,project_id,block,content,created_at,updated_at,"
+            "root_frame_id FROM memories "
+            "WHERE project_id=? AND (root_frame_id IS NULL OR root_frame_id=?) "
+            "ORDER BY created_at,memory_id LIMIT ?",
+            (project_id, root_frame_id, MAX_MEMORIES + 1),
+            limit=MAX_MEMORIES,
+            label="memories",
+        ):
+            entry: dict[str, Any] = {
+                "memory_id": row["memory_id"],
+                "project_id": row["project_id"],
+                "block": row["block"],
+                "content": row["content"],
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            }
+            if row["root_frame_id"] is not None:
+                entry["root_frame_id"] = row["root_frame_id"]
+            memories.append(entry)
         setting_keys = {
             name: template.format(root_frame_id=root_frame_id)
             for name, template in _REVIEW_SETTING_NAMES.items()
@@ -974,6 +990,9 @@ class CheckpointStateRepository:
             unique("memories", item.get("memory_id"))
             if item.get("project_id") != project_id:
                 raise ValueError("checkpoint memory row escaped its project scope")
+            item_root = item.get("root_frame_id")
+            if item_root is not None and item_root != root_frame_id:
+                raise ValueError("checkpoint memory row escaped its session scope")
         for name in _REVIEW_SETTING_NAMES:
             item = review["settings"].get(name)
             if not isinstance(item, Mapping) or not isinstance(
@@ -1170,21 +1189,39 @@ class CheckpointStateRepository:
                 )
 
     def _restore_memories(
-        self, memories: list[dict[str, Any]], project_id: str
+        self,
+        memories: list[dict[str, Any]],
+        project_id: str,
+        root_frame_id: str,
     ) -> None:
-        self._reject_foreign_ids(
-            "memories", "memory_id", "project_id", project_id, memories
-        )
+        ids = [str(item["memory_id"]) for item in memories]
+        if ids:
+            placeholders = ",".join("?" for _ in ids)
+            foreign = self._connection.execute(
+                f"SELECT memory_id FROM memories WHERE memory_id IN ({placeholders}) "
+                "AND (project_id!=? OR (root_frame_id IS NOT NULL AND root_frame_id!=?)) "
+                "LIMIT 1",
+                (*ids, project_id, root_frame_id),
+            ).fetchone()
+            if foreign is not None:
+                raise ValueError("checkpoint memories identity belongs to another scope")
         self._connection.execute(
-            "DELETE FROM memories WHERE project_id=?", (project_id,)
+            "DELETE FROM memories WHERE project_id=? "
+            "AND (root_frame_id IS NULL OR root_frame_id=?)",
+            (project_id, root_frame_id),
         )
         for item in memories:
+            item_root = item.get("root_frame_id")
+            if item_root is not None and item_root != root_frame_id:
+                raise ValueError("checkpoint memory row escaped its session scope")
             self._connection.execute(
                 # `updated_at` too: retention asks when a memory was last
                 # touched, so restoring a corrected memory without it would
                 # re-expire the correction on the original's clock.
+                # `root_frame_id` preserves session ownership so reverting one
+                # session cannot delete another session's project memories.
                 "INSERT INTO memories(memory_id,project_id,block,content,"
-                "created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                "created_at,updated_at,root_frame_id) VALUES(?,?,?,?,?,?,?)",
                 (
                     item["memory_id"],
                     project_id,
@@ -1192,6 +1229,7 @@ class CheckpointStateRepository:
                     item.get("content"),
                     int(item.get("created_at") or 0),
                     item.get("updated_at"),
+                    item_root,
                 ),
             )
 

@@ -427,7 +427,8 @@ CREATE TABLE IF NOT EXISTS memories (
     block         TEXT,               -- memory block name
     content       TEXT,
     created_at    INTEGER NOT NULL,
-    updated_at    INTEGER             -- last edit; NULL means never edited
+    updated_at    INTEGER,            -- last edit; NULL means never edited
+    root_frame_id TEXT                -- owning session root; NULL means project-wide
 );
 
 CREATE TABLE IF NOT EXISTS managed_endpoints (
@@ -1814,6 +1815,7 @@ class Store:
                     43: ("rl_run_results", self._skip_retired_schema),
                     44: ("frame_service_tier", self._apply_frame_service_tier),
                     45: ("session_scope_indexes", self._apply_session_scope_indexes),
+                    46: ("memories_session_scope", self._apply_memories_session_scope),
                 },
             )
             if report["migrated"]:
@@ -2435,6 +2437,32 @@ class Store:
             ("ix_host_calls_frame", "host_call_log(frame_id, created_at)"),
         ):
             conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {columns}")
+
+    def _apply_memories_session_scope(self, conn: sqlite3.Connection) -> None:
+        """Version 46: track the owning session root on project memories.
+
+        Pre-existing and project-wide memories keep NULL so legacy behavior
+        and shared UI memories are unchanged. Session-scoped writes record
+        ``root_frame_id`` so reverting one session never deletes another
+        session's memories in the same project.
+
+        Runs inside the transaction owned by ``run_migrations``.
+        """
+        have = {
+            r["name"] for r in conn.execute("PRAGMA table_info(memories)").fetchall()
+        }
+        if "root_frame_id" not in have:
+            try:
+                conn.execute("ALTER TABLE memories ADD COLUMN root_frame_id TEXT")
+            except sqlite3.OperationalError as e:
+                if not _is_duplicate_column(e):
+                    raise MigrationError(
+                        f"memories.root_frame_id could not be added: {e}"
+                    ) from e
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS ix_memories_project_frame "
+            "ON memories(project_id, root_frame_id)"
+        )
 
     def _apply_frame_model_binding(self, conn: sqlite3.Connection) -> None:
         """Version 10: record which model configuration a session actually used.
@@ -5511,12 +5539,18 @@ class Store:
 
     # --- memories --------------------------------------------------------
     def add_memory(
-        self, *, content: str, block: str = "general", project_id: str = "default"
+        self,
+        *,
+        content: str,
+        block: str = "general",
+        project_id: str = "default",
+        root_frame_id: str | None = None,
     ) -> dict:
         return self._memories.add(
             content=content,
             block=block,
             project_id=project_id,
+            root_frame_id=root_frame_id,
         )
 
     def update_memory(
@@ -5538,6 +5572,11 @@ class Store:
         self, project_id: str | None = None, block: str | None = None
     ) -> list[dict]:
         return self._memories.list(project_id=project_id, block=block)
+
+    def list_session_memories(
+        self, project_id: str, root_frame_id: str
+    ) -> list[dict]:
+        return self._memories.list_for_session(project_id, root_frame_id)
 
     def resolve_memories(
         self, project_id: str | None = None, block: str | None = None

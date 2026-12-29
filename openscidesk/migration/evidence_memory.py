@@ -540,7 +540,20 @@ class EvidenceMemory:
                     else None
                 )
                 if mirrored is None:
-                    mirrored = store.add_memory(**fields)
+                    add_fields = dict(fields)
+                    if scope == "project" and (frame_id or source_frame_id):
+                        fid = str(frame_id or source_frame_id)
+                        get_frame = getattr(store, "get_frame", None)
+                        fr = get_frame(fid) if callable(get_frame) else None
+                        add_fields["root_frame_id"] = (
+                            (fr or {}).get("root_frame_id") or fid
+                        )
+                    try:
+                        mirrored = store.add_memory(**add_fields)
+                    except TypeError:
+                        if "root_frame_id" not in add_fields:
+                            raise
+                        mirrored = store.add_memory(**fields)
                     if previous_mirror:
                         store.delete_memory(previous_mirror, project_id=project)
                 conn.execute(

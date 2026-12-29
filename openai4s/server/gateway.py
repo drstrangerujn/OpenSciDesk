@@ -22612,6 +22612,25 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                 b = self._body()
                 scope = _memory_scope(store, b.get("project_id"))
                 self._team_guard_memory_scope(scope)
+                raw_frame = b.get("root_frame_id") or b.get("frame_id")
+                root_fid: str | None = None
+                if raw_frame is not None:
+                    if not isinstance(raw_frame, str):
+                        raise GatewayError(
+                            400,
+                            "memory frame must be a string",
+                            "memory_frame_invalid",
+                        )
+                    frame_key = raw_frame.strip()
+                    if frame_key:
+                        fr = store.get_frame(frame_key)
+                        if fr is None or (fr.get("project_id") or "default") != scope:
+                            raise GatewayError(
+                                400,
+                                "memory frame does not belong to project scope",
+                                "memory_frame_invalid",
+                            )
+                        root_fid = fr.get("root_frame_id") or fr.get("frame_id")
                 try:
                     # Refused before the row exists, not trimmed after: see
                     # MemoryRepository.add. The code travels so a client can
@@ -22621,6 +22640,7 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                         content=b.get("content") or "",
                         block=b.get("block") or "general",
                         project_id=scope,
+                        root_frame_id=root_fid,
                     )
                 except MemoryLimitError as error:
                     raise GatewayError(400, str(error), error.code) from error
