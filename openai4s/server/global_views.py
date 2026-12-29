@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, Protocol
 
 from openai4s.server.action_timeline import ActionTimelineService
@@ -47,33 +48,21 @@ class GlobalResearchViewService:
             # to.
             visible_to_user_id=visible_to_user_id,
         )
-        groups: list[dict[str, Any]] = []
+        sessions: dict[str, dict[str, Any]] = {}
         for frame in frames:
             root_frame_id = str(frame.get("frame_id") or "")
-            if not root_frame_id:
-                continue
-            projection = self.timeline.get(root_frame_id, limit=500)
-            for group in projection["groups"]:
-                groups.append(
-                    {
-                        **group,
-                        "session": {
-                            "root_frame_id": root_frame_id,
-                            "name": self._text(
-                                frame.get("name") or frame.get("task_summary"), 160
-                            ),
-                        },
-                    }
-                )
-        groups.sort(
-            key=lambda group: (
-                int(group.get("created_at") or 0),
-                str(group.get("root_frame_id") or ""),
-                int(group.get("ordinal") or 0),
-            )
-        )
-        total_count = len(groups)
-        groups = groups[-limit:]
+            if root_frame_id:
+                sessions[root_frame_id] = {
+                    "root_frame_id": root_frame_id,
+                    "name": self._text(
+                        frame.get("name") or frame.get("task_summary"), 160
+                    ),
+                }
+        shown, total_count = self._newest_groups(sessions, limit)
+        groups = [
+            {**group, "session": sessions[root_frame_id]}
+            for root_frame_id, group in shown
+        ]
         return {
             "project_id": project_id,
             "groups": groups,
@@ -82,6 +71,64 @@ class GlobalResearchViewService:
             "truncated": total_count > len(groups),
             "session_count": len(frames),
         }
+
+    def _newest_groups(
+        self, sessions: Mapping[str, Any], limit: int
+    ) -> tuple[list[tuple[str, dict[str, Any]]], int]:
+        """The newest ``limit`` groups, oldest first, and how many there were.
+
+        A project holds far more groups than one view shows. Which ones are
+        shown depends only on their keys, so every other group is left unread.
+        """
+
+        ranked: list[tuple[tuple[int, str, int], str, Any]] = []
+        keyed = True
+        for root_frame_id in sessions:
+            keys = self.timeline.recent_keys(root_frame_id, limit=500)
+            if keys is None:
+                keyed = False
+                break
+            ranked.extend(
+                (
+                    (int(created_at or 0), root_frame_id, int(ordinal or 0)),
+                    root_frame_id,
+                    ordinal,
+                )
+                for ordinal, created_at in keys
+            )
+        if not keyed:
+            ranked = [
+                (
+                    (
+                        int(group.get("created_at") or 0),
+                        str(group.get("root_frame_id") or ""),
+                        int(group.get("ordinal") or 0),
+                    ),
+                    root_frame_id,
+                    group,
+                )
+                for root_frame_id in sessions
+                for group in self.timeline.get(root_frame_id, limit=500)["groups"]
+            ]
+        ranked.sort(key=lambda item: item[0])
+        total_count = len(ranked)
+        ranked = ranked[-limit:]
+        if not keyed:
+            return [(root, group) for _key, root, group in ranked], total_count
+        wanted: dict[str, list[int]] = {}
+        for _key, root_frame_id, ordinal in ranked:
+            wanted.setdefault(root_frame_id, []).append(ordinal)
+        found = {
+            (root_frame_id, group["ordinal"]): group
+            for root_frame_id, ordinals in wanted.items()
+            for group in self.timeline.groups_at(root_frame_id, ordinals)
+        }
+        # A session deleted meanwhile has keys but no groups any more.
+        return [
+            (root_frame_id, found[root_frame_id, ordinal])
+            for _key, root_frame_id, ordinal in ranked
+            if (root_frame_id, ordinal) in found
+        ], total_count
 
     def lineage_view(
         self,

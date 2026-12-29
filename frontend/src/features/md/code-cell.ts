@@ -12,6 +12,7 @@ import { LANG } from "../../i18n/runtime";
 import { cells, kernelFilter, liveCells } from "../../stores/notebook";
 import { _openGen, currentId } from "../../stores/session";
 import { provMode } from "../../stores/ui";
+import { completeNotebookMount } from "../notebook/mount";
 import type { NotebookCell } from "../notebook/types";
 
 const SAFE_CELL_ID = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -118,6 +119,7 @@ export function openNotebookCell(cellId: string): boolean {
   };
   if (typeof host.setActiveTab === "function") host.setActiveTab("notebook");
   if (typeof host.renderNotebook === "function") host.renderNotebook();
+  completeNotebookMount();
 
   const focusCell = (): void => {
     if (navigation !== _openGen.value || !resolveNotebookCell(resolved.id)) return;

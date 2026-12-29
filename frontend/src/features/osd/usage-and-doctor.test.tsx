@@ -9,6 +9,11 @@ import {
   type ErrorRecoveryAction,
   type TranslatedError,
 } from "./EnvDoctorBar";
+import { ApiError } from "../artifacts/api";
+import { currentId } from "../../stores/session";
+import { resetStoreFields } from "../../stores/signal-field";
+import { running } from "../../stores/stream";
+import { DualSlotBar } from "./DualSlotBar";
 import {
   UsagePanel,
   UsagePill,
@@ -220,6 +225,70 @@ describe("UsagePill", () => {
   });
 });
 
+describe("usage requests", () => {
+  const reads = (fetchMock: ReturnType<typeof vi.fn>) =>
+    fetchMock.mock.calls.filter(([url]) => String(url).includes("/usage/session")).length;
+  const settle = () => act(async () => { await new Promise((done) => setTimeout(done, 5)); });
+
+  afterEach(async () => {
+    await act(() => { render(null, host); });
+    resetStoreFields();
+    vi.unstubAllGlobals();
+  });
+
+  it("a parent that renders again does not ask for the same usage again", async () => {
+    const calls = vi.fn(async () => makeSession());
+    for (let i = 0; i < 4; i += 1) {
+      await act(() => {
+        render(<UsagePill sessionId="sess-1" loadSession={() => calls()} lang="en" />, host);
+      });
+    }
+    await settle();
+    expect(calls).toHaveBeenCalledTimes(1);
+
+    const pricing = vi.fn(async () => pricingFixture);
+    for (let i = 0; i < 4; i += 1) {
+      await act(() => {
+        render(<UsagePanel summary={makeSummary()} loadPricing={() => pricing()} lang="en" />, host);
+      });
+    }
+    await settle();
+    expect(pricing).toHaveBeenCalledTimes(1);
+  });
+
+  it("the composer pill follows the turn: one read per finished message", async () => {
+    let total = 100;
+    const fetchMock = vi.fn(async (url: RequestInfo | URL) =>
+      Response.json(String(url).includes("/usage/session") ? makeSession({ total_tokens: total }) : {}));
+    vi.stubGlobal("fetch", fetchMock);
+    currentId.value = "sess-1";
+    await act(() => { render(<DualSlotBar />, host); });
+    await vi.waitFor(() => expect(host.textContent).toContain("100 tokens"));
+    expect(reads(fetchMock)).toBe(1);
+
+    await act(() => { running.value = true; });
+    await settle();
+    expect(reads(fetchMock)).toBe(1);
+
+    total = 250;
+    await act(() => { running.value = false; });
+    await vi.waitFor(() => expect(host.textContent).toContain("250 tokens"));
+    expect(reads(fetchMock)).toBe(2);
+
+    // The reviewer spends tokens after the turn; other sessions do not count.
+    total = 300;
+    const review = (session_id: string) => act(() => {
+      window.dispatchEvent(new CustomEvent("osd:review-updated", { detail: { session_id } }));
+    });
+    await review("sess-2");
+    await settle();
+    expect(reads(fetchMock)).toBe(2);
+    await review("sess-1");
+    await vi.waitFor(() => expect(host.textContent).toContain("300 tokens"));
+    expect(reads(fetchMock)).toBe(3);
+  });
+});
+
 describe("UsagePanel", () => {
   it("renders window switcher, KPIs, daily bars and an accessible per-model table", async () => {
     const loadSummary = vi.fn(async (window: "day" | "week" | "month" | "all") =>
@@ -269,6 +338,37 @@ describe("UsagePanel", () => {
       expect(buttonByText(host, "7天").getAttribute("aria-pressed")).toBe("true");
       expect(host.textContent).toContain("900");
     });
+  });
+
+  it("never shows the numbers of one range under the name of another", async () => {
+    const answers: Record<string, (value: UsageSummaryPayload | Error) => void> = {};
+    const loadSummary = (window: "day" | "week" | "month" | "all") =>
+      new Promise<UsageSummaryPayload>((resolve, reject) => {
+        answers[window] = (value) => (value instanceof Error ? reject(value) : resolve(value));
+      });
+    await act(() => {
+      render(<UsagePanel summary={makeSummary()} loadSummary={loadSummary} lang="en" />, host);
+    });
+    expect(host.textContent).toContain("12.4k");
+
+    await act(async () => buttonByText(host, "Today").click());
+    expect(host.textContent).not.toContain("12.4k");
+    expect(host.textContent).toContain("Loading usage…");
+
+    // A load that failed must not bring the old numbers back either.
+    await act(async () => answers.day!(new Error("offline")));
+    expect(host.querySelector('[role="alert"]')).toBeTruthy();
+    expect(host.textContent).not.toContain("12.4k");
+    expect(host.textContent).not.toContain("No usage data yet.");
+
+    await act(async () => buttonByText(host, "Today").click());
+    await act(async () => answers.day!(makeSummary({ window: "day", total_tokens: 777 })));
+    expect(host.textContent).toContain("777");
+
+    // Refreshing the range on screen keeps its numbers in place.
+    await act(async () => buttonByText(host, "Today").click());
+    expect(host.textContent).toContain("777");
+    expect(host.textContent).toContain("Refreshing usage…");
   });
 
   it("shows plan/local or unpriced copy instead of $0.00 when the estimate is null", async () => {
@@ -392,6 +492,59 @@ describe("UsagePanel", () => {
     });
     await vi.waitFor(() => expect(host.textContent).toContain("自定义价格已保存。"));
     expect(host.querySelectorAll(".osd-field-error")).toHaveLength(0);
+  });
+
+  async function saveOnePrice(loadPricing: () => Promise<PricingPayload>) {
+    const savePricing = vi.fn(async (custom: PricingPayload["custom_pricing"]) => ({
+      default_pricing: {},
+      custom_pricing: custom,
+    }));
+    await act(() => {
+      render(
+        <UsagePanel
+          summary={makeSummary()}
+          loadPricing={loadPricing}
+          savePricing={savePricing}
+          lang="en"
+        />,
+        host,
+      );
+    });
+    const form = host.querySelector<HTMLFormElement>("form.osd-usage-pricing-form")!;
+    await act(() => {
+      const values = { model: "new-model", input: "1", cached_input: "0.1", output: "2" };
+      for (const [name, value] of Object.entries(values)) {
+        fill(form.querySelector<HTMLInputElement>(`input[name='${name}']`)!, value);
+      }
+    });
+    await act(async () => submit(form));
+    return savePricing;
+  }
+
+  it("does not replace saved prices it could not load", async () => {
+    const savePricing = await saveOnePrice(async () => {
+      throw new Error("offline");
+    });
+    await vi.waitFor(() => expect(host.textContent).toContain("Could not save custom pricing"));
+    expect(savePricing).not.toHaveBeenCalled();
+    // The form keeps what was typed, and can be sent again.
+    const model = host.querySelector<HTMLInputElement>("input[name='model']")!;
+    expect(model.value).toBe("new-model");
+    expect(host.querySelector<HTMLButtonElement>("button[type='submit']")!.disabled).toBe(false);
+  });
+
+  it("keeps a price that was added in another window meanwhile", async () => {
+    const other = { input: 3, cached_input: 1, output: 4 };
+    const lists: PricingPayload["custom_pricing"][] = [{}, { "other-window": other }];
+    const savePricing = await saveOnePrice(async () => ({
+      default_pricing: {},
+      custom_pricing: lists.shift()!,
+    }));
+    await vi.waitFor(() => expect(savePricing).toHaveBeenCalledTimes(1));
+    expect(savePricing).toHaveBeenCalledWith({
+      "other-window": other,
+      "new-model": { input: 1, cached_input: 0.1, output: 2 },
+    });
   });
 });
 
@@ -603,5 +756,65 @@ describe("FriendlyErrorBanner", () => {
       render(<FriendlyErrorBanner error={null} lang="en" />, host);
     });
     expect(host.textContent).toBe("");
+  });
+});
+
+describe("team members without admin rights", () => {
+  const refuse = async (): Promise<never> => {
+    throw new ApiError({ error: "admin only", code: "admin_only" }, 403);
+  };
+
+  it("the environment check explains itself instead of reporting a failure", async () => {
+    await act(() => {
+      render(<EnvDoctorBar loadReport={refuse} lang="en" />, host);
+    });
+    await vi.waitFor(() => expect(host.textContent).toContain("available to the administrator only"));
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(host.querySelector("button")).toBeNull();
+  });
+
+  it("the usage panel points to the session's own usage and offers nothing that is refused", async () => {
+    const close = vi.fn();
+    await act(() => {
+      render(
+        <UsagePanel loadSummary={refuse} loadPricing={async () => pricingFixture} close={close} lang="en" />,
+        host,
+      );
+    });
+    await vi.waitFor(() => expect(host.textContent).toContain("available to the administrator only"));
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(host.querySelector("form")).toBeNull();
+    expect([...host.querySelectorAll("button")].map((node) => node.textContent)).toEqual(["Close"]);
+  });
+
+  it("any other refusal or failure is still an error that can be retried", async () => {
+    for (const error of [new ApiError({ error: "no", code: "forbidden" }, 403), new Error("offline")]) {
+      const fail = async (): Promise<never> => { throw error; };
+      await act(() => { render(<EnvDoctorBar loadReport={fail} lang="en" />, host); });
+      await vi.waitFor(() => expect(host.querySelector('[role="alert"]')).toBeTruthy());
+      expect(buttonByText(host, "Refresh").disabled).toBe(false);
+      await act(() => { render(<UsagePanel loadSummary={fail} lang="en" />, host); });
+      await vi.waitFor(() => expect(host.querySelector('[role="alert"]')).toBeTruthy());
+      expect(buttonByText(host, "Today")).toBeTruthy();
+      await act(() => { render(null, host); });
+    }
+  });
+});
+
+describe("EnvDoctorBar pills", () => {
+  it("are disclosure buttons that only point at a detail that exists", async () => {
+    await act(() => {
+      render(<EnvDoctorBar report={doctorReport} lang="en" />, host);
+    });
+    const pills = [...host.querySelectorAll<HTMLButtonElement>(".osd-doctor-pill")];
+    const state = () => pills.map((pill) => {
+      const id = pill.getAttribute("aria-controls");
+      expect(pill.hasAttribute("aria-pressed")).toBe(false);
+      if (id) expect(document.getElementById(id)).toBeTruthy();
+      return [pill.getAttribute("aria-expanded"), Boolean(id)];
+    });
+    expect(state()).toEqual([["false", false], ["false", false], ["false", false], ["false", false]]);
+    await act(() => pills[1]!.click());
+    expect(state()).toEqual([["false", false], ["true", true], ["false", false], ["false", false]]);
   });
 });

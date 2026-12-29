@@ -232,9 +232,11 @@ def test_chat_enforces_output_limit_before_transport():
                 "candidatesTokenCount": 11,
                 "cachedContentTokenCount": 6,
                 "thoughtsTokenCount": 4,
-                "totalTokenCount": 41,
+                "totalTokenCount": 45,
             },
-            (30, 11, 6, 0, 4, 41),
+            # Gemini bills ``thoughtsTokenCount`` separately from
+            # ``candidatesTokenCount``; canonical ``output_tokens`` is both.
+            (30, 15, 6, 0, 4, 45),
         ),
     ],
 )

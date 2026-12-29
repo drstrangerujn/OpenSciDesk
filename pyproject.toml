@@ -316,6 +316,14 @@ files = [
     # and a wrong type here is discovered on a cluster at 2am.
     "openai4s/orchestration/models.py",
     "openai4s/orchestration/ports.py",
+    # The research toolkit: pure functions whose numbers and wording end up in a
+    # manuscript, plus the routes that pass them unvalidated request bodies.
+    "openscidesk/documents/bib_audit.py",
+    "openscidesk/documents/journal_specs.py",
+    "openscidesk/repro_audit.py",
+    "openscidesk/research_templates.py",
+    "openscidesk/research_toolkit_routes.py",
+    "openscidesk/sample_size.py",
 ]
 follow_imports = "skip"
 check_untyped_defs = true

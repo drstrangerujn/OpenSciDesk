@@ -1507,50 +1507,43 @@ class DelegationRunner:
         )
         return payload
 
-    def _run_one(self, child: _Child) -> dict[str, Any]:
-        spec = child.spec
-        execution_policy = child_execution_policy(spec)
-        max_turns = _child_turn_budget(spec, self.child_max_turns, self.cfg.max_turns)
-        if not child.begin(max_turns):
-            self._persist_status(child, "stopped")
-            self._tree.emit("stopped", child)
-            return child.stopped_result()
-        self._tree.emit("running", child)
-        try:
-            child_cfg = _child_config(self.cfg, spec, self._tree.destination_credential)
-        except DelegationError as error:
-            # Admission already refused this for a new request; a restored or
-            # retried child can still meet it when the destination's
-            # credential went away in between. Failed before any provider
-            # request, never dispatched under the parent's key instead.
-            detail = str(error)
-            failed = {
-                "child_id": child.child_id,
-                "name": child.name,
-                "stop_reason": "error",
-                "task_status": "failed",
-                "output": None,
-                "completion_bullets": [],
-                "error": detail,
-                "frame_id": None,
-                "turns": None,
-                "max_turns": max_turns,
-                "environment": self._child_environment(None),
-                "limitations": [],
-                "artifacts": [],
-                "artifact_refs": [],
-            }
-            child.finish_failed(detail, failed)
-            self._persist_status(child, "failed")
-            self._tree.emit("failed", child)
-            return failed
+    def _fail_unstarted(
+        self, child: _Child, error: BaseException, max_turns: int
+    ) -> dict[str, Any]:
+        """Settle a child that failed before its agent existed."""
+
+        detail = str(error) or type(error).__name__
+        frame_id = child.snapshot().get("frame_id")
+        failed = {
+            "child_id": child.child_id,
+            "name": child.name,
+            "stop_reason": "error",
+            "task_status": "failed",
+            "output": None,
+            "completion_bullets": [],
+            "error": detail,
+            "frame_id": frame_id,
+            "turns": None,
+            "max_turns": max_turns,
+            "environment": self._child_environment(None),
+            "limitations": [],
+            "artifacts": [],
+            "artifact_refs": [],
+        }
+        child.finish_failed(detail, failed)
+        self._persist_status(child, "failed")
+        self._tree.emit("failed", child)
+        return failed
+
+    def _prepare_child(self, child: _Child, child_cfg: Any) -> tuple[Any, ...]:
+        """The durable frame, cell hooks and private folder of one child."""
 
         child_frame_id: str | None = None
         if self.store is not None:
             child_frame_id = self.store.new_frame(
                 parent_id=self.parent_frame_id,
                 kind="delegate",
-                name=spec.get("name") or child.child_id,
+                name=child.spec.get("name") or child.child_id,
                 model=child_cfg.llm.model,
                 depth=child.depth,
             )
@@ -1577,11 +1570,7 @@ class DelegationRunner:
             else None
         )
 
-        token = _ACTIVE_DELEGATION.set((self._tree, child.child_id))
-        agent: Any | None = None
-        step_forwarder: _ChildStepForwarder | None = None
         scratch = None
-        child_workspace = self.workspace
         if self.private_scratch and self.workspace:
             scratch = prepare_child_scratch(
                 data_dir=self.cfg.data_dir,
@@ -1589,7 +1578,39 @@ class DelegationRunner:
                 child_id=child.child_id,
                 parent_workspace=self.workspace,
             )
-            child_workspace = str(scratch.directory)
+        return child_frame_id, recorder, capture_hooks, scratch
+
+    def _run_one(self, child: _Child) -> dict[str, Any]:
+        spec = child.spec
+        execution_policy = child_execution_policy(spec)
+        max_turns = _child_turn_budget(spec, self.child_max_turns, self.cfg.max_turns)
+        if not child.begin(max_turns):
+            self._persist_status(child, "stopped")
+            self._tree.emit("stopped", child)
+            return child.stopped_result()
+        self._tree.emit("running", child)
+        try:
+            child_cfg = _child_config(self.cfg, spec, self._tree.destination_credential)
+        except DelegationError as error:
+            # Admission already refused this for a new request; a restored or
+            # retried child can still meet it when the destination's
+            # credential went away in between. Failed before any provider
+            # request, never dispatched under the parent's key instead.
+            return self._fail_unstarted(child, error, max_turns)
+
+        try:
+            child_frame_id, recorder, capture_hooks, scratch = self._prepare_child(
+                child, child_cfg
+            )
+        except Exception as error:  # noqa: BLE001 - child failure is a result
+            # A full disk or a locked database. Left to escape, it kept the
+            # child "running" in the store and on screen until a collect call.
+            return self._fail_unstarted(child, error, max_turns)
+
+        token = _ACTIVE_DELEGATION.set((self._tree, child.child_id))
+        agent: Any | None = None
+        step_forwarder: _ChildStepForwarder | None = None
+        child_workspace = self.workspace if scratch is None else str(scratch.directory)
         try:
             from openai4s.agent.loop import Agent
 

@@ -41,6 +41,18 @@ export interface LabProfileApplied {
   settings: string[];
 }
 
+export interface LabProfileSection {
+  id:
+    | "writing_profile"
+    | "custom_system_prompt"
+    | "enabled_skills"
+    | "mcp_presets"
+    | "model_guidance"
+    | "domain_pack_id";
+  /** "reference" is saved but nothing reads it; the user has to act on it. */
+  status: "applied" | "reference" | "not_applied" | "not_included";
+}
+
 export interface LabProfileImportResult {
   ok: boolean;
   error?: string;
@@ -48,6 +60,7 @@ export interface LabProfileImportResult {
   profile: LabProfileBundle;
   stripped_fields: string[];
   applied: LabProfileApplied;
+  sections?: LabProfileSection[];
 }
 
 export interface BundledWritingSkillStatus {
@@ -92,6 +105,9 @@ export interface LabProfileCardProps {
     options: { applyWriting: boolean },
   ) => LabProfileImportResult | Promise<LabProfileImportResult>;
   writingPresetStatus?: WritingPresetStatus | null;
+  /** The imported system prompt that agents are given now. */
+  installedPrompt?: string;
+  onRemovePrompt?: () => unknown | Promise<unknown>;
   onApplyWritingPreset: (force: boolean) => unknown | Promise<unknown>;
   lang?: Lang;
 }
@@ -130,17 +146,25 @@ const ZH = {
   fieldDescription: "说明",
   fieldDomainPack: "学科领域包",
   fieldSkills: "启用的技能数",
-  fieldMcp: "包含 MCP 预设",
+  fieldMcp: "MCP 预设",
+  fieldModel: "模型指引",
+  fieldPrompt: "系统提示词",
   fieldWriting: "写作规范",
   writingApplied: "已应用",
   writingPresentOnly: "已包含，未应用",
   writingAbsent: "未包含",
-  yes: "是",
-  no: "否",
-  none: "无",
+  whereSkills: "如需启用，请前往「设置 → 领域与技能」开启。",
+  whereMcp: "如需使用，请前往「设置 → 数据与检索」添加。",
+  whereModel: "如需遵循，请前往「设置 → 模型与账号」选择对应模型。",
   appliedCount: (count: number) => `已写入 ${count} 项设置`,
   strippedTitle:
     "以下敏感字段已自动移除（仅显示字段路径，不显示具体内容）：",
+  promptTitle: "当前使用的系统提示词",
+  promptNote: "来自导入的 .osd-profile，会加入每次对话。移除后，下一次对话起不再使用。",
+  promptRemove: "移除系统提示词",
+  promptRemoving: "正在移除…",
+  promptRemoved: "系统提示词已移除。",
+  promptRemoveFailed: "移除失败，请重试。",
   writingTitle: "内置学术写作规范",
   writingNote:
     "内置规范提供默认的学术写作与审校要求。规则随时可以在设置中或对话里自定义，不会锁定您的写法。",
@@ -199,17 +223,26 @@ const EN: Copy = {
   fieldDescription: "Description",
   fieldDomainPack: "Domain pack",
   fieldSkills: "Enabled skills",
-  fieldMcp: "Includes MCP presets",
+  fieldMcp: "MCP presets",
+  fieldModel: "Model guidance",
+  fieldPrompt: "System prompt",
   fieldWriting: "Writing rules",
   writingApplied: "Applied",
   writingPresentOnly: "Included, not applied",
   writingAbsent: "Not included",
-  yes: "Yes",
-  no: "No",
-  none: "None",
+  whereSkills: "To use these, turn them on in Settings → Domain & Skills.",
+  whereMcp: "To use these, add them in Settings → Data & Search.",
+  whereModel: "To follow this, choose the model in Settings → Models.",
   appliedCount: (count: number) => `${count} settings saved`,
   strippedTitle:
     "These sensitive fields were removed automatically (field paths only; values are never shown):",
+  promptTitle: "System prompt in use",
+  promptNote:
+    "It came with an imported .osd-profile and is part of every turn. After you remove it, new turns no longer use it.",
+  promptRemove: "Remove system prompt",
+  promptRemoving: "Removing…",
+  promptRemoved: "System prompt removed.",
+  promptRemoveFailed: "Could not remove the system prompt. Please try again.",
   writingTitle: "Built-in Academic Writing Specification",
   writingNote:
     "The built-in specification provides default academic writing and review guidance. You can always customize the rules later in Settings or in chat.",
@@ -323,18 +356,67 @@ function StrippedWarnings({ fields, title }: { fields: string[]; title: string }
   );
 }
 
+function ImportedSection({
+  section,
+  value,
+  copy,
+}: {
+  section: LabProfileSection;
+  value: unknown;
+  copy: Copy;
+}) {
+  const label = {
+    writing_profile: copy.fieldWriting,
+    custom_system_prompt: copy.fieldPrompt,
+    enabled_skills: copy.fieldSkills,
+    mcp_presets: copy.fieldMcp,
+    model_guidance: copy.fieldModel,
+    domain_pack_id: copy.fieldDomainPack,
+  }[section.id];
+  const where = {
+    enabled_skills: copy.whereSkills,
+    mcp_presets: copy.whereMcp,
+    model_guidance: copy.whereModel,
+  }[section.id as string];
+  const applied = section.status === "applied";
+  const included = section.status !== "not_included";
+  return (
+    <div class="osd-kv-row">
+      <dt>{label}</dt>
+      <dd data-section={section.id} data-status={section.status}>
+        <span class="osd-badge" data-tone={applied ? "verified" : included ? "candidate" : undefined}>
+          {applied ? copy.writingApplied : included ? copy.writingPresentOnly : copy.writingAbsent}
+        </span>
+        {section.status === "reference" && where && <p class="osd-muted">{where}</p>}
+        {included && section.id !== "writing_profile" && <SectionPreview value={value} />}
+      </dd>
+    </div>
+  );
+}
+
+function SectionPreview({ value }: { value: unknown }) {
+  if (Array.isArray(value) && value.every((item) => typeof item === "string")) {
+    return (
+      <ul class="osd-list">
+        {value.map((item, index) => (
+          <li key={index}>{item}</li>
+        ))}
+      </ul>
+    );
+  }
+  return (
+    <pre class="osd-data">
+      {typeof value === "string" ? value : JSON.stringify(value, null, 2)}
+    </pre>
+  );
+}
+
 function ImportSummary({ result, copy }: { result: LabProfileImportResult; copy: Copy }) {
   const summary = result.summary;
   const stripped = Array.isArray(result.stripped_fields) ? result.stripped_fields : [];
   const appliedSettings = Array.isArray(result.applied?.settings)
     ? result.applied.settings.length
     : 0;
-  let writingLabel = copy.writingAbsent;
-  if (summary?.has_writing_profile) {
-    writingLabel = result.applied?.writing_profile
-      ? copy.writingApplied
-      : copy.writingPresentOnly;
-  }
   return (
     <div class="osd-card" role="status">
       <h5>{copy.importSummaryTitle}</h5>
@@ -350,22 +432,14 @@ function ImportSummary({ result, copy }: { result: LabProfileImportResult; copy:
               <dd>{summary.description}</dd>
             </div>
           )}
-          <div class="osd-kv-row">
-            <dt>{copy.fieldDomainPack}</dt>
-            <dd>{summary.domain_pack_id || copy.none}</dd>
-          </div>
-          <div class="osd-kv-row">
-            <dt>{copy.fieldSkills}</dt>
-            <dd>{summary.enabled_skills_count ?? 0}</dd>
-          </div>
-          <div class="osd-kv-row">
-            <dt>{copy.fieldMcp}</dt>
-            <dd>{summary.has_mcp_presets ? copy.yes : copy.no}</dd>
-          </div>
-          <div class="osd-kv-row">
-            <dt>{copy.fieldWriting}</dt>
-            <dd>{writingLabel}</dd>
-          </div>
+          {(result.sections ?? []).map((section) => (
+            <ImportedSection
+              key={section.id}
+              section={section}
+              value={result.profile?.[section.id]}
+              copy={copy}
+            />
+          ))}
         </dl>
       )}
       {appliedSettings > 0 && <p class="osd-muted">{copy.appliedCount(appliedSettings)}</p>}
@@ -378,6 +452,8 @@ export function LabProfileCard({
   onExport,
   onImport,
   writingPresetStatus,
+  installedPrompt,
+  onRemovePrompt,
   onApplyWritingPreset,
   lang,
 }: LabProfileCardProps) {
@@ -387,7 +463,7 @@ export function LabProfileCard({
   const fileId = `osd-profile-file-${uid || "root"}`;
   const pasteId = `osd-profile-paste-${uid || "root"}`;
 
-  const [busy, setBusy] = useState<"export" | "import" | "preset" | null>(null);
+  const [busy, setBusy] = useState<"export" | "import" | "prompt" | "preset" | null>(null);
   const [exportMessage, setExportMessage] = useState("");
   const [exportError, setExportError] = useState("");
   const [exportStripped, setExportStripped] = useState<string[]>([]);
@@ -396,6 +472,8 @@ export function LabProfileCard({
   const [pasted, setPasted] = useState("");
   const [importError, setImportError] = useState("");
   const [importResult, setImportResult] = useState<LabProfileImportResult | null>(null);
+  const [promptMessage, setPromptMessage] = useState("");
+  const [promptError, setPromptError] = useState("");
   const [presetMessage, setPresetMessage] = useState("");
   const [presetError, setPresetError] = useState("");
 
@@ -441,6 +519,7 @@ export function LabProfileCard({
     if (busy) return;
     setImportError("");
     setImportResult(null);
+    setPromptMessage("");
     setBusy("import");
     try {
       const result = await onImport(payload, { applyWriting });
@@ -501,6 +580,21 @@ export function LabProfileCard({
     input.value = "";
     const payload = parsePayload(text.trim());
     if (payload) await runImport(payload);
+  }
+
+  async function handleRemovePrompt() {
+    if (busy || !onRemovePrompt) return;
+    setPromptMessage("");
+    setPromptError("");
+    setBusy("prompt");
+    try {
+      await onRemovePrompt();
+      setPromptMessage(copy.promptRemoved);
+    } catch (error) {
+      setPromptError(errorText(error, copy.promptRemoveFailed));
+    } finally {
+      setBusy(null);
+    }
   }
 
   async function handleApplyPreset(force: boolean) {
@@ -611,6 +705,37 @@ export function LabProfileCard({
         )}
         {importResult && <ImportSummary result={importResult} copy={copy} />}
       </div>
+
+      {onRemovePrompt && (installedPrompt || promptMessage) && (
+        <div class="osd-card">
+          <h4>{copy.promptTitle}</h4>
+          {installedPrompt && !promptMessage && (
+            <>
+              <p class="osd-muted">{copy.promptNote}</p>
+              <pre class="osd-data">{installedPrompt}</pre>
+              <div class="osd-actions">
+                <button
+                  type="button"
+                  onClick={() => void handleRemovePrompt()}
+                  disabled={busy !== null}
+                >
+                  {busy === "prompt" ? copy.promptRemoving : copy.promptRemove}
+                </button>
+              </div>
+            </>
+          )}
+          {promptMessage && (
+            <p class="osd-muted" role="status">
+              {promptMessage}
+            </p>
+          )}
+          {promptError && (
+            <p class="osd-warning" role="alert">
+              {promptError}
+            </p>
+          )}
+        </div>
+      )}
 
       <div class="osd-card">
         <h4>{copy.writingTitle}</h4>

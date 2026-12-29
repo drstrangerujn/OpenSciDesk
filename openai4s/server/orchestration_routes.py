@@ -287,6 +287,13 @@ def handle(
             self._json({"error": "command is required", "code": "invalid_command"}, 400)
             return True
 
+        environment = body.get("environment") or {}
+        if not isinstance(environment, dict):
+            self._json(
+                {"error": "environment must be an object", "code": "invalid_spec"}, 400
+            )
+            return True
+
         profile_name = str(body.get("profile") or "cpu-interactive")
         cluster = getattr(runner, "cluster_config", None)
         profile: ResourceProfile | None = None
@@ -305,9 +312,7 @@ def handle(
                 profile=profile,
                 command=tuple(str(part) for part in command),
                 workdir=body.get("workdir") or None,
-                environment={
-                    str(k): str(v) for k, v in (body.get("environment") or {}).items()
-                },
+                environment={str(k): str(v) for k, v in environment.items()},
             )
         except ValueError as exc:
             self._json({"error": str(exc), "code": "invalid_spec"}, 400)

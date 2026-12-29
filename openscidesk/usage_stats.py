@@ -23,10 +23,16 @@ All providers are normalized to four non-negative integers:
 OpenAI reports total prompt tokens (``prompt_tokens`` / ``input_tokens``) plus
 ``prompt_tokens_details.cached_tokens`` or
 ``input_tokens_details.cached_tokens``.  Gemini reports total prompt tokens
-(``promptTokenCount``) plus ``cachedContentTokenCount``.  Anthropic's
-``input_tokens`` is the *uncached* remainder, so when
-``cache_read_input_tokens`` is present it is added back into the total input
-count.
+(``promptTokenCount``) plus ``cachedContentTokenCount``, and bills thinking
+tokens (``thoughtsTokenCount``) as output outside ``candidatesTokenCount``.
+Anthropic's ``input_tokens`` is the *uncached* remainder, so cache reads and
+cache writes are both added back into the total input count.  Usage that
+``openai4s.llm.normalize_usage`` already normalized carries ``cache_read`` as a
+subset of a complete ``input_tokens`` and is taken as it is.
+
+Cache writes are priced at the plain input rate, because the ledger has no
+column for them.  Anthropic bills them at 1.25x (5 minutes) or 2x (1 hour), so
+the estimate for a cache-writing Claude session is a lower bound.
 
 Costs are only returned when both a known model family and a metered billing
 mode are available.  Interactive subscription plans, local models and unknown
@@ -63,21 +69,51 @@ _WINDOW_MS = {
     "week": 7 * 24 * 60 * 60 * 1000,
     "month": 30 * 24 * 60 * 60 * 1000,
 }
+_DAY_MS = 24 * 60 * 60 * 1000
+#: Shift that keeps SQLite's truncating division a floor for any valid date.
+_DAY_SHIFT = 1_000_000
 _VALID_WINDOWS = ("day", "week", "month", "all")
 _SCHEMA_LOCK = threading.Lock()
 
 #: Configurable USD list prices per 1M tokens.  Rows are matched by
 #: case-insensitive, longest-prefix model family; users can override any family
-#: (or add a new one) through ``custom_pricing``.
+#: (or add a new one) through ``custom_pricing``.  A vendor's smaller, larger or
+#: newer sibling (``gpt-5-pro``, ``gpt-5.2``, ``gemini-3-flash``) that has no row
+#: of its own is *unpriced*, not billed at the family's rate.
 DEFAULT_PRICE_TABLE_USD_PER_1M: dict[str, dict[str, float]] = {
     "gpt-5": {"input": 1.25, "cached_input": 0.125, "output": 10.0},
+    "gpt-5-mini": {"input": 0.25, "cached_input": 0.025, "output": 2.0},
+    "gpt-5-nano": {"input": 0.05, "cached_input": 0.005, "output": 0.40},
     "gpt-4o-mini": {"input": 0.15, "cached_input": 0.075, "output": 0.60},
     "gpt-4o": {"input": 2.50, "cached_input": 1.25, "output": 10.0},
     "claude-opus": {"input": 15.0, "cached_input": 1.50, "output": 75.0},
+    "claude-opus-4": {"input": 15.0, "cached_input": 1.50, "output": 75.0},
+    "claude-opus-4-1": {"input": 15.0, "cached_input": 1.50, "output": 75.0},
+    "claude-opus-4-5": {"input": 5.0, "cached_input": 0.50, "output": 25.0},
+    "claude-opus-4-6": {"input": 5.0, "cached_input": 0.50, "output": 25.0},
+    "claude-opus-4-7": {"input": 5.0, "cached_input": 0.50, "output": 25.0},
+    "claude-opus-4-8": {"input": 5.0, "cached_input": 0.50, "output": 25.0},
+    "claude-opus-5": {"input": 5.0, "cached_input": 0.50, "output": 25.0},
+    "claude-opus-5-5": {"input": 4.0, "cached_input": 0.20, "output": 20.0},
+    "claude-opus-5-6": {"input": 4.0, "cached_input": 0.20, "output": 20.0},
     "claude-sonnet": {"input": 3.0, "cached_input": 0.30, "output": 15.0},
+    "claude-sonnet-4": {"input": 3.0, "cached_input": 0.30, "output": 15.0},
+    "claude-sonnet-4-5": {"input": 3.0, "cached_input": 0.30, "output": 15.0},
+    "claude-sonnet-4-6": {"input": 3.0, "cached_input": 0.30, "output": 15.0},
+    "claude-sonnet-5": {"input": 2.0, "cached_input": 0.20, "output": 10.0},
+    "claude-sonnet-5-5": {"input": 2.0, "cached_input": 0.10, "output": 10.0},
+    "claude-sonnet-5-6": {"input": 2.0, "cached_input": 0.10, "output": 10.0},
     "claude-haiku": {"input": 1.0, "cached_input": 0.10, "output": 5.0},
+    "claude-haiku-4-5": {"input": 1.0, "cached_input": 0.10, "output": 5.0},
+    # Prompts up to 100K tokens; longer prompts are billed at a higher tier.
+    "claude-haiku-5-5": {"input": 0.10, "cached_input": 0.01, "output": 0.50},
+    "claude-fable-5": {"input": 10.0, "cached_input": 1.0, "output": 50.0},
+    "claude-fable-5-1": {"input": 10.0, "cached_input": 0.25, "output": 50.0},
+    "claude-fable-5-2": {"input": 8.0, "cached_input": 0.20, "output": 40.0},
     "gemini-2.5-pro": {"input": 1.25, "cached_input": 0.31, "output": 10.0},
     "gemini-2.5-flash": {"input": 0.30, "cached_input": 0.075, "output": 2.50},
+    "gemini-2.5-flash-lite": {"input": 0.10, "cached_input": 0.01, "output": 0.40},
+    "gemini-3-pro": {"input": 2.0, "cached_input": 0.20, "output": 12.0},
     "gemini-3": {"input": 2.0, "cached_input": 0.20, "output": 12.0},
     "deepseek": {"input": 0.27, "cached_input": 0.07, "output": 1.10},
     "glm": {"input": 0.60, "cached_input": 0.11, "output": 2.20},
@@ -92,22 +128,35 @@ _ANTHROPIC_LEGACY_FAMILY = re.compile(
 )
 
 
+# What may not follow a matched prefix, because it names a different product.
+_SIBLING_VENDORS = ("gpt-", "claude-", "gemini-")
+_SIBLING_TIER = re.compile(
+    r"^(?:[.-][0-9.]+)?-(?:mini|nano|lite|flash|pro|max|codex|audio|realtime|image"
+    r"|tts|transcribe|search|live|computer)(?=$|[-@.:])"
+)
+_SIBLING_VERSION = re.compile(r"^[.-][0-9]{1,2}(?=$|[-@.:])")
+
+# Above any real count, and small enough that sums stay inside SQLite's int64.
+_MAX_COUNT = 2**53 - 1
+_MAX_TS_MS = 253_402_300_799_999  # 9999-12-31T23:59:59.999Z
+
+
 def _as_count(value: Any) -> int:
-    """Coerce a provider counter to a non-negative int, never raising."""
+    """Coerce a provider counter to a bounded non-negative int, never raising."""
     if isinstance(value, bool) or value is None:
         return 0
     if isinstance(value, int):
-        return max(0, value)
+        return min(max(0, value), _MAX_COUNT)
     if isinstance(value, float):
         if not math.isfinite(value):
             return 0
-        return max(0, int(value))
+        return min(max(0, int(value)), _MAX_COUNT)
     if isinstance(value, str):
         text = value.strip()
         if not text:
             return 0
         try:
-            return max(0, int(text))
+            return min(max(0, int(text)), _MAX_COUNT)
         except (TypeError, ValueError, OverflowError):
             return 0
     return 0
@@ -156,37 +205,35 @@ def extract_token_counts(usage: Mapping[str, Any] | None) -> dict[str, int]:
         }
 
     output_tokens = _first_count(
-        usage, ("output_tokens", "completion_tokens", "candidatesTokenCount")
+        usage, ("output_tokens", "completion_tokens")
+    ) or (
+        _first_count(usage, ("candidatesTokenCount",))
+        + _first_count(usage, ("thoughtsTokenCount",))
     )
-
-    anthropic_cached = 0
-    has_anthropic_cache = False
-    if "cache_read_input_tokens" in usage and _present_number(
-        usage.get("cache_read_input_tokens")
-    ):
-        anthropic_cached = _as_count(usage.get("cache_read_input_tokens"))
-        has_anthropic_cache = True
-
     input_tokens = _first_count(
         usage, ("input_tokens", "prompt_tokens", "promptTokenCount")
     )
-
-    if has_anthropic_cache:
-        # Anthropic's input_tokens excludes cache reads; expose total input.
-        input_tokens += anthropic_cached
-        cached_tokens = anthropic_cached
-    else:
-        cached_candidates = (
-            _nested_count(usage, "prompt_tokens_details", "cached_tokens"),
-            _nested_count(usage, "input_tokens_details", "cached_tokens"),
-            _as_count(usage.get("cached_tokens"))
-            if _present_number(usage.get("cached_tokens"))
-            else 0,
-            _as_count(usage.get("cachedContentTokenCount"))
-            if _present_number(usage.get("cachedContentTokenCount"))
-            else 0,
+    cache_read = _first_count(usage, ("cache_read_input_tokens",))
+    cached_tokens = cache_read or next(
+        (
+            value
+            for value in (
+                _nested_count(usage, "prompt_tokens_details", "cached_tokens"),
+                _nested_count(usage, "input_tokens_details", "cached_tokens"),
+                _first_count(usage, ("cached_tokens",)),
+                _first_count(usage, ("cachedContentTokenCount",)),
+                _first_count(usage, ("cache_read",)),
+            )
+            if value > 0
+        ),
+        0,
+    )
+    if "prompt_tokens" not in usage:
+        # Anthropic's native input_tokens excludes both cache counters. Gateways
+        # that relay them next to an OpenAI prompt_tokens already include them.
+        input_tokens += cache_read + _first_count(
+            usage, ("cache_creation_input_tokens",)
         )
-        cached_tokens = next((value for value in cached_candidates if value > 0), 0)
 
     cached_tokens = min(cached_tokens, input_tokens)
     return {
@@ -222,27 +269,6 @@ def _validate_pricing_entry(
     return model_key.strip().lower(), rates
 
 
-def _merged_pricing(
-    custom_pricing: Mapping[str, Any] | None,
-) -> dict[str, dict[str, float]]:
-    table = {
-        str(key).strip().lower(): {
-            "input": float(rates["input"]),
-            "cached_input": float(rates["cached_input"]),
-            "output": float(rates["output"]),
-        }
-        for key, rates in DEFAULT_PRICE_TABLE_USD_PER_1M.items()
-    }
-    if isinstance(custom_pricing, Mapping):
-        for key, entry in custom_pricing.items():
-            try:
-                normalized, rates = _validate_pricing_entry(key, entry)
-            except ValueError:
-                continue
-            table[normalized] = rates
-    return table
-
-
 def _model_candidates(model: str) -> tuple[str, ...]:
     name = model.strip().lower()
     candidates: list[str] = [name]
@@ -251,22 +277,66 @@ def _model_candidates(model: str) -> tuple[str, ...]:
         candidates.append(tail)
     for candidate in list(candidates):
         canonical = _ANTHROPIC_LEGACY_FAMILY.sub(r"claude-\1", candidate)
+        if canonical.startswith("claude-"):
+            canonical = canonical.replace(".", "-")
         if canonical and canonical not in candidates:
             candidates.append(canonical)
     return tuple(candidates)
 
 
-def _match_pricing(
-    model: str, table: Mapping[str, Mapping[str, float]]
-) -> Mapping[str, float] | None:
-    if not isinstance(model, str) or not model.strip():
+class _PriceBook:
+    """Validated default + custom rates, with one lookup per distinct model."""
+
+    def __init__(self, custom_pricing: Mapping[str, Any] | None) -> None:
+        custom: dict[str, dict[str, float]] = {}
+        if isinstance(custom_pricing, Mapping):
+            for key, entry in custom_pricing.items():
+                try:
+                    normalized, rates = _validate_pricing_entry(key, entry)
+                except ValueError:
+                    continue
+                custom[normalized] = rates
+        self._custom = self._longest_first(custom)
+        self._default = self._longest_first(DEFAULT_PRICE_TABLE_USD_PER_1M)
+        self._found: dict[str, Mapping[str, float] | None] = {}
+
+    @staticmethod
+    def _longest_first(
+        table: Mapping[str, Mapping[str, float]],
+    ) -> list[tuple[str, Mapping[str, float]]]:
+        return sorted(table.items(), key=lambda item: (-len(item[0]), item[0]))
+
+    @staticmethod
+    def _match(
+        candidates: tuple[str, ...],
+        table: list[tuple[str, Mapping[str, float]]],
+        *siblings: re.Pattern[str],
+    ) -> Mapping[str, float] | None:
+        for candidate in candidates:
+            for key, rates in table:
+                if not candidate.startswith(key):
+                    continue
+                rest = candidate[len(key) :]
+                if key.startswith(_SIBLING_VENDORS) and any(
+                    pattern.match(rest) for pattern in siblings
+                ):
+                    continue
+                return rates
         return None
-    keys = sorted(table, key=lambda key: (-len(key), key))
-    for candidate in _model_candidates(model):
-        for key in keys:
-            if candidate.startswith(key):
-                return table[key]
-    return None
+
+    def rates(self, model: str | None) -> Mapping[str, float] | None:
+        if not isinstance(model, str) or not model.strip():
+            return None
+        if model not in self._found:
+            names = _model_candidates(model)
+            # A user's family row covers that family's versions, and its other
+            # tiers only when there is no default row for them.
+            self._found[model] = (
+                self._match(names, self._custom, _SIBLING_TIER)
+                or self._match(names, self._default, _SIBLING_TIER, _SIBLING_VERSION)
+                or self._match(names, self._custom)
+            )
+        return self._found[model]
 
 
 def estimate_cost_usd(
@@ -275,7 +345,7 @@ def estimate_cost_usd(
     cached_tokens: Any,
     output_tokens: Any,
     billing_mode: str = "api_key",
-    custom_pricing: Mapping[str, Any] | None = None,
+    custom_pricing: Mapping[str, Any] | _PriceBook | None = None,
 ) -> float | None:
     """Estimate USD cost for one call, or ``None`` when it cannot be priced.
 
@@ -285,9 +355,12 @@ def estimate_cost_usd(
     mode = str(billing_mode or "api_key").strip().lower()
     if mode in _UNPRICED_BILLING_MODES:
         return None
-    if not isinstance(model, str) or not model.strip():
-        return None
-    rates = _match_pricing(model, _merged_pricing(custom_pricing))
+    book = (
+        custom_pricing
+        if isinstance(custom_pricing, _PriceBook)
+        else _PriceBook(custom_pricing)
+    )
+    rates = book.rates(model)
     if rates is None:
         return None
 
@@ -401,6 +474,7 @@ def _summarize_rows(
     daily: dict[str, dict[str, Any]] = {}
     estimated_cost: float | None = None
     unpriced_tokens = 0
+    book = _PriceBook(pricing)
 
     for row in rows:
         model = row["model"] or "unknown"
@@ -416,7 +490,7 @@ def _summarize_rows(
             cached_tokens,
             output_tokens,
             billing_mode=billing_mode,
-            custom_pricing=pricing,
+            custom_pricing=book,
         )
 
         totals["input_tokens"] += input_tokens
@@ -467,6 +541,203 @@ def _summarize_rows(
         "estimated_cost_usd": estimated_cost,
         "unpriced_tokens": unpriced_tokens,
         "daily_series": [daily[key] for key in sorted(daily)],
+    }
+
+
+def _rounded_micro_usd(micro_usd: float) -> float:
+    """One event's cost, rounded exactly as ``estimate_cost_usd`` rounds it.
+
+    Returned in micro-dollars, where every realistic cost is an integer.
+    """
+    cost = round(micro_usd / 1_000_000, 6)
+    return round(cost * 1_000_000) if cost < 1e9 else cost * 1_000_000
+
+
+# ``micro`` is the unrounded cost of one event in micro-dollars, computed with
+# the operations of ``estimate_cost_usd``. Only a cost next to a half needs
+# Python's decimal rounding; anywhere else adding a half and truncating agrees.
+# LIMIT -1 drops no row. It stops SQLite from merging the subquery into the
+# outer query, which would compute ``micro`` again for each mention of it.
+_ROLLUP_SQL = f"""
+    SELECT group_id, day, COUNT(*), SUM(input_tokens), SUM(cached_tokens),
+           SUM(clamped_cached), SUM(output_tokens), SUM(total_tokens),
+           SUM(CASE
+                 WHEN micro < 1e12
+                  AND ABS(micro - CAST(micro AS INTEGER) - 0.5) > 0.001
+                 THEN CAST(micro + 0.5 AS INTEGER)
+                 WHEN micro IS NOT NULL THEN osd_rounded_micro_usd(micro)
+               END)
+    FROM (
+        SELECT g.id AS group_id,
+               (e.ts_ms + {_DAY_SHIFT * _DAY_MS}) / {_DAY_MS} AS day,
+               e.input_tokens, e.cached_tokens, e.output_tokens, e.total_tokens,
+               MIN(e.cached_tokens, e.input_tokens) AS clamped_cached,
+               (MAX(e.input_tokens, 0)
+                    - MAX(MIN(e.cached_tokens, e.input_tokens), 0)) * g.input_rate
+                 + MAX(MIN(e.cached_tokens, e.input_tokens), 0) * g.cached_rate
+                 + MAX(e.output_tokens, 0) * g.output_rate AS micro
+        FROM osd_usage_events e CROSS JOIN temp.osd_usage_groups g
+          ON g.model IS e.model AND g.role = e.role
+         AND g.billing_mode = e.billing_mode
+        WHERE {{where}}
+        LIMIT -1
+    )
+    GROUP BY group_id, day
+"""
+
+
+class _Rollup:
+    """Token and cost sums for one group of events."""
+
+    __slots__ = (
+        "events", "input", "cached", "clamped", "output", "total", "unpriced", "micro",
+    )
+
+    def __init__(self) -> None:
+        self.events = self.input = self.cached = self.clamped = 0
+        self.output = self.total = self.unpriced = 0
+        self.micro: float | None = None
+
+    def add(
+        self,
+        events: int,
+        input_: int,
+        cached: int,
+        clamped: int,
+        output: int,
+        total: int,
+        micro: float | None,
+    ) -> None:
+        self.events += events
+        self.input += input_
+        self.cached += cached
+        self.clamped += clamped
+        self.output += output
+        self.total += total
+        if micro is None:
+            self.unpriced += total
+        else:
+            self.micro = (self.micro or 0) + micro
+
+    def merge(self, other: "_Rollup") -> None:
+        """Add a rollup whose events are all priced or all unpriced."""
+        self.add(
+            other.events,
+            other.input,
+            other.cached,
+            other.clamped,
+            other.output,
+            other.total,
+            other.micro,
+        )
+
+    def cost_usd(self) -> float | None:
+        return None if self.micro is None else round(self.micro / 1_000_000, 6)
+
+    def bucket(self) -> dict[str, Any]:
+        return {
+            "input_tokens": self.input,
+            "cached_tokens": self.cached,
+            "output_tokens": self.output,
+            "total_tokens": self.total,
+            "event_count": self.events,
+            "estimated_cost_usd": self.cost_usd(),
+            "unpriced_tokens": self.unpriced,
+        }
+
+
+def _summarize_events(
+    conn: sqlite3.Connection,
+    where: str,
+    params: tuple[Any, ...],
+    pricing: Mapping[str, Mapping[str, float]],
+) -> dict[str, Any]:
+    """The result of ``_summarize_rows`` for the events matching ``where``.
+
+    A ledger has one row per LLM call but only a handful of models, so prices
+    are looked up once per model and SQLite does the sums. Costs are summed as
+    whole micro-dollars, which equals rounding a running total after each
+    event. ``_summarize_rows`` stays as the reference that tests compare with.
+    """
+    book = _PriceBook(pricing)
+    groups: list[tuple[Any, str, str]] = [
+        tuple(row)
+        for row in conn.execute(
+            "SELECT DISTINCT model, role, billing_mode FROM osd_usage_events e"
+            f" WHERE {where}",
+            params,
+        )
+    ]
+    group_rows = []
+    for group_id, (model, role, billing_mode) in enumerate(groups):
+        rates = None
+        mode = str(billing_mode or "api_key").strip().lower()
+        if mode not in _UNPRICED_BILLING_MODES:
+            rates = book.rates(model)
+        prices = [float(rates[field]) for field in _PRICING_FIELDS] if rates else [None] * 3
+        group_rows.append((group_id, model, role, billing_mode, *prices))
+
+    conn.create_function("osd_rounded_micro_usd", 1, _rounded_micro_usd)
+    conn.execute(
+        """
+        CREATE TEMP TABLE IF NOT EXISTS osd_usage_groups (
+            id INTEGER, model, role, billing_mode,
+            input_rate REAL, cached_rate REAL, output_rate REAL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS temp.idx_osd_usage_groups ON osd_usage_groups("
+        "model, role, billing_mode, id, input_rate, cached_rate, output_rate)"
+    )
+    conn.execute("DELETE FROM temp.osd_usage_groups")
+    conn.executemany(
+        "INSERT INTO temp.osd_usage_groups VALUES (?, ?, ?, ?, ?, ?, ?)", group_rows
+    )
+    rollups = conn.execute(_ROLLUP_SQL.format(where=where), params).fetchall()
+
+    by_group = [_Rollup() for _ in groups]
+    daily: dict[int, _Rollup] = {}
+    for group_id, day, *sums in rollups:
+        by_group[group_id].add(*sums)
+        if day not in daily:
+            daily[day] = _Rollup()
+        daily[day].add(*sums)
+
+    totals = _Rollup()
+    by_model: dict[str, _Rollup] = {}
+    by_role: dict[str, _Rollup] = {}
+    by_billing_mode: dict[str, _Rollup] = {}
+    for (model, role, billing_mode), rollup in zip(groups, by_group):
+        totals.merge(rollup)
+        by_model.setdefault(model or "unknown", _Rollup()).merge(rollup)
+        by_role.setdefault(role or "author", _Rollup()).merge(rollup)
+        by_billing_mode.setdefault(billing_mode or "api_key", _Rollup()).merge(rollup)
+
+    return {
+        "input_tokens": totals.input,
+        "cached_tokens": totals.clamped,
+        "output_tokens": totals.output,
+        "total_tokens": totals.total,
+        "event_count": totals.events,
+        "by_model": {key: by_model[key].bucket() for key in sorted(by_model)},
+        "by_role": {key: by_role[key].bucket() for key in sorted(by_role)},
+        "by_billing_mode": {
+            key: by_billing_mode[key].bucket() for key in sorted(by_billing_mode)
+        },
+        "estimated_cost_usd": totals.cost_usd(),
+        "unpriced_tokens": totals.unpriced,
+        "daily_series": [
+            {
+                "date": _utc_date((day - _DAY_SHIFT) * _DAY_MS),
+                "input_tokens": rollup.input,
+                "cached_tokens": rollup.clamped,
+                "output_tokens": rollup.output,
+                "total_tokens": rollup.total,
+                "estimated_cost_usd": rollup.cost_usd(),
+            }
+            for day, rollup in sorted(daily.items())
+        ],
     }
 
 
@@ -556,6 +827,8 @@ class UsageTracker:
                 event_ts = int(ts_ms)
             except (TypeError, ValueError, OverflowError) as exc:
                 raise ValueError("ts_ms must be a millisecond timestamp") from exc
+            if not 0 <= event_ts <= _MAX_TS_MS:
+                raise ValueError("ts_ms must be a millisecond timestamp")
 
         clean_session = _opt_text(session_id)
         clean_project = _opt_text(project_id)
@@ -654,23 +927,31 @@ class UsageTracker:
             conn.commit()
         return dict(sorted(validated.items()))
 
+    @staticmethod
+    def _summary_locked(
+        conn: sqlite3.Connection,
+        where: str,
+        params: tuple[Any, ...],
+        pricing: Mapping[str, Mapping[str, float]],
+    ) -> dict[str, Any]:
+        # One read transaction, so a concurrent writer cannot add a new model
+        # between finding the groups and summing them. It writes only to the
+        # connection's private temp table, and rolling back discards that.
+        conn.execute("BEGIN")
+        try:
+            return _summarize_events(conn, where, params, pricing)
+        finally:
+            conn.rollback()
+
     def session_summary(self, session_id: str) -> dict[str, Any]:
         if not isinstance(session_id, str) or not session_id.strip():
             raise ValueError("session_id is required")
         with self._lock:
             conn = self._require_conn()
             pricing = self._load_custom_pricing_locked()
-            rows = conn.execute(
-                """
-                SELECT ts_ms, model, role, billing_mode, input_tokens,
-                       cached_tokens, output_tokens, total_tokens
-                FROM osd_usage_events
-                WHERE session_id = ?
-                ORDER BY ts_ms, id
-                """,
-                (session_id,),
-            ).fetchall()
-        summary = _summarize_rows(rows, pricing)
+            summary = self._summary_locked(
+                conn, "e.session_id = ?", (session_id,), pricing
+            )
         return {"session_id": session_id, **summary}
 
     def aggregate_summary(
@@ -687,34 +968,20 @@ class UsageTracker:
                 current_ms = int(now_ms)
             except (TypeError, ValueError, OverflowError) as exc:
                 raise ValueError("now_ms must be a millisecond timestamp") from exc
+            if not 0 <= current_ms <= _MAX_TS_MS:
+                raise ValueError("now_ms must be a millisecond timestamp")
 
         with self._lock:
             conn = self._require_conn()
             pricing = self._load_custom_pricing_locked()
             if window == "all":
-                rows = conn.execute(
-                    """
-                    SELECT ts_ms, model, role, billing_mode, input_tokens,
-                           cached_tokens, output_tokens, total_tokens
-                    FROM osd_usage_events
-                    WHERE ts_ms <= ?
-                    ORDER BY ts_ms, id
-                    """,
-                    (current_ms,),
-                ).fetchall()
+                # Nearly every row qualifies. The unary plus keeps SQLite off
+                # the ts_ms index, which would look up each row separately.
+                where, params = "+e.ts_ms <= ?", (current_ms,)
             else:
-                start_ms = current_ms - _WINDOW_MS[window]
-                rows = conn.execute(
-                    """
-                    SELECT ts_ms, model, role, billing_mode, input_tokens,
-                           cached_tokens, output_tokens, total_tokens
-                    FROM osd_usage_events
-                    WHERE ts_ms >= ? AND ts_ms <= ?
-                    ORDER BY ts_ms, id
-                    """,
-                    (start_ms, current_ms),
-                ).fetchall()
-        summary = _summarize_rows(rows, pricing)
+                where = "e.ts_ms >= ? AND e.ts_ms <= ?"
+                params = (current_ms - _WINDOW_MS[window], current_ms)
+            summary = self._summary_locked(conn, where, params, pricing)
         return {"window": window, **summary}
 
 
@@ -837,6 +1104,15 @@ def handle(
                         400,
                         "invalid_session_id",
                     )
+                    return True
+                from openai4s.server.team_policy import may_use_session
+
+                if not may_use_session(
+                    store,
+                    getattr(handler, "_team_identity", None),
+                    raw_session.strip(),
+                ):
+                    _error(handler, "session not found", 404, "session_not_found")
                     return True
                 _json(
                     handler,

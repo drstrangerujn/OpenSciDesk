@@ -565,6 +565,9 @@ class WorkloadRepository:
                 )
                 self._connection.commit()
             except sqlite3.IntegrityError as exc:
+                # The refused INSERT already opened a transaction on the shared
+                # connection. Left open it keeps the database write-locked.
+                self._connection.rollback()
                 # The partial unique index refused a second live allocation.
                 # This is INV-3 doing its job in the window a check cannot
                 # cover.

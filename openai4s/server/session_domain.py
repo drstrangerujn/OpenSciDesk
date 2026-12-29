@@ -58,6 +58,10 @@ class SessionDomainStore(Protocol):
         self, root_frame_id: str, **filters: Any
     ) -> list[dict]: ...
 
+    def list_session_checkpoint_summaries(
+        self, root_frame_id: str, **filters: Any
+    ) -> list[dict]: ...
+
     def get_session_branch(self, branch_id: str) -> dict | None: ...
 
     def list_session_branches(self, root_frame_id: str) -> list[dict]: ...
@@ -167,6 +171,11 @@ class _SnapshotFacade:
             source_kind=source_kind,
             source_id=source_id,
         )
+
+    def list_checkpoint_summaries(
+        self, root_frame_id: str, **filters: Any
+    ) -> list[dict]:
+        return self.store.list_session_checkpoint_summaries(root_frame_id, **filters)
 
     def list_checkpoints(self, root_frame_id: str, **filters: Any) -> list[dict]:
         return self.store.list_session_checkpoints(root_frame_id, **filters)
@@ -326,7 +335,15 @@ class SessionDomainService:
             )
             return None
 
+    def branch_summary(self, root_frame_id: str) -> dict[str, Any]:
+        """``branches()`` for a list: no checkpoint carries its captured state."""
+
+        return self._branches(root_frame_id, summary=True)
+
     def branches(self, root_frame_id: str) -> dict[str, Any]:
+        return self._branches(root_frame_id, summary=False)
+
+    def _branches(self, root_frame_id: str, *, summary: bool) -> dict[str, Any]:
         # Pure projection: do not create the root branch from a GET. The first
         # checkpoint call owns that mutation; until then the UI must still be
         # able to offer "Create checkpoint".
@@ -336,7 +353,7 @@ class SessionDomainService:
         if (frame.get("root_frame_id") or root_frame_id) != root_frame_id:
             raise ValueError("branch operations require a root frame")
         current_branch_id = self.store.active_session_branch(root_frame_id)
-        projection = self.branching.projection(root_frame_id)
+        projection = self.branching.projection(root_frame_id, summary=summary)
         branches = projection.get("branches") or []
         for branch in branches:
             active = branch.get("branch_id") == current_branch_id

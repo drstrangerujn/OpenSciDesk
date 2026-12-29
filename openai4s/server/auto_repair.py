@@ -193,63 +193,18 @@ def apply_claim_repair(
         for item in (snapshot.get("artifacts") or [])
         if isinstance(item, Mapping) and item.get("version_id")
     ]
-    mean_claims: list[tuple[str, Any]] = []
-    for adapter in adapters:
-        if adapter.get("adapter") != "table" or adapter.get("complete") is not True:
-            continue
-        summary = adapter.get("summary") or {}
-        row_count = summary.get("row_count")
-        columns = (
-            summary.get("columns")
-            if isinstance(summary.get("columns"), Mapping)
-            else {}
-        )
-        if type(row_count) is int:
-            new_answer = _replace_claim(answer, r"n\s*=\s*\d+", f"n={row_count}")
-            if new_answer != answer:
-                answer = new_answer
-                changed = True
-        for name, stats in columns.items():
-            if not isinstance(stats, Mapping):
-                continue
-            if "mean" in stats:
-                mean = stats["mean"]
-                column_name = str(name)
-                mean_claims.append((column_name, mean))
-                new_answer = _replace_claim(
-                    answer,
-                    rf"mean\s+of\s+{re.escape(column_name)}\s*[=:]\s*"
-                    r"[-+]?\d+(?:\.\d+)?",
-                    f"mean of {column_name}={mean}",
-                )
-                if new_answer != answer:
-                    answer = new_answer
-                    changed = True
-            nulls = stats.get("null_count")
-            if type(nulls) is int:
-                missing_claim = f"missing values in {name}={nulls}"
-                if (
-                    _replace_claim(answer, r"no missing values", missing_claim)
-                    != answer
-                ):
-                    answer = _replace_claim(answer, r"no missing values", missing_claim)
-                    changed = True
-                elif "missing" in answer.lower() and missing_claim not in answer:
-                    answer = answer + " " + missing_claim
-                    changed = True
-    # An unqualified claim is only attributable when the complete evidence has
-    # exactly one mean. With two columns (or two tables), rewriting the first
-    # ``mean=...`` for every column silently assigns the wrong statistic.
-    if len(mean_claims) == 1:
-        _column_name, mean = mean_claims[0]
-        new_answer = _replace_claim(
-            answer,
-            r"mean\s*[=:]\s*[-+]?\d+(?:\.\d+)?",
-            f"mean={mean}",
-        )
-        if new_answer != answer:
-            answer = new_answer
-            changed = True
+    tables = [
+        item["summary"]
+        for item in adapters
+        if item.get("adapter") == "table"
+        and item.get("complete") is True
+        and isinstance(item.get("summary"), Mapping)
+    ]
+    if len(tables) == 1:
+        # With two tables nothing in the sentence says which one it is about.
+        repaired = _repair_table_claims(answer, tables[0])
+        changed = repaired != answer
+        answer = repaired
     for finding in findings:
         if finding.get("category") != "missing_artifact":
             continue
@@ -263,8 +218,73 @@ def apply_claim_repair(
     }
 
 
-def _replace_claim(text: str, pattern: str, replacement: str) -> str:
-    return re.sub(pattern, lambda _match: replacement, text, count=1, flags=re.I)
+def _repair_table_claims(answer: str, table: Mapping[str, Any]) -> str:
+    """Correct the claims the table disproves; leave every other word alone.
+
+    The patterns are the Reviewer's own, so a repair touches exactly the text a
+    finding can be about. A looser one read "mean = 45.33" as "n = 45".
+    """
+
+    from openai4s.server.scientific_review import (
+        _MEAN_CLAIM,
+        _MISSING_COUNT,
+        _MISSING_NONE,
+        _rounds_to,
+    )
+
+    rows = table.get("row_count")
+    claimed = {_whole(value) for value in _N_VALUE.findall(answer)}
+    if type(rows) is int and len(claimed) == 1 and rows not in claimed:
+        # Several different sizes are group sizes, not one wrong total.
+        answer = _N_VALUE.sub(f"n={rows}", answer)
+
+    columns = {
+        str(name): stats
+        for name, stats in (table.get("columns") or {}).items()
+        if isinstance(stats, Mapping)
+    }
+    means = {name: s["mean"] for name, s in columns.items() if "mean" in s}
+    nulls = {
+        name: s["null_count"]
+        for name, s in columns.items()
+        if type(s.get("null_count")) is int
+    }
+
+    def mean_claim(match: re.Match[str]) -> str:
+        name = match.group(1)
+        # Without a column name the claim is only attributable when the table
+        # has a single mean.
+        target = name or (next(iter(means)) if len(means) == 1 else None)
+        if target not in means:
+            return match.group(0)
+        try:
+            if _rounds_to(float(means[target]), match.group(2)):
+                return match.group(0)
+        except (TypeError, ValueError, ArithmeticError):
+            return match.group(0)
+        return f"mean of {name}={means[name]}" if name else f"mean={means[target]}"
+
+    def missing_claim(match: re.Match[str]) -> str:
+        name = match.group(1) or (next(iter(nulls)) if len(nulls) == 1 else None)
+        if name not in nulls or int(match.group(2)) == nulls[name]:
+            return match.group(0)
+        return f"missing values in {name}={nulls[name]}"
+
+    answer = _MEAN_CLAIM.sub(mean_claim, answer)
+    answer = _MISSING_COUNT.sub(missing_claim, answer)
+    incomplete = "; ".join(
+        f"missing values in {name}={count}" for name, count in nulls.items() if count
+    )
+    if incomplete:
+        answer = _MISSING_NONE.sub(lambda _match: incomplete, answer)
+    return answer
+
+
+_N_VALUE = re.compile(r"\bn\s*=\s*(\d{1,3}(?:,\d{3})+|\d+)\b(?!\.\d)", re.I)
+
+
+def _whole(value: str) -> int:
+    return int(value.replace(",", ""))
 
 
 class AutoRepairService:
@@ -338,10 +358,12 @@ class AutoRepairService:
             if cancel is not None and cancel():
                 current["cancelled"] = True
                 return current
+            # A reference that could not be looked up is no defect to repair.
             material = [
                 item
                 for item in (current.get("findings") or [])
                 if item.get("severity") in {"high", "medium"}
+                and item.get("category") != "citation_unverified"
             ]
             if current.get("verdict") == "pass" or not material:
                 return current

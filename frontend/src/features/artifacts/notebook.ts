@@ -89,6 +89,20 @@ export function textField(value: unknown): string | null {
   return null;
 }
 
+/**
+ * nbformat keeps a traceback as one string per line or frame, without line
+ * ends (unlike `source` and stream text, whose items carry their own), so
+ * joining the items alone ran every line of a Jupyter traceback together.
+ */
+function tracebackField(value: unknown): string | null {
+  if (!Array.isArray(value)) return textField(value);
+  if (!value.every((item) => typeof item === "string")) return null;
+  return (value as string[]).map((item) => item.replace(/\n$/, "")).join("\n");
+}
+
+/** Terminal colour codes: Jupyter saves them, a `<pre>` shows them as `[0;31m`. */
+const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g;
+
 function textBlock(text: string): { text: string; truncated: boolean } {
   const slice = previewSlice(text, NOTEBOOK_TEXT_LIMIT_UNITS);
   return { text: slice.shown, truncated: slice.truncated };
@@ -121,17 +135,17 @@ function parseOutput(value: unknown): ParsedOutput | null {
     return {
       kind: "text",
       label: output.name === "stderr" ? "stderr" : "stdout",
-      ...textBlock(text),
+      ...textBlock(text.replace(ANSI, "")),
     };
   }
   if (outputType === "error") {
     const ename = textField(output.ename);
     const evalue = textField(output.evalue);
     if (ename === null || evalue === null) return null;
-    const traceback = textField(output.traceback);
+    const traceback = tracebackField(output.traceback);
     if (traceback === null && output.traceback !== undefined) return null;
     const head = ename + (evalue ? ": " + evalue : "");
-    return { kind: "text", label: "error", ...textBlock(head + (traceback ? "\n" + traceback : "")) };
+    return { kind: "text", label: "error", ...textBlock((head + (traceback ? "\n" + traceback : "")).replace(ANSI, "")) };
   }
   if (outputType === "execute_result" || outputType === "display_data") {
     const data = record(output.data);
@@ -139,7 +153,7 @@ function parseOutput(value: unknown): ParsedOutput | null {
     const png = textField(data["image/png"]);
     if (png !== null) return { kind: "png", base64: png };
     const plain = textField(data["text/plain"]);
-    if (plain !== null) return { kind: "text", label: "text", ...textBlock(plain) };
+    if (plain !== null) return { kind: "text", label: "text", ...textBlock(plain.replace(ANSI, "")) };
     // HTML, SVG, widgets, JavaScript and every other rich MIME only get a
     // notice: rendering them would execute or fetch what the file chose.
     const mime = Object.keys(data)[0] || "unknown";

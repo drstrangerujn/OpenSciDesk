@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import weakref
 from pathlib import Path
 from zipfile import BadZipFile
 
@@ -23,6 +24,7 @@ from openai4s.server.preview_engine import (
     PreviewKey,
     Saturated,
     TableMaterializationCache,
+    file_identity,
     if_none_match,
 )
 
@@ -56,6 +58,28 @@ TABLE_CACHE = TableMaterializationCache(
 )
 
 _PREVIEW_BUILD_TIMEOUT = 12.0
+
+
+class _BuildSource:
+    """A descriptor owned by one build, not by the request that asked for it.
+
+    A build can outlive its request: the request gives up after
+    ``_PREVIEW_BUILD_TIMEOUT`` and closes its own descriptor, and the kernel
+    then gives that number to the next file anybody opens. A build that still
+    read ``/proc/self/fd/<n>`` would render that other file, and cache it
+    under this file's key. The duplicate is closed when the build ends, or
+    when the build is dropped without having run.
+    """
+
+    def __init__(self, descriptor: int) -> None:
+        root = next(
+            (p for p in (Path("/proc/self/fd"), Path("/dev/fd")) if p.is_dir()), None
+        )
+        if root is None:
+            raise GatewayError(503, "descriptor-backed preview is unavailable")
+        own = os.dup(descriptor)
+        self.path = root / str(own)
+        self.close = weakref.finalize(self, os.close, own)
 
 
 def _canonical_params(opts: dict) -> tuple:
@@ -146,15 +170,27 @@ def _target(params, cfg, store, runner, identity):
                 )
                 is_immutable = True
             else:
-                # Mutable workspace file: (realpath, mtime_ns, size) identity
-                # so an edit yields a new key and a fresh render.
-                st = os.fstat(opened.handle.fileno())
-                cache_source = "path:%s" % os.path.realpath(candidate)
-                stamp = int(st.st_mtime_ns)
-                size = int(st.st_size)
+                # Mutable workspace file: an edit yields a new key and a
+                # fresh render.
+                cache_source, stamp, size = file_identity(
+                    "path:%s" % os.path.realpath(candidate), opened.handle
+                )
                 is_immutable = False
             return opened, filename, (cache_source, stamp, size, is_immutable)
     raise FileNotFoundError()
+
+
+def _free_anonymized_name(src: Path) -> str:
+    """``data_anonymized.csv``, or ``data_anonymized_2.csv`` when that is taken.
+
+    An earlier copy may have been edited since, and has its own mapping.
+    """
+    name = f"{src.stem}_anonymized{src.suffix}"
+    number = 1
+    while (src.parent / name).exists():
+        number += 1
+        name = f"{src.stem}_anonymized_{number}{src.suffix}"
+    return name
 
 
 def _handle_anonymize(handler, cfg, store, runner) -> bool:
@@ -185,7 +221,10 @@ def _handle_anonymize(handler, cfg, store, runner) -> bool:
         src = (Path(raw_path) if Path(raw_path).is_absolute() else root / raw_path).resolve()
         if src == root or not src.is_relative_to(root) or not src.is_file():
             raise FileNotFoundError()
-        out_name = body.get("out_filename") or f"{src.stem}_anonymized{src.suffix}"
+        overwrite = body.get("overwrite", False)
+        if not isinstance(overwrite, bool):
+            raise ValueError("overwrite must be a boolean")
+        out_name = body.get("out_filename") or _free_anonymized_name(src)
         if (
             not isinstance(out_name, str)
             or "/" in out_name
@@ -197,6 +236,10 @@ def _handle_anonymize(handler, cfg, store, runner) -> bool:
         out_path = (src.parent / out_name).resolve()
         if not out_path.is_relative_to(root):
             raise ValueError("output path escapes workspace")
+        if out_path.exists() and not overwrite:
+            raise GatewayError(
+                409, f"{out_name} already exists; choose another name or set overwrite"
+            )
         # Strictly outside workspace so re-identification keys can never be uploaded.
         mapping_dir = (Path(cfg.data_dir) / "pii-mappings" / session_id).resolve()
         columns = body.get("columns")
@@ -213,6 +256,9 @@ def _handle_anonymize(handler, cfg, store, runner) -> bool:
                 "out_path": str(out_path.relative_to(root)),
                 "mapping_sha256": result["mapping_sha256"],
                 "anonymized_columns": result["anonymized_columns"],
+                "remaining_pii_columns": result["remaining_pii_columns"],
+                "date_columns_kept": result["date_columns_kept"],
+                "skipped_sheets": result["skipped_sheets"],
                 "row_count": result["row_count"],
                 "unique_values_mapped": result["unique_values_mapped"],
             },
@@ -301,17 +347,7 @@ def handle(handler, method, rest, query, cfg, store, runner) -> bool:
                     extra={"ETag": etag, "Cache-Control": cache_control},
                 )
                 return True
-            descriptor = str(opened.handle.fileno())
-            fdpath = next(
-                (
-                    p / descriptor
-                    for p in (Path("/proc/self/fd"), Path("/dev/fd"))
-                    if p.is_dir()
-                ),
-                None,
-            )
-            if fdpath is None:
-                raise GatewayError(503, "descriptor-backed preview is unavailable")
+            source = _BuildSource(opened.handle.fileno())
 
             def build():
                 # Only /table understands the parse-cache identity; every other
@@ -321,9 +357,13 @@ def handle(handler, method, rest, query, cfg, store, runner) -> bool:
                     if rest == "/table"
                     else {}
                 )
-                payload = bounded_payload(
-                    {"ok": True, **inspect(fdpath, filename=filename, **identity, **opts)}
-                )
+                try:
+                    inspected = inspect(
+                        source.path, filename=filename, **identity, **opts
+                    )
+                finally:
+                    source.close()
+                payload = bounded_payload({"ok": True, **inspected})
                 return (
                     json.dumps(
                         payload, ensure_ascii=False, allow_nan=False
@@ -331,9 +371,6 @@ def handle(handler, method, rest, query, cfg, store, runner) -> bool:
                     "application/json; charset=utf-8",
                 )
 
-            # The request thread holds the descriptor open for the whole
-            # wait: the leader's build reads through /proc/self/fd while
-            # followers share its future without touching this descriptor.
             result = PREVIEW_EXECUTOR.get_or_build(
                 key, build, timeout=_PREVIEW_BUILD_TIMEOUT
             )

@@ -146,6 +146,16 @@ def clean_api_key(value: Any) -> str:
     return "" if is_placeholder_api_key(key) else key
 
 
+def _origin(url: str) -> tuple[str, str]:
+    """Scheme and host of an endpoint: which server a key would be sent to."""
+    endpoint = normalize_endpoint(url)
+    try:
+        parts = urlsplit(endpoint)
+    except ValueError:
+        return "", endpoint
+    return parts.scheme.lower(), parts.netloc.lower()
+
+
 def resolve_profile_key(store: Any, profile: Mapping[str, Any]) -> str:
     """A profile's actual API key, whether brokered or legacy plaintext.
 
@@ -437,9 +447,14 @@ class ModelProfileService:
             or self._credential_scope({"provider": provider, "base_url": ""})[1]
         )
         api_key = clean_api_key(body.get("api_key"))
-        if not api_key and existing is not None:
+        if (
+            not api_key
+            and existing is not None
+            and _origin(base_url) == _origin(self._credential_scope(existing)[1])
+        ):
             # "Add more models from this proxy" reuses the profile the owner
-            # already saved instead of asking them to retype its key.
+            # already saved instead of asking them to retype its key. Only at
+            # the server that key was saved for: the URL is still being typed.
             api_key = clean_api_key(self.resolve_key(existing))
         if not api_key:
             # The credential that profile would be dispatched under: a
@@ -748,7 +763,20 @@ class ModelProfileService:
         """Put a profile's key behind a reference. Returns what to persist."""
         if not key:
             return ""
-        ref = self.store.secrets.put(self.PROFILE_SCOPE, profile_id, key)
+        name = profile_id
+        for other in self.store.list_model_profiles():
+            raw = str(other.get("api_key") or "")
+            if (
+                str(other.get("id") or "") != profile_id
+                and not other.get("deleted_at")
+                and is_ref(raw)
+                and raw.rsplit("/", 1)[-1] == profile_id
+            ):
+                # A batch shares the reference named after its first profile.
+                # Writing under that name would replace its siblings' key too.
+                name = f"{profile_id}-{uuid.uuid4().hex[:8]}"
+                break
+        ref = self.store.secrets.put(self.PROFILE_SCOPE, name, key)
         if self.store.secrets.get(ref) != key:
             raise ModelProfileError(
                 "could not store the API key securely; it was not saved", 500

@@ -17,6 +17,7 @@ from openai4s.server.preview_engine import (
     PreviewExecutor,
     PreviewKey,
     Saturated,
+    file_identity,
     if_none_match,
 )
 from openai4s.server.urls import artifact_version_url
@@ -572,10 +573,10 @@ def _handle_pdf_page_image(handler, query, cfg, store, runner) -> bool:
             size = int(version_meta.get("size_bytes") or size)
             cache_control = "private, max-age=31536000, immutable"
         else:
-            st = source.stat()
-            cache_source = f"path:{os.path.realpath(source)}"
-            stamp = int(st.st_mtime_ns)
-            size = int(st.st_size)
+            with source.open("rb") as opened:
+                cache_source, stamp, size = file_identity(
+                    f"path:{os.path.realpath(source)}", opened
+                )
             cache_control = "private, no-cache"
 
         key = PreviewKey(
@@ -684,6 +685,13 @@ def handle(handler, method, rest, query, cfg, store, runner) -> bool:
             make_zip = body.get("make_zip", True)
             if not isinstance(make_zip, bool):
                 raise ValueError("make_zip must be a boolean")
+            sections = {
+                key: body.get(key, True)
+                for key in ("include_figures", "include_tables", "include_methods")
+            }
+            for key, value in sections.items():
+                if not isinstance(value, bool):
+                    raise ValueError(f"{key} must be a boolean")
             bundle_res = export_deliverable_bundle(
                 workspace_dir,
                 out_dir,
@@ -692,6 +700,8 @@ def handle(handler, method, rest, query, cfg, store, runner) -> bool:
                 cells=cells,
                 table_csv_paths=body.get("table_csv_paths"),
                 make_zip=make_zip,
+                word_tables=True,
+                **sections,
             )
             published = (
                 _publish(runner, target, Path(bundle_res["zip_path"]))

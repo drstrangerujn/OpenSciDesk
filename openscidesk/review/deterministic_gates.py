@@ -5,6 +5,8 @@ from __future__ import annotations
 import csv
 import hashlib
 import re
+import time
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TypedDict
@@ -26,7 +28,22 @@ from .readonly_probes import (
 )
 from .style_lint import lint_scientific_style
 
-_DOI = re.compile(r"""\b10\.\d{4,9}/[^\s)\];,"']+""", re.IGNORECASE)
+# Printable ASCII only, so full-width punctuation ends a DOI. Brackets are part
+# of many real ones and are closed by `_doi_text`; Markdown and LaTeX marks are not.
+_DOI = re.compile(
+    # No IGNORECASE: with it, the non-ASCII range below also excludes "s", "k", "i".
+    r"""(?<![^\W_])10\.\d{4,9}/"""
+    r"""(?:[^\s\];,"'`*|{}\\\x7f-\U0010ffff]|\\_|(?<=\.CO);(?=2-)|(?<=\.co);(?=2-))+"""
+)
+_URL_BEFORE = re.compile(r"https?://[^\s<>\"']*$", re.IGNORECASE)
+# What publishers append to the DOI in the address of an article page.
+_URL_TAIL = re.compile(
+    r"[?#].*"
+    r"|/(?:full|abstract|e?pdf|html|meta)(?:/.*)?$"
+    r"|(?<=\d)(?:v\d+)?(?:\.(?:full|abstract|pdf|full-text|article-info))+$"
+    r"|(?<=\d)v\d+$",
+    re.IGNORECASE,
+)
 _PMID = re.compile(r"\bPMID:\s*(\d{5,9})(?!\d)", re.IGNORECASE)
 _N = re.compile(r"(?<!\w)N\s*=\s*(\d{1,3}(?:,\d{3}){1,4}|\d{1,15})(?!\d|[.,]\d)")
 
@@ -83,6 +100,25 @@ class GateReceipt(TypedDict):
     coverage: dict
 
 
+#: Seconds that failed lookups may hold up one check. After that the service is
+#: taken as unreachable, and the remaining references are reported unverified
+#: instead of waiting for a timeout on each.
+_FAILED_LOOKUP_BUDGET = 45.0
+
+
+def blocks_review(receipt: GateReceipt) -> bool:
+    """Whether L0 found a defect to repair before an independent review.
+
+    A reference that could not be looked up is no defect of the candidate. The
+    review still runs, and the reference stays listed as unverified.
+    """
+    findings = receipt.get("findings") or ()
+    return not receipt.get("passed", True) and (
+        not findings
+        or any(item.get("category") != "citation_unverified" for item in findings)
+    )
+
+
 def _default_resolver() -> Callable | None:
     from openscidesk import connectors
 
@@ -130,22 +166,50 @@ def _finding(
     )
 
 
+def _doi_text(match: re.Match[str]) -> str:
+    """The DOI in ``match`` without the text that only surrounds it."""
+    raw = match.group().replace("\\_", "_")
+    before = _URL_BEFORE.search(match.string, max(0, match.start() - 300), match.start())
+    if before:
+        raw = _URL_TAIL.sub("", raw)
+    # 10.1016/S0140-6736(20)30566-3 keeps its brackets; "(doi 10.1000/x)" and
+    # "<https://doi.org/10.1000/x>" lose the closing one.
+    opened: list[str] = []
+    for index, char in enumerate(raw):
+        if char == "<" and not raw[index + 1 : index + 2].isdigit():
+            raw = raw[:index]  # A tag such as <br>; SICI DOIs contain <1661::AID>.
+            break
+        if char in "(<":
+            opened.append(char)
+        elif char in ")>":
+            if not opened or opened.pop() != {")": "(", ">": "<"}[char]:
+                raw = raw[:index]
+                break
+    return raw.rstrip("_(")
+
+
 def _check_citations(
     text: str, resolver: Callable | None, receipt: GateReceipt
 ) -> None:
     references: dict[tuple[str, str], int] = {}
     for line_number, line in enumerate(text.splitlines(), start=1):
         for match in _DOI.finditer(line):
-            identifier = match.group().rstrip(".。!?：；，）").lower()
+            identifier = _doi_text(match).rstrip(".。!?：；，）").lower()
             references.setdefault(("doi", identifier), line_number)
         for match in _PMID.finditer(line):
             references.setdefault(("pmid", match.group(1)), line_number)
     if not references:
         return
     resolver = resolver if resolver is not None else _default_resolver()
+    failed_wait = 0.0
     for (kind, identifier), line_number in references.items():
+        started = time.monotonic()
         try:
-            result = resolver(kind, identifier) if resolver is not None else None
+            result = (
+                resolver(kind, identifier)
+                if resolver is not None and failed_wait < _FAILED_LOOKUP_BUDGET
+                else None
+            )
         except Exception as exc:
             # The Crossref adapter raises a connector error chained from HTTP 404.
             missing = any(
@@ -154,6 +218,8 @@ def _check_citations(
                 for error in (exc, exc.__cause__)
             )
             result = {"exists": False} if missing else None
+            if not missing:
+                failed_wait += time.monotonic() - started
         result = result if isinstance(result, dict) else {}
         exists = result.get("exists")
         if exists is None:
@@ -398,7 +464,14 @@ def _check_counts(text: str, receipt: GateReceipt) -> None:
             for table in tables
             if table["path"] in line or Path(table["path"]).name in line
         ]
-        candidates = named or tables
+        # A line that names no table may mean the study, not the one file delivered:
+        # "N = 312 patients" is right next to a ten-row result table. Without a
+        # name, compare only a table that can hold one row per subject.
+        candidates = named or [
+            table
+            for table in tables
+            if len(tables) == 1 and count <= 2 * table["row_count"] <= 4 * count
+        ]
         if len(candidates) == 1 and count != candidates[0]["row_count"]:
             table = candidates[0]
             _finding(
@@ -476,15 +549,24 @@ def _placeholder_hits(text: str) -> list[tuple[int, str, str]]:
     # `[str]` in prose is a type hint and `[0]` an index; neither is a template.
     masked = _ARRAY_SLICE.sub(lambda match: " " * len(match.group(0)), masked)
     hits: list[tuple[int, str, str]] = []
-    claimed: list[tuple[int, int]] = []
+    # One pattern's matches do not overlap, so of its claimed spans only the last
+    # one that starts at or before a position can still contain it.
+    claimed: list[tuple[list[int], list[int]]] = []
     for rule, pattern in _PLACEHOLDER_PATTERNS:
+        starts: list[int] = []
+        ends: list[int] = []
+        claimed.append((starts, ends))
         for match in pattern.finditer(masked):
             start, end = match.span()
             # A bare sample such as `[待补]` is reported once, not again as
             # its inner TODO marker.
-            if any(left <= start and end <= right for left, right in claimed):
+            if any(
+                (before := bisect_right(lefts, start)) and end <= rights[before - 1]
+                for lefts, rights in claimed
+            ):
                 continue
-            claimed.append((start, end))
+            starts.append(start)
+            ends.append(end)
             hits.append((start, rule, match.group().strip()))
     return hits
 
@@ -494,6 +576,23 @@ def _line_of(text: str, offset: int) -> tuple[int, str]:
     start = text.rfind("\n", 0, offset) + 1
     end = text.find("\n", offset)
     return text.count("\n", 0, offset) + 1, text[start : end if end >= 0 else None]
+
+
+class _Lines:
+    """`_line_of` for many offsets of one text."""
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+        self._breaks = [match.start() for match in re.finditer("\n", text)]
+        self._found: dict[int, str] = {}
+
+    def at(self, offset: int) -> tuple[int, str]:
+        index = bisect_left(self._breaks, offset)
+        if index not in self._found:
+            start = self._breaks[index - 1] + 1 if index else 0
+            end = self._breaks[index] if index < len(self._breaks) else None
+            self._found[index] = self._text[start:end]
+        return index + 1, self._found[index]
 
 
 def _excerpt(text: str, limit: int = _EXCERPT_LIMIT) -> str:
@@ -506,6 +605,7 @@ def _check_placeholders(
 ) -> None:
     """L0 proof scan: no delivered prose, slide, paragraph, or cell is a template."""
     seen: set[tuple[str, str, int, str]] = set()
+    excerpts: dict[str, str] = {}
 
     def report(
         rule: str, span: str, *, kind: str, target: str, index: int, line: str
@@ -514,11 +614,13 @@ def _check_placeholders(
         if key in seen:
             return
         seen.add(key)
+        if line not in excerpts:
+            excerpts[line] = _excerpt(line, 200)
         _finding(
             receipt,
             "unfilled_placeholder",
             span,
-            f"Unfilled template placeholder {span!r} in {_excerpt(line, 200)}",
+            f"Unfilled template placeholder {span!r} in {excerpts[line]}",
             kind=kind,
             target=target,
             index=index,
@@ -527,8 +629,9 @@ def _check_placeholders(
             repairability="needs_user_input",
         )
 
+    lines = _Lines(text)
     for offset, rule, span in _placeholder_hits(text):
-        line_number, line = _line_of(text, offset)
+        line_number, line = lines.at(offset)
         report(
             rule, span, kind="markdown_line", target="candidate", index=line_number, line=line
         )

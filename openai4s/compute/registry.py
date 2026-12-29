@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -157,11 +158,14 @@ def ssh_config_aliases() -> list[str]:
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        key, _, value = stripped.partition(" ")
-        if key.lower() != "host":
+        # OpenSSH separates a keyword from its value with blanks, tabs, or "=".
+        match = re.match(r"host(?:\s*=\s*|\s+)(.+)", stripped, re.I)
+        if match is None:
             continue
-        for token in value.split():
-            if token and "*" not in token and "?" not in token and token not in out:
+        for token in match.group(1).split():
+            token = token.strip('"')
+            # "!name" excludes a host from the block; it does not name one.
+            if token and not set("*?!") & set(token) and token not in out:
                 out.append(token)
     return out
 

@@ -252,6 +252,8 @@ def _import_claude_science(argv: list[str]) -> int:
             raise
         print("Claude Science import is unavailable until the migration module is installed.", file=sys.stderr)
         return 2
+    # The folder `openscidesk serve` will open, not the core's own default.
+    _apply_default_data_dir()
     return run_import(db=args.db, data_dir=args.data_dir)
 
 

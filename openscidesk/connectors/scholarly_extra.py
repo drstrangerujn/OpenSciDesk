@@ -24,6 +24,24 @@ def _clean(value: Any, limit: int = 0) -> str:
     return text[:limit] if limit else text
 
 
+def _journal_name(value: Any) -> str:
+    """Unwrap Europe PMC journal/bookOrReportDetails values without dict reprs."""
+
+    if isinstance(value, Mapping):
+        for key in ("name", "title", "publisher", "medlineAbbreviation"):
+            candidate = _clean(value.get(key))
+            if candidate:
+                return candidate
+        return ""
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            candidate = _journal_name(item)
+            if candidate:
+                return candidate
+        return ""
+    return _clean(value)
+
+
 def _s2_year(row: Mapping[str, Any]) -> str:
     value = row.get("year")
     return str(value) if value else ""
@@ -150,9 +168,10 @@ def _europepmc(
                 "title": _clean(row.get("title"), 2000) or identifier,
                 "authors": authors,
                 "year": _clean(row.get("pubYear")),
-                "journal": _clean(row.get("journalTitle") or row.get("bookOrReportDetails")),
+                "journal": _journal_name(row.get("journalTitle"))
+                or _journal_name(row.get("bookOrReportDetails")),
                 "abstract": _clean(row.get("abstractText"), 8000),
-                "is_retracted": True if "retract" in _clean(row.get("pubType")).lower() else None,
+                "is_retracted": True if "retracted publication" in _clean(row.get("pubType")).lower() else None,
                 "type": "preprint",
                 "source": server.lower(),
                 "url": f"https://www.{server.lower()}.org/content/{urllib.parse.quote(doi or identifier)}",

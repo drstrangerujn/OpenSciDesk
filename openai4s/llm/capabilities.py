@@ -108,6 +108,10 @@ class UsageMapping:
     # always means the whole prompt, which is what a context estimate is
     # calibrated against and what a cost table prices.
     input_excludes_cache: bool = False
+    # Native counter for thinking that the native output counter leaves out.
+    # Gemini bills it as output, while OpenAI and Anthropic already include it.
+    # Set so that the canonical ``output_tokens`` is always everything billed.
+    output_excludes: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -266,6 +270,7 @@ _GEMINI_USAGE = UsageMapping(
     cache_write=("cache_write_tokens", "cache_write"),
     reasoning_tokens=("thoughtsTokenCount", "reasoning_tokens"),
     total_tokens=("totalTokenCount", "total_tokens"),
+    output_excludes="thoughtsTokenCount",
 )
 
 
@@ -1430,6 +1435,8 @@ def normalize_usage(
     cache_write = _token_value(raw, mapping.cache_write)
     if mapping.input_excludes_cache:
         input_tokens += cache_read + cache_write
+    if mapping.output_excludes:
+        output_tokens += _token_value(raw, (mapping.output_excludes,))
     explicit_total = _token_value(raw, mapping.total_tokens)
     total = explicit_total if explicit_total else input_tokens + output_tokens
     result = {
@@ -1486,6 +1493,15 @@ def normalize_usage(
         else:
             measured["input_tokens"] += measured.get("cache_read", 0) + measured.get(
                 "cache_write", 0
+            )
+    if mapping.output_excludes in raw:
+        # Without ``candidatesTokenCount`` the whole output was thinking.
+        if "reasoning_tokens" in invalid:
+            measured.pop("output_tokens", None)
+            invalid.add("output_tokens")
+        elif "output_tokens" not in invalid:
+            measured["output_tokens"] = measured.get("output_tokens", 0) + (
+                measured["reasoning_tokens"]
             )
     if invalid & {"input_tokens", "output_tokens"}:
         measured.pop("total_tokens", None)

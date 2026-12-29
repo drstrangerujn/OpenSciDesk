@@ -12,8 +12,10 @@ mapping files are written only to the caller-supplied ``mapping_dir``.
 
 from __future__ import annotations
 
+import codecs
 import csv
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -58,6 +60,7 @@ _CATEGORY_PRIORITY = (
     "email",
     "address",
     "dob",
+    "date",
 )
 _CATEGORY_PREFIX = {
     "patient_name": "PAT",
@@ -67,14 +70,34 @@ _CATEGORY_PREFIX = {
     "email": "EML",
     "address": "ADR",
     "dob": "DOB",
+    "date": "DATE",
     "anon": "ANON",
 }
 
-_PHONE_CN_RE = re.compile(r"(?<!\d)(?:\+?86[-\s]?)?1[3-9]\d{9}(?!\d)")
-_PHONE_INTL_RE = re.compile(r"(?<!\d)\+\d{1,3}(?:[-\s]?\d){7,14}(?!\d)")
-_EMAIL_RE = re.compile(
-    r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"
+_PRC_TEXT_RE = re.compile(r"(?<![0-9A-Za-z])[1-9]\d{16}[\dXx](?![0-9A-Za-z])")
+_SSN_RE = re.compile(
+    r"(?<![\d-])(?!000|666|9)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?![\d-])"
 )
+# "0.13812345678" and "13812345678.5" are measurements, not phone numbers.
+_PHONE_CN_RE = re.compile(
+    r"(?<![\d.])(?:\+?86[-\s]?)?1[3-9]\d[-\s]?\d{4}[-\s]?\d{4}(?!\d|\.\d)"
+)
+_PHONE_US_RE = re.compile(
+    r"(?<![\d.-])(?:\([2-9]\d{2}\)\s?|[2-9]\d{2}[-.\s])[2-9]\d{2}[-.\s]\d{4}(?![\d-]|\.\d)"
+)
+_PHONE_INTL_RE = re.compile(r"(?<!\d)\+\d{1,3}(?:[-\s]?\d){7,14}(?!\d)")
+# The lookbehind starts each attempt at a word start, which keeps a long
+# "ACGT..." cell linear instead of quadratic.
+_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"
+)
+#: Matches somewhere in a string exactly when ``_EMAIL_RE`` does. ``_EMAIL_RE``
+#: rescans a run of word characters from each of its positions, so one 5,000
+#: base sequence cell cost 12 million steps. One character before the ``@``
+#: proves the same thing.
+_EMAIL_HINT_RE = re.compile(r"[A-Za-z0-9._%+-]@[A-Za-z0-9-]+\.[A-Za-z0-9-]")
+#: Every phone, street-number and date pattern needs at least one digit.
+_DIGIT_RE = re.compile(r"\d")
 _DATE_VALUE_RE = re.compile(
     r"^(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}"
     r"|\d{4}年\d{1,2}月\d{1,2}日"
@@ -99,6 +122,13 @@ _ZIP_MAX_ENTRIES = 2048
 _ZIP_MAX_TOTAL = 128 * 1024 * 1024
 _XML_MAX_PART = 32 * 1024 * 1024
 _XML_MAX_TOTAL = 64 * 1024 * 1024
+_XLSX_MAX_COLUMNS = 16_384  # "XFD", the last column Excel can address
+
+#: Spellings of "no value" that pandas and R read as missing. Case matters:
+#: "Na" is sodium.
+_MISSING_MARKERS = frozenset(
+    {"NA", "N/A", "n/a", "NaN", "nan", "NULL", "null", "<NA>", "#N/A", "#NA"}
+)
 
 _PDF_PAGE_RE = re.compile(rb"/Type\s*/Page(?![A-Za-z])")
 _HDF5_MAGIC = b"\x89HDF\r\n\x1a\n"
@@ -160,9 +190,18 @@ def _mask_name(value: str) -> str:
 
 def _mask_phone(value: str) -> str:
     s = str(value).strip()
-    if len(s) >= 8:
-        return s[:3] + "*" * (len(s) - 7) + s[-4:]
-    return _mask_generic(s)
+    # In free text only the number itself may shape the mask; the last four
+    # characters of the cell could be somebody's surname.
+    phone = _find_phone(s)
+    if phone is None and re.fullmatch(r"[\d\s()+.\-]+", s):
+        phone = s
+    if phone is None:
+        return _mask_generic(s)
+    if len(phone) >= 8:
+        phone = phone[:3] + "*" * (len(phone) - 7) + phone[-4:]
+    else:
+        phone = _mask_generic(phone)
+    return phone
 
 
 def _mask_id(value: str) -> str:
@@ -174,10 +213,11 @@ def _mask_id(value: str) -> str:
 
 def _mask_email(value: str) -> str:
     s = str(value).strip()
-    if "@" in s:
-        local, _sep, domain = s.partition("@")
-        first = local[:1] if local else ""
-        return f"{first}***@{domain}"
+    # Never echo what surrounds the address: "a@b.org, John Smith, MRN 123".
+    match = _EMAIL_RE.search(s)
+    if match:
+        local, _sep, domain = match.group(0).partition("@")
+        return f"{local[:1]}***@{domain}"
     return _mask_generic(s)
 
 
@@ -224,7 +264,7 @@ def _mask_value(value: Any, category: str) -> str:
         return _mask_email(raw)
     if category == "address":
         return _mask_address(raw)
-    if category == "dob":
+    if category in ("dob", "date"):
         return _mask_dob(raw)
     return _mask_generic(raw)
 
@@ -257,15 +297,17 @@ def _header_category(header: str) -> tuple[str, bool] | None:
         or "idcard" in n
         or "nationalid" in n
         or "identitycard" in n
-        or n in {"idnumber", "nationalidnumber"}
+        or n in {"idnumber", "nationalidnumber", "ssn", "passport"}
+        or n.startswith(("socialsecurity", "passportn"))
     ):
         return ("prc_national_id", True)
     if (
         "手机" in raw
         or "电话" in raw
         or "联系方式" in raw
-        or "phone" in n
-        or "mobile" in n
+        or re.search(r"phone(?!me|mic|tic)", n)
+        # not mobile_phase, immobile_fraction, automobile ...
+        or re.search(r"(?<!im)(?<!auto)mobile(?:no|num|number|tel)?\d*$", n)
         or "telephone" in n
         or n in {"tel", "contactnumber"}
     ):
@@ -276,9 +318,9 @@ def _header_category(header: str) -> tuple[str, bool] | None:
         or "病案号" in raw
         or "就诊号" in raw
         or "病历号" in raw
-        or "mrn" in n
+        or re.search(r"mrn(?!a)|(?<![a-z])mrn(?![a-z])", raw.lower())  # not mRNA
         or "medicalrecord" in n
-        or n in {"patientid", "patientidnumber"}
+        or n in {"patientid", "patientidnumber", "hospitalnumber", "nhsnumber"}
     ):
         return ("mrn", True)
     if "邮箱" in raw or "电子邮件" in raw or "email" in n or n == "mail":
@@ -287,14 +329,21 @@ def _header_category(header: str) -> tuple[str, bool] | None:
         "出生日期" in raw
         or "生日" in raw
         or "出生年月" in raw
-        or n in {"dob", "birthdate", "birthday", "dateofbirth"}
+        or re.search(r"birth(?:date|day|dt)|date(?:of)?birth", n)
+        or re.search(r"(?<![a-z])dob(?![a-z])", raw.lower())
+        or n.endswith("dob")
     ):
         return ("dob", True)
     if "住址" in raw or "地址" in raw or "address" in n:
         return ("address", True)
     if "姓名" in raw:
         return ("patient_name", True)
-    if n in {"patientname", "fullname", "patientfullname"}:
+    if re.fullmatch(
+        r"(?:patient|subject|participant)?"
+        r"(?:first|last|full|middle|given|family|sur|fore)names?"
+        r"|(?:patient|subject|participant)names?",
+        n,
+    ):
         return ("patient_name", True)
     if n == "name":
         return ("patient_name", False)
@@ -331,11 +380,11 @@ def _looks_like_name(value: str) -> bool:
     return bool(_CJK_NAME_RE.fullmatch(s) or _WESTERN_NAME_RE.fullmatch(s))
 
 
-def _looks_like_address(value: str) -> bool:
+def _looks_like_address(value: str, *, has_digit: bool = True) -> bool:
     s = value.strip()
     if len(s) < 4:
         return False
-    if _WESTERN_ADDRESS_RE.search(s):
+    if has_digit and _WESTERN_ADDRESS_RE.search(s):
         return True
     markers = ("路", "街", "道", "号", "村", "镇", "巷", "弄", "小区", "大厦")
     if any(marker in s for marker in markers):
@@ -347,20 +396,33 @@ def _looks_like_address(value: str) -> bool:
     return False
 
 
+def _find_phone(value: str) -> str | None:
+    for pattern in (_PHONE_CN_RE, _PHONE_INTL_RE, _PHONE_US_RE):
+        match = pattern.search(value)
+        if match:
+            return match.group(0)
+    return None
+
+
 def _cell_categories(value: str) -> set[str]:
     s = value.strip()
-    if not s:
+    # Shorter than "a@b.c", "1 A St" and every number checked below.
+    if len(s) < 5 and s.isascii():
         return set()
     cats: set[str] = set()
-    if is_valid_prc_id_18(s):
-        cats.add("prc_national_id")
-    if _PHONE_CN_RE.search(s) or _PHONE_INTL_RE.search(s):
-        cats.add("phone")
-    if _EMAIL_RE.search(s):
+    has_digit = _DIGIT_RE.search(s) is not None
+    if has_digit:
+        if _SSN_RE.search(s) or any(
+            is_valid_prc_id_18(match) for match in _PRC_TEXT_RE.findall(s)
+        ):
+            cats.add("prc_national_id")
+        if _find_phone(s) is not None:
+            cats.add("phone")
+    if "@" in s and _EMAIL_HINT_RE.search(s):
         cats.add("email")
-    if _looks_like_address(s):
+    if _looks_like_address(s, has_digit=has_digit):
         cats.add("address")
-    if _DATE_VALUE_RE.fullmatch(s) and _parse_date_like(s) is not None:
+    if has_digit and _DATE_VALUE_RE.fullmatch(s) and _parse_date_like(s) is not None:
         cats.add("dob")
     return cats
 
@@ -385,10 +447,15 @@ def _scan_columns(
         for idx in range(upto):
             raw = row[idx]
             s = raw.strip() if isinstance(raw, str) else str(raw).strip()
-            if not s:
+            if not s or s in _MISSING_MARKERS:
                 continue
             cats = _cell_categories(s)
             info = header_info[idx]
+            # A date is only a birth date when the column says so; visit and
+            # laboratory dates are reported as what they are.
+            if "dob" in cats and (info is None or info[0] != "dob"):
+                cats.discard("dob")
+                cats.add("date")
             if info is not None:
                 cat, strong = info
                 if strong:
@@ -419,6 +486,23 @@ def _scan_columns(
             }
         )
     return findings, ordered_by_col
+
+
+def _first_row_is_data(header: list[str]) -> bool:
+    """Whether the "column names" are really the first patient's record."""
+
+    return any(
+        _cell_categories(name) & {"prc_national_id", "phone", "email"}
+        for name in header
+    )
+
+
+def _display_columns(header: list[str]) -> list[str]:
+    """Column names for results, without echoing PII from a missing header."""
+
+    if _first_row_is_data(header):
+        return [f"column_{idx + 1}" for idx in range(len(header))]
+    return [name.strip() or f"column_{idx + 1}" for idx, name in enumerate(header)]
 
 
 def _pii_payload(
@@ -468,6 +552,33 @@ def _pii_payload(
     }
 
 
+def _sheet_label(name: str, position: int) -> str:
+    """A worksheet name for results, unless the name itself is personal."""
+
+    if not name.strip() or _cell_categories(name):
+        return f"sheet_{position}"
+    return name
+
+
+def _other_sheet_findings(sheets: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """PII findings for every worksheet after the first."""
+
+    findings: list[dict[str, Any]] = []
+    for sheet in sheets:
+        header, rows = sheet["header"], sheet["rows"]
+        if _first_row_is_data(header):
+            rows = [header, *rows]
+        for finding in _scan_columns(_display_columns(header), rows)[0]:
+            findings.append(
+                {
+                    **finding,
+                    "column": f"{sheet['name']}!{finding['column']}",
+                    "sheet": sheet["name"],
+                }
+            )
+    return findings
+
+
 def _build_pii_result(
     columns: list[str], rows: list[list[str]], scanned_rows: int
 ) -> dict[str, Any]:
@@ -476,14 +587,26 @@ def _build_pii_result(
 
 
 def scan_file_pii(path: Path | str, *, max_rows: int = 500) -> dict[str, Any]:
-    """Scan a CSV/TSV/XLSX file for clinical PII without returning raw values."""
+    """Scan a CSV/TSV/XLSX file for clinical PII without returning raw values.
+
+    ``max_rows`` applies to each worksheet of a workbook.
+    """
 
     table = _read_table(Path(path), max_rows=max_rows, count_all=False)
-    columns = [
-        header.strip() or f"column_{idx + 1}"
-        for idx, header in enumerate(table["header"])
-    ]
-    return _build_pii_result(columns, table["rows"], len(table["rows"]))
+    header = table["header"]
+    rows = table["rows"]
+    if _first_row_is_data(header):
+        rows = [header, *rows]
+    result = _build_pii_result(_display_columns(header), rows, len(rows))
+    if table["format"] != "xlsx":
+        return result
+    others = _read_other_sheets(Path(path), max_rows=max_rows, count_all=False)
+    if not others:
+        return result
+    return _pii_payload(
+        [*result["findings"], *_other_sheet_findings(others)],
+        result["scanned_rows"] + sum(len(sheet["rows"]) for sheet in others),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -491,32 +614,29 @@ def scan_file_pii(path: Path | str, *, max_rows: int = 500) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _can_decode(sample: bytes, encoding: str) -> bool:
-    if not sample:
-        return True
+def _file_decodes(path: Path, encoding: str) -> bool:
+    """Check the whole file: legacy bytes often start long after row one."""
+
+    decoder = codecs.getincrementaldecoder(encoding)("strict")
     try:
-        sample.decode(encoding)
-        return True
+        with path.open("rb") as fh:
+            while block := fh.read(1 << 20):
+                decoder.decode(block)
+        decoder.decode(b"", final=True)
     except UnicodeDecodeError:
-        for cut in range(1, 4):
-            if len(sample) > cut:
-                try:
-                    sample[:-cut].decode(encoding)
-                    return True
-                except UnicodeDecodeError:
-                    continue
         return False
+    return True
 
 
-def _detect_csv_format(path: Path) -> tuple[str, str]:
-    suffix = path.suffix.lower()
+def _detect_csv_format(path: Path, *, suffix: str | None = None) -> tuple[str, str]:
+    ext = (suffix if suffix is not None else path.suffix).lower()
     with path.open("rb") as fh:
         sample = fh.read(65536)
     if sample.startswith(b"\xef\xbb\xbf"):
         encoding = "utf-8-sig"
-    elif _can_decode(sample, "utf-8"):
+    elif _file_decodes(path, "utf-8"):
         encoding = "utf-8"
-    elif _can_decode(sample, "gb18030"):
+    elif _file_decodes(path, "gb18030"):
         encoding = "gb18030"
     else:
         raise ValueError("Unable to decode tabular text as UTF-8 or GB18030")
@@ -524,7 +644,7 @@ def _detect_csv_format(path: Path) -> tuple[str, str]:
     text = sample.decode(encoding, errors="replace")
     lines = [line for line in text.splitlines() if line.strip()]
     first = lines[0] if lines else ""
-    if suffix == ".tsv":
+    if ext == ".tsv":
         delimiter = "\t"
     else:
         delimiter = ","
@@ -542,10 +662,36 @@ def _iter_csv_rows(
 ) -> Iterator[list[str]]:
     with path.open("r", encoding=encoding, errors="strict", newline="") as fh:
         reader = csv.reader(fh, delimiter=delimiter)
-        for row in reader:
-            if not row:
-                continue
-            yield [str(cell) if cell is not None else "" for cell in row]
+        try:
+            for row in reader:
+                if not row:
+                    continue
+                yield [str(cell) if cell is not None else "" for cell in row]
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                "Unable to decode tabular text as UTF-8 or GB18030"
+            ) from exc
+        except csv.Error as exc:  # e.g. a field above csv.field_size_limit()
+            raise ValueError(f"Unable to parse tabular text: {exc}") from exc
+
+
+def _reject_unsafe_xml(data: bytes) -> None:
+    """Refuse DTDs in whatever encoding the XML parser would accept them."""
+
+    # Expat also reads UTF-16, where "<!DOCTYPE" is spelled with NUL bytes;
+    # dropping NULs exposes it.  Other encodings only work if declared.
+    plain = data.replace(b"\x00", b"")
+    declared = re.match(
+        rb"[^<]{0,4}<\?xml[^>]*?encoding\s*=\s*[\"']([^\"']*)", plain
+    )
+    if declared and declared.group(1).lower() not in (
+        b"utf-8", b"utf8", b"us-ascii", b"ascii", b"iso-8859-1",
+        b"utf-16", b"utf-16le", b"utf-16be",
+    ):
+        raise ValueError("XLSX XML encoding is unsupported")
+    upper = plain.upper()
+    if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
+        raise ValueError("XLSX XML DTD/ENTITY declarations are unsupported")
 
 
 def _local_name(tag: str) -> str:
@@ -564,9 +710,12 @@ def _validate_xlsx_zip(path: Path) -> None:
                 total += max(0, info.file_size)
                 if total > _ZIP_MAX_TOTAL:
                     raise ValueError("XLSX expanded size exceeds the safety limit")
-                name = info.filename
-                if not name.lower().endswith((".xml", ".rels")):
-                    continue
+                if not info.filename.lower().endswith((".xml", ".rels")):
+                    # A relationship may point at XML under any other name.
+                    with zf.open(info) as stream:
+                        head = stream.read(256).replace(b"\x00", b"")
+                    if not head.lstrip(b"\xef\xbb\xbf\xff\xfe \t\r\n").startswith(b"<"):
+                        continue
                 if info.file_size > _XML_MAX_PART:
                     raise ValueError("XLSX XML part exceeds the safety limit")
                 with zf.open(info) as stream:
@@ -576,11 +725,7 @@ def _validate_xlsx_zip(path: Path) -> None:
                 xml_total += len(data)
                 if xml_total > _XML_MAX_TOTAL:
                     raise ValueError("XLSX expanded XML exceeds the safety limit")
-                upper = data.upper()
-                if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
-                    raise ValueError(
-                        "XLSX XML DTD/ENTITY declarations are unsupported"
-                    )
+                _reject_unsafe_xml(data)
     except zipfile.BadZipFile as exc:
         raise ValueError("Invalid XLSX workbook archive") from exc
 
@@ -596,9 +741,7 @@ def _xlsx_xml(zf: zipfile.ZipFile, name: str) -> ET.Element:
         data = stream.read(_XML_MAX_PART + 1)
     if len(data) > _XML_MAX_PART:
         raise ValueError("XLSX XML part exceeds the safety limit")
-    upper = data.upper()
-    if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
-        raise ValueError("XLSX XML DTD/ENTITY declarations are unsupported")
+    _reject_unsafe_xml(data)
     try:
         return ET.fromstring(data)
     except ET.ParseError as exc:
@@ -618,6 +761,36 @@ def _load_shared_strings(zf: zipfile.ZipFile, names: set[str]) -> list[str]:
         ]
         strings.append("".join(parts))
     return strings
+
+
+def _worksheet_parts(zf: zipfile.ZipFile, names: set[str]) -> list[tuple[str, str]]:
+    """``(sheet name, archive part)`` for every worksheet, in workbook order."""
+
+    first = _first_worksheet_name(zf, names)
+    if not {"xl/workbook.xml", "xl/_rels/workbook.xml.rels"} <= names:
+        return [("", first)]
+    targets: dict[str, str] = {}
+    for rel in _xlsx_xml(zf, "xl/_rels/workbook.xml.rels").iter():
+        target = rel.attrib.get("Target", "")
+        if _local_name(rel.tag) != "Relationship" or not rel.attrib.get(
+            "Type", "/worksheet"
+        ).endswith("/worksheet"):
+            continue
+        targets[rel.attrib.get("Id", "")] = (
+            target.lstrip("/")
+            if target.startswith("/")
+            else posixpath.normpath(posixpath.join("xl", target))
+        )
+    parts: list[tuple[str, str]] = []
+    for sheet in _xlsx_xml(zf, "xl/workbook.xml").iter():
+        if _local_name(sheet.tag) != "sheet":
+            continue
+        for key, value in sheet.attrib.items():
+            if _local_name(key) == "id" and targets.get(value) in names:
+                parts.append((sheet.attrib.get("name", ""), targets[value]))
+    if first not in [part for _name, part in parts]:
+        parts.insert(0, ("", first))
+    return parts
 
 
 def _first_worksheet_name(zf: zipfile.ZipFile, names: set[str]) -> str:
@@ -669,70 +842,77 @@ def _iter_xlsx_stdlib_rows(path: Path) -> Iterator[list[str]]:
     with zipfile.ZipFile(path) as zf:
         names = set(zf.namelist())
         shared = _load_shared_strings(zf, names)
-        sheet_name = _first_worksheet_name(zf, names)
-        root = _xlsx_xml(zf, sheet_name)
-        for row_el in root.iter():
-            if _local_name(row_el.tag) != "row":
+        yield from _iter_worksheet_part(zf, _first_worksheet_name(zf, names), shared)
+
+
+def _iter_worksheet_part(
+    zf: zipfile.ZipFile, sheet_name: str, shared: list[str]
+) -> Iterator[list[str]]:
+    root = _xlsx_xml(zf, sheet_name)
+    for row_el in root.iter():
+        if _local_name(row_el.tag) != "row":
+            continue
+        cells: dict[int, str] = {}
+        next_col = 0
+        max_col = 0
+        for cell in row_el:
+            if _local_name(cell.tag) != "c":
                 continue
-            cells: dict[int, str] = {}
-            next_col = 0
-            max_col = 0
-            for cell in row_el:
-                if _local_name(cell.tag) != "c":
-                    continue
-                ref = cell.attrib.get("r", "")
-                match = re.match(r"([A-Za-z]+)", ref)
-                if match:
-                    col = 0
-                    for char in match.group(1).upper():
-                        col = col * 26 + (ord(char) - 64)
-                    col -= 1
-                else:
-                    col = next_col
-                next_col = col + 1
-                ctype = cell.attrib.get("t", "")
-                text = ""
-                if ctype == "inlineStr":
-                    text = "".join(
-                        el.text or ""
-                        for el in cell.iter()
-                        if _local_name(el.tag) == "t"
-                    )
-                else:
-                    v_el = None
-                    for child in cell:
-                        if _local_name(child.tag) == "v":
-                            v_el = child
-                            break
-                    raw = (
-                        v_el.text
-                        if v_el is not None and v_el.text is not None
-                        else ""
-                    )
-                    if ctype == "s":
-                        try:
-                            text = shared[int(raw)]
-                        except (ValueError, IndexError):
-                            text = ""
-                    elif ctype == "b":
-                        if raw.strip() == "1":
-                            text = "TRUE"
-                        elif raw.strip() == "0":
-                            text = "FALSE"
-                        else:
-                            text = raw
+            ref = cell.attrib.get("r", "")
+            match = re.match(r"([A-Za-z]+)", ref)
+            if match:
+                col = 0
+                for char in match.group(1).upper():
+                    col = col * 26 + (ord(char) - 64)
+                col -= 1
+            else:
+                col = next_col
+            if col >= _XLSX_MAX_COLUMNS:
+                raise ValueError("XLSX cell reference is out of range")
+            next_col = col + 1
+            ctype = cell.attrib.get("t", "")
+            text = ""
+            if ctype == "inlineStr":
+                text = "".join(
+                    el.text or ""
+                    for el in cell.iter()
+                    if _local_name(el.tag) == "t"
+                )
+            else:
+                v_el = None
+                for child in cell:
+                    if _local_name(child.tag) == "v":
+                        v_el = child
+                        break
+                raw = (
+                    v_el.text
+                    if v_el is not None and v_el.text is not None
+                    else ""
+                )
+                if ctype == "s":
+                    try:
+                        text = shared[int(raw)]
+                    except (ValueError, IndexError):
+                        text = ""
+                elif ctype == "b":
+                    if raw.strip() == "1":
+                        text = "TRUE"
+                    elif raw.strip() == "0":
+                        text = "FALSE"
                     else:
                         text = raw
-                cells[col] = text
-                if col + 1 > max_col:
-                    max_col = col + 1
-            if max_col <= 0:
-                yield []
-                continue
-            row = [cells.get(i, "") for i in range(max_col)]
-            while row and row[-1] == "":
-                row.pop()
-            yield row
+                else:
+                    text = raw
+            cells[col] = text
+            if col + 1 > max_col:
+                max_col = col + 1
+        if max_col <= 0:
+            yield []
+            continue
+        row = [cells.get(i, "") for i in range(max_col)]
+        while row and row[-1] == "":
+            row.pop()
+        yield row
 
 
 def _cell_to_text(value: Any) -> str:
@@ -759,14 +939,75 @@ def _iter_xlsx_openpyxl_rows(path: Path) -> Iterator[list[str]]:
         if not book.worksheets:
             return
         sheet = book.worksheets[0]
-        sheet.reset_dimensions()
-        for values in sheet.iter_rows(values_only=True):
-            row = [_cell_to_text(value) for value in values]
-            while row and row[-1] == "":
-                row.pop()
-            yield row
+        yield from _iter_openpyxl_sheet(sheet)
     finally:
         book.close()
+
+
+def _iter_openpyxl_sheet(sheet: Any) -> Iterator[list[str]]:
+    sheet.reset_dimensions()
+    for values in sheet.iter_rows(values_only=True):
+        row = [_cell_to_text(value) for value in values]
+        while row and row[-1] == "":
+            row.pop()
+        yield row
+
+
+def _collect_sheet(
+    position: int, name: str, rows: Iterator[list[str]], max_rows: int, count_all: bool
+) -> dict[str, Any] | None:
+    """Header, first rows and row count of one worksheet; ``None`` when empty."""
+
+    filled = (row for row in rows if row)
+    header = next(filled, None)
+    if header is None:
+        return None
+    kept = list(itertools.islice(filled, max(0, max_rows)))
+    total = len(kept) + (sum(1 for _row in filled) if count_all else 0)
+    width = max(map(len, [header, *kept]))
+    header = header + [f"column_{i + 1}" for i in range(len(header), width)]
+    return {
+        "name": _sheet_label(name, position),
+        "header": header,
+        "rows": kept,
+        "row_count": total,
+    }
+
+
+def _read_other_sheets(
+    path: Path, *, max_rows: int, count_all: bool
+) -> list[dict[str, Any]]:
+    """Every non-empty worksheet after the first, hidden ones included.
+
+    Call it after :func:`_read_table`, which checks the archive's limits.
+    """
+
+    try:
+        from openpyxl import load_workbook
+
+        book = load_workbook(path, read_only=True, data_only=True, keep_links=False)
+        try:
+            found = [
+                _collect_sheet(
+                    number, sheet.title, _iter_openpyxl_sheet(sheet), max_rows, count_all
+                )
+                for number, sheet in enumerate(book.worksheets[1:], start=2)
+            ]
+        finally:
+            book.close()
+    except Exception:  # noqa: BLE001 — same fallback as _iter_xlsx_rows
+        with zipfile.ZipFile(path) as zf:
+            names = set(zf.namelist())
+            shared = _load_shared_strings(zf, names)
+            found = [
+                _collect_sheet(
+                    number, name, _iter_worksheet_part(zf, part, shared), max_rows, count_all
+                )
+                for number, (name, part) in enumerate(
+                    _worksheet_parts(zf, names)[1:], start=2
+                )
+            ]
+    return [sheet for sheet in found if sheet is not None]
 
 
 def _iter_xlsx_rows(path: Path) -> Iterator[list[str]]:
@@ -788,17 +1029,21 @@ def _iter_xlsx_rows(path: Path) -> Iterator[list[str]]:
 
 
 def _iter_table_rows(
-    path: Path, encoding: str | None, delimiter: str | None
+    path: Path,
+    encoding: str | None,
+    delimiter: str | None,
+    *,
+    suffix: str | None = None,
 ) -> Iterator[list[str]]:
-    suffix = path.suffix.lower()
-    if suffix in (".csv", ".tsv"):
+    ext = (suffix if suffix is not None else path.suffix).lower()
+    if ext in (".csv", ".tsv"):
         assert encoding is not None and delimiter is not None
         yield from _iter_csv_rows(path, encoding, delimiter)
-    elif suffix == ".xlsx":
+    elif ext == ".xlsx":
         yield from _iter_xlsx_rows(path)
     else:
         raise ValueError(
-            f"Unsupported tabular format: {suffix or '<none>'}"
+            f"Unsupported tabular format: {ext or '<none>'}"
         )
 
 
@@ -810,7 +1055,7 @@ def _read_table(
     delimiter: str | None
     fmt: str
     if suffix in (".csv", ".tsv"):
-        encoding, delimiter = _detect_csv_format(path)
+        encoding, delimiter = _detect_csv_format(path, suffix=suffix)
         fmt = "csv"
     elif suffix == ".xlsx":
         encoding, delimiter = None, None
@@ -822,7 +1067,7 @@ def _read_table(
     rows: list[list[str]] = []
     total = 0
     width = 0
-    row_iter = _iter_table_rows(path, encoding, delimiter)
+    row_iter = _iter_table_rows(path, encoding, delimiter, suffix=suffix)
     try:
         for row in row_iter:
             if not row:
@@ -960,7 +1205,13 @@ def _write_xlsx_atomic(
 
 def _write_mapping_atomic(
     mapping_path: Path, payload: dict[str, Any]
-) -> str:
+) -> tuple[Path, str]:
+    """Write a mapping without ever replacing a different one.
+
+    An older mapping is the only way back for the copy it belongs to, and two
+    folders may both hold a ``data_anonymized.csv``.
+    """
+
     mapping_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     data = json.dumps(
         payload, ensure_ascii=False, sort_keys=True, indent=2
@@ -981,7 +1232,7 @@ def _write_mapping_atomic(
             fh.write(data)
             fh.flush()
             _fsync_fd(fh.fileno())
-        os.replace(tmp_name, mapping_path)
+        mapping_path = _publish_new(Path(tmp_name), mapping_path, data)
         if hasattr(os, "chmod"):
             try:
                 os.chmod(mapping_path, 0o600)
@@ -995,7 +1246,32 @@ def _write_mapping_atomic(
         except OSError:
             pass
         raise
-    return hashlib.sha256(data).hexdigest()
+    return mapping_path, hashlib.sha256(data).hexdigest()
+
+
+def _publish_new(tmp: Path, wanted: Path, data: bytes) -> Path:
+    """Move *tmp* to *wanted*, or to the first free ``name.N.mapping.json``."""
+
+    stem = wanted.name[: -len(".mapping.json")]
+    number = 1
+    target = wanted
+    while True:
+        if target.exists():
+            if target.read_bytes() == data:
+                tmp.unlink()
+                return target
+        else:
+            try:
+                os.link(tmp, target)  # fails, unlike replace, if it now exists
+            except FileExistsError:
+                continue
+            except OSError:  # no hard links on this filesystem
+                os.replace(tmp, target)
+                return target
+            tmp.unlink()
+            return target
+        number += 1
+        target = wanted.with_name(f"{stem}.{number}.mapping.json")
 
 
 def _check_output_safety(
@@ -1020,6 +1296,44 @@ def _check_output_safety(
 # ---------------------------------------------------------------------------
 
 
+def _scan_every_row(
+    src: Path, first: dict[str, Any], *, chunk_rows: int = 5000
+) -> tuple[list[str], list[list[str]]]:
+    """Return the full-width header and PII categories found in *any* row.
+
+    A sample is not enough here: whatever it misses is published under the
+    name "anonymized".
+    """
+
+    header = list(first["header"])
+    found: list[set[str]] = [set() for _ in header]
+
+    def scan(chunk: list[list[str]]) -> None:
+        for idx in range(len(header), max(map(len, chunk), default=0)):
+            header.append(f"column_{idx + 1}")
+            found.append(set())
+        for categories, new in zip(found, _scan_columns(header, chunk)[1]):
+            categories.update(new)
+
+    rows = (
+        row
+        for row in _iter_table_rows(src, first["encoding"], first["delimiter"])
+        if row
+    )
+    next(rows, None)  # the header
+    chunk: list[list[str]] = []
+    for row in rows:
+        chunk.append(row)
+        if len(chunk) >= chunk_rows:
+            scan(chunk)
+            chunk = []
+    scan(chunk)
+    return header, [
+        [category for category in _CATEGORY_PRIORITY if category in categories]
+        for categories in found
+    ]
+
+
 def _select_category(columns: list[str], cats_by_idx: list[list[str]], idx: int) -> str:
     if cats_by_idx[idx]:
         return cats_by_idx[idx][0]
@@ -1036,44 +1350,51 @@ def anonymize_tabular_file(
     *,
     columns: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Write an anonymized copy and a reversible 0o600 mapping file."""
+    """Write an anonymized copy and a reversible 0o600 mapping file.
+
+    The copy holds the first worksheet of a workbook; ``skipped_sheets`` names
+    the others. Date columns that are not birth dates stay readable and are
+    listed in ``date_columns_kept``, because replacing them would destroy
+    follow-up times. Name them in ``columns`` to replace them as well.
+    """
 
     src = Path(src_path)
     out = Path(out_path)
     map_dir = Path(mapping_dir)
     _check_output_safety(src, out, map_dir)
 
-    first = _read_table(src, max_rows=500, count_all=False)
-    header = list(first["header"])
-    sample_rows = first["rows"]
-    display_columns = [
-        name.strip() or f"column_{i + 1}" for i, name in enumerate(header)
-    ]
-    _findings, cats_by_idx = _scan_columns(display_columns, sample_rows)
+    first = _read_table(src, max_rows=0, count_all=False)
+    if _first_row_is_data(first["header"]):
+        raise ValueError(
+            "The first row contains personal data instead of column names; "
+            "add a header row before anonymizing"
+        )
+    header, cats_by_idx = _scan_every_row(src, first)
+    display_columns = _display_columns(header)
 
     target_indices: list[int]
     if columns is None:
         target_indices = [
-            idx for idx in range(len(header)) if cats_by_idx[idx]
+            idx for idx in range(len(header)) if set(cats_by_idx[idx]) - {"date"}
         ]
     else:
         target_indices = []
         missing: list[str] = []
         seen_indices: set[int] = set()
         for requested in columns:
-            found_idx = None
-            if requested in header:
-                found_idx = header.index(requested)
-            else:
-                lowered = [h.lower() for h in header]
-                if requested.lower() in lowered:
-                    found_idx = lowered.index(requested.lower())
-            if found_idx is None:
+            # A name can head several columns; all of them were requested.
+            found = [i for i, name in enumerate(header) if name == requested] or [
+                i
+                for i, name in enumerate(header)
+                if name.lower() == requested.lower()
+            ]
+            if not found:
                 missing.append(str(requested))
                 continue
-            if found_idx not in seen_indices:
-                seen_indices.add(found_idx)
-                target_indices.append(found_idx)
+            for found_idx in found:
+                if found_idx not in seen_indices:
+                    seen_indices.add(found_idx)
+                    target_indices.append(found_idx)
         if missing:
             raise ValueError(
                 "Unknown anonymization columns: " + ", ".join(missing)
@@ -1140,7 +1461,7 @@ def anonymize_tabular_file(
                     if idx >= len(item):
                         continue
                     cell = item[idx]
-                    if cell == "" or cell.strip() == "":
+                    if cell.strip() == "" or cell.strip() in _MISSING_MARKERS:
                         continue
                     item[idx] = _pseudonym(category_by_idx[idx], cell)
                 yield item
@@ -1155,6 +1476,7 @@ def anonymize_tabular_file(
         "version": 1,
         "mapping_kind": "openscidesk_anonymization",
         "source_name": src.name,
+        "output_path": str(out.expanduser().resolve()),
         "columns": [],
     }
     for idx in target_indices:
@@ -1172,8 +1494,9 @@ def anonymize_tabular_file(
                 "values": values,
             }
         )
-    mapping_path = map_dir / f"{out.name}.mapping.json"
-    mapping_sha256 = _write_mapping_atomic(mapping_path, mapping_payload)
+    mapping_path, mapping_sha256 = _write_mapping_atomic(
+        map_dir / f"{out.name}.mapping.json", mapping_payload
+    )
 
     unique_values_mapped = sum(len(b["values"]) for b in state.values())
     return {
@@ -1181,6 +1504,25 @@ def anonymize_tabular_file(
         "mapping_path": str(mapping_path),
         "mapping_sha256": mapping_sha256,
         "anonymized_columns": [display_columns[i] for i in target_indices],
+        # Columns that look personal but were not in an explicit ``columns``.
+        "remaining_pii_columns": [
+            name
+            for i, name in enumerate(display_columns)
+            if set(cats_by_idx[i]) - {"date"} and i not in category_by_idx
+        ],
+        "date_columns_kept": [
+            name
+            for i, name in enumerate(display_columns)
+            if cats_by_idx[i] == ["date"] and i not in category_by_idx
+        ],
+        "skipped_sheets": (
+            [
+                sheet["name"]
+                for sheet in _read_other_sheets(src, max_rows=0, count_all=False)
+            ]
+            if fmt == "xlsx"
+            else []
+        ),
         "row_count": row_count,
         "unique_values_mapped": unique_values_mapped,
     }
@@ -1358,7 +1700,11 @@ def _column_stats(
         values = [
             row[idx] if idx < len(row) else "" for row in rows
         ]
-        nonmissing = [str(v).strip() for v in values if str(v).strip() != ""]
+        nonmissing = [
+            text
+            for text in (str(v).strip() for v in values)
+            if text and text not in _MISSING_MARKERS
+        ]
         missing_count = nrows - len(nonmissing)
         missing_pct = (
             round((missing_count / nrows) * 100.0, 2) if nrows else 0.0
@@ -1404,10 +1750,11 @@ def _inspect_table(
     table = _read_table(path, max_rows=max_rows, count_all=True, filename=filename)
     header = table["header"]
     rows = table["rows"]
-    columns = [
-        name.strip() or f"column_{i + 1}" for i, name in enumerate(header)
-    ]
-    findings, per_column_categories = _scan_columns(columns, rows)
+    columns = _display_columns(header)
+    headerless = _first_row_is_data(header)
+    findings, per_column_categories = _scan_columns(
+        columns, [header, *rows] if headerless else rows
+    )
     redacted_indices = {
         idx for idx, cats in enumerate(per_column_categories) if cats
     }
@@ -1416,10 +1763,51 @@ def _inspect_table(
         warnings.insert(
             0, "File decoded as GB18030/GBK (legacy Chinese encoding)."
         )
+    if headerless:
+        warnings.append(
+            "The first row contains personal data instead of column names; "
+            "add a header row before anonymizing."
+        )
     if table["sampled"]:
+        warnings.append(
+            f"The privacy check read only the first {len(rows)} of "
+            f"{table['row_count']} rows; later rows may still contain "
+            "personal data. Local anonymization always checks every row."
+        )
         warnings.append(
             f"Column statistics use the first {len(rows)} of "
             f"{table['row_count']} rows."
+        )
+    others = (
+        _read_other_sheets(path, max_rows=max_rows, count_all=True)
+        if table["format"] == "xlsx"
+        else []
+    )
+    if others:
+        names = ", ".join(sheet["name"] for sheet in others)
+        warnings.append(
+            "Column statistics describe the first worksheet only. The privacy "
+            f"check also read: {names}."
+        )
+        warnings.append(
+            "Local anonymization writes only the first worksheet; save the "
+            "others as separate files to keep them."
+        )
+        warnings.extend(
+            f"The privacy check read only the first {len(sheet['rows'])} of "
+            f"{sheet['row_count']} rows of worksheet '{sheet['name']}'."
+            for sheet in others
+            if sheet["row_count"] > len(sheet["rows"])
+        )
+    dates = [
+        columns[idx]
+        for idx, cats in enumerate(per_column_categories)
+        if cats == ["date"]
+    ]
+    if dates:
+        warnings.append(
+            "Calendar dates can help identify a patient. Local anonymization "
+            f"leaves these date columns unchanged: {', '.join(dates)}."
         )
     if rows:
         missing_total = sum(col["missing_count"] for col in stats)
@@ -1437,7 +1825,10 @@ def _inspect_table(
         warnings.append(
             f"{duplicate_rows_sampled} duplicate data row(s) in the sampled rows."
         )
-    pii = _pii_payload(findings, len(rows))
+    pii = _pii_payload(
+        [*findings, *_other_sheet_findings(others)],
+        len(rows) + sum(len(sheet["rows"]) for sheet in others),
+    )
     return {
         "kind": "table",
         "size_bytes": size_bytes,
@@ -1446,6 +1837,14 @@ def _inspect_table(
         "row_count": table["row_count"],
         "sampled": table["sampled"],
         "col_count": len(columns),
+        "other_sheets": [
+            {
+                "name": sheet["name"],
+                "row_count": sheet["row_count"],
+                "col_count": len(sheet["header"]),
+            }
+            for sheet in others
+        ],
         "missing_cells_pct": missing_cells_pct,
         "duplicate_rows_sampled": duplicate_rows_sampled,
         "columns": stats,

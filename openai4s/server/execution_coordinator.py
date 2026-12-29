@@ -458,6 +458,9 @@ class WebExecutionCoordinator:
     def snapshot(self, session_id: str) -> dict[str, Any]:
         return self._coordinator.snapshot(session_id)
 
+    def snapshots(self) -> dict[str, dict[str, Any]]:
+        return self._coordinator.snapshots()
+
     def drain_queued(self, session_id: str, *, reason: str) -> list[str]:
         """Cancel every still-queued ticket for one session; return their ids.
 

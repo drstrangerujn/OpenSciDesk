@@ -17,7 +17,9 @@ __all__ = ["fetch_pmc_fulltext_sections", "search_pubmed"]
 _EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 _BIOC = "https://www.ncbi.nlm.nih.gov/research/bionlp/RESTful/pmcoa.cgi/BioC_json"
 _DEFAULT_TIMEOUT = 30.0
-_RETRACTION_TYPES = ("retracted publication", "retraction of publication")
+_RETRACTED_TYPE = "retracted publication"
+# The notice that retracts another article, under its old and its present name.
+_NOTICE_TYPES = ("retraction of publication", "retraction notice")
 _NCBI_RATE_LOCK = threading.Lock()
 _NCBI_LAST_REQUEST_AT = 0.0
 _NCBI_RETRY_DELAYS: tuple[float, ...] = (0.6, 1.2, 2.4)
@@ -170,17 +172,25 @@ def _pub_types(article: ET.Element) -> list[str]:
 
 
 def _retraction(article: ET.Element, pub_types: Iterable[str]) -> tuple[bool, str]:
+    """Whether this article is retracted, and why.
+
+    ``(False, reason)`` with a reason is the notice that retracts *another*
+    article. It is a valid publication and may be cited.
+    """
     lowered = [str(item).strip().lower() for item in pub_types]
-    for kind in lowered:
-        if kind in _RETRACTION_TYPES:
-            return True, kind
+    if _RETRACTED_TYPE in lowered:
+        return True, _RETRACTED_TYPE
+    notice = next((kind for kind in lowered if kind in _NOTICE_TYPES), "")
     for node in article.findall(".//CommentsCorrectionsList/CommentsCorrections"):
         ref_type = (node.attrib.get("RefType") or "").strip()
-        if ref_type.lower().startswith("retraction"):
-            detail = ref_type or "retraction"
-            pmid = _text(node, "PMID")
-            return True, f"{detail} ({pmid})" if pmid else detail
-    return False, ""
+        if not ref_type.lower().startswith("retraction"):
+            continue
+        pmid = _text(node, "PMID")
+        detail = f"{ref_type} ({pmid})" if pmid else ref_type
+        if ref_type.lower() != "retractionof":
+            return True, detail
+        notice = detail
+    return False, notice
 
 
 def _normalize(article: ET.Element) -> dict[str, Any] | None:
@@ -216,6 +226,7 @@ def _normalize(article: ET.Element) -> dict[str, Any] | None:
         "mesh_terms": _mesh(citation),
         "pub_types": pub_types,
         "is_retracted": is_retracted,
+        "is_retraction_notice": bool(detail) and not is_retracted,
         "retraction_detail": detail,
         "type": "article",
         "source": "pubmed",
@@ -294,6 +305,22 @@ def _resolve_pmcid(identifier: str, transport: Transport | None, timeout: float)
     return pmcid or value
 
 
+def _bioc_documents(payload: Any) -> list[Mapping[str, Any]]:
+    """Unwrap BioC collections (list or mapping) into document mappings."""
+
+    items = payload if isinstance(payload, list) else [payload]
+    documents: list[Mapping[str, Any]] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        nested = item.get("documents")
+        if isinstance(nested, list):
+            documents.extend(doc for doc in nested if isinstance(doc, Mapping))
+        else:
+            documents.append(item)
+    return documents
+
+
 def fetch_pmc_fulltext_sections(
     pmcid_or_pmid: str,
     transport: Transport | None = None,
@@ -308,14 +335,12 @@ def fetch_pmc_fulltext_sections(
     url = f"{_BIOC}/{urllib.parse.quote(identifier, safe='')}/unicode"
     payload = request_json(url, transport=transport, timeout=timeout)
 
-    documents = payload if isinstance(payload, list) else [payload]
+    documents = _bioc_documents(payload)
     sections: dict[str, list[str]] = {}
     title = ""
     document_pmid = ""
     document_pmcid = identifier
     for document in documents:
-        if not isinstance(document, Mapping):
-            continue
         document_pmid = str(document.get("pmid") or document_pmid or "")
         document_pmcid = str(document.get("pmcid") or document_pmcid or "")
         passages = document.get("passages")
@@ -327,7 +352,8 @@ def fetch_pmc_fulltext_sections(
             text = " ".join(str(passage.get("text") or "").split())
             if not text:
                 continue
-            infons = passage.get("infons") or {}
+            raw_infons = passage.get("infons")
+            infons = raw_infons if isinstance(raw_infons, Mapping) else {}
             section = str(
                 infons.get("section_type")
                 or infons.get("section")
@@ -337,6 +363,9 @@ def fetch_pmc_fulltext_sections(
             if not title and section in {"title", "article title"}:
                 title = text
             sections.setdefault(section, []).append(text)
+
+    if not sections:
+        raise ConnectorError(f"PMC BioC full text returned no passages for {identifier}")
 
     joined = {name: "\n\n".join(parts) for name, parts in sections.items()}
     wanted = ("methods", "results", "discussion")

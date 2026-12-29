@@ -7,10 +7,16 @@ from typing import Any, Mapping
 
 from openai4s.host.science import ScienceConnectorError, ScienceConnectorService
 
-from . import ConnectorError, Transport, request_json
+from . import ConnectorError, ConnectorHTTPError, Transport, request_json
 from .bio_extra import lookup_alphafold, search_gtex, search_gwas, search_reactome
 from .cache import ConnectorResultCache, make_cache_key, shared_cache_for_store
-from .crossref_retraction import normalize_doi, verify_doi
+from .crossref_retraction import (
+    _retraction,
+    is_doi,
+    normalize_doi,
+    registration_agency,
+    verify_doi,
+)
 from .extended_catalog import (
     CATEGORIES,
     EXTENDED_IDS,
@@ -311,6 +317,48 @@ class UnifiedScienceConnector:
             return search_reactome(query, limit=limit, transport=transport, timeout=timeout)
         raise ConnectorError(f"unknown database {database!r}")
 
+    def _normalize_crossref_row(self, row: Mapping[str, Any]) -> dict[str, Any] | None:
+        doi = normalize_doi(row.get("DOI"))
+        if not doi:
+            return None
+        title = row.get("title") or []
+        title_text = " ".join(
+            str((title[0] if isinstance(title, list) and title else title) or "").split()
+        )
+        authors = []
+        for author in row.get("author") or []:
+            if isinstance(author, Mapping):
+                name = str(author.get("family") or author.get("name") or "").strip()
+                if author.get("given"):
+                    name = f"{name}, {author['given']}".strip(", ")
+                if name:
+                    authors.append(name)
+        is_retracted, detail = _retraction(row, title_text)
+        date_parts = (row.get("issued") or {}).get("date-parts") or [[]]
+        first_date = date_parts[0] if isinstance(date_parts, list) and date_parts else []
+        year = str(first_date[0] or "") if isinstance(first_date, list) and first_date else ""
+        container = row.get("container-title") or []
+        journal = " ".join(
+            str(
+                (container[0] if isinstance(container, list) and container else container)
+                or ""
+            ).split()
+        )
+        return {
+            "id": doi,
+            "doi": doi,
+            "title": title_text or doi,
+            "authors": authors,
+            "year": year,
+            "journal": journal,
+            "is_retracted": is_retracted,
+            "is_retraction_notice": bool(detail) and not is_retracted,
+            "retraction_detail": detail,
+            "type": str(row.get("type") or "work"),
+            "source": "crossref",
+            "url": str(row.get("URL") or f"https://doi.org/{doi}"),
+        }
+
     def _search_crossref(
         self,
         query: str,
@@ -318,6 +366,23 @@ class UnifiedScienceConnector:
         transport: Transport | None,
         timeout: float,
     ) -> list[dict[str, Any]]:
+        candidate_doi = normalize_doi(query)
+        if is_doi(candidate_doi):
+            try:
+                payload = request_json(
+                    f"https://api.crossref.org/works/{urllib.parse.quote(candidate_doi, safe='')}",
+                    transport=transport,
+                    timeout=timeout,
+                )
+            except ConnectorHTTPError as exc:
+                if exc.status == 404:
+                    return []
+                raise
+            message = payload.get("message") if isinstance(payload, Mapping) else None
+            if not isinstance(message, Mapping):
+                raise ConnectorError("CrossRef returned an unexpected search schema")
+            record = self._normalize_crossref_row(message)
+            return [record] if record is not None else []
         params = urllib.parse.urlencode({"query": query, "rows": int(limit)})
         payload = request_json(
             f"https://api.crossref.org/works?{params}",
@@ -332,42 +397,9 @@ class UnifiedScienceConnector:
         for row in rows[: int(limit)]:
             if not isinstance(row, Mapping):
                 continue
-            doi = normalize_doi(row.get("DOI"))
-            if not doi:
-                continue
-            title = row.get("title") or []
-            title_text = " ".join(str((title[0] if isinstance(title, list) and title else title) or "").split())
-            authors = []
-            for author in row.get("author") or []:
-                if isinstance(author, Mapping):
-                    name = str(author.get("family") or author.get("name") or "").strip()
-                    if author.get("given"):
-                        name = f"{name}, {author['given']}".strip(", ")
-                    if name:
-                        authors.append(name)
-            is_retracted = any(
-                isinstance(update, Mapping)
-                and str(update.get("type") or "").lower() in {"retraction", "retracted"}
-                for update in row.get("update-to") or []
-            )
-            records.append(
-                {
-                    "id": doi,
-                    "doi": doi,
-                    "title": title_text or doi,
-                    "authors": authors,
-                    "year": str(
-                        ((row.get("issued") or {}).get("date-parts") or [[""]])[0][0] or ""
-                    ),
-                    "journal": " ".join(
-                        str((row.get("container-title") or [""])[0] or "").split()
-                    ),
-                    "is_retracted": is_retracted,
-                    "type": str(row.get("type") or "work"),
-                    "source": "crossref",
-                    "url": str(row.get("URL") or f"https://doi.org/{doi}"),
-                }
-            )
+            record = self._normalize_crossref_row(row)
+            if record is not None:
+                records.append(record)
         return records
 
     def verify_citation(self, id_type: str, value: str) -> dict[str, Any]:
@@ -400,6 +432,26 @@ class UnifiedScienceConnector:
                 record = verify_doi(identifier, transport=self._transport, timeout=self._timeout)
             except ConnectorError as exc:
                 if str(exc).startswith("DOI not found:"):
+                    agency = registration_agency(
+                        identifier, transport=self._transport, timeout=self._timeout
+                    )
+                    if agency:
+                        doi = normalize_doi(identifier)
+                        # Only the agency's own records could name a retraction.
+                        registered = {
+                            "exists": True,
+                            "verified": True,
+                            "is_retracted": None,
+                            "id_type": "doi",
+                            "value": identifier,
+                            "doi": doi,
+                            "url": f"https://doi.org/{doi}",
+                            "registration_agency": agency,
+                            "source": "crossref",
+                        }
+                        if cache_key is not None and self._cache is not None:
+                            self._cache.set(cache_key, registered, ttl_s=86400.0)
+                        return registered
                     missing = {"exists": False, "verified": False, "is_retracted": False, "id_type": "doi", "value": identifier}
                     if cache_key is not None and self._cache is not None:
                         self._cache.set(cache_key, missing, ttl_s=300.0)

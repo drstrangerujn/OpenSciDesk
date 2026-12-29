@@ -12,6 +12,7 @@ import csv
 import importlib
 import io
 import json
+import math
 import re
 import struct
 from collections.abc import Iterator, Mapping
@@ -313,9 +314,12 @@ def adapt_table(path: Path, *, version_id: str, artifact_id: str) -> dict[str, A
                 ),
             }
             if numeric:
-                item["min"] = float(series.min())
-                item["max"] = float(series.max())
-                item["mean"] = float(series.mean())
+                _add_finite(
+                    item,
+                    min=float(series.min()),
+                    max=float(series.max()),
+                    mean=float(series.mean()),
+                )
             columns[str(name)] = item
         return _base(
             kind="table",
@@ -344,7 +348,7 @@ def adapt_table(path: Path, *, version_id: str, artifact_id: str) -> dict[str, A
                 "input_budget_bytes": _TABLE_READ_LIMIT,
             },
         )
-    text = raw.decode("utf-8", errors="replace")
+    text = raw.decode("utf-8-sig", errors="replace")
     if suffix == ".json":
         try:
             payload = json.loads(text)
@@ -425,17 +429,35 @@ def adapt_table(path: Path, *, version_id: str, artifact_id: str) -> dict[str, A
         row_count += 1
         for name in values:
             values[name].append(row.get(name))
+    summary = _column_stats(
+        values,
+        format_name="tsv" if delimiter == "\t" else "csv",
+        row_count=row_count,
+    )
+    # Statistics stop at 64 columns; the count must describe the whole table.
+    summary["column_count"] = len(fieldnames)
     return _base(
         kind="table",
         version_id=version_id,
         artifact_id=artifact_id,
         complete=True,
-        summary=_column_stats(
-            values,
-            format_name="tsv" if delimiter == "\t" else "csv",
-            row_count=row_count,
-        ),
+        summary=summary,
     )
+
+
+# How R, pandas and numpy write a missing cell.
+_MISSING_CELLS = frozenset({"", "na", "n/a", "nan", "null", "<na>"})
+
+
+def _add_finite(item: dict[str, Any], **stats: float) -> None:
+    """Add the statistics, or none of them if one is NaN or infinite.
+
+    The snapshot digest refuses such numbers, so a single one would make the
+    whole review unavailable.
+    """
+
+    if all(math.isfinite(value) for value in stats.values()):
+        item.update(stats)
 
 
 def _column_stats(
@@ -446,7 +468,7 @@ def _column_stats(
         numeric: list[float] = []
         null_count = 0
         for cell in cells:
-            if cell is None or str(cell).strip() == "":
+            if cell is None or str(cell).strip().lower() in _MISSING_CELLS:
                 null_count += 1
                 continue
             try:
@@ -455,10 +477,13 @@ def _column_stats(
                 continue
         item: dict[str, Any] = {"null_count": null_count}
         if numeric and len(numeric) == (len(cells) - null_count):
-            item["min"] = min(numeric)
-            item["max"] = max(numeric)
-            item["mean"] = sum(numeric) / len(numeric)
-            item["sum"] = sum(numeric)
+            _add_finite(
+                item,
+                min=min(numeric),
+                max=max(numeric),
+                mean=sum(numeric) / len(numeric),
+                sum=sum(numeric),
+            )
         columns[str(name)] = item
     return {
         "format": format_name,
@@ -593,7 +618,45 @@ def adapt_image(path: Path, *, version_id: str, artifact_id: str) -> dict[str, A
     )
 
 
-_ELEMENT = re.compile(r"(?:[A-Z][a-z]?|Cl|Br|\[[^\]]+\])")
+# One match per SMILES atom: a bracket atom, or an atom of the organic subset.
+# Lower case is aromatic, so "Cc" is two carbons.
+_ELEMENT = re.compile(r"\[[^\]]+\]|Cl|Br|[BCNOPSFIbcnops*]")
+
+
+def _mol_counts(lines: list[str]) -> tuple[int, int] | None:
+    """Atom and bond counts of the first MOL block, or None."""
+
+    for line in lines[:8]:
+        if line.rstrip().endswith("V3000"):
+            # V3000 leaves zeros here and states the counts further down.
+            for later in lines:
+                parts = later.split()
+                if parts[:3] == ["M", "V30", "COUNTS"] and len(parts) >= 5:
+                    if parts[3].isdigit() and parts[4].isdigit():
+                        return int(parts[3]), int(parts[4])
+            return None
+        if line.rstrip().endswith("V2000"):
+            # Two three-character fields, which touch from 100 atoms or bonds.
+            atoms, bonds = line[:3].strip(), line[3:6].strip()
+            if atoms.isdigit() and bonds.isdigit():
+                return int(atoms), int(bonds)
+    for line in lines[:8]:
+        parts = line.split()
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            return int(parts[0]), int(parts[1])
+    return None
+
+
+def _molecules(format_name: str, count: int, first: dict[str, Any]) -> dict[str, Any]:
+    """Counts describe the file only when it holds one molecule.
+
+    For a library they used to be the first record's, so the Reviewer reported
+    a correct atom count of any other molecule as a mismatch.
+    """
+
+    if count == 1:
+        return {"format": format_name, **first}
+    return {"format": format_name, "molecule_count": count, "first_molecule": first}
 
 
 def adapt_structure(path: Path, *, version_id: str, artifact_id: str) -> dict[str, Any]:
@@ -612,8 +675,11 @@ def adapt_structure(path: Path, *, version_id: str, artifact_id: str) -> dict[st
         )
     text = data.decode("utf-8", errors="replace")
     if suffix in {".smi", ".smiles"}:
-        smiles = next((line.strip() for line in text.splitlines() if line.strip()), "")
-        atoms = len(_ELEMENT.findall(re.sub(r"\[|\]", "", smiles)))
+        lines = [line.strip() for line in text.splitlines()]
+        records = [line for line in lines if line and not line.startswith("#")]
+        smiles = records[0] if records else ""
+        # Anything after the first blank is the molecule's name.
+        atoms = len(_ELEMENT.findall(smiles.split()[0])) if smiles else 0
         if atoms <= 0:
             return _base(
                 kind="structure",
@@ -628,15 +694,12 @@ def adapt_structure(path: Path, *, version_id: str, artifact_id: str) -> dict[st
             version_id=version_id,
             artifact_id=artifact_id,
             complete=True,
-            summary={"format": "smiles", "atom_count": atoms, "smiles": smiles[:400]},
+            summary=_molecules(
+                "smiles", len(records), {"atom_count": atoms, "smiles": smiles[:400]}
+            ),
         )
-    lines = text.splitlines()
-    counts = None
-    for line in lines[:8]:
-        parts = line.split()
-        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
-            counts = (int(parts[0]), int(parts[1]))
-            break
+    records = [part for part in re.split(r"(?m)^\$\$\$\$.*$", text) if part.strip()]
+    counts = _mol_counts(records[0].splitlines()) if records else None
     if counts is None:
         return _base(
             kind="structure",
@@ -651,11 +714,11 @@ def adapt_structure(path: Path, *, version_id: str, artifact_id: str) -> dict[st
         version_id=version_id,
         artifact_id=artifact_id,
         complete=True,
-        summary={
-            "format": suffix.lstrip(".") or "mol",
-            "atom_count": counts[0],
-            "bond_count": counts[1],
-        },
+        summary=_molecules(
+            suffix.lstrip(".") or "mol",
+            len(records),
+            {"atom_count": counts[0], "bond_count": counts[1]},
+        ),
     )
 
 

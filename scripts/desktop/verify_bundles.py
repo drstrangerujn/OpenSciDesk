@@ -7,7 +7,6 @@ import argparse
 import ast
 import contextlib
 import hashlib
-import io
 import os
 import plistlib
 import re
@@ -27,6 +26,7 @@ from bundle_contract import (  # noqa: E402
     BundleCheckError,
     check_bytecode,
     check_no_secrets,
+    check_package_secrets,
     check_python_scripts,
     check_sources,
 )
@@ -43,6 +43,53 @@ REQUIRED_OSD_SOURCES = (
     "openscidesk/dual_slot/profiles.py",
     "openscidesk/dual_slot/routes.py",
     "openscidesk/review/turn_loop.py",
+    # v0.6.0 + Phase 1 critical runtime modules
+    "openscidesk/usage_stats.py",
+    "openscidesk/lab_profile.py",
+    "openscidesk/env_doctor.py",
+    "openscidesk/preview/data_health.py",
+    "openscidesk/documents/deliverable_bundle.py",
+    "openscidesk/compute/ssh_bootstrap.py",
+    "openscidesk/compute/mirror_presets.py",
+    "openscidesk/documents/text_match.py",
+    "openai4s/storage/recipe_parts.py",
+    "openai4s/storage/blob_batch.py",
+    # Wave 1 pure-stdlib biomedical toolkit modules
+    "openscidesk/research_templates.py",
+    "openscidesk/mcp_registry/lab_templates.py",
+    "openscidesk/documents/journal_specs.py",
+    "openscidesk/documents/bib_audit.py",
+    "openscidesk/stat_advisor.py",
+    "openscidesk/review/reporting_checklists.py",
+    "openscidesk/sample_size.py",
+    "openscidesk/research_toolkit_routes.py",
+    "openscidesk/repro_audit.py",
+)
+
+REQUIRED_BUNDLED_SKILLS = (
+    "skills/cn-academic-writing/SKILL.md",
+    "skills/cn-academic-writing/scripts/cn_writing_check.py",
+    "skills/cn-academic-writing/scripts/humanizer_check.py",
+)
+
+#: Pure-stdlib v0.6.0 modules the bundled runtime must import cleanly.
+OSD_STDLIB_SMOKE_IMPORTS = (
+    "openscidesk.usage_stats",
+    "openscidesk.lab_profile",
+    "openscidesk.env_doctor",
+    "openscidesk.preview.data_health",
+    "openscidesk.documents.deliverable_bundle",
+    "openscidesk.compute.ssh_bootstrap",
+    "openscidesk.compute.mirror_presets",
+    "openscidesk.research_templates",
+    "openscidesk.mcp_registry.lab_templates",
+    "openscidesk.documents.journal_specs",
+    "openscidesk.documents.bib_audit",
+    "openscidesk.stat_advisor",
+    "openscidesk.review.reporting_checklists",
+    "openscidesk.sample_size",
+    "openscidesk.research_toolkit_routes",
+    "openscidesk.repro_audit",
 )
 
 
@@ -76,11 +123,21 @@ def openscidesk_version(src: Path) -> str:
     raise BundleCheckError("openscidesk.__version__ is not a literal string")
 
 
+def check_bundled_skills(src: Path) -> None:
+    for rel in REQUIRED_BUNDLED_SKILLS:
+        path = src / rel
+        if not path.is_file():
+            raise BundleCheckError(f"missing bundled skill file: {rel}")
+        if path.stat().st_size == 0:
+            raise BundleCheckError(f"empty bundled skill file: {rel}")
+
+
 def check_osd_sources(src: Path) -> None:
     check_sources(src)
     missing = [rel for rel in REQUIRED_OSD_SOURCES if not (src / rel).is_file()]
     if missing:
         raise BundleCheckError("missing OpenSciDesk sources: " + ", ".join(missing))
+    check_bundled_skills(src)
 
 
 def verify_runtime(
@@ -92,6 +149,8 @@ def verify_runtime(
         "from jwt.algorithms import has_crypto\n"
         "assert has_crypto, 'PyJWT crypto backend missing'\n"
         f"for name in {imports!r}:\n"
+        "    importlib.import_module(name)\n"
+        f"for name in {list(OSD_STDLIB_SMOKE_IMPORTS)!r}:\n"
         "    importlib.import_module(name)\n"
         "import openscidesk, openai4s\n"
         "print('IMPORTS_OK', openscidesk.__version__)\n"
@@ -122,6 +181,72 @@ def verify_runtime(
         )
 
 
+#: Home directories of a build machine: root and macOS users, CI on Linux.
+_BUILD_HOME = re.compile(rb"/(?:(?:root|Users)/|home/[A-Za-z0-9_.-]+/)[ -~]*")
+
+
+def check_linux_tree(appdir: Path, version: str) -> None:
+    """Check an unpacked Linux bundle without running it.
+
+    The same tree is what Windows installs inside WSL, so the payload of the
+    Windows packages has to pass everything the Linux download has to pass.
+    """
+    if not appdir.is_dir():
+        raise BundleCheckError(f"missing top dir {appdir.name}")
+    src = appdir / "src"
+    cli = appdir / "bin" / "openscidesk"
+    launcher = appdir / "OpenSciDesk"
+    for req in (
+        appdir / "runtime" / "bin" / "python3",
+        cli,
+        launcher,
+        appdir / "install.sh",
+        appdir / "uninstall.sh",
+    ):
+        if not req.is_file() or not (req.stat().st_mode & 0o111):
+            raise BundleCheckError(f"missing or non-executable: {req}")
+    if openscidesk_version(src) != version:
+        raise BundleCheckError("openscidesk.__version__ mismatch")
+    scripts = [cli, appdir / "install.sh"]
+    content = launcher.read_bytes()
+    if content.startswith(b"\x7fELF"):
+        leaked = _BUILD_HOME.search(content)
+        if leaked:
+            raise BundleCheckError(
+                "ELF launcher embeds a build machine home path: "
+                + leaked.group()[:80].decode("ascii")
+            )
+    elif content.startswith(b"#!"):
+        scripts.append(launcher)
+    else:
+        raise BundleCheckError("the Linux launcher is neither an ELF file nor a script")
+    check_osd_sources(src)
+    check_python_scripts(appdir / "runtime")
+    check_bytecode([appdir / "runtime" / "lib", src])
+    check_no_secrets(appdir, src, scripts)
+
+
+def _unpack_linux(tarball: Path, dest: Path) -> None:
+    with tarfile.open(tarball, "r:gz") as tf:
+        bad_apple = [n for n in tf.getnames() if "/._" in n or n.startswith("._")]
+        if bad_apple:
+            raise BundleCheckError(f"AppleDouble sidecar in tarball: {bad_apple[0]}")
+        tf.extractall(dest, filter="tar")
+
+
+def check_windows_payload(payload: Path, recorded: str, version: str, arch: str) -> None:
+    """The Linux bundle inside a Windows package, against its recorded hash."""
+    actual = hashlib.sha256(payload.read_bytes()).hexdigest()
+    if actual != recorded:
+        raise BundleCheckError(f"payload sha256 mismatch: {actual} != {recorded}")
+    with tempfile.TemporaryDirectory(prefix="osd-verify-payload-") as tmp:
+        _unpack_linux(payload, Path(tmp))
+        try:
+            check_linux_tree(Path(tmp) / f"OpenSciDesk-{version}-linux-{arch}", version)
+        except BundleCheckError as error:
+            raise BundleCheckError(f"embedded Linux payload: {error}") from error
+
+
 def verify_linux(tarball: Path) -> None:
     match = re.match(
         r"^OpenSciDesk-(?P<version>[^-]+)-linux-(?P<arch>x86_64|aarch64)\.tar\.gz$",
@@ -131,43 +256,17 @@ def verify_linux(tarball: Path) -> None:
         raise BundleCheckError(f"unexpected Linux tarball name: {tarball.name}")
     version, arch = match.group("version"), match.group("arch")
 
-    with tarfile.open(tarball, "r:gz") as tf:
-        names = tf.getnames()
-        bad_apple = [n for n in names if "/._" in n or n.startswith("._")]
-        if bad_apple:
-            raise BundleCheckError(f"AppleDouble sidecar in tarball: {bad_apple[0]}")
-
     with tempfile.TemporaryDirectory(prefix="osd-verify-linux-") as tmp:
-        with tarfile.open(tarball, "r:gz") as tf:
-            tf.extractall(tmp, filter="tar")
+        _unpack_linux(tarball, Path(tmp))
         appdir = Path(tmp) / f"OpenSciDesk-{version}-linux-{arch}"
-        if not appdir.is_dir():
-            raise BundleCheckError(f"missing top dir {appdir.name}")
-        runtime_py = appdir / "runtime" / "bin" / "python3"
-        src = appdir / "src"
-        cli = appdir / "bin" / "openscidesk"
-        launcher = appdir / "OpenSciDesk"
-        for req in (runtime_py, cli, launcher, appdir / "install.sh", appdir / "uninstall.sh"):
-            if not req.is_file() or not (req.stat().st_mode & 0o111):
-                raise BundleCheckError(f"missing or non-executable: {req}")
-        if openscidesk_version(src) != version:
-            raise BundleCheckError("openscidesk.__version__ mismatch")
-        file_out = subprocess.run(
-            ["file", "-b", str(launcher)], capture_output=True, text=True,
-        ).stdout
-        scripts = [cli, appdir / "install.sh"]
-        if "ELF" in file_out:
-            if re.search(rb"/(?:root|Users)/[ -~]*", launcher.read_bytes()):
-                raise BundleCheckError("ELF launcher embeds a build machine home path")
-        elif "shell script" in file_out:
-            scripts.append(launcher)
-        else:
-            raise BundleCheckError(f"unexpected Linux launcher type: {file_out.strip()}")
-        check_osd_sources(src)
-        check_python_scripts(appdir / "runtime")
-        check_bytecode([appdir / "runtime" / "lib", src])
-        check_no_secrets(appdir, src, scripts)
-        verify_runtime(runtime_py, src, cli, version, arch)
+        check_linux_tree(appdir, version)
+        verify_runtime(
+            appdir / "runtime" / "bin" / "python3",
+            appdir / "src",
+            appdir / "bin" / "openscidesk",
+            version,
+            arch,
+        )
     print(f"[OK] Linux bundle verified: {tarball.name}")
 
 
@@ -225,19 +324,14 @@ def verify_windows(zip_path: Path) -> None:
             raise BundleCheckError("OpenSciDesk.ico has invalid ICO header")
 
         payload_name = f"OpenSciDesk-{version}-linux-{linux_arch}.tar.gz"
-        payload_bytes = zf.read(prefix + "payload/" + payload_name)
-        recorded = zf.read(prefix + "payload/" + payload_name + ".sha256").decode("ascii").split()[0]
-        actual = hashlib.sha256(payload_bytes).hexdigest()
-        if actual != recorded:
-            raise BundleCheckError(f"payload sha256 mismatch: {actual} != {recorded}")
-
-        with tarfile.open(fileobj=io.BytesIO(payload_bytes), mode="r:gz") as tf:
-            members = set(tf.getnames())
-            tar_root = f"OpenSciDesk-{version}-linux-{linux_arch}"
-            if f"{tar_root}/bin/openscidesk" not in members:
-                raise BundleCheckError("embedded Linux payload missing bin/openscidesk")
-            if f"{tar_root}/src/openscidesk/__init__.py" not in members:
-                raise BundleCheckError("embedded Linux payload missing openscidesk sources")
+        with tempfile.TemporaryDirectory(prefix="osd-verify-windows-") as tmp:
+            zf.extractall(tmp)
+            root = Path(tmp) / prefix
+            payload = root / "payload" / payload_name
+            recorded = payload.with_name(payload_name + ".sha256").read_text("ascii")
+            check_windows_payload(payload, recorded.split()[0], version, linux_arch)
+            payload.unlink()
+            check_package_secrets(Path(tmp))
     print(f"[OK] Windows package verified: {zip_path.name}")
 
 
@@ -269,7 +363,9 @@ def _check_macos_library_paths(binary: Path) -> None:
         if not line.startswith((" ", "\t")):
             continue
         path = line.strip().split(" (", 1)[0]
-        if path.startswith(("/Users/", "/root/", "/opt/homebrew/", "/usr/local/")):
+        if path.startswith(
+            ("/Users/", "/root/", "/home/", "/opt/homebrew/", "/opt/local/", "/usr/local/")
+        ):
             raise BundleCheckError(f"{binary} links to a build machine library: {path}")
 
 
@@ -398,18 +494,11 @@ def verify_windows_installer(exe_path: Path) -> None:
             if "default=openscidesk" not in wsl_conf_text:
                 raise BundleCheckError("etc/wsl.conf does not set default=openscidesk")
 
-        expected_payload = payload_sha.read_text("ascii").split()[0]
-        actual_payload = hashlib.sha256(payload_path.read_bytes()).hexdigest()
-        if actual_payload != expected_payload:
-            raise BundleCheckError(f"payload sha256 mismatch: {actual_payload} != {expected_payload}")
-
-        with tarfile.open(payload_path, "r:gz") as tf:
-            members = {m.lstrip("./") for m in tf.getnames()}
-            tar_root = f"OpenSciDesk-{version}-linux-{linux_arch}"
-            if f"{tar_root}/bin/openscidesk" not in members:
-                raise BundleCheckError("embedded Linux payload missing bin/openscidesk")
-            if f"{tar_root}/src/openscidesk/__init__.py" not in members:
-                raise BundleCheckError("embedded Linux payload missing openscidesk sources")
+        recorded = payload_sha.read_text("ascii").split()[0]
+        check_windows_payload(payload_path, recorded, version, linux_arch)
+        payload_path.unlink()
+        rootfs_path.unlink()
+        check_package_secrets(root)
     print(f"[OK] Windows installer verified: {exe_path.name}")
 
 

@@ -15,6 +15,7 @@ import re
 import uuid
 from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import asdict, replace
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -85,7 +86,8 @@ _FILENAME = re.compile(
 )
 _N_CLAIM = re.compile(r"\bn\s*=\s*(\d+)\b", re.I)
 _MEAN_CLAIM = re.compile(
-    r"\bmean(?:\s+of\s+([A-Za-z_][\w]*))?\s*[=:]\s*([-+]?\d+(?:\.\d+)?)\b",
+    r"\bmean(?:\s+of\s+([A-Za-z_][\w]*))?\s*[=:]\s*"
+    r"([-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:e[-+]?\d+)?)\b",
     re.I,
 )
 _ATOM_CLAIM = re.compile(r"\b(\d+)\s+atoms?\b", re.I)
@@ -96,6 +98,15 @@ _SEVERITY_TO_STORAGE = {
     "medium": "major",
     "low": "minor",
 }
+
+
+def _rounds_to(actual: float, claimed: str) -> bool:
+    """Whether *claimed* is *actual* rounded to the digits it is written with."""
+
+    number = Decimal(claimed.replace(",", ""))
+    half_last_digit = 0.5 * 10.0 ** number.as_tuple().exponent
+    # A little slack for a value that sits exactly on the rounding boundary.
+    return abs(actual - float(number)) <= half_last_digit * (1 + 1e-9) + 1e-12
 
 
 def _storage_digest(value: Any) -> str:
@@ -484,10 +495,10 @@ class ScientificReviewService:
                     continue
                 try:
                     actual = float(target["mean"])
-                    expected = float(claimed)
-                except (TypeError, ValueError):
+                    matches = _rounds_to(actual, claimed)
+                except (TypeError, ValueError, ArithmeticError):
                     continue
-                if abs(actual - expected) > 1e-6:
+                if not matches:
                     findings.append(
                         self._finding(
                             severity="high",

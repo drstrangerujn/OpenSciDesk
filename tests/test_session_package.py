@@ -865,6 +865,61 @@ def test_session_package_is_deterministic_and_round_trips_durable_state(tmp_path
         store.close()
 
 
+def test_session_package_round_trips_empty_workspace_files(tmp_path):
+    store, domain, _project, root, _artifact, _checkpoint, workspace = _source(tmp_path)
+    try:
+        package = workspace(root, root) / "pkg"
+        package.mkdir()
+        (package / "__init__.py").write_bytes(b"")
+        (package / "module.py").write_bytes(b"VALUE = 1\n")
+
+        imported = domain.session_import(domain.session_export(root)["data"])
+
+        restored = (
+            workspace(imported["root_frame_id"], imported["active_branch_id"]) / "pkg"
+        )
+        assert (restored / "__init__.py").read_bytes() == b""
+        assert (restored / "module.py").read_bytes() == b"VALUE = 1\n"
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("size", [None, "0", False, -1, 1])
+def test_session_package_still_rejects_a_wrong_or_untyped_empty_file_size(
+    tmp_path, size
+):
+    store, domain, _project, root, _artifact, _checkpoint, workspace = _source(tmp_path)
+    try:
+        (workspace(root, root) / "empty.txt").write_bytes(b"")
+        files = _unpack(domain.session_export(root)["data"])
+        snapshot = json.loads(files["snapshots.json"])
+        tree_map = snapshot["workspace"]["tree_map"]
+        active = snapshot["workspace"]["active_source_tree_id"]
+        old_name = f"workspace/trees/{tree_map[active]}.json"
+        tree = json.loads(files.pop(old_name))
+        entry = next(item for item in tree["entries"] if item["path"] == "empty.txt")
+        if size is None:
+            del entry["size"]
+        else:
+            entry["size"] = size
+        body = {key: tree[key] for key in ("version", "entries", "skipped")}
+        tree_id = hashlib.sha256(
+            session_package_mod._canonical_json(body)
+        ).hexdigest()
+        tree["tree_id"] = tree_id
+        files[f"workspace/trees/{tree_id}.json"] = json.dumps(tree).encode("utf-8")
+        old_id = tree_map[active]
+        for key, value in list(tree_map.items()):
+            if value == old_id:
+                tree_map[key] = tree_id
+        files["snapshots.json"] = json.dumps(snapshot).encode("utf-8")
+
+        with pytest.raises(SessionPackageError, match="workspace blob size mismatch"):
+            domain.session_import(_repack(files))
+    finally:
+        store.close()
+
+
 def test_import_replay_remaps_the_execution_log_generation_stamp(tmp_path):
     """A round trip keeps provenance without reusing a package identity."""
     store, domain, project, root, _artifact, _checkpoint, _workspace = _source(tmp_path)

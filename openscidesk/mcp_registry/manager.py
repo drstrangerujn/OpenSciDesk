@@ -223,6 +223,7 @@ class MCPRegistryManager:
                         "transport",
                         "command",
                         "args",
+                        "cwd",
                         "env",
                         "url",
                         "headers",
@@ -675,16 +676,50 @@ class MCPRegistryManager:
             servers = data
         if not isinstance(servers, Mapping):
             raise MCPRegistryError("mcpServers must be an object", code="invalid_mcp_json")
-        imported: list[str] = []
+        entries: list[tuple[dict[str, Any], list[str]]] = []
         for name, config in servers.items():
             if not isinstance(config, Mapping):
                 continue
             entry = dict(config)
             entry.setdefault("name", str(name))
             entry.setdefault("source", "imported")
-            created = self.create_server(entry)
-            imported.append(created["id"])
-        return {"imported": len(imported), "servers": imported}
+            if isinstance(entry.get("command"), str) and isinstance(
+                entry.get("args"), list
+            ):
+                # With separate args, the command is one executable, and its
+                # path may contain spaces.
+                entry["command"] = [entry["command"]]
+            missing = self._drop_masked_values(entry)
+            # Check every entry first: a bad one must not leave half a file
+            # imported, which a second try would then duplicate.
+            self._validate(self._normalize(entry))
+            entries.append((entry, missing))
+        imported: list[str] = []
+        missing_secrets: dict[str, list[str]] = {}
+        with self._lock:
+            for entry, missing in entries:
+                server_id = self.create_server(entry)["id"]
+                imported.append(server_id)
+                if missing:
+                    missing_secrets[server_id] = missing
+        result: dict[str, Any] = {"imported": len(imported), "servers": imported}
+        if missing_secrets:
+            result["missing_secrets"] = missing_secrets
+        return result
+
+    @staticmethod
+    def _drop_masked_values(entry: dict[str, Any]) -> list[str]:
+        """Remove values an export masked; return the names that need a value."""
+        missing: list[str] = []
+        for section in ("env", "headers"):
+            values = entry.get(section)
+            if not isinstance(values, Mapping):
+                continue
+            missing += [str(key) for key, value in values.items() if value == _MASK]
+            entry[section] = {
+                key: value for key, value in values.items() if value != _MASK
+            }
+        return missing
 
     def export_mcp_config(self, include_secrets: bool = False) -> dict[str, Any]:
         with self._lock:
@@ -715,6 +750,8 @@ class MCPRegistryManager:
                     config["env"] = env
                 if row.get("cwd"):
                     config["cwd"] = row["cwd"]
+            if row.get("timeout") is not None:
+                config["timeout"] = row["timeout"]
             if not row.get("enabled", True):
                 config["disabled"] = True
             output[name] = config

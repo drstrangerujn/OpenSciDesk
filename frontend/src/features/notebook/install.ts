@@ -13,6 +13,7 @@ import { hasWsHandler, registerWsHandler } from "../ws/registry";
 import type { WsHandler, WsMessage } from "../ws/types";
 import { mountLiveNotebookFigure, highlightTraceback, notebookExportLink } from "./chrome";
 import { loadExecutionLog, nbCellDraft, nbCellFinished, nbCellStart, nbCellChunk } from "./cells";
+import { explainCellError } from "./friendly-error";
 import { handleKernelStatus, scheduleWorkbenchRefresh } from "./kernel";
 import { watchNotebookVisibility } from "./scroll";
 import type { WindowTarget } from "./types";
@@ -40,6 +41,7 @@ export function registerNotebookHandlers(): void {
       settleLiveCellCard(m);
       observeLiveResearch(m);
       nbCellFinished(m);
+      explainCellError(m);
       if (currentId.value) void loadExecutionLog(currentId.value);
       scheduleWorkbenchRefresh();
     }

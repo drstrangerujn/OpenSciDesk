@@ -137,25 +137,26 @@ def render_pdf_page_png(pdf_bytes: bytes, page: int, dpi: int) -> bytes:
             "-",
         )
     )
-    result = subprocess.run(
-        argv,
-        input=pdf_bytes,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=10,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            argv,
+            input=pdf_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise TimeoutError("pdf page render timed out") from None
     out = result.stdout or b""
     stderr_text = (result.stderr or b"").decode("utf-8", errors="replace").lower()
     if result.returncode != 0 or not out:
-        if (
-            "wrong page range" in stderr_text
-            or "page" in stderr_text
-            and ("range" in stderr_text or "not" in stderr_text)
-        ) or (result.returncode == 0 and not out):
+        if "wrong page range" in stderr_text or (result.returncode == 0 and not out):
             raise FileNotFoundError("pdf page not found")
-        if not out:
-            raise FileNotFoundError("pdf page not found")
+        if "incorrect password" in stderr_text:
+            raise ValueError("this PDF is protected with a password")
+        if "syntax error" in stderr_text or "may not be a pdf" in stderr_text:
+            raise ValueError("this PDF is damaged and cannot be shown")
         raise OSError("pdf render failed")
     if not out.startswith(_PNG_MAGIC) or len(out) > _MAX_PNG_BYTES:
         raise OSError("invalid or oversized PNG output")

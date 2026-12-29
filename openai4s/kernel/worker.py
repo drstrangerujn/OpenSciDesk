@@ -371,8 +371,27 @@ def _readline_protocol() -> str:
     return line
 
 
-def _write_frame(obj: dict) -> None:
+def _frame_line(obj: dict) -> str:
+    """One wire line for *obj*, always encodable as UTF-8.
+
+    A name such as ``b"caf\\xe9.csv"`` reaches Python as ``"caf\\udce9.csv"``.
+    UTF-8 cannot carry that character, so writing it ended the worker, and with
+    it every variable. It goes out as the visible text ``\\udce9`` instead.
+    """
+
     line = json.dumps(obj, ensure_ascii=False) + "\n"
+    try:
+        line.encode("utf-8")
+    except UnicodeEncodeError:
+        line = "".join(
+            f"\\\\u{ord(char):04x}" if "\ud800" <= char <= "\udfff" else char
+            for char in line
+        )
+    return line
+
+
+def _write_frame(obj: dict) -> None:
+    line = _frame_line(obj)
     if len(line.encode("utf-8", "replace")) > _MAX_FRAME_BYTES:
         # Never put a frame on the wire that the host would have to
         # materialise whole. Replaced rather than truncated: a truncated JSON
@@ -399,7 +418,7 @@ def _write_frame(obj: dict) -> None:
             }
         else:
             replacement = {"type": "log", "msg": note}
-        line = json.dumps(replacement, ensure_ascii=False) + "\n"
+        line = _frame_line(replacement)
     # A frame is written and flushed as one thing, or the host reads a line
     # that is not a frame. `out.write(line)` fills a buffer and `out.flush()`
     # is what puts it on the wire, so a KeyboardInterrupt raised between them

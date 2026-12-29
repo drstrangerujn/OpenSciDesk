@@ -2,11 +2,39 @@
 
 from __future__ import annotations
 
-import re
 from typing import Any
+from urllib.parse import urlsplit
 
 from openai4s.tools.base import Tool
 from openai4s.tools.taxonomy import resource_key
+
+
+def url_domain(url: Any) -> str:
+    """Extract a normalized hostname from an http(s) URL, or empty string."""
+    if not isinstance(url, str):
+        return ""
+    raw = url.strip()
+    if not raw or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return ""
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return ""
+    if parts.scheme.lower() not in ("http", "https"):
+        return ""
+    if "\\" in parts.netloc:
+        return ""
+    host = parts.hostname
+    if not host:
+        return ""
+    host = host.lower().rstrip(".")
+    if not host or any(ch.isspace() or ch in ("@", "\\") for ch in host):
+        return ""
+    if host == "www":
+        return ""
+    if host.startswith("www."):
+        host = host[4:]
+    return host
 
 
 class WebFetchTool(Tool):
@@ -63,8 +91,7 @@ class WebFetchTool(Tool):
     def permission_target(self, arguments: Any) -> str:
         if not isinstance(arguments, dict):
             return ""
-        url = str(arguments.get("url") or "")
-        return re.sub(r"^https?://(www\.)?", "", url).split("/")[0]
+        return url_domain(arguments.get("url"))
 
     def resource_keys(self, arguments: Any) -> tuple[str, ...]:
         return (resource_key("network", self.permission_target(arguments)),)
@@ -171,4 +198,4 @@ class WebFetchTool(Tool):
             return {"error": msg}
 
 
-__all__ = ["WebFetchTool"]
+__all__ = ["WebFetchTool", "url_domain"]

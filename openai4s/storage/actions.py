@@ -16,7 +16,11 @@ import json
 import math
 import sqlite3
 import uuid
+from collections.abc import Sequence
 from typing import Any, Callable, TypedDict, cast
+
+#: The largest value SQLite can bind; a cursor beyond it excludes nothing.
+_MAX_ORDINAL = 2**63 - 1
 
 ACTION_LEDGER_SCHEMA = """
 CREATE TABLE IF NOT EXISTS action_groups (
@@ -549,32 +553,134 @@ class ActionLedgerRepository:
 
         with self._lock:
             rows = self._connection.execute(sql, params).fetchall()
-            events_by_group: dict[str, list[ActionEventDTO]] = {
-                row["group_id"]: [] for row in rows
-            }
-            if include_events and rows:
-                group_ids = [row["group_id"] for row in rows]
-                # Chunk the IN(...) list so a long branch never exceeds
-                # SQLITE_MAX_VARIABLE_NUMBER (999 on older SQLite builds), which
-                # would otherwise raise OperationalError while a reducer rebuilds
-                # the canonical history on daemon restart.
-                for start in range(0, len(group_ids), 900):
-                    chunk = group_ids[start : start + 900]
-                    placeholders = ",".join("?" for _ in chunk)
-                    event_rows = self._connection.execute(
-                        "SELECT * FROM action_events WHERE group_id IN ("
-                        + placeholders
-                        + ") ORDER BY group_id,sequence",
-                        tuple(chunk),
-                    ).fetchall()
-                    for event_row in event_rows:
-                        events_by_group[event_row["group_id"]].append(
-                            self._normalize_event(event_row)
-                        )
+            return self._groups_from_rows_locked(rows, include_events=include_events)
+
+    def _groups_from_rows_locked(
+        self, rows: list[Any], *, include_events: bool = True
+    ) -> list[ActionGroupDTO]:
+        events_by_group: dict[str, list[ActionEventDTO]] = {
+            row["group_id"]: [] for row in rows
+        }
+        if include_events and rows:
+            group_ids = [row["group_id"] for row in rows]
+            # Chunk the IN(...) list so a long branch never exceeds
+            # SQLITE_MAX_VARIABLE_NUMBER (999 on older SQLite builds), which
+            # would otherwise raise OperationalError while a reducer rebuilds
+            # the canonical history on daemon restart.
+            for start in range(0, len(group_ids), 900):
+                chunk = group_ids[start : start + 900]
+                placeholders = ",".join("?" for _ in chunk)
+                event_rows = self._connection.execute(
+                    "SELECT * FROM action_events WHERE group_id IN ("
+                    + placeholders
+                    + ") ORDER BY group_id,sequence",
+                    tuple(chunk),
+                ).fetchall()
+                for event_row in event_rows:
+                    events_by_group[event_row["group_id"]].append(
+                        self._normalize_event(event_row)
+                    )
         return [
             self._normalize_group(row, events=events_by_group[row["group_id"]])
             for row in rows
         ]
+
+    # --- timeline reads -------------------------------------------
+    # A branch can hold thousands of groups, each with its code, tool results
+    # and provider replay state, while a view shows one page of them.
+    def timeline_page(
+        self,
+        root_frame_id: str,
+        *,
+        branch_id: str | None = None,
+        after_ordinal: int | None = None,
+        before_ordinal: int | None = None,
+        limit: int,
+    ) -> dict[str, Any]:
+        """One page of a branch: its groups, their attempts, and the total.
+
+        The page starts at ``after_ordinal`` when given and otherwise ends at
+        the newest group (or the newest one before ``before_ordinal``).
+        ``total_count`` counts every group inside the cursor.
+        """
+        root_frame_id = _required_text("root_frame_id", root_frame_id)
+        branch_id = _required_text("branch_id", branch_id or root_frame_id)
+        where = "root_frame_id=? AND branch_id=?"
+        params: list[Any] = [root_frame_id, branch_id]
+        if after_ordinal is not None:
+            where += " AND ordinal>?"
+            params.append(_ordinal("after_ordinal", after_ordinal))
+        if before_ordinal is not None:
+            where += " AND ordinal<?"
+            params.append(min(before_ordinal, _MAX_ORDINAL))
+        order = "ordinal" if after_ordinal is not None else "ordinal DESC"
+        with self._lock:
+            total = self._connection.execute(
+                f"SELECT COUNT(*) FROM action_groups WHERE {where}", params
+            ).fetchone()[0]
+            rows = self._connection.execute(
+                f"SELECT * FROM action_groups WHERE {where} ORDER BY {order} LIMIT ?",
+                [*params, limit],
+            ).fetchall()
+            if after_ordinal is None:
+                rows.reverse()
+            return {
+                "total_count": int(total),
+                "groups": self._groups_from_rows_locked(rows),
+                "attempts": self._attempts_for_groups_locked(rows),
+            }
+
+    def timeline_keys(
+        self, root_frame_id: str, *, limit: int
+    ) -> list[tuple[int, int | None]]:
+        """``(ordinal, created_at)`` of the main branch's newest groups."""
+        root_frame_id = _required_text("root_frame_id", root_frame_id)
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT ordinal,created_at FROM action_groups "
+                "WHERE root_frame_id=? AND branch_id=? ORDER BY ordinal DESC LIMIT ?",
+                (root_frame_id, root_frame_id, limit),
+            ).fetchall()
+        return [(row["ordinal"], row["created_at"]) for row in rows]
+
+    def timeline_groups(
+        self, root_frame_id: str, ordinals: Sequence[int]
+    ) -> dict[str, Any]:
+        """The named groups of the main branch in order, with their attempts."""
+        root_frame_id = _required_text("root_frame_id", root_frame_id)
+        rows: list[Any] = []
+        wanted = sorted(set(ordinals))
+        with self._lock:
+            for start in range(0, len(wanted), 900):
+                chunk = wanted[start : start + 900]
+                rows.extend(
+                    self._connection.execute(
+                        "SELECT * FROM action_groups WHERE root_frame_id=? "
+                        "AND branch_id=? AND ordinal IN ("
+                        + ",".join("?" for _ in chunk)
+                        + ") ORDER BY ordinal",
+                        (root_frame_id, root_frame_id, *chunk),
+                    ).fetchall()
+                )
+            return {
+                "groups": self._groups_from_rows_locked(rows),
+                "attempts": self._attempts_for_groups_locked(rows),
+            }
+
+    def _attempts_for_groups_locked(self, rows: list[Any]) -> list[ExecutionAttemptDTO]:
+        attempts: list[ExecutionAttemptDTO] = []
+        for start in range(0, len(rows), 900):
+            chunk = [row["group_id"] for row in rows[start : start + 900]]
+            attempts.extend(
+                self._normalize_attempt(row)
+                for row in self._connection.execute(
+                    "SELECT * FROM execution_attempts WHERE group_id IN ("
+                    + ",".join("?" for _ in chunk)
+                    + ") ORDER BY group_id,attempt_ordinal",
+                    chunk,
+                ).fetchall()
+            )
+        return attempts
 
     def list_events(self, group_id: str) -> list[ActionEventDTO]:
         group_id = _required_text("group_id", group_id)
@@ -779,7 +885,7 @@ class ActionLedgerRepository:
                     raise AttemptStateError(
                         f"execution attempt {attempt_id!r} is already finished"
                     )
-                self._validate_timestamp(row, "finished_at", now)
+                now = self._milestone_time(row, "finished_at", finished_at, now)
                 if (
                     terminal_state in {"completed", "succeeded", "ok"}
                     and row["capture_at"] is None
@@ -886,7 +992,7 @@ class ActionLedgerRepository:
                     raise AttemptStateError(
                         f"cannot set {column} before {prerequisite}"
                     )
-                self._validate_timestamp(row, column, now)
+                now = self._milestone_time(row, column, at, now)
                 cursor = self._connection.execute(
                     f"UPDATE execution_attempts SET {column}=? "
                     f"WHERE attempt_id=? AND {column} IS NULL "
@@ -911,15 +1017,31 @@ class ActionLedgerRepository:
             self._admit_action_group(group_id, operation)
 
     @staticmethod
+    def _milestone_time(row: Any, column: str, given: int | None, now: int) -> int:
+        """The time to record for ``column``, never before an earlier one.
+
+        A time from the caller must fit. This machine's own clock may step back
+        (NTP, a laptop or WSL waking up); refusing that reading left a finished
+        Cell recorded as running, so the earlier milestone's time is used.
+        """
+        if given is not None:
+            ActionLedgerRepository._validate_timestamp(row, column, given)
+            return given
+        return max(now, ActionLedgerRepository._latest_milestone(row, column))
+
+    @staticmethod
+    def _latest_milestone(row: Any, column: str) -> int:
+        order = ["allocated_at", "started_at", "response_at", "capture_at"]
+        preceding = order if column == "finished_at" else order[: order.index(column)]
+        return max(
+            (row[name] for name in preceding if row[name] is not None), default=0
+        )
+
+    @staticmethod
     def _validate_timestamp(row: Any, column: str, value: int) -> None:
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise ValueError(f"{column} must be a non-negative integer")
-        order = ["allocated_at", "started_at", "response_at", "capture_at"]
-        preceding = order if column == "finished_at" else order[: order.index(column)]
-        latest = max(
-            (row[name] for name in preceding if row[name] is not None), default=0
-        )
-        if value < latest:
+        if value < ActionLedgerRepository._latest_milestone(row, column):
             raise ValueError(f"{column} cannot precede an earlier milestone")
 
     def _insert_group_locked(self, **values: Any) -> None:

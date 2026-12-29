@@ -2,6 +2,8 @@
 
 [English](README.md)
 
+> **下载后直接就能用：** 非计算机专业实验室成员请先看 [docs/lab-quickstart_zh.md](docs/lab-quickstart_zh.md)，包含 Windows / macOS 桌面安装、模型与用量、Python / R 环境、SSH 服务器、临床数据 PII 预检、`.osd-profile` 分享与投稿交付包。
+
 OpenSciDesk 是一个可本机或私有服务器自部署的科研工作台，面向生信分析、科学计算与论文写作。它把持久 Python / R 内核、交互式产物画布、62 个可开关科研数据库、不破坏 Zotero 引用的 `.docx` 编辑和单目录本地存储（`~/.openscidesk`）整合到同一套界面里。
 
 ![OpenSciDesk 工作台首页：项目文件夹卡片与 52 周科研活动热力图](assets/screenshots/workbench-home.png)
@@ -19,6 +21,23 @@ OpenSciDesk 是一个可本机或私有服务器自部署的科研工作台，�
 | 交互式科研画布 | 科研连接器与模型配置 |
 | --- | --- |
 | ![OpenSciDesk 交互式图表画布](assets/screenshots/workbench-canvas.png) | ![OpenSciDesk 连接器与模型配置](assets/screenshots/settings-connectors.png) |
+
+---
+
+## 实验室开箱即用桌面版（v0.6.0 新增）
+
+完整步骤见 [docs/lab-quickstart_zh.md](docs/lab-quickstart_zh.md)。桌面版下载、安装后即可开始分析，无需手工配置 Python、R 或 Docker。
+
+- **Windows / macOS 零基础安装**：Windows `.exe` 为原生 Rust + WebView2 应用，内置 Ubuntu 24.04 / `bubblewrap` / `openssh-client` WSL2 运行环境，未签名安装包按 SmartScreen 提示「更多信息 → 仍要运行」；macOS `.dmg` 为原生 Rust + `WKWebView` 应用，内置 Seatbelt 沙箱，首次启动按 Gatekeeper 提示右键「打开」。桌面包内置独立 Python 3.13，装好即可运行 Python 单元格。
+- **模型接入与透明用量台账**：在 **设置 → 模型与账号** 一键使用 ChatGPT 账号登录，或配置任意 API Key / OpenAI 兼容接口；会话工具栏的实时「用量」胶囊可展开 **今日 / 7 天 / 30 天 / 全部**（`day` / `week` / `month` / `all`）汇总、每日用量与按模型统计，并支持按模型前缀自定义输入/缓存输入/输出单价（USD / 百万 Token）。订阅或本地模型显示「订阅/本地」（`Plan / Local`），未知模型显示「未定价」，不会误报 `$0`；台账仅保存在本地 `osd_usage.db`。
+- **一键 Python / R 科研环境**：在 **设置 → 计算与服务器** 的环境向导选择清华大学 TUNA、中科大 USTC 或官方镜像源，一键生成 `clinical_stats`、`single_cell_omics`、`writing_lit_review` 三类预设的镜像安装方案（创建隔离环境、安装依赖、可选 R 包与自检），不含任何机构专用 SSH 配置。
+- **自配置 SSH 远程服务器**：向导不预置主机地址，由你填写自己的内网或公网 IP（示例 `203.0.113.10`）与用户名；一次性密码仅留在页面内存中用于首次部署本地 SSH 公钥，不写入磁盘、配置文件、日志或错误信息；部署后自动只读探测远端 CPU、内存、GPU、Python、R 与 Conda / 虚拟环境。
+- **临床数据隐私预检与可逆匿名化**：本地零 Token 生成 CSV / TSV / XLSX、BibTeX / RIS、PDF、`.h5ad`、`.rds` 数据健康卡片，自动识别 `UTF-8-SIG` / `UTF-8` / `GB18030` 编码，检测身份证号校验码、手机号、姓名、病历号、邮箱、地址与出生日期；只展示脱敏示例，发送云端模型前可在工作区本地生成匿名化副本，可逆映射表保存在工作区外的数据目录且权限为 `0600`。
+- **内置 `cn-academic-writing` 写作规范与可分享实验室档案**：内置证据-动词对齐、去模板腔的学术写作预设（可随时自定义），支持一键导出 / 导入 `.osd-profile`；导出和导入都会自动移除 API Key、Token、密码、私钥、SSH 主机与所有 IPv4 地址，结果只列出被移除的字段路径。
+- **投稿级交付包**：一键导出 `01_figures/`（检查 PNG 300 DPI 与同名矢量图提醒）、`02_tables/`（可自动生成 Word 三线表 `.docx`）、`03_methods/`（从实际执行代码确定性生成统计方法草稿，缺项以 `[TODO: ...]` 标出）、`MANIFEST.json` 以及固定时间戳与排序的确定性 ZIP。
+- **四灯环境检查与通俗报错翻译**：诊断页显示模型与认证、运行环境、学术工具、存储空间四盏灯，支持一键跳转处理；常见报错（SSH 认证、缺 Python / R 包、编码、内存、磁盘、401/403/429、网络超时、文件不存在）自动翻译为说明与可点击操作。
+
+**Phase 1 全栈性能优化（24 项已合并）**：274x–677x 产物快照目录剪枝、582x 长会话分支摘要视图、387x–3,104x 表格分页、127x Word 多 run 段落编辑、22.5x 更小的恢复配方数据库、4.9x–13x Cell 产物分批落盘同步、19x CSS 实时更新失效修复；同时完成首次启动 DDL 批处理（8.4x–14x）、FTS5 记忆检索（48x–265x）、检查点链投影（71x）、Notebook 日志依赖复用（8.4x–26x）、实时流恢复缓冲（15x–134x）、会话导出脱敏预筛（4.4x–66x）、未变文件哈希复用（178x）、恢复配方事实缓存（109x–247x）、`/attention` 批量查询（15.5x–27x）、归档检索范围收窄（11x–18.3x）、私有路径预筛（约 21x）、技能解析复用（17x–21x）、Notebook 增量输出追加（8x–389x）、结构化 diff 匹配（55x–1,579x）、审阅占位符扫描、检查点新 blob 分批同步与工作区捕获路径优化。
 
 ---
 

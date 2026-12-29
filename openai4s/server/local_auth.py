@@ -30,6 +30,8 @@ from openai4s.security.permissions import (
     fsync_dir,
     harden_dir,
     harden_file,
+    publish_once,
+    read_published,
 )
 
 #: Filename under the data dir. Not in the database: see the module docstring.
@@ -125,12 +127,7 @@ def load_or_mint(data_dir: Path | str) -> str:
         # A umask only ever clears bits, so this is about an unusual umask
         # having taken owner-read away -- not about exposure.
         harden_file(temporary)
-        try:
-            os.link(temporary, path)
-        except FileExistsError:
-            published = False
-        else:
-            published = True
+        published = publish_once(temporary, path)
     finally:
         # Removing the temporary does not touch the published inode: after the
         # link both names refer to it, and the mode travels with it, so the
@@ -147,7 +144,7 @@ def load_or_mint(data_dir: Path | str) -> str:
     # Lost the race. Returning `candidate` here is the whole defect: it is not
     # what is on disk, and a daemon authorising against it accepts a token no
     # other process can present.
-    settled = read_token(directory)
+    settled = read_published(lambda: read_token(directory))
     if settled:
         return settled
     raise RuntimeError(

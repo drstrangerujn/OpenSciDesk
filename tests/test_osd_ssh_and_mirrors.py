@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -68,9 +69,8 @@ def test_deploy_ssh_key_onetime_password_success_and_cleanup(tmp_path, monkeypat
 
     # Askpass helper never embeds the password and runs with strict permissions.
     assert SECRET not in captured["askpass_content"]
-    assert captured["askpass_content"] == (
-        "#!/bin/sh\nprintf '%s\\n' \"$OSD_SSH_ONETIME_PASS\"\n"
-    )
+    assert captured["askpass_content"] == ssh_bootstrap._JUMP_ASKPASS_TEMPLATE
+    assert SECRET not in captured["askpass_content"]
     assert captured["askpass_path"].name == "askpass.sh"
     if os.name == "posix":
         assert captured["askpass_mode"] == 0o700
@@ -761,3 +761,131 @@ def test_new_modules_have_no_hardcoded_ip_literals_or_ssh_presets():
     assert "ssh-ed25519 AAAA" not in ssh_source
     assert "hospital" not in ssh_source.lower()
     assert "hospital" not in mirror_source.lower()
+
+
+# ---------------------------------------------------------------------------
+# Regressions: one-time password and authorized_keys safety
+# ---------------------------------------------------------------------------
+
+posix_only = pytest.mark.skipif(os.name != "posix", reason="runs /bin/sh")
+
+
+def _ask(tmp_path, prompt: str, *, jump: str) -> str:
+    """Run the generated askpass helper the way ssh does and return its answer."""
+    answers: list[str] = []
+
+    def fake_runner(cmd, **kwargs):
+        proc = subprocess.run(
+            [kwargs["env"]["SSH_ASKPASS"], prompt],
+            env=kwargs["env"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        answers.append(proc.stdout)
+        return SimpleNamespace(returncode=255, stdout="", stderr="stop here")
+
+    ssh_bootstrap.deploy_ssh_key_with_onetime_password(
+        alias="lab-gpu",
+        hostname="GPU.example.org",
+        user="alice",
+        password=SECRET,
+        proxy_jump=jump,
+        ssh_dir=tmp_path / ".ssh",
+        runner=fake_runner,
+    )
+    return answers[0]
+
+
+@posix_only
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "bob@bastion.example.org's password: ",
+        "(bob@bastion.example.org) Password: ",
+        "(bob@bastion.example.org) alice@gpu.example.org's password: ",
+        "Password: ",
+        "Are you sure you want to continue connecting (yes/no/[fingerprint])? ",
+        "Enter passphrase for key '/home/alice/.ssh/id_ed25519': ",
+    ],
+)
+def test_onetime_password_is_never_given_to_the_jump_host(tmp_path, prompt) -> None:
+    assert _ask(tmp_path, prompt, jump="bob@bastion.example.org") == ""
+
+
+@posix_only
+@pytest.mark.parametrize(
+    ("prompt", "jump"),
+    [
+        ("alice@gpu.example.org's password: ", "bob@bastion.example.org"),
+        ("(alice@gpu.example.org) Password: ", "bob@bastion.example.org"),
+        ("Password: ", ""),
+    ],
+)
+def test_onetime_password_still_answers_the_target(tmp_path, prompt, jump) -> None:
+    assert _ask(tmp_path, prompt, jump=jump) == SECRET + "\n"
+
+
+@posix_only
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (None, "ssh-ed25519 NEW me\n"),
+        ("", "ssh-ed25519 NEW me\n"),
+        ("ssh-rsa OLD them\n", "ssh-rsa OLD them\nssh-ed25519 NEW me\n"),
+        ("ssh-rsa OLD them", "ssh-rsa OLD them\nssh-ed25519 NEW me\n"),
+        ("ssh-ed25519 NEW me", "ssh-ed25519 NEW me"),
+    ],
+)
+def test_remote_append_keeps_existing_keys_intact(tmp_path, before, after) -> None:
+    keys = tmp_path / ".ssh" / "authorized_keys"
+    if before is not None:
+        keys.parent.mkdir()
+        keys.write_text(before, encoding="utf-8")
+    subprocess.run(
+        ["/bin/sh", "-c", ssh_bootstrap._REMOTE_APPEND_COMMAND],
+        input="ssh-ed25519 NEW me\n",
+        env={"HOME": str(tmp_path), "PATH": os.environ["PATH"]},
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert keys.read_text(encoding="utf-8") == after
+
+
+def test_ssh_bootstrap_timeout_is_reported_without_the_command(monkeypatch) -> None:
+    from openscidesk.compute import routes
+
+    def slow(**_kwargs):
+        raise subprocess.TimeoutExpired(cmd=["ssh", "internal.invalid"], timeout=20)
+
+    monkeypatch.setattr(ssh_bootstrap, "deploy_ssh_key_with_onetime_password", slow)
+    sent: list[tuple[dict, int]] = []
+    handler = SimpleNamespace(
+        _body=lambda: {"alias": "lab-gpu"},
+        _json=lambda payload, status=200: sent.append((payload, status)),
+    )
+    assert routes.handle(handler, "POST", "/ssh-bootstrap", {}, None, None, None) is True
+    assert sent == [({"error": "SSH connection timed out after 20 seconds."}, 504)]
+
+
+def _r_expression(preset_id: str) -> str:
+    plan = mirror_presets.build_preset_install_plan(preset_id, mirror="official", include_r=True)
+    return next(step for step in plan["steps"] if step["id"] == "install_r")["argv"][2]
+
+
+def test_bioconductor_packages_are_not_requested_from_cran() -> None:
+    omics = _r_expression("single_cell_omics")
+    assert '"DESeq2"' in omics
+    assert "BiocManager::install(pkgs, ask=FALSE, update=FALSE)" in omics
+    # The only package fetched with plain install.packages() is BiocManager.
+    assert re.findall(r"install\.packages\(([^)]*)\)", omics) == ['"BiocManager"']
+    for preset_id in ("clinical_stats", "writing_lit_review"):
+        assert "BiocManager" not in _r_expression(preset_id)
+
+
+@pytest.mark.parametrize("preset_id", sorted(mirror_presets.RESEARCH_ENV_PRESETS))
+def test_r_step_fails_when_a_package_did_not_install(preset_id) -> None:
+    code = _r_expression(preset_id)
+    assert "requireNamespace" in code and "stop(" in code
+    assert code.count("(") == code.count(")") and code.count('"') % 2 == 0

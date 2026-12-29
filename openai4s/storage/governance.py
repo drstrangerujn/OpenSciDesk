@@ -1033,7 +1033,7 @@ def record_session_llm_usage(
         # Inside the try, not above it: reading the evidence off a
         # caller-supplied usage object is metering work like the rest, and the
         # contract above is that none of it may fail the call it meters.
-        from openai4s.llm.usage import measured_usage
+        from openai4s.llm.usage import measured_usage, usage_origin
 
         counters = measured_usage(usage)
         try:
@@ -1054,22 +1054,21 @@ def record_session_llm_usage(
                             else "author"
                         )
                     )
-                    model = usage.get("model") if isinstance(usage, dict) else None
-                    provider = usage.get("provider") if isinstance(usage, dict) else None
-                    billing_mode = (
-                        usage.get("billing_mode")
-                        if isinstance(usage, dict) and usage.get("billing_mode")
-                        else "api_key"
-                    )
+                    # The origin travels in the evidence; a counters mapping
+                    # has no model/provider keys of its own.
+                    named = {
+                        **(usage if isinstance(usage, dict) else {}),
+                        **usage_origin(usage),
+                    }
                     scope_info = store.resolve_frame_scope(root_frame_id)
                     with UsageTracker(data_dir) as tracker:
                         tracker.record(
                             session_id=scope_info.get("root_frame_id") or root_frame_id,
                             project_id=scope_info.get("project_id"),
-                            provider=provider,
-                            model=model,
+                            provider=named.get("provider"),
+                            model=named.get("model"),
                             role=role,
-                            billing_mode=str(billing_mode),
+                            billing_mode=str(named.get("billing_mode") or "api_key"),
                             usage=usage if isinstance(usage, dict) else counters,
                         )
         except Exception:  # noqa: BLE001 — desktop metering never breaks calls

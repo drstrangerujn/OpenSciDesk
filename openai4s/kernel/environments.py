@@ -497,16 +497,21 @@ def discover_environments(force: bool = False) -> list[Environment]:
                 continue
             found.setdefault(environment.name, environment)
         for root in _env_roots():
-            if not root.is_dir():
+            # A shared Conda install can hold folders this account may not
+            # open. One of those must not hide every other environment.
+            try:
+                children = sorted(root.iterdir())
+            except OSError:
                 continue
-            for child in sorted(root.iterdir()):
-                if not child.is_dir():
-                    continue
+            for child in children:
                 if child.name in hidden or child.name.startswith("."):
                     continue
                 if child.name in found:  # first root wins on name collision
                     continue
-                env = _detect_env(child)
+                try:
+                    env = _detect_env(child) if child.is_dir() else None
+                except OSError:
+                    continue
                 if env is not None:
                     found[env.name] = env
         base = found.pop("base")

@@ -49,7 +49,12 @@ from openai4s.security.permissions import (
     FILE_MODE,
 )
 from openai4s.security.permissions import fsync_dir as _fsync_dir
-from openai4s.security.permissions import harden_dir, harden_file
+from openai4s.security.permissions import (
+    harden_dir,
+    harden_file,
+    publish_once,
+    read_published,
+)
 
 #: Filename of the per-daemon signing secret, under the data dir.
 SECRET_FILENAME = "worker-bootstrap-secret"
@@ -126,12 +131,7 @@ def load_or_mint_secret(data_dir: Path | str) -> bytes:
             handle.flush()
             os.fsync(handle.fileno())
         harden_file(temporary)
-        try:
-            os.link(temporary, path)
-        except FileExistsError:
-            published = False
-        else:
-            published = True
+        published = publish_once(temporary, path)
     finally:
         try:
             os.unlink(temporary)
@@ -149,7 +149,7 @@ def load_or_mint_secret(data_dir: Path | str) -> bytes:
 
     if published:
         return candidate
-    settled = _read_secret(path)
+    settled = read_published(lambda: _read_secret(path))
     if settled is None:
         raise BootstrapError(f"{path} exists but is empty; remove it and start again")
     return settled

@@ -240,7 +240,11 @@ def handle(self, method: str, sub: str, q: dict, team_auth: Any, store: Any) -> 
         if not project_id:
             self._json({"error": "project_id is required"}, 400)
             return True
-        ttl_s = int(body.get("ttl_s") or 0) or None
+        try:
+            ttl_s = int(body.get("ttl_s") or 0) or None
+        except (TypeError, ValueError, OverflowError):
+            self._json({"error": "ttl_s must be an integer"}, 400)
+            return True
         kwargs = {"ttl_s": ttl_s} if ttl_s else {}
         token = store.governance.create_invite(project_id, _actor(self), **kwargs)
         store.team.audit(

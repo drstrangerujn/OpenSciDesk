@@ -675,3 +675,88 @@ def test_handle_doctor_and_translate_error_dispatch(tmp_path, monkeypatch):
     assert env_doctor.handle(unmatched, "GET", "/translate-error", {}, cfg, store, None) is False
     assert env_doctor.handle(unmatched, "GET", "/elsewhere", {}, cfg, store, None) is False
     assert env_doctor.handle(unmatched, "PUT", "/doctor", {}, cfg, store, None) is False
+
+
+# ---------------------------------------------------------------------------
+# Regressions: bundle export safety
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("link_at", [".x_bundle", "out/nested"])
+def test_export_never_empties_a_folder_behind_a_symlink(tmp_path, link_at):
+    from openscidesk.documents.deliverable_bundle import export_deliverable_bundle
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    victim = tmp_path / "victim"
+    precious = victim / "01_figures" / "original.tif"
+    precious.parent.mkdir(parents=True)
+    precious.write_bytes(b"only copy")
+    first = workspace / Path(link_at).parts[0]
+    first.symlink_to(victim, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="symbolic link"):
+        export_deliverable_bundle(workspace, workspace / link_at)
+
+    assert precious.read_bytes() == b"only copy"
+    assert sorted(path.name for path in victim.iterdir()) == ["01_figures"]
+
+
+def _exported_table_text(tmp_path, payload: bytes) -> tuple[list[str], list[str]]:
+    from xml.etree import ElementTree
+
+    from openscidesk.documents.deliverable_bundle import export_deliverable_bundle
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "t.csv").write_bytes(payload)
+    out = tmp_path / "out"
+    result = export_deliverable_bundle(workspace, out, table_csv_paths=["t.csv"])
+    docx = out / "02_tables" / "t_three_line.docx"
+    if not docx.exists():
+        return [], result["warnings"]
+    with zipfile.ZipFile(docx) as archive:
+        root = ElementTree.fromstring(archive.read("word/document.xml"))
+    word = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    for properties in root.iter(f"{word}pPr"):
+        order = [child.tag.removeprefix(word) for child in properties]
+        assert order == sorted(order, key=["pStyle", "spacing", "jc"].index)
+    cells = ["".join(cell.itertext()) for cell in root.iter(f"{word}tc")]
+    return cells, result["warnings"]
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "gb18030", "utf-16"])
+def test_word_tables_keep_non_ascii_text(tmp_path, encoding):
+    text = "\u59d3\u540d,\u503c\n\u5f20\u4e09,5 \u00b5g\n"
+    cells, _ = _exported_table_text(tmp_path, text.encode(encoding))
+    assert cells == ["\u59d3\u540d", "\u503c", "\u5f20\u4e09", "5 \u00b5g"]
+
+
+def test_undecodable_table_is_reported_instead_of_garbled(tmp_path):
+    cells, warnings = _exported_table_text(tmp_path, b"name,v\n\xff\xff\xff,1\n")
+    assert cells == []
+    assert any("Could not parse table t.csv" in warning for warning in warnings)
+
+
+def test_noncharacters_do_not_corrupt_the_word_file(tmp_path):
+    cells, _ = _exported_table_text(tmp_path, "a\ufffe,b\uffff\n1,2\n".encode())
+    assert cells == ["a", "b", "1", "2"]
+
+
+def test_vector_sibling_check_lists_each_folder_once(tmp_path, monkeypatch):
+    from openscidesk.documents import deliverable_bundle
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    for index in range(50):
+        (workspace / f"f{index}.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    (workspace / "f7.PDF").write_bytes(b"%PDF-1.7\n")
+    listed: list[Path] = []
+    original = deliverable_bundle._vector_stems
+    monkeypatch.setattr(
+        deliverable_bundle, "_vector_stems", lambda folder: listed.append(folder) or original(folder)
+    )
+    result = deliverable_bundle.export_deliverable_bundle(workspace, tmp_path / "out", make_zip=False)
+    assert listed == [workspace.resolve()]
+    missing = [warning for warning in result["warnings"] if "no vector sibling" in warning]
+    assert len(missing) == 49 and not any("f7.png" in warning for warning in missing)

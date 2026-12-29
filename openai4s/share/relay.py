@@ -22,6 +22,7 @@ import hashlib
 import hmac
 import queue
 import secrets
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -75,6 +76,7 @@ _SECURITY_BASELINE = {
 
 _HEAD_TIMEOUT = 30.0
 _BODY_TIMEOUT = 60.0
+_VISITOR_TIMEOUT = 60.0
 _MAX_URL = 4096
 
 
@@ -122,7 +124,6 @@ class RelayConfig:
             hashlib.sha256(tok.encode()).hexdigest(): label
             for label, tok in self._static_tokens.items()
         }
-        self._tokens_mtime = file_mtime
         if self.tokens_file and self.tokens_file.is_file():
             for raw in self.tokens_file.read_text("utf-8").splitlines():
                 line = raw.strip()
@@ -135,6 +136,9 @@ class RelayConfig:
                 allowed[hashlib.sha256(token.encode()).hexdigest()] = label
         with self._lock:
             self._allowed = allowed
+            # Only now: a file that could not be read has to be tried again,
+            # or a token removed from it would stay valid until the next edit.
+            self._tokens_mtime = file_mtime
 
     def principal_for(self, token: str) -> str | None:
         self._load_tokens()
@@ -265,6 +269,31 @@ class TunnelRegistry:
                 conn.fail_all()
 
 
+class _ConnectionCount:
+    """Requests in progress per visitor address."""
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._active: dict[str, int] = {}
+        self._lock = threading.Lock()
+
+    def enter(self, key: str) -> bool:
+        with self._lock:
+            active = self._active.get(key, 0)
+            if active >= self._limit:
+                return False
+            self._active[key] = active + 1
+            return True
+
+    def leave(self, key: str) -> None:
+        with self._lock:
+            active = self._active.get(key, 0) - 1
+            if active > 0:
+                self._active[key] = active
+            else:
+                self._active.pop(key, None)
+
+
 class _RateLimiter:
     def __init__(self, rate: float, burst: int) -> None:
         self._rate = rate
@@ -292,10 +321,16 @@ class _RateLimiter:
 
 def make_relay_handler(config: RelayConfig, registry: TunnelRegistry):
     limiter = _RateLimiter(config.rate_per_sec, config.rate_burst)
+    connections = _ConnectionCount(config.max_conns_per_ip)
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         server_version = "openai4s-relay/1.0"
+        # Every connection holds a thread. Without a limit on each read and
+        # write, a visitor that sends half a request keeps it for good. The
+        # tunnel sets its own, longer limit once it is authenticated.
+        timeout = _VISITOR_TIMEOUT
+        rate_limiter = limiter
 
         def log_message(self, *a):  # quiet
             pass
@@ -332,7 +367,15 @@ def make_relay_handler(config: RelayConfig, registry: TunnelRegistry):
             if not limiter.allow(client, time.time()):
                 self._simple(429, b"rate limited\n", extra={"Retry-After": "1"})
                 return
-            self._forward(method, label, client)
+            if not connections.enter(client):
+                self._simple(
+                    429, b"too many connections\n", extra={"Retry-After": "1"}
+                )
+                return
+            try:
+                self._forward(method, label, client)
+            finally:
+                connections.leave(client)
 
         # ---- tunnel (publisher) ----
         def _is_upgrade(self) -> bool:
@@ -671,10 +714,17 @@ class RelayServer(ThreadingHTTPServer):
 
     def _sweep(self) -> None:
         while not self._janitor_stop.wait(300):
+            self._sweep_once()
+
+    def _sweep_once(self) -> None:
+        self.RequestHandlerClass.rate_limiter.sweep(time.time())
+        try:
             self.config._load_tokens()
-            self.registry.disconnect_principals_not_in(
-                self.config.allowed_fingerprints()
-            )
+        except (OSError, ValueError) as error:
+            # Keep the thread: it is what disconnects a revoked token later.
+            print(f"openai4s relay: token file not readable: {error}", file=sys.stderr)
+            return
+        self.registry.disconnect_principals_not_in(self.config.allowed_fingerprints())
 
     def server_close(self) -> None:
         self._janitor_stop.set()

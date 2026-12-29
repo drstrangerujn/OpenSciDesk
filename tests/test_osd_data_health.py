@@ -13,6 +13,7 @@ import os
 import stat
 import subprocess
 import sys
+import time
 import zipfile
 from pathlib import Path
 
@@ -305,8 +306,11 @@ def test_anonymize_roundtrip_consistency_permissions_and_atomic(
         "mapping_path",
         "mapping_sha256",
         "anonymized_columns",
+        "remaining_pii_columns",
         "row_count",
         "unique_values_mapped",
+        "skipped_sheets",
+        "date_columns_kept",
     }
     assert Path(result["out_path"]) == out
     mapping_path = Path(result["mapping_path"])
@@ -446,7 +450,7 @@ def test_table_health_csv_stats_warnings_and_sampling(tmp_path: Path) -> None:
             ],
             ["1", "30", "1.5", "A", "2024-01-01", "", "X", "10"],
             ["2", "40", "2.5", "A", "2024-01-02", "", "X", "20"],
-            ["3", "50", "3.5", "B", "2024-01-03", "", "X", "N/A"],
+            ["3", "50", "3.5", "B", "2024-01-03", "", "X", "<5"],
             ["4", "60", "4.5", "B", "2024-01-04", "", "X", "30"],
         ],
     )
@@ -746,3 +750,210 @@ def test_module_imports_under_isolated_stdlib_python() -> None:
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "OK" in result.stdout
+
+
+# ---------------------------------------------------------------------------
+# Anonymization must not leak: adversarial tables
+# ---------------------------------------------------------------------------
+
+
+def _anonymize(tmp_path: Path, text: str, **kwargs):
+    src = tmp_path / "in.csv"
+    src.write_text(text, encoding="utf-8")
+    out = tmp_path / "ws" / "out.csv"
+    result = anonymize_tabular_file(src, out, tmp_path / "keys", **kwargs)
+    return result, out.read_text(encoding="utf-8")
+
+
+def test_anonymize_finds_pii_that_first_appears_after_the_sampled_rows(
+    tmp_path: Path,
+) -> None:
+    ordinary = "".join(f"{n},stable\n" for n in range(6000))
+    result, out = _anonymize(
+        tmp_path, f"id,notes\n{ordinary}6000,call {RAW_PHONE_1} or {RAW_EMAIL_1}\n"
+    )
+    assert RAW_PHONE_1 not in out and RAW_EMAIL_1 not in out
+    assert result["anonymized_columns"] == ["notes"]
+
+
+def test_anonymize_covers_cells_beyond_the_header(tmp_path: Path) -> None:
+    ordinary = "".join(f"{n},1\n" for n in range(6000))
+    _result, out = _anonymize(tmp_path, f"id,x\n{ordinary}7,1,{RAW_EMAIL_1}\n")
+    assert RAW_EMAIL_1 not in out
+
+
+def test_anonymize_covers_every_column_with_a_repeated_name(tmp_path: Path) -> None:
+    text = f"email,email\n{RAW_EMAIL_1},{RAW_EMAIL_2}\n"
+    _result, out = _anonymize(tmp_path, text, columns=["email"])
+    assert RAW_EMAIL_1 not in out and RAW_EMAIL_2 not in out
+
+
+def test_explicit_columns_report_the_pii_they_leave_behind(tmp_path: Path) -> None:
+    result, out = _anonymize(
+        tmp_path, f"name,phone,age\nJohn Smith,{RAW_PHONE_1},41\n", columns=["name"]
+    )
+    assert RAW_PHONE_1 in out  # the caller asked for exactly one column ...
+    assert result["remaining_pii_columns"] == ["phone"]  # ... and is told so
+
+
+def test_headerless_table_is_refused_and_never_echoed(tmp_path: Path) -> None:
+    text = f"{RAW_PHONE_1},{RAW_EMAIL_1}\n{RAW_PHONE_2},{RAW_EMAIL_2}\n"
+    with pytest.raises(ValueError, match="header row"):
+        _anonymize(tmp_path, text)
+    for report in (
+        scan_file_pii(tmp_path / "in.csv"),
+        inspect_data_health(tmp_path / "in.csv"),
+    ):
+        blob = json.dumps(report)
+        assert RAW_PHONE_1 not in blob and RAW_EMAIL_1 not in blob
+        assert "column_1" in blob
+
+
+@pytest.mark.parametrize(
+    "cell",
+    [
+        f"{RAW_EMAIL_1}, John Smith, MRN 123456",
+        f"John Smith, {RAW_EMAIL_1}",
+        f"call {RAW_PHONE_1}, John Smith",
+        f"John Smith {RAW_PHONE_1} ward Smith",
+    ],
+)
+def test_masked_free_text_reveals_nothing_around_the_match(
+    tmp_path: Path, cell: str
+) -> None:
+    path = tmp_path / "in.csv"
+    _write_csv(path, [["contact"], [f'"{cell}"']])
+    sample = scan_file_pii(path)["findings"][0]["sample_masked"]
+    for secret in ("Smith", "mith", "John", "MRN", "123456", RAW_PHONE_1, RAW_EMAIL_1):
+        assert secret not in sample
+
+
+def test_direct_identifiers_in_common_formats_are_found(tmp_path: Path) -> None:
+    row = ["John", "Smith", "123-45-6789", "138 1234 5678", "(555) 234-5678", f"ID {ID_1} ok"]
+    header = ["first_name", "last_name", "govt", "a", "b", "note"]
+    result, out = _anonymize(tmp_path, ",".join(header) + "\n" + ",".join(row) + "\n")
+    assert result["anonymized_columns"] == header
+    assert not any(value in out for value in row)
+
+
+def test_measurements_are_not_mistaken_for_identifiers(tmp_path: Path) -> None:
+    text = (
+        "sample,mrna_expression,pre_mRNA,mobile_phase,immobile_fraction,phoneme,p_value,reads\n"
+        "s1,3.25,1.5,acetonitrile,0.25,ah,0.13812345678,13812345678.5\n"
+    )
+    result, out = _anonymize(tmp_path, text)
+    assert result["anonymized_columns"] == []
+    assert out == text
+
+
+@pytest.mark.parametrize("header", ["MRN", "patient_mrn", "MRNumber", "mrn_admission", "mobile_no", "Mobile"])
+def test_real_identifier_headers_are_still_recognised(tmp_path: Path, header: str) -> None:
+    result, _out = _anonymize(tmp_path, f"{header}\nX99\n")
+    assert result["anonymized_columns"] == [header]
+
+
+def test_mapping_of_another_copy_is_never_overwritten(tmp_path: Path) -> None:
+    keys = tmp_path / "keys"
+    results = {}
+    for folder, email in (("a", RAW_EMAIL_1), ("b", RAW_EMAIL_2)):
+        src = tmp_path / folder / "data.csv"
+        src.parent.mkdir()
+        _write_csv(src, [["email"], [email]])
+        out = tmp_path / "ws" / folder / "data_anonymized.csv"
+        results[email] = anonymize_tabular_file(src, out, keys)
+
+    assert len({item["mapping_path"] for item in results.values()}) == 2
+    for number, (email, result) in enumerate(results.items()):
+        restored = tmp_path / f"restored{number}.csv"
+        deanonymize_table(result["out_path"], result["mapping_path"], restored)
+        assert _read_csv(restored) == [["email"], [email]]
+        if os.name == "posix":
+            assert stat.S_IMODE(Path(result["mapping_path"]).stat().st_mode) == 0o600
+
+    # Repeating an identical run reuses its mapping instead of piling up keys.
+    src = tmp_path / "b" / "data.csv"
+    again = anonymize_tabular_file(src, results[RAW_EMAIL_2]["out_path"], keys)
+    assert again["mapping_path"] == results[RAW_EMAIL_2]["mapping_path"]
+    assert len(list(keys.iterdir())) == 2
+
+
+def test_health_card_says_when_rows_were_not_checked_for_pii(tmp_path: Path) -> None:
+    path = tmp_path / "in.csv"
+    _write_csv(path, [["note"], *([["ok"]] * 30), [RAW_PHONE_1]])
+    report = inspect_data_health(path, max_rows=10)
+    assert any("only the first 10 of 31 rows" in item for item in report["warnings"])
+
+
+# ---------------------------------------------------------------------------
+# Hostile and legacy input files
+# ---------------------------------------------------------------------------
+
+
+def _xlsx(path: Path, part: bytes, name: str = "xl/worksheets/sheet1.xml") -> Path:
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(name, part)
+    return path
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16", "utf-16-le", "utf-16-be"])
+@pytest.mark.parametrize("name", ["xl/worksheets/sheet1.xml", "xl/worksheets/sheet1.dat"])
+def test_xlsx_dtd_is_rejected_in_every_encoding(
+    tmp_path: Path, encoding: str, name: str
+) -> None:
+    declared = "UTF-16" if "16" in encoding else "UTF-8"
+    text = (
+        f'<?xml version="1.0" encoding="{declared}"?>'
+        '<!DOCTYPE w [<!ENTITY a "boom">]><worksheet><sheetData><row>'
+        '<c t="inlineStr"><is><t>&a;</t></is></c></row></sheetData></worksheet>'
+    )
+    path = _xlsx(tmp_path / "x.xlsx", text.encode(encoding), name)
+    with pytest.raises(ValueError, match="DTD"):
+        scan_file_pii(path)
+
+
+def test_xlsx_unusual_xml_encoding_is_rejected(tmp_path: Path) -> None:
+    part = b'<?xml version="1.0" encoding="cp037"?>' + "<worksheet/>".encode("cp037")
+    with pytest.raises(ValueError, match="encoding"):
+        scan_file_pii(_xlsx(tmp_path / "x.xlsx", part))
+
+
+def test_xlsx_column_reference_cannot_allocate_an_unbounded_row(tmp_path: Path) -> None:
+    sheet = '<worksheet><sheetData><row><c r="{}1"><v>1</v></c></row></sheetData></worksheet>'
+    path = _xlsx(tmp_path / "x.xlsx", sheet.format("ZZZZZZZ").encode())
+    with pytest.raises(ValueError, match="out of range"):
+        scan_file_pii(path)
+    last = _xlsx(tmp_path / "last.xlsx", sheet.format("XFD").encode())
+    assert inspect_data_health(last)["col_count"] == 16_384
+
+
+@pytest.mark.parametrize("prefix", [0, 70_000, 2_100_001])
+def test_legacy_encoding_is_detected_wherever_it_starts(
+    tmp_path: Path, prefix: int
+) -> None:
+    # \u4e2d\u6587 is a two-character word; the escape keeps this file ASCII.
+    path = tmp_path / "gb.csv"
+    path.write_bytes(b"note\n" + b"a\n" * (prefix // 2) + "\u4e2d\u6587\n".encode("gb18030"))
+    assert inspect_data_health(path)["encoding"] == "gb18030"
+
+
+def test_multibyte_character_across_the_read_boundary_is_not_an_error(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "utf8.csv"
+    for shift in range(3):
+        path.write_bytes(b"n\n" + b"a" * ((1 << 20) - 3 - shift) + "\u4e2d\n".encode())
+        assert dh._detect_csv_format(path)[0] == "utf-8"
+
+
+def test_oversized_csv_field_is_a_controlled_error(tmp_path: Path) -> None:
+    path = tmp_path / "big.csv"
+    path.write_text("a\n" + "x" * 200_000 + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unable to parse"):
+        scan_file_pii(path)
+
+
+def test_long_sequence_cells_are_scanned_in_linear_time() -> None:
+    started = time.perf_counter()
+    assert dh._cell_categories("ACGT" * 250_000) == set()
+    assert dh._cell_categories("A" * 100_000 + " a.b@c.org") == {"email"}
+    assert time.perf_counter() - started < 5

@@ -387,7 +387,9 @@ class NotebookExportService:
                     "ename": "OpenAI4SCellError",
                     "evalue": headline[:1000],
                     "output_type": "error",
-                    "traceback": cls._lines(error),
+                    # One string per line, without line ends: readers join
+                    # them with one, so keeping both doubled every line.
+                    "traceback": error.splitlines(),
                 }
             )
         figures = list(cell.get("figures") or ())

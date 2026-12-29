@@ -17,6 +17,8 @@ from .providers import _WIRE_DISPATCH
 from .registry import PROVIDERS, provider_spec
 from .tooling import _canonical_tool_specs
 from .transport import CallState, bind_call_context
+from .unicode_text import encodable_reply, encodable_stream
+from .usage import with_origin
 
 
 def supports_vision(provider: str) -> bool:
@@ -75,6 +77,16 @@ def _guard_vision(provider: str, messages: list[dict], *, capabilities=None) -> 
                 f"only accepted by: "
                 f"{', '.join(name for name in PROVIDERS if PROVIDERS[name]['vision'])}"
             )
+
+
+def _call_origin(cfg: LLMConfig, model: str, capabilities: Any) -> dict[str, str]:
+    if cfg.provider == "chatgpt_plan":
+        billing_mode = "subscription"
+    elif capabilities.local_endpoint:
+        billing_mode = "local"
+    else:
+        billing_mode = "api_key"
+    return {"provider": cfg.provider, "model": model, "billing_mode": billing_mode}
 
 
 def chat(
@@ -174,6 +186,10 @@ def chat(
             return body
 
         transport_args["post_json"] = json_with_evidence
+    if on_delta is not None:
+        on_delta = encodable_stream(on_delta)
+    if on_reasoning is not None:
+        on_reasoning = encodable_stream(on_reasoning)
     try:
         reply = caller(
             messages,
@@ -206,7 +222,16 @@ def chat(
         error.llm_not_started = getattr(error, "llm_not_started", False) or (
             not state.sent and not observed
         )
-        error.usage = normalize_usage(observed, capabilities.usage_mapping)
+        error.usage = with_origin(
+            normalize_usage(observed, capabilities.usage_mapping),
+            **_call_origin(cfg, model, capabilities),
+        )
         raise
-    reply["usage"] = normalize_usage(reply.get("usage"), capabilities.usage_mapping)
+    for key, value in reply.items():
+        if key != "usage":  # numbers, in a type that carries its evidence
+            reply[key] = encodable_reply(value)
+    reply["usage"] = with_origin(
+        normalize_usage(reply.get("usage"), capabilities.usage_mapping),
+        **_call_origin(cfg, model, capabilities),
+    )
     return reply

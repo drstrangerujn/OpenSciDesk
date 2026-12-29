@@ -2,6 +2,8 @@
 
 [简体中文](README_zh.md)
 
+> **Ready to use right after download:** lab members without a CS background should start with [docs/lab-quickstart.md](docs/lab-quickstart.md) for Windows / macOS desktop install, models and usage, Python / R environments, SSH servers, clinical PII pre-checks, `.osd-profile` sharing, and deliverable bundles.
+
 OpenSciDesk is a self-hosted scientific research workbench for computational biology, data analysis, and manuscript writing. It pairs stateful Python and R execution kernels with a visual artifact canvas, 62 built-in scientific database connectors, Zotero-safe `.docx` editing, and single-directory local data storage (`~/.openscidesk`).
 
 ![OpenSciDesk dashboard with project folders and 52-week research activity heatmap](assets/screenshots/workbench-home.png)
@@ -19,6 +21,23 @@ OpenSciDesk is a self-hosted scientific research workbench for computational bio
 | Interactive Figure Canvas | Scientific Connectors & Models |
 | --- | --- |
 | ![Interactive figure canvas in OpenSciDesk](assets/screenshots/workbench-canvas.png) | ![Scientific connectors and model configuration](assets/screenshots/settings-connectors.png) |
+
+---
+
+## Lab Turnkey Desktop Edition (new in v0.6.0)
+
+See [docs/lab-quickstart.md](docs/lab-quickstart.md) for the full walkthrough. Download the desktop app, install, and start research without manually setting up Python, R, or Docker.
+
+- **Zero-setup Windows / macOS installers**: the Windows `.exe` is a native Rust + WebView2 app with an embedded Ubuntu 24.04 / `bubblewrap` / `openssh-client` WSL2 runtime (unsigned builds: **More info → Run anyway** on SmartScreen); the macOS `.dmg` is a native Rust + `WKWebView` app with Seatbelt sandboxing (first launch: right-click **Open** past Gatekeeper). Both bundle standalone Python 3.13 so Python cells work immediately.
+- **Model connection & transparent usage ledger**: sign in with a ChatGPT account in one click under **Settings → Models & Accounts**, or add any API key / OpenAI-compatible endpoint. The live **Usage** pill in the composer opens rolling **Today / 7 days / 30 days / All** (`day` / `week` / `month` / `all`) summaries, daily usage, and per-model statistics, with custom per-model prefix pricing for input / cached input / output (USD per 1M tokens). Subscription and local models display **Plan / Local** instead of a misleading `$0`; unknown models display **Unpriced**. The ledger is stored only in local `osd_usage.db`.
+- **One-click Python / R research environments**: in the **Settings → Compute & Servers** wizard, choose the Tsinghua TUNA, USTC, or official mirror and generate a mirror-aware install plan for the `clinical_stats`, `single_cell_omics`, and `writing_lit_review` presets (isolated environment creation, dependency install, optional R packages, and self-test). No institutional SSH presets are shipped.
+- **Self-configured SSH remote server**: no hosts are preset; enter your own intranet or public IP (example `203.0.113.10`) and username. The one-time password stays only in page memory to deploy your local SSH public key on first connection, is never written to disk, config files, logs, or errors, and is cleared afterward. The app then runs a read-only remote probe for CPU, memory, GPU, Python, R, and Conda / virtual environments.
+- **Clinical data PII pre-check & reversible anonymization**: local zero-token health cards for CSV / TSV / XLSX, BibTeX / RIS, PDF, `.h5ad`, and `.rds`; detects `UTF-8-SIG` / `UTF-8` / `GB18030` encodings; detects PRC ID checksums, phone numbers, patient names, MRNs, emails, addresses, and dates of birth; shows masked samples only. Before sending data to a cloud model, create an anonymized copy locally in the workspace while the reversible mapping stays outside the workspace in the data directory with `0600` permissions.
+- **Built-in `cn-academic-writing` standard & shareable Lab Profile**: bundled evidence-verb-aligned, anti-template academic writing preset (fully customizable) plus one-click `.osd-profile` export / import. Both export and import automatically strip API keys, tokens, passwords, private keys, SSH hosts, and every IPv4 address, listing only stripped field paths.
+- **Publication-ready deliverable bundle**: one-click export of `01_figures/` (300-DPI PNG checks and vector-sibling warnings), `02_tables/` (auto-generated three-line Word `.docx` tables), `03_methods/` (deterministic statistical methods draft from executed code with `[TODO: ...]` placeholders), `MANIFEST.json`, and a deterministic ZIP with fixed timestamps and sorted entries.
+- **Four-light Environment Doctor & plain-language error translator**: the Diagnostics page shows Model & Auth, Local Runtime, Scholarly Tools, and Storage lights with one-click fix actions; common errors (SSH auth, missing Python / R package, encoding, out of memory, disk full, 401/403/429, network timeout, missing file) are translated into plain explanations and buttons.
+
+**Phase 1 full-stack performance optimizations (24 merged changes)**: 274x–677x artifact snapshot directory pruning, 582x long-session branches summary view, 387x–3,104x table paging, 127x Word multi-run paragraph editing, 22.5x smaller recovery recipe database, 4.9x–13x batched cell artifact disk sync, and 19x CSS live-update invalidation fix; plus batched first-launch DDL (8.4x–14x), FTS5 memory recall (48x–265x), checkpoint chain projection (71x), notebook log dependency reuse (8.4x–26x), live-stream resume buffering (15x–134x), session export redaction prefilter (4.4x–66x), unchanged-file hash reuse (178x), recovery recipe fact cache (109x–247x), batched `/attention` queries (15.5x–27x), scoped archive search (11x–18.3x), private path prefilter (about 21x), skill parse reuse (17x–21x), incremental notebook live output append (8x–389x), record-shaped diff matching (55x–1,579x), review placeholder scan, batched checkpoint blob sync, and workspace capture path optimizations.
 
 ---
 

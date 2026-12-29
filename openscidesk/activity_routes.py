@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
+from collections import Counter
+from collections.abc import Iterable
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
@@ -13,6 +16,13 @@ _MIN_WEEKS = 12
 _MAX_WEEKS = 53
 _MAX_TOP_PROJECTS = 8
 _DAY_LIST_LIMIT = 50
+#: Rows read under one hold of the store lock. The dashboard counts every
+#: message, step and action of a year, and anything else that needs the store
+#: waits while it does.
+_ROWS_PER_HOLD = 10_000
+#: Local midnight falls on a quarter hour in every time zone, so all moments of
+#: one quarter hour share a date.
+_QUARTER_MS = 900_000
 
 
 def _first(query: dict, key: str) -> str:
@@ -96,6 +106,99 @@ def _streak_stats(active_days_sorted: list[str], today: date) -> tuple[int, int]
     return longest, current
 
 
+def _count_rows(
+    store: Any,
+    table: str,
+    owner: str,
+    frame_projects: dict[str, str | None],
+    scope_pid: str | None,
+    start_ms: int,
+    start_s: int,
+) -> tuple[Counter[str | None], Counter[Any]]:
+    """Count the window's rows of visible frames, by project and by moment.
+
+    The store lock is released between slices of the table, so a request that
+    arrives meanwhile waits for one slice and not for the whole count.
+    """
+
+    pred, pred_params = _window_start_pred("created_at", start_ms, start_s)
+    rows_sql = (
+        f"SELECT {owner}, {_quarter_expr('created_at')} FROM {table} "
+        f"WHERE rowid > ? AND rowid <= ? AND created_at IS NOT NULL AND {pred}"
+    )
+    shown = {
+        frame_id
+        for frame_id, pid in frame_projects.items()
+        if scope_pid is None or pid == scope_pid
+    }
+    per_frame: Counter[str] = Counter()
+    per_moment: Counter[Any] = Counter()
+    after = -(1 << 63)
+    while True:
+        with store._lock:
+            last, size = store._conn.execute(
+                f"SELECT MAX(rowid), COUNT(*) FROM (SELECT rowid FROM {table} "
+                "WHERE rowid > ? ORDER BY rowid LIMIT ?)",
+                (after, _ROWS_PER_HOLD),
+            ).fetchone()
+            rows = (
+                store._conn.execute(rows_sql, (after, last, *pred_params)).fetchall()
+                if size
+                else []
+            )
+        per_frame.update([frame_id for frame_id, _ in rows])
+        per_moment.update([moment for frame_id, moment in rows if frame_id in shown])
+        if size < _ROWS_PER_HOLD:
+            break
+        after = last
+    per_project: Counter[str | None] = Counter()
+    for frame_id, count in per_frame.items():
+        if frame_id in frame_projects:
+            per_project[frame_projects[frame_id]] += count
+    return per_project, per_moment
+
+
+def _quarter_expr(col: str) -> str:
+    """The start of the quarter hour, in the unit the row uses."""
+
+    unit = f"CASE WHEN {col} >= 1000000000000 THEN {_QUARTER_MS} ELSE {_QUARTER_MS // 1000} END"
+    return f"CASE typeof({col}) WHEN 'integer' THEN {col} - {col} % ({unit}) ELSE {col} END"
+
+
+def _local_dates(store: Any, moments: Iterable[Any]) -> dict[Any, str | None]:
+    """The date SQLite gives each moment in local time.
+
+    Two moments less than a day apart that share a date share it with all
+    moments between them, so most of a year needs no conversion of its own.
+    """
+
+    sql = f"SELECT {_day_expr('v.t')} FROM (SELECT ? AS t) v"
+    dates: dict[Any, str | None] = {}
+
+    def convert(moment: Any) -> str | None:
+        if moment not in dates:
+            dates[moment] = store._conn.execute(sql, (moment,)).fetchone()[0]
+        return dates[moment]
+
+    ordered = sorted(moment for moment in moments if type(moment) is int)
+    seconds = bisect_left(ordered, 1_000_000_000_000)
+    with store._lock:
+        for moment in moments:
+            if type(moment) is not int:
+                convert(moment)
+        for part, day in ((ordered[:seconds], 86_400), (ordered[seconds:], 86_400_000)):
+            pending = [(0, len(part) - 1)] if part else []
+            while pending:
+                low, high = pending.pop()
+                first, last = convert(part[low]), convert(part[high])
+                if first == last and part[high] - part[low] < day:
+                    dates.update(dict.fromkeys(part[low : high + 1], first))
+                elif high - low > 1:
+                    middle = (low + high) // 2
+                    pending += [(low, middle), (middle, high)]
+    return dates
+
+
 def _heatmap_payload(
     store: Any,
     *,
@@ -175,36 +278,32 @@ def _heatmap_payload(
 
     with store._lock:
         conn = store._conn
-        for table_alias, join_on, col_expr, field in (
-            (
-                "messages m",
-                "JOIN frames f ON f.frame_id = m.root_frame_id",
-                "m.created_at",
-                "messages",
-            ),
-            (
-                "frame_steps s",
-                "JOIN frames f ON f.frame_id = s.frame_id",
-                "s.created_at",
-                "steps",
-            ),
-            (
-                "action_groups g",
-                "JOIN frames f ON f.frame_id = g.root_frame_id",
-                "g.created_at",
-                "actions",
-            ),
-        ):
-            pred, pred_params = _window_start_pred(col_expr, start_ms, start_s)
-            sql = (
-                f"SELECT {_day_expr(col_expr)} AS d, COUNT(*) AS c "
-                f"FROM {table_alias} "
-                f"{join_on} "
-                f"WHERE {col_expr} IS NOT NULL AND {pred}{pid_clause}{vis_clause} GROUP BY d"
-            )
-            for row in conn.execute(sql, [*pred_params, *pid_params, *vis_params]):
-                bump(row[0], field, row[1])
+        frame_projects: dict[str, str | None] = dict(
+            conn.execute(
+                f"SELECT f.frame_id, f.project_id FROM frames f WHERE 1=1{vis_clause}",
+                vis_params,
+            ).fetchall()
+        )
+        project_names: dict[str, str | None] = dict(
+            conn.execute("SELECT project_id, name FROM projects").fetchall()
+        )
+    for table, owner, field in (
+        ("messages", "root_frame_id", "messages"),
+        ("frame_steps", "frame_id", "steps"),
+        ("action_groups", "root_frame_id", "actions"),
+    ):
+        per_project, per_moment = _count_rows(
+            store, table, owner, frame_projects, scope_pid, start_ms, start_s
+        )
+        dates = _local_dates(store, per_moment)
+        for moment, count in per_moment.items():
+            bump(dates[moment], field, count)
+        # In the order SQL would group them: it decides between equal projects.
+        for pid in sorted(pid for pid in per_project if pid in project_names):
+            bump_proj(pid, project_names[pid], field, per_project[pid])
 
+    with store._lock:
+        conn = store._conn
         art_pred, art_pred_params = _window_start_pred(
             "a.created_at", start_ms, start_s
         )
@@ -216,38 +315,8 @@ def _heatmap_payload(
         for row in conn.execute(art_sql, [*art_pred_params, *pid_params, *art_vis_params]):
             bump(row[0], "artifacts", row[1])
 
-        for table_alias, join_on, col_expr, field in (
-            (
-                "messages m",
-                "JOIN frames f ON f.frame_id = m.root_frame_id",
-                "m.created_at",
-                "messages",
-            ),
-            (
-                "frame_steps s",
-                "JOIN frames f ON f.frame_id = s.frame_id",
-                "s.created_at",
-                "steps",
-            ),
-            (
-                "action_groups g",
-                "JOIN frames f ON f.frame_id = g.root_frame_id",
-                "g.created_at",
-                "actions",
-            ),
-        ):
-            pred, pred_params = _window_start_pred(col_expr, start_ms, start_s)
-            sql = (
-                f"SELECT p.project_id, p.name, COUNT(*) AS c "
-                f"FROM {table_alias} "
-                f"{join_on} "
-                f"JOIN projects p ON p.project_id = f.project_id "
-                f"WHERE {col_expr} IS NOT NULL AND {pred}{vis_clause} "
-                f"GROUP BY p.project_id"
-            )
-            for row in conn.execute(sql, [*pred_params, *vis_params]):
-                bump_proj(row[0], row[1], field, row[2])
-
+    with store._lock:
+        conn = store._conn
         sessions_proj_sql = (
             f"SELECT p.project_id, p.name, COUNT(DISTINCT f.frame_id) AS c "
             f"FROM frames f "

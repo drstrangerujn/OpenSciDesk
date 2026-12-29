@@ -16,6 +16,7 @@ mod ipc_policy;
 mod logging;
 #[cfg(any(target_os = "windows", test))]
 mod manifest;
+mod ownership;
 mod process_util;
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 mod shell_state;

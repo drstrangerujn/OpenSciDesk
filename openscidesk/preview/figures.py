@@ -49,6 +49,17 @@ def _set_bounds(out, bounds, method):
     )
 
 
+def eight_bit(img, file_format):
+    """``img`` with 8 bits per channel, scaled as a browser shows it.
+
+    Pillow's own conversion of 16-bit grayscale does not scale: every value
+    above 255 becomes white. Older versions open the same PNG in mode ``I``.
+    """
+    if img.mode.startswith("I;16") or (img.mode == "I" and file_format == "PNG"):
+        return img.convert("I").point(lambda value: value * (1 / 257)).convert("L")
+    return img
+
+
 def _raster_bounds(img):
     try:
         from PIL import Image
@@ -106,7 +117,7 @@ def _raster(data, allowed):
             crop_box=None,
             margin_ratios=None,
         )
-        _set_bounds(out, _raster_bounds(image), "raster_ink")
+        _set_bounds(out, _raster_bounds(eight_bit(image, allowed)), "raster_ink")
     return out
 
 

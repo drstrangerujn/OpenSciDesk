@@ -184,6 +184,10 @@ class RecoveryControlService:
             if current is not None
             else _generation_state(generations.values())
         )
+        if state == "active" and any(generations.values()):
+            # The journal only knows that the recovery worked. The kernel it
+            # produced may have ended since.
+            state = _generation_state(generations.values())
         get_setting = getattr(self.store, "get_setting", None)
         barrier_raw = (
             get_setting(revert_recovery_setting_key(root_frame_id))

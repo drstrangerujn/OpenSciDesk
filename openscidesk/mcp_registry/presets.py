@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import platform
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .tooluniverse_launcher import (
+    TOOLUNIVERSE_REQUIREMENT,
     extended_path,
     managed_runtime_dir,
     managed_venv_python,
@@ -182,18 +184,39 @@ def _run_logged(
         text=True,
         errors="replace",
         env=dict(env),
+        start_new_session=os.name == "posix",
     )
     assert proc.stdout is not None
-    deadline = time.monotonic() + timeout
-    for raw in proc.stdout:
-        line = raw.rstrip()
-        if line:
-            log_lines.append(line)
-        if time.monotonic() > deadline:
-            proc.kill()
-            proc.wait(timeout=10)
-            raise TimeoutError(f"command timed out after {timeout:.0f}s: {cmd[0]}")
-    return int(proc.wait(timeout=30))
+    timed_out = threading.Event()
+
+    def stop() -> None:
+        # Reading the output below only ends when every holder of the pipe is
+        # gone, so pip's own children have to go with it.
+        timed_out.set()
+        try:
+            if os.name == "posix":
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except OSError:
+            pass
+
+    # A timer, not a check per line: a download that hangs prints nothing.
+    watchdog = threading.Timer(timeout, stop)
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        for raw in proc.stdout:
+            line = raw.rstrip()
+            if line:
+                log_lines.append(line)
+        code = int(proc.wait())
+    finally:
+        watchdog.cancel()
+        proc.stdout.close()
+    if timed_out.is_set():
+        raise TimeoutError(f"command timed out after {timeout:.0f}s: {cmd[0]}")
+    return code
 
 
 def _verify_installed_runtime(venv_dir: Path, env: Mapping[str, str], log_lines: deque[str]) -> None:
@@ -266,7 +289,7 @@ def install_tooluniverse_runtime(
                 py = managed_venv_python(venv_dir)
                 _set_install_state(data_dir, message="Installing tooluniverse package with uv pip…")
                 rc = _run_logged(
-                    [uv, "pip", "install", "--python", str(py), "tooluniverse"],
+                    [uv, "pip", "install", "--python", str(py), TOOLUNIVERSE_REQUIREMENT],
                     env=install_env,
                     log_lines=log_lines,
                 )
@@ -290,7 +313,7 @@ def install_tooluniverse_runtime(
                 )
                 _set_install_state(data_dir, message="Installing tooluniverse package…")
                 rc = _run_logged(
-                    [str(py), "-m", "pip", "install", "tooluniverse"],
+                    [str(py), "-m", "pip", "install", TOOLUNIVERSE_REQUIREMENT],
                     env=install_env,
                     log_lines=log_lines,
                 )

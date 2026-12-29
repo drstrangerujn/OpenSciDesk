@@ -204,6 +204,7 @@ const CATEGORY_LABELS: Record<LangCode, Record<string, string>> = {
     email: "邮箱",
     address: "地址",
     dob: "出生日期",
+    date: "日期",
     anon: "其他标识",
   },
   en: {
@@ -214,6 +215,7 @@ const CATEGORY_LABELS: Record<LangCode, Record<string, string>> = {
     email: "Email",
     address: "Address",
     dob: "Date of birth",
+    date: "Calendar date",
     anon: "Other identifier",
   },
 };

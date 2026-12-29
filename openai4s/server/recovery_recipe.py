@@ -120,6 +120,59 @@ _NONDETERMINISTIC_CALLS = frozenset(
     }
 )
 
+# scikit-learn, umap and pandas names that draw random numbers unless they are
+# given a ``random_state`` (a ``seed`` in polars).
+_SEEDABLE_CALLS = frozenset(
+    {
+        "AdaBoostClassifier",
+        "AdaBoostRegressor",
+        "BaggingClassifier",
+        "BaggingRegressor",
+        "ExtraTreesClassifier",
+        "ExtraTreesRegressor",
+        "GaussianMixture",
+        "GroupShuffleSplit",
+        "IsolationForest",
+        "KMeans",
+        "MLPClassifier",
+        "MLPRegressor",
+        "MiniBatchKMeans",
+        "RandomForestClassifier",
+        "RandomForestRegressor",
+        "RandomizedSearchCV",
+        "RepeatedKFold",
+        "RepeatedStratifiedKFold",
+        "ShuffleSplit",
+        "StratifiedShuffleSplit",
+        "TSNE",
+        "UMAP",
+        "permutation_importance",
+        "permutation_test_score",
+        "resample",
+        "train_test_split",
+    }
+)
+_TORCH_RANDOM_CALLS = frozenset(
+    {
+        "bernoulli",
+        "multinomial",
+        "normal",
+        "rand",
+        "rand_like",
+        "randint",
+        "randint_like",
+        "randn",
+        "randn_like",
+        "randperm",
+    }
+)
+# ``set.seed`` earlier in the same Cell makes these repeatable.
+_R_SEEDABLE_CALL = re.compile(
+    r"\b(?:r(?:binom|pois|exp|gamma|beta|t|chisq|f|geom|hyper|logis|lnorm|nbinom|"
+    r"cauchy|weibull|multinom|signrank|wilcox)|sample[._]int|sample_n|sample_frac|"
+    r"slice_sample|kmeans|createDataPartition|createFolds|Rtsne|umap)\s*\("
+)
+
 # A checkpoint is captured after every message and every Cell, and each capture
 # compiles the whole Cell history again.  What the source scanners below report
 # depends only on the source text and its language, and a recorded Cell's source
@@ -422,9 +475,34 @@ def _python_host_usage(code: str, language: str) -> tuple[tuple[str, ...], str |
     return tuple(sorted(methods)), None
 
 
+def _draws_without_seed(call: ast.Call) -> bool:
+    """True for a library call that is random because no seed was given."""
+
+    function = call.func
+    if isinstance(function, ast.Name):
+        name, owner = function.id, None
+    elif isinstance(function, ast.Attribute):
+        name, owner = function.attr, function.value
+    else:
+        return False
+    keywords = {item.arg: item.value for item in call.keywords}
+    if owner is not None and isinstance(owner, ast.Name) and owner.id == "torch":
+        return name in _TORCH_RANDOM_CALLS and "generator" not in keywords
+    # ``.sample`` is the method of a table; a plain ``sample()`` is anyone's.
+    if name not in _SEEDABLE_CALLS and not (name == "sample" and owner is not None):
+        return False
+    if None in keywords:  # **options may hold the seed
+        return False
+    seed = keywords.get("random_state", keywords.get("seed"))
+    return seed is None or (isinstance(seed, ast.Constant) and seed.value is None)
+
+
 def _determinism_error(code: str, language: str) -> str | None:
     if language == "r":
         if re.search(r"\b(?:Sys\.time|Sys\.Date|runif|rnorm|sample)\s*\(", code):
+            return "Cell depends on uncaptured time or random state"
+        drawn = _R_SEEDABLE_CALL.search(code)
+        if drawn and not re.search(r"\bset\.seed\s*\(", code[: drawn.start()]):
             return "Cell depends on uncaptured time or random state"
         return None
     if language != "python":
@@ -467,6 +545,8 @@ def _determinism_error(code: str, language: str) -> str | None:
         if not isinstance(node, ast.Call):
             continue
         if isinstance(node.func, ast.Name) and node.func.id in call_aliases:
+            return "Cell depends on uncaptured time or random state"
+        if _draws_without_seed(node):
             return "Cell depends on uncaptured time or random state"
         if isinstance(node.func, ast.Attribute):
             chain: list[str] = []

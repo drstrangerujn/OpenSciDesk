@@ -395,6 +395,24 @@ describe("OpenSciDesk review and documents", () => {
     });
   });
 
+  it("a home card keeps the text already typed in the message box", async () => {
+    await act(() => render(<Shell />, root));
+    const box = root.querySelector<HTMLTextAreaElement>("#composer")!;
+    const cards = [...root.querySelectorAll<HTMLButtonElement>(".osd-home-card")];
+    await act(() => cards[0]!.click());
+    const first = box.value;
+    expect(first).toBeTruthy();
+    await act(() => cards[1]!.click());
+    const second = box.value;
+    expect(second).not.toContain(first);
+
+    box.value = "Half an hour of typing";
+    await act(() => cards[0]!.click());
+    expect(box.value).toBe(`Half an hour of typing\n\n${first}`);
+    await act(() => cards[1]!.click());
+    expect(box.value).toBe(`Half an hour of typing\n\n${second}`);
+  });
+
   it("jumps from cold review to the indexed DOCX paragraph and sends a prose-only edit", async () => {
     const markup = '<article><p data-paragraph-index="1">First</p><p data-paragraph-index="2" onclick="alert(1)">Claim <span class="osd-citation">[1]</span></p><script>unsafe()</script><img src="/untrusted"></article>';
     const requests = mockRoutes({

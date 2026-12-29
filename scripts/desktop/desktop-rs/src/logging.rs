@@ -72,13 +72,40 @@ pub fn redact_url(url: &str) -> String {
     trimmed.split(['?', '#']).next().unwrap_or("").to_string()
 }
 
+/// Prefixes of well-known API keys and the least number of characters that
+/// follows them. A long one keeps names such as `hf_hub_download` readable.
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
-fn is_bare_secret_token(token: &str) -> bool {
-    let cleaned = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
-    cleaned.len() >= 16
-        && ["sk-", "ghp_", "gho_"]
-            .iter()
-            .any(|prefix| cleaned.starts_with(prefix))
+const SECRET_PREFIXES: &[(&str, usize)] = &[
+    ("sk-", 13),
+    ("ghp_", 12),
+    ("gho_", 12),
+    ("ghu_", 12),
+    ("ghs_", 12),
+    ("ghr_", 12),
+    ("github_pat_", 20),
+    ("AIza", 30),
+    ("hf_", 30),
+];
+
+/// Replace every API key inside `token`, also one between quotes, after `=`
+/// or in an unspaced JSON line.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+fn redact_bare_secrets(token: &str) -> String {
+    let in_key = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    let mut out = String::with_capacity(token.len());
+    let mut rest = token;
+    while let Some(start) = rest.find(in_key) {
+        let word = &rest[start..];
+        let word = &word[..word.find(|c| !in_key(c)).unwrap_or(word.len())];
+        out.push_str(&rest[..start]);
+        let secret = SECRET_PREFIXES.iter().any(|(prefix, min)| {
+            word.strip_prefix(prefix).is_some_and(|key| key.len() >= *min)
+        });
+        out.push_str(if secret { "***" } else { word });
+        rest = &rest[start + word.len()..];
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
@@ -92,6 +119,7 @@ fn is_secret_key(key: &str) -> bool {
         "passwd",
         "secret",
         "api_key",
+        "api-key",
         "apikey",
         "authorization",
         "cookie",
@@ -163,10 +191,7 @@ fn redact_token(token: &str) -> String {
             return format!("{key}=***");
         }
     }
-    if is_bare_secret_token(token) {
-        return "***".to_string();
-    }
-    token.to_string()
+    redact_bare_secrets(token)
 }
 
 /// Redact URLs, auth headers, JSON secret fields and common secret tokens in a log line.
@@ -189,6 +214,12 @@ pub fn redact_line(line: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// [`redact_line`] for each line of a longer text.
+#[cfg(any(target_os = "windows", test))]
+pub fn redact_lines(text: &str) -> String {
+    text.lines().map(redact_line).collect::<Vec<_>>().join("\n")
 }
 
 /// Rotate `path` to `<path>.1` when it is larger than `max_bytes`.
@@ -306,6 +337,61 @@ mod tests {
             "sk-", "1234567890abcdef1234", "ghp_", "1234567890abcdef"
         );
         assert_eq!(redact_line(&sample_keys), "key=ok *** ***");
+    }
+
+    /// Made-up keys, joined here so that no scanner takes them for real ones.
+    fn key(prefix: &str, len: usize) -> String {
+        format!("{prefix}{}", "a1B2c3D4e5".repeat(10).split_at(len).0)
+    }
+
+    #[test]
+    fn redacts_the_keys_of_every_known_service() {
+        for (prefix, len) in [
+            ("sk-", 20),
+            ("sk-ant-api03-", 60),
+            ("ghp_", 36),
+            ("gho_", 36),
+            ("ghs_", 36),
+            ("github_pat_", 82),
+            ("AIza", 35),
+            ("hf_", 34),
+        ] {
+            let key = key(prefix, len);
+            for (line, expected) in [
+                (format!("using {key}"), "using ***"),
+                (format!("using '{key}', retrying"), "using '***', retrying"),
+                (format!("KEY={key}"), "KEY=***"),
+                (format!(r#"{{"value":"{key}","n":1}}"#), r#"{"value":"***","n":1}"#),
+                (format!(r#"{{"headers":["{key}"]}}"#), r#"{"headers":["***"]}"#),
+                (format!("x-goog:{key};"), "x-goog:***;"),
+            ] {
+                assert_eq!(redact_line(&line), expected);
+            }
+        }
+        assert_eq!(redact_line(r#"{"x-api-key": "abc"}"#), r#"{"x-api-key": "***"}"#);
+        assert_eq!(redact_line("x-api-key=abc"), "x-api-key=***");
+    }
+
+    #[test]
+    fn redacts_the_token_in_the_output_of_the_url_command() {
+        let output = "ready\nhttp://127.0.0.1:8760/?token=abc123\nrunning-pid=42";
+        assert_eq!(
+            redact_lines(output),
+            "ready\nhttp://127.0.0.1:8760/\nrunning-pid=42"
+        );
+    }
+
+    #[test]
+    fn leaves_ordinary_words_alone() {
+        for line in [
+            "hf_hub_download_with_resume failed",
+            "sk-learn 1.5.0 (risk-assessment-pipeline)",
+            "AIzawa et al.",
+            "github_pat_ is a prefix",
+            "L\u{fc}ftung \u{2014} caf\u{e9}_task-1",
+        ] {
+            assert_eq!(redact_line(line), line);
+        }
     }
 
     #[test]

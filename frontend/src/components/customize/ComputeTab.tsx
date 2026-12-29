@@ -241,6 +241,7 @@ export function ComputeTab({ expert = true }: { expert?: boolean } = {}) {
           <SshBootstrapWizard
             onDeploy={(input) => osd.computeExtra.sshBootstrap(input)}
             onProbe={(alias) => osd.computeExtra.sshProbe(alias)}
+            loadCatalog={() => osd.computeExtra.envPresets()}
             onInstallPreset={async (presetId, mirror, includeR) => {
               const plan = await osd.computeExtra.envPresetPlan({
                 preset_id: presetId,

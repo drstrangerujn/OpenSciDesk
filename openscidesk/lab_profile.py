@@ -13,6 +13,7 @@ schema and normalizer.
 from __future__ import annotations
 
 import copy
+import ipaddress
 import json
 import re
 from collections.abc import Mapping
@@ -120,6 +121,10 @@ _SECRET_KEY_NAMES = frozenset(
         "refresh_token",
         "credential",
         "credentials",
+        "passphrase",
+        "pwd",
+        "access_key",
+        "signing_key",
     }
 )
 _NETWORK_KEY_NAMES = frozenset(
@@ -151,6 +156,8 @@ _FORBIDDEN_KEY_SEGMENTS = frozenset(
         "password",
         "passwords",
         "passwd",
+        "passphrase",
+        "pwd",
         "cookie",
         "cookies",
         "authorization",
@@ -182,10 +189,28 @@ _SECRET_STRING_PATTERNS = (
     # Prefix guards stop identifiers such as ``openscidesk-lab-profile`` from
     # matching the ``sk-`` token pattern while standalone keys still match.
     re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{8,}"),
-    re.compile(r"(?<![A-Za-z0-9])ghp_[A-Za-z0-9]{10,}"),
+    re.compile(r"(?<![A-Za-z0-9])[sr]k_(?:live|test)_[A-Za-z0-9]{8,}"),
+    re.compile(r"(?<![A-Za-z0-9])gh[oprsu]_[A-Za-z0-9]{10,}"),
+    re.compile(r"(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{10,}"),
+    re.compile(r"(?<![A-Za-z0-9])hf_[A-Za-z0-9]{10,}"),
+    re.compile(r"(?<![A-Za-z0-9])xox[abeprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Za-z])"),
+    # JSON Web Token
+    re.compile(r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
+    # https://user:password@host and "ssh user@host"
+    re.compile(r"://[^\s/:@]{1,256}:[^\s/@]{1,256}@"),
+    re.compile(r"\b(?:ssh|scp|sftp)\s[^\n]{0,200}?[\w.-]{1,64}@[\w-]", re.IGNORECASE),
+    # password = hunter2; a digit is required so that prose such as
+    # "password: required" survives.
+    re.compile(
+        r"\b(?:password|passwd|pwd|passphrase|secret|token|api[ _-]?key|access[ _-]?key)"
+        r"\s{0,4}[=:]\s{0,4}(?=[^\s]{0,256}\d)[^\s]{6,}",
+        re.IGNORECASE,
+    ),
     re.compile(r"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{10,}"),
     re.compile(r"(?<![A-Za-z0-9])AIza[A-Za-z0-9_-]{10,}"),
-    re.compile(r"Bearer\s+\S+", re.IGNORECASE),
+    # The digit keeps prose such as "standard bearer throughout" intact.
+    re.compile(r"\bBearer\s{1,4}(?=[^\s]{0,256}\d)[^\s]{8,}", re.IGNORECASE),
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
     re.compile(
         r"\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}"
@@ -226,8 +251,30 @@ def _is_sensitive_key(key: Any) -> bool:
     return any(marker in collapsed for marker in _FORBIDDEN_KEY_MARKERS)
 
 
+_IPV6_CANDIDATE_RE = re.compile(r"(?<![\w:])[0-9A-Fa-f:]{3,39}(?![\w:])")
+
+
+def _contains_ipv6(value: str) -> bool:
+    for match in _IPV6_CANDIDATE_RE.finditer(value):
+        if match.group(0).count(":") < 2:
+            continue
+        try:
+            ipaddress.IPv6Address(match.group(0))
+        except ValueError:
+            continue
+        return True
+    return False
+
+
 def _string_contains_sensitive_value(value: str) -> bool:
-    return any(pattern.search(value) for pattern in _SECRET_STRING_PATTERNS)
+    return any(
+        pattern.search(value) for pattern in _SECRET_STRING_PATTERNS
+    ) or _contains_ipv6(value)
+
+
+def _is_token_count(key: str, value: Any) -> bool:
+    """``max_tokens: 4096`` is a model limit, not a credential."""
+    return type(value) in (int, float) and "tokens" in _normalize_key_name(key).split("_")
 
 
 def _scrub_value(value: Any, path: str, stripped: list[str]) -> Any:
@@ -236,7 +283,13 @@ def _scrub_value(value: Any, path: str, stripped: list[str]) -> Any:
         for raw_key, item in value.items():
             key = str(raw_key)
             child_path = f"{path}.{key}" if path else key
-            if _is_sensitive_key(key):
+            if _string_contains_sensitive_value(key):
+                redacted_path = (
+                    f"{path}.<redacted_key>" if path else "<redacted_key>"
+                )
+                stripped.append(redacted_path)
+                continue
+            if _is_sensitive_key(key) and not _is_token_count(key, item):
                 stripped.append(child_path)
                 continue
             cleaned[key] = _scrub_value(item, child_path, stripped)
@@ -537,6 +590,60 @@ def export_lab_profile(
     return cleaned
 
 
+def _import_sections(
+    profile: Mapping[str, Any], applied_settings: list[str], writing_applied: bool
+) -> list[dict[str, Any]]:
+    """Say what importing each part of a profile really did.
+
+    ``applied``: it is part of the context agents are given. ``reference``: saved, and
+    exported again, but nothing reads it, so someone has to act on it by hand.
+    ``not_applied``: in the file, but not saved. ``not_included``: absent or empty.
+    """
+    writing = profile.get("writing_profile") or {}
+    rows = (
+        ("writing_profile", any(writing.values()), writing_applied, "applied"),
+        (
+            "custom_system_prompt",
+            bool(profile["custom_system_prompt"]),
+            SETTING_SYSTEM_PROMPT in applied_settings,
+            "applied",
+        ),
+        (
+            "enabled_skills",
+            bool(profile.get("enabled_skills")),
+            SETTING_ENABLED_SKILLS in applied_settings,
+            "reference",
+        ),
+        (
+            "mcp_presets",
+            bool(profile.get("mcp_presets")),
+            SETTING_MCP_PRESETS in applied_settings,
+            "reference",
+        ),
+        (
+            "model_guidance",
+            bool(profile.get("model_guidance")),
+            SETTING_MODEL_GUIDANCE in applied_settings,
+            "reference",
+        ),
+        (
+            "domain_pack_id",
+            bool(profile["domain_pack_id"]),
+            SETTING_DOMAIN_PACK_ID in applied_settings,
+            "reference",
+        ),
+    )
+    return [
+        {
+            "id": section,
+            "status": (
+                "not_included" if not present else saved_as if saved else "not_applied"
+            ),
+        }
+        for section, present, saved, saved_as in rows
+    ]
+
+
 def import_lab_profile(
     store: Any,
     payload: Mapping[str, Any],
@@ -544,7 +651,11 @@ def import_lab_profile(
     apply_writing: bool = True,
     apply_domain_pack: bool = False,
 ) -> dict[str, Any]:
-    """Validate and persist a scrubbed ``.osd-profile`` bundle."""
+    """Validate and persist a scrubbed ``.osd-profile`` bundle.
+
+    A field that is empty, missing, or emptied by scrubbing never replaces what
+    this workspace already has.
+    """
     validated = validate_lab_profile(payload)
     profile = validated["profile"]
     stripped = validated["stripped_fields"]
@@ -555,40 +666,40 @@ def import_lab_profile(
     if can_write:
         store.set_setting(SETTING_ACTIVE, "true")
         applied_settings.append(SETTING_ACTIVE)
-        if "enabled_skills" in profile:
+        if profile.get("enabled_skills"):
             store.set_setting(
                 SETTING_ENABLED_SKILLS,
                 json.dumps(profile["enabled_skills"], ensure_ascii=False),
             )
             applied_settings.append(SETTING_ENABLED_SKILLS)
-        if "mcp_presets" in profile:
+        if profile.get("mcp_presets"):
             store.set_setting(
                 SETTING_MCP_PRESETS,
                 json.dumps(profile["mcp_presets"], ensure_ascii=False),
             )
             applied_settings.append(SETTING_MCP_PRESETS)
-        if "model_guidance" in profile:
+        if profile.get("model_guidance"):
             store.set_setting(
                 SETTING_MODEL_GUIDANCE,
                 json.dumps(profile["model_guidance"], ensure_ascii=False),
             )
             applied_settings.append(SETTING_MODEL_GUIDANCE)
-        store.set_setting(SETTING_SYSTEM_PROMPT, profile.get("custom_system_prompt", ""))
-        applied_settings.append(SETTING_SYSTEM_PROMPT)
-        if apply_domain_pack:
-            store.set_setting(
-                SETTING_DOMAIN_PACK_ID, profile.get("domain_pack_id", "")
-            )
+        if profile["custom_system_prompt"]:
+            store.set_setting(SETTING_SYSTEM_PROMPT, profile["custom_system_prompt"])
+            applied_settings.append(SETTING_SYSTEM_PROMPT)
+        if apply_domain_pack and profile["domain_pack_id"]:
+            store.set_setting(SETTING_DOMAIN_PACK_ID, profile["domain_pack_id"])
             applied_settings.append(SETTING_DOMAIN_PACK_ID)
 
     writing_applied = False
     if apply_writing and "writing_profile" in profile and can_write:
-        save_writing_profile(store, profile["writing_profile"])
+        incoming = {key: value for key, value in profile["writing_profile"].items() if value}
+        save_writing_profile(store, {**load_writing_profile(store), **incoming})
         writing_applied = True
 
     applied = {
         "writing_profile": writing_applied,
-        "domain_pack": bool(apply_domain_pack and can_write),
+        "domain_pack": SETTING_DOMAIN_PACK_ID in applied_settings,
         "settings": applied_settings,
     }
     summary = {
@@ -605,7 +716,23 @@ def import_lab_profile(
         "profile": profile,
         "stripped_fields": stripped,
         "applied": applied,
+        "sections": _import_sections(profile, applied_settings, writing_applied),
     }
+
+
+def installed_system_prompt(store: Any) -> str:
+    """The imported prompt that every agent turn starts with, or ``""``."""
+    return _setting_text(store, SETTING_SYSTEM_PROMPT, "").strip()
+
+
+def remove_system_prompt(store: Any) -> bool:
+    """Stop using the imported prompt; return whether there was one.
+
+    Importing cannot do this: an empty field never replaces a saved value.
+    """
+    present = bool(installed_system_prompt(store))
+    store.delete_setting(SETTING_SYSTEM_PROMPT)
+    return present
 
 
 # ---------------------------------------------------------------------------
@@ -661,6 +788,8 @@ def handle(
     if (method, rest) not in {
         ("GET", "/export"),
         ("POST", "/import"),
+        ("GET", "/system-prompt"),
+        ("POST", "/system-prompt/remove"),
         ("GET", "/writing-preset"),
         ("POST", "/writing-preset/apply"),
     }:
@@ -672,8 +801,20 @@ def handle(
             return True
         if method == "POST" and rest == "/import":
             body = handler._body()
-            result = import_lab_profile(store, body)
+            apply_writing = (
+                body.get("apply_writing", True) if isinstance(body, Mapping) else True
+            )
+            if not isinstance(apply_writing, bool):
+                raise ValueError("apply_writing must be a boolean")
+            result = import_lab_profile(store, body, apply_writing=apply_writing)
             handler._json(result, 200)
+            return True
+        if method == "GET" and rest == "/system-prompt":
+            prompt = installed_system_prompt(store)
+            handler._json({"ok": True, "custom_system_prompt": prompt}, 200)
+            return True
+        if rest == "/system-prompt/remove":
+            handler._json({"ok": True, "removed": remove_system_prompt(store)}, 200)
             return True
         if method == "GET" and rest == "/writing-preset":
             handler._json(

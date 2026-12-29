@@ -15,6 +15,8 @@ import os
 import re
 import sqlite3
 import uuid
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from typing import Any, Callable
 
 # The restore refusal type, imported rather than duplicated: these three
@@ -214,6 +216,9 @@ class ArtifactRepository:
         self._paths_match = paths_match or same_file_path
         self._delete_related = delete_related
         self._observations = ArtifactObservationRepository(connection)
+        # Both guarded by ``_lock``; see ``record_cell_artifacts_together``.
+        self._recording_together = False
+        self._last_recording_ms = 0
         # SQLite's built-in lower/LIKE only fold ASCII. The composer's filename
         # search uses Unicode lowercasing; keep its paginated query equivalent.
         self._connection.create_function(
@@ -255,7 +260,6 @@ class ArtifactRepository:
                 "WHERE artifact_id=? AND env_snapshot_id IS NOT NULL",
                 (artifact_id,),
             ).fetchall()
-            version_ids = tuple(str(row["version_id"]) for row in rows)
             env_snapshot_ids = tuple(
                 dict.fromkeys(
                     str(row["env_snapshot_id"])
@@ -277,13 +281,15 @@ class ArtifactRepository:
                     "DELETE FROM artifact_capture_observations WHERE artifact_id=?",
                     (artifact_id,),
                 )
-                if version_ids:
-                    marks = "(" + ",".join("?" for _ in version_ids) + ")"
-                    self._connection.execute(
-                        "DELETE FROM lineage_edges WHERE input_version_id IN "
-                        f"{marks} OR output_version_id IN {marks}",
-                        version_ids + version_ids,
-                    )
+                # Not one parameter per version: SQLite allows 32,766 of them.
+                versions = (
+                    "(SELECT version_id FROM artifact_versions WHERE artifact_id=?)"
+                )
+                self._connection.execute(
+                    f"DELETE FROM lineage_edges WHERE input_version_id IN {versions}"
+                    f" OR output_version_id IN {versions}",
+                    (artifact_id, artifact_id),
+                )
                 self._connection.execute(
                     "DELETE FROM artifact_versions WHERE artifact_id=?", (artifact_id,)
                 )
@@ -297,8 +303,9 @@ class ArtifactRepository:
                     "UPDATE plans SET artifact_id=NULL WHERE artifact_id=?",
                     (artifact_id,),
                 )
-                if env_snapshot_ids:
-                    marks = "(" + ",".join("?" for _ in env_snapshot_ids) + ")"
+                for start in range(0, len(env_snapshot_ids), 500):
+                    chunk = env_snapshot_ids[start : start + 500]
+                    marks = "(" + ",".join("?" for _ in chunk) + ")"
                     self._connection.execute(
                         "DELETE FROM env_snapshots WHERE snapshot_id IN "
                         f"{marks} AND NOT EXISTS (SELECT 1 FROM artifact_versions "
@@ -307,7 +314,7 @@ class ArtifactRepository:
                         "artifact_capture_observations WHERE "
                         "artifact_capture_observations.env_snapshot_id="
                         "env_snapshots.snapshot_id)",
-                        env_snapshot_ids,
+                        chunk,
                     )
                 self._connection.execute("RELEASE SAVEPOINT artifact_delete")
                 self._connection.commit()
@@ -318,17 +325,28 @@ class ArtifactRepository:
             surviving_rows = self._connection.execute(
                 "SELECT path,snapshot_path FROM artifact_versions"
             ).fetchall()
-            surviving_paths = tuple(
+            surviving_paths = {
                 value
                 for row in surviving_rows
                 for value in (row["path"], row["snapshot_path"])
                 if value
-            )
-            keep = {
-                path
-                for path in paths
-                if any(self._paths_match(path, other) for other in surviving_paths)
             }
+            keep = paths & surviving_paths
+            # The rest may still name a surviving file under another spelling.
+            # Resolving a path touches the filesystem, so each one is resolved
+            # once instead of once per pair.
+            unresolved = {
+                path: identity
+                for path in paths - keep
+                if (identity := self._identify_file(path)) is not None
+            }
+            if unresolved:
+                surviving_files = {self._identify_file(path) for path in surviving_paths}
+                keep |= {
+                    path
+                    for path, identity in unresolved.items()
+                    if identity in surviving_files
+                }
         return [path for path in paths if path not in keep]
 
     def rename_artifact(self, artifact_id: str, filename: str) -> None:
@@ -811,6 +829,43 @@ class ArtifactRepository:
                 raise
         return True
 
+    @contextmanager
+    def record_cell_artifacts_together(self) -> Iterator[None]:
+        """Commit every ``record_cell_artifact`` made in this block once.
+
+        On a real disk each commit waits for about four syncs, so a Cell that
+        writes many files spent most of its time there.  All the records become
+        durable together, or none does.  Only make those calls in the block: it
+        holds the Store lock and a write transaction.
+        """
+        with self._lock:
+            if self._connection.in_transaction:
+                raise RuntimeError("another transaction is already open")
+            self._connection.execute("BEGIN IMMEDIATE")
+            self._recording_together = True
+            try:
+                yield
+                self._connection.commit()
+            except BaseException:
+                self._connection.rollback()
+                raise
+            finally:
+                self._recording_together = False
+
+    def _recording_ms(self) -> int:
+        """The clock, but distinct and ascending for records made together.
+
+        Lists sort by ``created_at``.  Files used to be a commit apart, so
+        their times differed; keep it that way or their order is arbitrary.
+        A group may get a few milliseconds ahead, so what follows it must not
+        fall back behind it.
+        """
+        with self._lock:
+            now = self._clock_ms()
+            if self._recording_together or now <= self._last_recording_ms:
+                now = self._last_recording_ms = max(now, self._last_recording_ms + 1)
+        return now
+
     def record_cell_artifact(
         self,
         *,
@@ -854,7 +909,7 @@ class ArtifactRepository:
             root_frame_id=root_frame_id,
             project_id=project_id,
         )
-        now = self._clock_ms()
+        now = self._recording_ms()
         version_id: str
         artifact_id: str
         created_at = now
@@ -1154,7 +1209,8 @@ class ArtifactRepository:
                         now=now,
                     )
                 self._connection.execute("RELEASE SAVEPOINT artifact_record_cell")
-                self._connection.commit()
+                if not self._recording_together:
+                    self._connection.commit()
             except Exception:
                 try:
                     self._connection.execute(
@@ -2045,6 +2101,69 @@ class ArtifactRepository:
                 return candidate["version_id"]
         return exact["version_id"] if exact else None
 
+    def versions_for_paths(
+        self, paths: Sequence[str], *, root_frame_id: str | None, project_id: str
+    ) -> dict[str, str]:
+        """``version_for_path`` for many paths, reading the session only once.
+
+        A path without a version is absent from the answer. The scope rules are
+        the ones of ``version_for_path``: only versions of this project and
+        this session are read, never another one's.
+        """
+
+        wanted = {str(path) for path in paths}
+        if not wanted:
+            return {}
+        root_clause = (
+            "a.root_frame_id=?"
+            if root_frame_id is not None
+            else "a.root_frame_id IS NULL"
+        )
+        root_args: tuple = (root_frame_id,) if root_frame_id is not None else ()
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT v.version_id,v.path,v.snapshot_path FROM artifact_versions v "
+                "JOIN artifacts a ON a.artifact_id=v.artifact_id "
+                f"WHERE a.project_id=? AND {root_clause} "
+                "ORDER BY v.created_at DESC, v.rowid DESC",
+                (project_id, *root_args),
+            ).fetchall()
+        found: dict[str, str] = {}
+        for row in rows:
+            if row["snapshot_path"] in wanted:
+                found.setdefault(row["snapshot_path"], row["version_id"])
+        exact: dict[str, str] = {}
+        for row in rows:
+            if row["path"] in wanted:
+                exact.setdefault(row["path"], row["version_id"])
+        # The newest version that is the same physical file, under any name.
+        # Without an identity only the exact path counts.
+        waiting: dict[str, list[str]] = {}
+        for path in wanted - found.keys():
+            identity = self._identify_file(path)
+            if identity is not None:
+                waiting.setdefault(identity, []).append(path)
+            elif path in exact:
+                found[path] = exact[path]
+        names = {os.path.basename(identity) for identity in waiting}
+        identities: dict[Any, str | None] = {}
+        for row in rows:
+            if not waiting:
+                break
+            candidates = [row["path"]]
+            snapshot = row["snapshot_path"]
+            if (
+                snapshot is not None
+                and os.path.normcase(os.path.basename(snapshot)) in names
+            ):
+                candidates.append(snapshot)
+            for candidate in candidates:
+                if candidate not in identities:
+                    identities[candidate] = self._identify_file(candidate)
+                for path in waiting.pop(identities[candidate], ()):
+                    found[path] = row["version_id"]
+        return found
+
     def version_meta(self, version_id: str) -> dict | None:
         with self._lock:
             row = self._connection.execute(
@@ -2347,6 +2466,41 @@ class ArtifactRepository:
                 self._clock_ms(),
             ),
         )
+
+    def add_lineage_edges(
+        self,
+        edges: Sequence[tuple[str, str]],
+        *,
+        producing_cell_id: str | None = None,
+        frame_id: str | None = None,
+    ) -> None:
+        """Record ``(input version, output version)`` pairs in one transaction."""
+
+        if not edges:
+            return
+        now = self._clock_ms()
+        with self._lock:
+            try:
+                self._connection.executemany(
+                    "INSERT INTO lineage_edges(edge_id,input_version_id,"
+                    "output_version_id,producing_cell_id,frame_id,created_at) "
+                    "VALUES(?,?,?,?,?,?)",
+                    [
+                        (
+                            f"e-{uuid.uuid4().hex[:12]}",
+                            input_version_id,
+                            output_version_id,
+                            producing_cell_id,
+                            frame_id,
+                            now,
+                        )
+                        for input_version_id, output_version_id in edges
+                    ],
+                )
+                self._connection.commit()
+            except Exception:
+                self._connection.rollback()
+                raise
 
     def lineage_inputs(
         self,

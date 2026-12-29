@@ -13,6 +13,7 @@ import re
 import shutil
 import stat
 import sys
+import time
 import threading
 import uuid
 from collections.abc import Iterable, Mapping
@@ -25,6 +26,8 @@ from typing import Any, Callable, Iterator, Protocol
 from openai4s.artifact_paths import (
     ignored_artifact_segment,
     is_internal_plumbing_artifact as _is_internal_plumbing_path,
+    is_utf8_name,
+    snapshot_name,
 )
 from openai4s.artifact_restore import (
     ArtifactRestoreDenied,
@@ -45,6 +48,10 @@ _EMBEDDED_IMAGE_TYPES = frozenset(
 )
 _MAX_EMBEDDED_FIGURE_BYTES = 8 * 1024 * 1024
 _MAX_ARTIFACT_RECEIPTS = 512
+#: A Cell's files are registered this many at a time.  A larger file goes alone:
+#: its bytes outweigh the waiting for the disk that a group saves.
+_REGISTER_TOGETHER = 64
+_REGISTER_TOGETHER_MAX_BYTES = 1024 * 1024
 # WSL's ext4/VHD metadata can report the same ctime tick immediately after a
 # same-length rewrite whose mtime was restored. Where that happens, hash bounded
 # files so that common text/tabular outputs cannot disappear from provenance
@@ -78,6 +85,28 @@ def _metadata_ctime_can_lag() -> bool:
             return b"microsoft" in handle.read(256).lower()
     except OSError:
         return False
+
+
+#: Linux before 6.13 stamps files from a clock that moves once per timer tick:
+#: 10 ms at the slowest common setting (CONFIG_HZ=100).
+_CTIME_TICK_NS = 10_000_000
+
+
+def _wait_out_ctime_tick(newest_ctime_ns: int) -> None:
+    """Return once a new write is sure to get a later ctime than the newest file.
+
+    A file rewritten within the tick in which it was fingerprinted keeps its
+    ctime, so a rewrite of equal length with its mtime put back looked like no
+    change. Waiting out the tick costs at most 10 ms, and only right after a
+    write; reading every file instead costs hundreds of times the walk.
+    """
+
+    if not sys.platform.startswith("linux"):
+        return
+    remaining = newest_ctime_ns + _CTIME_TICK_NS - time.time_ns()
+    # A ctime from the future (the clock was set back) is not worth waiting for.
+    if 0 < remaining <= _CTIME_TICK_NS:
+        time.sleep(remaining / 1e9)
 
 
 @lru_cache(maxsize=1)
@@ -185,7 +214,8 @@ def _capturable_paths(workspace: Path) -> Iterator[Path]:
         nested = []
         for entry in entries:
             name = entry.name
-            if ignored_artifact_segment(name):
+            # One name the database cannot hold must not stop the whole sweep.
+            if ignored_artifact_segment(name) or not is_utf8_name(name):
                 continue
             path = prefix + name
             if entry.is_dir(follow_symlinks=False):
@@ -247,6 +277,10 @@ class ArtifactOperationError(Exception):
         self.error_code = error_code
 
 
+class _SourceUnavailable(OSError):
+    """A file that cannot be read, or that changed while it was copied."""
+
+
 class ArtifactSession(Protocol):
     root_frame_id: str
     project_id: str
@@ -293,6 +327,8 @@ class _DelegatedCaptureClaim:
 
     fingerprint: WorkspaceFileState
     failed: bool = False
+    #: Registered beside a running Cell; void once that Cell is captured.
+    beside_cell: bool = False
 
 
 def _secure_upload_directory_flags() -> int:
@@ -1196,7 +1232,7 @@ class ArtifactManager:
     ) -> _PinnedVersionStage:
         """Stage immutable bytes while retaining their parent and inode."""
 
-        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", filename or "artifact")
+        safe = snapshot_name(filename)
         root = self.data_dir.expanduser().resolve()
         directory = _PinnedUploadDirectory.open_under(
             root, ("artifact-versions",), create=True
@@ -1574,7 +1610,7 @@ class ArtifactManager:
             raise ValueError("upload stage is not beside its target")
         if paths["backup"].parent != paths["target"].parent:
             raise ValueError("upload backup is not beside its target")
-        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", paths["target"].name or "artifact")
+        safe = snapshot_name(paths["target"].name)
         if (
             not re.fullmatch(
                 re.escape(paths["target"].name) + r"\.[0-9a-f]{8}\.part",
@@ -2005,7 +2041,7 @@ class ArtifactManager:
         are checked: a file changed while it was copied, a short write, or a
         checksum disagreement leaves no snapshot and cannot reach SQLite.
         """
-        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", filename or "artifact")
+        safe = snapshot_name(filename)
         token = uuid.uuid4().hex
         directory = self.versions_dir()
         pending = directory / f".capture-{token}.part"
@@ -2013,9 +2049,12 @@ class ArtifactManager:
         source_descriptor: int | None = None
         target_descriptor: int | None = None
         try:
-            source_descriptor = os.open(
-                source_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-            )
+            try:
+                source_descriptor = os.open(
+                    source_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                )
+            except (FileNotFoundError, PermissionError) as error:
+                raise _SourceUnavailable(str(error)) from error
             before = os.fstat(source_descriptor)
             if not stat.S_ISREG(before.st_mode):
                 raise OSError("artifact source is not a regular file")
@@ -2024,31 +2063,9 @@ class ArtifactManager:
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
                 0o600,
             )
-            digest = hashlib.sha256()
-            size = 0
-            while True:
-                chunk = os.read(source_descriptor, 1024 * 1024)
-                if not chunk:
-                    break
-                view = memoryview(chunk)
-                while view:
-                    written = os.write(target_descriptor, view)
-                    if written <= 0:  # pragma: no cover - OS write contract
-                        raise OSError("artifact snapshot write made no progress")
-                    view = view[written:]
-                size += len(chunk)
-                digest.update(chunk)
+            size, checksum = self._copy_descriptor(source_descriptor, target_descriptor)
             os.fsync(target_descriptor)
-            after = os.fstat(source_descriptor)
-            if (
-                before.st_dev != after.st_dev
-                or before.st_ino != after.st_ino
-                or before.st_size != after.st_size
-                or before.st_mtime_ns != after.st_mtime_ns
-                or before.st_ctime_ns != after.st_ctime_ns
-                or size != after.st_size
-            ):
-                raise OSError("artifact source changed during snapshot freeze")
+            self._require_unchanged_source(before, os.fstat(source_descriptor), size)
             os.close(target_descriptor)
             target_descriptor = None
             os.replace(pending, final)
@@ -2060,7 +2077,6 @@ class ArtifactManager:
                 os.fsync(directory_descriptor)
             finally:
                 os.close(directory_descriptor)
-            checksum = digest.hexdigest()
             if final.stat().st_size != size or self.checksum(final) != checksum:
                 raise OSError("artifact snapshot verification failed")
             return FrozenCaptureSnapshot(final, size, checksum)
@@ -2073,6 +2089,103 @@ class ArtifactManager:
                 os.close(target_descriptor)
             if source_descriptor is not None:
                 os.close(source_descriptor)
+
+    @staticmethod
+    def _copy_descriptor(source: int, target: int) -> tuple[int, str]:
+        """Copy one open file into another; return its size and SHA-256."""
+        digest = hashlib.sha256()
+        size = 0
+        while True:
+            chunk = os.read(source, 1024 * 1024)
+            if not chunk:
+                return size, digest.hexdigest()
+            view = memoryview(chunk)
+            while view:
+                written = os.write(target, view)
+                if written <= 0:  # pragma: no cover - OS write contract
+                    raise OSError("artifact snapshot write made no progress")
+                view = view[written:]
+            size += len(chunk)
+            digest.update(chunk)
+
+    @staticmethod
+    def _require_unchanged_source(
+        before: os.stat_result, after: os.stat_result, size: int
+    ) -> None:
+        if (
+            before.st_dev != after.st_dev
+            or before.st_ino != after.st_ino
+            or before.st_size != after.st_size
+            or before.st_mtime_ns != after.st_mtime_ns
+            or before.st_ctime_ns != after.st_ctime_ns
+            or size != after.st_size
+        ):
+            raise _SourceUnavailable("artifact source changed during snapshot freeze")
+
+    def _freeze_capture_snapshots(
+        self, sources: list[tuple[str, Path]]
+    ) -> list[FrozenCaptureSnapshot]:
+        """``freeze_capture_snapshot`` for several small files at once.
+
+        Every copy is still synced before it gets its name, the names are synced
+        before this returns, and each result is read back and compared.  Only
+        the waiting is shared: the disk starts on each copy as it is written,
+        and the folder is synced once.  If one file fails, none is frozen.
+        """
+        directory = self.versions_dir()
+        started: list[tuple[int, Path, FrozenCaptureSnapshot]] = []
+        leftovers: list[Path] = []
+        targets: list[int] = []
+        try:
+            for filename, source_path in sources:
+                safe = snapshot_name(filename)
+                token = uuid.uuid4().hex
+                pending = directory / f".capture-{token}.part"
+                final = directory / f"capture-{token}__{safe}"
+                source = os.open(source_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    before = os.fstat(source)
+                    if not stat.S_ISREG(before.st_mode):
+                        raise OSError("artifact source is not a regular file")
+                    leftovers += (pending, final)
+                    target = os.open(
+                        pending,
+                        os.O_WRONLY
+                        | os.O_CREAT
+                        | os.O_EXCL
+                        | getattr(os, "O_NOFOLLOW", 0),
+                        0o600,
+                    )
+                    targets.append(target)
+                    size, checksum = self._copy_descriptor(source, target)
+                    self._require_unchanged_source(before, os.fstat(source), size)
+                finally:
+                    os.close(source)
+                if hasattr(os, "posix_fadvise"):
+                    # Starts writing the copy out, without waiting for it.
+                    os.posix_fadvise(target, 0, 0, os.POSIX_FADV_DONTNEED)
+                started.append(
+                    (target, pending, FrozenCaptureSnapshot(final, size, checksum))
+                )
+            for target, _pending, _frozen in started:
+                os.fsync(target)
+            for _target, pending, frozen in started:
+                os.replace(pending, frozen.path)
+            self._fsync_directory(directory)
+            for _target, _pending, frozen in started:
+                if (
+                    frozen.path.stat().st_size != frozen.size_bytes
+                    or self.checksum(frozen.path) != frozen.checksum
+                ):
+                    raise OSError("artifact snapshot verification failed")
+            return [frozen for _target, _pending, frozen in started]
+        except BaseException:
+            for path in leftovers:
+                path.unlink(missing_ok=True)
+            raise
+        finally:
+            for target in targets:
+                os.close(target)
 
     def write_version_snapshot(
         self,
@@ -2088,7 +2201,7 @@ class ArtifactManager:
             existing = (current or {}).get("snapshot_path")
             if existing and Path(existing).is_file():
                 return
-            safe = re.sub(r"[^A-Za-z0-9._-]+", "_", filename or "artifact")
+            safe = snapshot_name(filename)
             snapshot = self.versions_dir() / f"{version_id}__{safe}"
             if data is not None:
                 snapshot.write_bytes(data)
@@ -2821,7 +2934,7 @@ class ArtifactManager:
 
         def publish(version_id: str, artifact_id: str) -> str:
             nonlocal journal_payload
-            safe = re.sub(r"[^A-Za-z0-9._-]+", "_", target.name or "artifact")
+            safe = snapshot_name(target.name)
             if version_stage is None:
                 raise OSError("upload snapshot stage descriptor is unavailable")
             final = version_stage.directory.path / f"{version_id}__{safe}"
@@ -3207,10 +3320,13 @@ class ArtifactManager:
         the constant-I/O metadata path everywhere.
         """
         result: WorkspaceSnapshot = {}
+        newest = 0
         for path in _capturable_paths(workspace):
             fingerprint = self._live_fingerprint(path)
             if fingerprint is not None:
                 result[str(path)] = fingerprint
+                newest = max(newest, fingerprint[4])
+        _wait_out_ctime_tick(newest)
         return result
 
     @staticmethod
@@ -3389,6 +3505,37 @@ class ArtifactManager:
                     Path(raw_path), workspace=workspace, failed=failed
                 )
 
+    def claim_beside_running_cell(
+        self, artifacts: list[dict], *, workspace: Path
+    ) -> None:
+        """Keep files registered beside a running Cell out of its own sweep."""
+
+        workspace_key = self._claim_workspace_key(workspace)
+        for artifact in artifacts:
+            path = artifact.get("storage_path")
+            fingerprint = self._live_fingerprint(Path(str(path))) if path else None
+            if fingerprint is None:
+                continue
+            with self._delegated_claim_lock:
+                claims = self._delegated_claims.setdefault(workspace_key, {})
+                if len(claims) >= self._DELEGATED_CLAIM_MAX:
+                    # Without a claim the Cell records these bytes once more.
+                    return
+                claims[self._claim_key(path)] = _DelegatedCaptureClaim(
+                    fingerprint=fingerprint, failed=False, beside_cell=True
+                )
+
+    def _drop_claims_beside_cell(self, workspace: Path) -> None:
+        """Forget them once a Cell's sweep is over: the next one starts later."""
+
+        workspace_key = self._claim_workspace_key(workspace)
+        with self._delegated_claim_lock:
+            claims = self._delegated_claims.get(workspace_key, {})
+            for key in [key for key, claim in claims.items() if claim.beside_cell]:
+                claims.pop(key)
+            if not claims:
+                self._delegated_claims.pop(workspace_key, None)
+
     def _matches_delegated_claim(
         self,
         path: Path,
@@ -3490,7 +3637,6 @@ class ArtifactManager:
     ) -> dict | None:
         """Persist one produced file as a versioned artifact and notify the UI."""
         relative = str(path.relative_to(session.workspace))
-        priority = -1 if _is_internal_plumbing_path(relative) else 0
         frozen = frozen_snapshot
         if frozen is not None:
             size = frozen.size_bytes
@@ -3517,7 +3663,53 @@ class ArtifactManager:
             raise ArtifactOperationError(
                 500, "native Artifact receipt did not match captured bytes"
             )
-        record_fields: dict[str, Any] = {
+        record_fields = self._record_fields(
+            session,
+            path,
+            cell_id,
+            size=size,
+            checksum=checksum,
+            env_snapshot_id=env_snapshot_id,
+            producer_frame_id=producer_frame_id,
+            source=source,
+            input_version_ids=input_version_ids,
+        )
+        if frozen is not None:
+            record_fields.update(
+                snapshot_path=str(frozen.path),
+                reuse_matching_head=True,
+            )
+        try:
+            record = self.store.record_cell_artifact(**record_fields)
+        except Exception:
+            if frozen is not None:
+                frozen.path.unlink(missing_ok=True)
+            raise
+        display_filename = record.get("filename") or relative
+        if frozen is None:
+            self.write_version_snapshot(
+                record["version_id"], display_filename, src_path=path
+            )
+        else:
+            self._drop_unused_freeze(record, frozen)
+        return self._announce_file(session, cell_id, emit, record_fields, record)
+
+    def _record_fields(
+        self,
+        session: ArtifactSession,
+        path: Path,
+        cell_id: str | None,
+        *,
+        size: int,
+        checksum: str,
+        env_snapshot_id: str | None,
+        producer_frame_id: str | None,
+        source: Any = None,
+        input_version_ids: list[str] | tuple[str, ...] | None = None,
+    ) -> dict[str, Any]:
+        """The ``record_cell_artifact`` arguments for one workspace file."""
+        relative = str(path.relative_to(session.workspace))
+        return {
             "path": str(path),
             "filename": relative,
             "content_type": self.guess_content_type(relative),
@@ -3532,37 +3724,21 @@ class ArtifactManager:
             "input_version_ids": input_version_ids,
             "preserve_filename": True,
             "preserve_content_type": True,
-            "priority": priority,
+            "priority": -1 if _is_internal_plumbing_path(relative) else 0,
         }
-        if frozen is not None:
-            record_fields.update(
-                snapshot_path=str(frozen.path),
-                reuse_matching_head=True,
-            )
-        try:
-            record = self.store.record_cell_artifact(**record_fields)
-        except Exception:
-            if frozen is not None:
-                frozen.path.unlink(missing_ok=True)
-            raise
-        display_filename = record.get("filename") or relative
-        priority = record.get("priority", priority)
-        if frozen is None:
-            self.write_version_snapshot(
-                record["version_id"], display_filename, src_path=path
-            )
-        else:
-            # A checksum-equal head may already own a verified snapshot.  Its
-            # immutable version wins; the new per-capture freeze is then an
-            # unreferenced staging file and must not accumulate.
-            try:
-                persisted = self.store.version_meta(record["version_id"])
-            except Exception:  # noqa: BLE001 — keep a possibly referenced file
-                persisted = None
-            if persisted is not None and persisted.get("snapshot_path") != str(
-                frozen.path
-            ):
-                frozen.path.unlink(missing_ok=True)
+
+    def _announce_file(
+        self,
+        session: ArtifactSession,
+        cell_id: str | None,
+        emit: EventSink,
+        record_fields: Mapping[str, Any],
+        record: Mapping[str, Any],
+    ) -> dict:
+        """Notify the UI about one recorded file and describe it to the caller."""
+        display_filename = record.get("filename") or record_fields["filename"]
+        priority = record.get("priority", record_fields["priority"])
+        size = record_fields["size_bytes"]
         emit(
             {
                 "type": "artifact_created",
@@ -3593,9 +3769,119 @@ class ArtifactManager:
             "priority": priority,
             "content_type": record.get("content_type"),
             "size_bytes": size,
-            "checksum": checksum,
+            "checksum": record_fields["checksum"],
             "storage_path": record.get("path"),
         }
+
+    def _drop_unused_freeze(
+        self, record: Mapping[str, Any], frozen: FrozenCaptureSnapshot
+    ) -> None:
+        # A checksum-equal head may already own a verified snapshot.  Its
+        # immutable version wins; the new per-capture freeze is then an
+        # unreferenced staging file and must not accumulate.
+        try:
+            persisted = self.store.version_meta(record["version_id"])
+        except Exception:  # noqa: BLE001 — keep a possibly referenced file
+            persisted = None
+        if persisted is not None and persisted.get("snapshot_path") != str(frozen.path):
+            frozen.path.unlink(missing_ok=True)
+
+    def _may_register_together(self, path: Path) -> bool:
+        """Whether ``path`` is frozen before it is recorded, and small."""
+        try:
+            return (
+                self.trusted_delivery
+                and path.stat().st_size <= _REGISTER_TOGETHER_MAX_BYTES
+            )
+        except OSError:
+            return False
+
+    def _register_files(
+        self,
+        session: ArtifactSession,
+        paths: list[Path],
+        cell_id: str | None,
+        emit: EventSink,
+        *,
+        env_snapshot_id: str | None,
+        producer_frame_id: str | None,
+        not_saved: list[str] | None = None,
+    ) -> list[dict | None]:
+        """``register_file`` for several files, waiting for the disk once.
+
+        Two syncs and a commit for each file made the end of a Cell wait far
+        longer than its bytes need.  The order stays the same: freeze, record,
+        announce.  If the group fails in any way nothing of it was recorded,
+        and each file is registered on its own.
+        """
+        together = getattr(self.store, "record_cell_artifacts_together", None)
+        if len(paths) > 1 and self.trusted_delivery and together is not None:
+            frozen: list[FrozenCaptureSnapshot] = []
+            try:
+                frozen = self._freeze_capture_snapshots(
+                    [(str(path.relative_to(session.workspace)), path) for path in paths]
+                )
+                fields = [
+                    {
+                        **self._record_fields(
+                            session,
+                            path,
+                            cell_id,
+                            size=item.size_bytes,
+                            checksum=item.checksum,
+                            env_snapshot_id=env_snapshot_id,
+                            producer_frame_id=producer_frame_id,
+                        ),
+                        "snapshot_path": str(item.path),
+                        "reuse_matching_head": True,
+                    }
+                    for path, item in zip(paths, frozen)
+                ]
+                with together():
+                    records = [
+                        self.store.record_cell_artifact(**item) for item in fields
+                    ]
+            except Exception as error:  # noqa: BLE001 — retried one by one below
+                record_diagnostic(error, surface="artifacts:capture:together")
+                for item in frozen:
+                    item.path.unlink(missing_ok=True)
+            else:
+                for record, item in zip(records, frozen):
+                    self._drop_unused_freeze(record, item)
+                return [
+                    self._announce_file(session, cell_id, emit, item, record)
+                    for item, record in zip(fields, records)
+                ]
+        return [
+            self._register_or_skip(
+                session,
+                path,
+                cell_id,
+                emit,
+                not_saved,
+                env_snapshot_id=env_snapshot_id,
+                producer_frame_id=producer_frame_id,
+            )
+            for path in paths
+        ]
+
+    def _register_or_skip(
+        self,
+        session: ArtifactSession,
+        path: Path,
+        cell_id: str | None,
+        emit: EventSink,
+        not_saved: list[str] | None,
+        **fields: Any,
+    ) -> dict | None:
+        """``register_file``, or a name in ``not_saved`` for an unusable file."""
+        try:
+            return self.register_file(session, path, cell_id, emit, **fields)
+        except ArtifactOperationError as error:
+            if not_saved is None or not isinstance(error.__cause__, _SourceUnavailable):
+                raise
+            not_saved.append(str(path.relative_to(session.workspace)))
+            return None
 
     def promote_cell(
         self,
@@ -3694,7 +3980,19 @@ class ArtifactManager:
         producer_frame_id: str | None = None,
         honor_delegated_claims: bool = True,
         artifact_receipts: Mapping[str, Mapping[str, Any]] | None = None,
+        skip_unavailable: bool = False,
+        only_under: Path | None = None,
     ) -> CaptureResult:
+        """Register the files that changed since ``before``.
+
+        With ``skip_unavailable``, a file that cannot be read or keeps changing
+        is named in ``not_saved`` instead of failing the capture of every other
+        file. A file with a Host receipt always has to be saved.
+
+        ``only_under`` limits that to one folder, for work that runs beside a
+        Cell and must not take the files the Cell is writing.
+        """
+        not_saved: list[str] | None = [] if skip_unavailable else None
         receipt_map = (
             artifact_receipt_map(artifact_receipts.values())
             if artifact_receipts
@@ -3723,6 +4021,7 @@ class ArtifactManager:
             Path(path)
             for path, fingerprint in after.items()
             if before.get(path) != fingerprint
+            and (only_under is None or only_under in Path(path).parents)
         ]
         if honor_delegated_claims:
             workspace_key = self._claim_workspace_key(session.workspace)
@@ -3741,6 +4040,8 @@ class ArtifactManager:
                     consume_success=producer_frame_id is None,
                 )
             ]
+            if producer_frame_id is None and only_under is None:
+                self._drop_claims_beside_cell(session.workspace)
         changed_by_filename = {
             str(path.relative_to(session.workspace)): path for path in changed
         }
@@ -3831,6 +4132,23 @@ class ArtifactManager:
                 if changed
                 else None
             )
+            # Small files without a receipt, in order, waiting to be registered
+            # together.
+            waiting: list[Path] = []
+
+            def register_waiting() -> None:
+                registered = self._register_files(
+                    session,
+                    waiting,
+                    cell_id,
+                    emit,
+                    env_snapshot_id=env_snapshot_id,
+                    producer_frame_id=producer_frame_id,
+                    not_saved=not_saved,
+                )
+                artifacts.extend(item for item in registered if item is not None)
+                waiting.clear()
+
             for path in sorted(
                 changed,
                 key=lambda item: (
@@ -3839,6 +4157,14 @@ class ArtifactManager:
                 ),
             ):
                 relative = str(path.relative_to(session.workspace))
+                if relative not in receipt_map and self._may_register_together(path):
+                    waiting.append(path)
+                    if relative not in figure_set:
+                        files_written.append(relative)
+                    if len(waiting) >= _REGISTER_TOGETHER:
+                        register_waiting()
+                    continue
+                register_waiting()
                 receipt = receipt_map.get(relative) or {}
                 # Passing the snapshot transfers cleanup/DB ownership to
                 # register_file.  Pop first so an emitter failure after the DB
@@ -3849,11 +4175,12 @@ class ArtifactManager:
                     if relative in frozen_receipts
                     else None
                 )
-                metadata = self.register_file(
+                metadata = self._register_or_skip(
                     session,
                     path,
                     cell_id,
                     emit,
+                    None if relative in receipt_map else not_saved,
                     env_snapshot_id=env_snapshot_id,
                     producer_frame_id=producer_frame_id,
                     source=receipt.get("source"),
@@ -3867,11 +4194,14 @@ class ArtifactManager:
                     artifacts.append(metadata)
                 if relative not in figure_set:
                     files_written.append(relative)
+            register_waiting()
         except BaseException:
             for frozen in frozen_receipts.values():
                 frozen.path.unlink(missing_ok=True)
             raise
-        return CaptureResult(figures, files_written, artifacts)
+        return CaptureResult(
+            figures, files_written, artifacts, not_saved=not_saved or []
+        )
 
     def capture_environment(
         self,

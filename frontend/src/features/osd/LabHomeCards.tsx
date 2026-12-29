@@ -1,4 +1,6 @@
+import { useRef, useState } from "preact/hooks";
 import { LANG } from "../../i18n/runtime";
+import { fetchWithTimeout } from "../../lib/http";
 
 export type LabStarterTask = {
   id: string;
@@ -14,6 +16,161 @@ export type LabStarterTask = {
   prompt_en: string;
   icon: string;
 };
+
+export type LabMethodologyGuard = {
+  id?: string;
+  zh?: string;
+  en?: string;
+};
+
+export type LabResearchTemplate = {
+  id: string;
+  title_zh?: string;
+  title_en?: string;
+  summary_zh?: string;
+  summary_en?: string;
+  category?: string;
+  language?: string;
+  required_packages?: string[];
+  methodology_guards?: Array<LabMethodologyGuard | string>;
+  starter_code?: string;
+  expected_deliverables?: string[];
+};
+
+export type LabTemplatesLoader = () => Promise<
+  LabResearchTemplate[] | { templates?: LabResearchTemplate[] }
+>;
+
+const FALLBACK_METHODOLOGY_GUARDS: LabMethodologyGuard[] = [
+  {
+    id: "effect_size_ci",
+    zh: "报告效应量及 95% 置信区间（95% CI），不要只报告 p 值。",
+    en: "Report effect sizes with 95% confidence intervals (95% CI), not p-values alone.",
+  },
+  {
+    id: "association_not_causality",
+    zh: "观察性或横断面数据只能表述为关联，不能宣称因果。",
+    en: "Use association language for observational or cross-sectional data; never claim causality.",
+  },
+  {
+    id: "no_fabricated_values",
+    zh: "不得编造临床数值、样本量、基因名或参考文献；缺失信息用 TODO 标注。",
+    en: "Never fabricate clinical numbers, sample sizes, gene names, or citations; mark unknown inputs with TODO.",
+  },
+  {
+    id: "preserve_null_results",
+    zh: "保留阴性、无效或非显著结果，并如实报告局限性。",
+    en: "Preserve negative, null, and non-significant results and report limitations transparently.",
+  },
+];
+
+function guardText(guard: LabMethodologyGuard | string, isEn: boolean): string {
+  if (typeof guard === "string") return guard;
+  const value = isEn ? guard.en || guard.zh : guard.zh || guard.en;
+  return typeof value === "string" ? value : "";
+}
+
+function templateGuards(
+  template: LabResearchTemplate,
+  isEn: boolean,
+): string[] {
+  const raw = Array.isArray(template.methodology_guards)
+    ? template.methodology_guards
+    : [];
+  const guards = raw
+    .map((guard) => guardText(guard, isEn))
+    .filter((guard) => guard.trim().length > 0);
+  if (guards.length > 0) return guards;
+  return FALLBACK_METHODOLOGY_GUARDS.map((guard) => guardText(guard, isEn));
+}
+
+function templateTitle(template: LabResearchTemplate, isEn: boolean): string {
+  const title = isEn
+    ? template.title_en || template.title_zh
+    : template.title_zh || template.title_en;
+  return title || template.id;
+}
+
+function renderTemplatePrompt(
+  template: LabResearchTemplate,
+  isEn: boolean,
+): string {
+  const title = templateTitle(template, isEn);
+  const summary = isEn
+    ? template.summary_en || template.summary_zh || ""
+    : template.summary_zh || template.summary_en || "";
+  const language = template.language || "python";
+  const guards = templateGuards(template, isEn);
+  const lines = [
+    isEn
+      ? `# Research Starter Prompt: ${title}`
+      : `# 研究分析起步提示：${title}`,
+    "",
+    isEn ? "## Goal" : "## 目标",
+    summary,
+    "",
+    isEn
+      ? "## Methodology guards (mandatory)"
+      : "## 方法学护栏（必须遵守）",
+    ...guards.map((guard, index) => `${index + 1}. ${guard}`),
+    "",
+    isEn
+      ? `## Starter code (${language})`
+      : `## 起始代码（${language}）`,
+    `\`\`\`${language}`,
+    (template.starter_code || "").trimEnd(),
+    "```",
+  ];
+  return `${lines.join("\n")}\n`;
+}
+
+function normalizeTemplates(value: unknown): LabResearchTemplate[] {
+  let raw: unknown[] = [];
+  if (Array.isArray(value)) {
+    raw = value;
+  } else if (
+    value &&
+    typeof value === "object" &&
+    Array.isArray((value as { templates?: unknown }).templates)
+  ) {
+    raw = (value as { templates: unknown[] }).templates;
+  }
+  return raw.filter(
+    (item): item is LabResearchTemplate =>
+      Boolean(item) &&
+      typeof item === "object" &&
+      typeof (item as { id?: unknown }).id === "string" &&
+      (item as { id: string }).id.trim().length > 0,
+  );
+}
+
+async function fetchResearchTemplates(): Promise<{
+  templates?: LabResearchTemplate[];
+}> {
+  const response = await fetchWithTimeout("/api/v1/osd/templates", {
+    credentials: "same-origin",
+  });
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}`);
+  }
+  return (await response.json()) as { templates?: LabResearchTemplate[] };
+}
+
+type FallbackTemplateEntry = {
+  id: string;
+  title: string;
+  prompt: string;
+  preview: string;
+};
+
+function fallbackTemplateEntries(isEn: boolean): FallbackTemplateEntry[] {
+  return LAB_STARTER_TASKS.map((task) => ({
+    id: task.id,
+    title: isEn ? task.title_en : task.title_zh,
+    prompt: isEn ? task.prompt_en : task.prompt_zh,
+    preview: isEn ? task.prompt_en : task.prompt_zh,
+  }));
+}
 
 export const LAB_STARTER_TASKS: LabStarterTask[] = [
   {
@@ -117,9 +274,11 @@ export const LAB_STARTER_TASKS: LabStarterTask[] = [
 export function LabHomeCards({
   onSelectPrompt,
   lang,
+  loadTemplates,
 }: {
   onSelectPrompt: (prompt: string, id: string) => void;
   lang?: "zh" | "en";
+  loadTemplates?: LabTemplatesLoader;
 }) {
   const isEn = (lang ?? (LANG === "en" ? "en" : "zh")) === "en";
   const labels = isEn
@@ -127,15 +286,102 @@ export function LabHomeCards({
         sectionLabel: "Start a lab task",
         deliverable: "Deliverable",
         sample: "Sample input",
+        toggle: "View guards & template",
+        loading: "Loading methodology templates…",
+        guards: "Methodology guards",
+        starterCode: "Starter code preview",
+        insert: "Insert prompt",
+        picker: "Research templates",
+        fallbackNote:
+          "Template API unavailable; falling back to built-in lab starter tasks.",
+        retry: "Retry",
+        toolkit: "Research Toolkit (Offline · 0 tokens)",
       }
     : {
         sectionLabel: "实验室常用任务",
         deliverable: "交付物",
         sample: "样例输入",
+        toggle: "查看方法学守卫与模板",
+        loading: "正在加载方法学模板…",
+        guards: "方法学守卫",
+        starterCode: "起始代码预览",
+        insert: "插入提示词",
+        picker: "研究方法模板",
+        fallbackNote: "模板接口暂不可用，已回退到内置实验任务模板。",
+        retry: "重试",
+        toolkit: "科研工具箱（离线零 Token）",
       };
+
+  const [panelOpen, setPanelOpen] = useState(false);
+  const [loadingTemplates, setLoadingTemplates] = useState(false);
+  const [templates, setTemplates] = useState<LabResearchTemplate[] | null>(
+    null,
+  );
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const loadingRef = useRef(false);
+
+  // Opening the panel again after a failure tries again, like the retry button.
+  const togglePanel = () => {
+    const next = !panelOpen;
+    setPanelOpen(next);
+    if (next && (templates === null || loadFailed)) load();
+  };
+
+  const load = () => {
+    if (loadingRef.current) return;
+    loadingRef.current = true;
+    setLoadingTemplates(true);
+    const loader = loadTemplates ?? fetchResearchTemplates;
+    Promise.resolve()
+      .then(() => loader())
+      .then((result) => {
+        const normalized = normalizeTemplates(result);
+        if (normalized.length === 0) {
+          throw new Error("no research templates available");
+        }
+        setTemplates(normalized);
+        setSelectedId(normalized[0]!.id);
+        setLoadFailed(false);
+      })
+      .catch(() => {
+        setTemplates([]);
+        setLoadFailed(true);
+      })
+      .finally(() => {
+        loadingRef.current = false;
+        setLoadingTemplates(false);
+      });
+  };
+
+  const fallbackEntries = fallbackTemplateEntries(isEn);
+  const usingTemplates =
+    !loadFailed && templates !== null && templates.length > 0;
+  const activeTemplate = usingTemplates
+    ? templates!.find((item) => item.id === selectedId) ?? templates![0]!
+    : null;
+  const activeFallback = !usingTemplates
+    ? fallbackEntries.find((item) => item.id === selectedId) ??
+      fallbackEntries[0]!
+    : null;
+
+  const openToolkit = () => {
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("osd:research-toolkit", { detail: {} }));
+    }
+  };
 
   return (
     <section class="osd-home-cards-section" aria-label={labels.sectionLabel}>
+      <div class="osd-actions">
+        <button
+          type="button"
+          class="outline-btn small osd-toolkit-trigger"
+          onClick={openToolkit}
+        >
+          {labels.toolkit}
+        </button>
+      </div>
       <div class="osd-home-cards">
         {LAB_STARTER_TASKS.map((task) => {
           const title = isEn ? task.title_en : task.title_zh;
@@ -169,6 +415,129 @@ export function LabHomeCards({
             </button>
           );
         })}
+      </div>
+      <div class="osd-card">
+        <button
+          type="button"
+          class="osd-pill"
+          aria-expanded={panelOpen}
+          aria-controls="osd-research-template-panel"
+          onClick={togglePanel}
+        >
+          {labels.toggle}
+        </button>
+        {panelOpen ? (
+          <div id="osd-research-template-panel" class="osd-card">
+            {loadingTemplates && templates === null ? (
+              <p class="osd-muted" role="status">{labels.loading}</p>
+            ) : (
+              <>
+                {loadFailed ? (
+                  <p class="osd-info-note" role="status">
+                    {labels.fallbackNote}{" "}
+                    <button type="button" disabled={loadingTemplates} onClick={load}>
+                      {labels.retry}
+                    </button>
+                  </p>
+                ) : null}
+                <div
+                  class="osd-actions"
+                  role="group"
+                  aria-label={labels.picker}
+                >
+                  {usingTemplates
+                    ? templates!.map((item) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          class="osd-pill"
+                          aria-pressed={activeTemplate?.id === item.id}
+                          data-template-id={item.id}
+                          onClick={() => setSelectedId(item.id)}
+                        >
+                          {templateTitle(item, isEn)}
+                        </button>
+                      ))
+                    : fallbackEntries.map((item) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          class="osd-pill"
+                          aria-pressed={activeFallback?.id === item.id}
+                          data-template-id={item.id}
+                          onClick={() => setSelectedId(item.id)}
+                        >
+                          {item.title}
+                        </button>
+                      ))}
+                </div>
+                {activeTemplate ? (
+                  <>
+                    <p class="osd-muted">{labels.guards}</p>
+                    <ul class="osd-list" data-methodology-guards="true">
+                      {templateGuards(activeTemplate, isEn).map(
+                        (guard, index) => (
+                          <li key={`${activeTemplate.id}-guard-${index}`}>
+                            {guard}
+                          </li>
+                        ),
+                      )}
+                    </ul>
+                    <p class="osd-muted">{labels.starterCode}</p>
+                    <pre class="osd-latex-code">
+                      <code>{activeTemplate.starter_code || ""}</code>
+                    </pre>
+                    <div class="osd-actions">
+                      <button
+                        type="button"
+                        class="osd-pill"
+                        data-insert-template-id={activeTemplate.id}
+                        onClick={() =>
+                          onSelectPrompt(
+                            renderTemplatePrompt(activeTemplate, isEn),
+                            activeTemplate.id,
+                          )
+                        }
+                      >
+                        {labels.insert}
+                      </button>
+                    </div>
+                  </>
+                ) : activeFallback ? (
+                  <>
+                    <p class="osd-muted">{labels.guards}</p>
+                    <ul class="osd-list" data-methodology-guards="true">
+                      {FALLBACK_METHODOLOGY_GUARDS.map((guard, index) => (
+                        <li key={`fallback-guard-${index}`}>
+                          {guardText(guard, isEn)}
+                        </li>
+                      ))}
+                    </ul>
+                    <p class="osd-muted">{labels.starterCode}</p>
+                    <pre class="osd-latex-code">
+                      <code>{activeFallback.preview}</code>
+                    </pre>
+                    <div class="osd-actions">
+                      <button
+                        type="button"
+                        class="osd-pill"
+                        data-insert-template-id={activeFallback.id}
+                        onClick={() =>
+                          onSelectPrompt(
+                            activeFallback.prompt,
+                            activeFallback.id,
+                          )
+                        }
+                      >
+                        {labels.insert}
+                      </button>
+                    </div>
+                  </>
+                ) : null}
+              </>
+            )}
+          </div>
+        ) : null}
       </div>
     </section>
   );

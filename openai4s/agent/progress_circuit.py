@@ -48,8 +48,10 @@ SAME_ACTION_THRESHOLD = 3
 #: Remote SSH/HPC jobs polled via ``compute_result`` legitimately report
 #: ``status="running"`` across many consecutive polls before finishing. Keep a
 #: bounded ceiling so truly stuck polls still stop, without killing active jobs
-#: after 3 quick checks.
+#: after 3 quick checks. The same goes for a background cell that prints only at
+#: the end (``exec_peek``) and for children still at work (``collect_children``).
 COMPUTE_POLL_SAME_ACTION_THRESHOLD = 15
+_POLL_TOOLS = frozenset({"compute_result", "exec_peek", "collect_children"})
 _ACTIVE_COMPUTE_STATUSES = frozenset({"running", "queued", "pending", "starting"})
 MALFORMED_THRESHOLD = 2
 SIMILAR_ERROR_THRESHOLD = 2
@@ -492,7 +494,7 @@ def _is_active_compute_poll(
     """True when a batch only polls an active remote compute job."""
     if not calls or not results:
         return False
-    if not all(str(getattr(c, "name", "") or "") == "compute_result" for c in calls):
+    if not all(str(getattr(c, "name", "") or "") in _POLL_TOOLS for c in calls):
         return False
     saw_active = False
     for msg in results:
@@ -502,14 +504,20 @@ def _is_active_compute_poll(
         brace = raw.find("{")
         if brace < 0:
             return False
+        head = raw[:brace].rstrip()
+        if head.endswith("["):
+            brace = len(head) - 1  # a list of children
         try:
-            parsed = json.loads(raw[brace:])
+            # A job's status comes before its output, so text may follow.
+            parsed, _ = json.JSONDecoder().raw_decode(raw[brace:])
         except (TypeError, ValueError):
             return False
-        if not isinstance(parsed, Mapping):
-            return False
-        status = str(parsed.get("status") or "").strip().lower()
-        if status not in _ACTIVE_COMPUTE_STATUSES:
+        rows = parsed if isinstance(parsed, list) else [parsed]
+        if not any(
+            isinstance(row, Mapping)
+            and str(row.get("status") or "").strip().lower() in _ACTIVE_COMPUTE_STATUSES
+            for row in rows
+        ):
             return False
         saw_active = True
     return saw_active

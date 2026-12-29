@@ -104,10 +104,9 @@ class WebDownloadTool(Tool):
     def permission_target(self, arguments: Any) -> str:
         if not isinstance(arguments, dict):
             return ""
-        import re
+        from openai4s.tools.web_fetch import url_domain
 
-        url = str(arguments.get("url") or "")
-        return re.sub(r"^https?://(www\.)?", "", url).split("/")[0]
+        return url_domain(arguments.get("url"))
 
     def execute(self, workspace: WorkspaceToolContext, arguments: dict) -> dict:
         from openai4s import egress, webtools

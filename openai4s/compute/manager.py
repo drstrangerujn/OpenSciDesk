@@ -52,6 +52,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -239,6 +240,27 @@ def _safe_alias(value: str) -> str:
             "invalid_request",
         )
     return text
+
+
+#: Names in the job's work directory that `wrapper.sh.tmpl` runs, sources,
+#: writes or removes before the command starts.
+_RESERVED_STAGE_NAMES = frozenset(
+    {
+        "_openai4s_wrapper.sh",
+        "run.sh",
+        "out",
+        "out.tar.gz",
+        "out.tar.gz.tmp",
+        "stdout.log",
+        "stderr.log",
+        ".job_env",
+        ".phase",
+        ".phase.tmp",
+        ".deadline_fired",
+        ".deadline_termed",
+        ".job_timeout_fired",
+    }
+)
 
 
 def _safe_stage_name(value: str, *, label: str) -> str:
@@ -557,7 +579,7 @@ def _parse_ssh_submit_ack(stdout: str) -> tuple[str, str]:
     return "", ""
 
 
-def _ssh_cancel_script(pgid: str, pid: str = "") -> str:
+def _ssh_cancel_script(pgid: str, pid: str = "", workdir: str = "") -> str:
     """TERM the job's process group, escalate to KILL, then confirm.
 
     Four things this replaces, all of which let a cancel report success over a
@@ -579,11 +601,24 @@ def _ssh_cancel_script(pgid: str, pid: str = "") -> str:
     ``pid`` is the job's own process, signalled alongside the group as a belt:
     if the group turned out to be shared or stale, the leader still dies, and
     the confirmation below checks both.
+
+    ``workdir`` lets the host notice that the job already ended and its pid was
+    given to an unrelated process, which must not be signalled.
     """
     group = shlex.quote(str(pgid))
     leader = shlex.quote(str(pid or ""))
+    # The wrapper exits right after it writes .rc; the pause covers that moment.
+    # A pid is never reused while its group has members, so what the job itself
+    # left running is still reached below.
+    reused = (
+        f'if [ -f {workdir}/.rc ] && [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; '
+        f'then sleep 1; kill -0 "$pid" 2>/dev/null && exit 0; fi; '
+        if workdir
+        else ""
+    )
     return (
         f"pgid={group}; pid={leader}; "
+        f"{reused}"
         # A job submitted before the pgid was recorded still has one; ask the
         # host for it rather than falling back to signalling the pid as if it
         # were a group. If the process is already gone `ps` says nothing, and
@@ -1079,6 +1114,12 @@ class ComputeManager:
         # one-hour sandbox created forty minutes ago has twenty minutes, not
         # another hour. Only an absolute deadline can express that.
         self._sandbox_deadlines: dict[str, float] = {}
+        # The job each sandbox was last handed to. A submit empties the
+        # sandbox's work directory, so the next one has to wait for this job.
+        self._sandbox_jobs: dict[str, str] = {}
+        # Providers with a submit under way. Creating a sandbox takes minutes,
+        # and until it is done nothing else shows that one is on its way.
+        self._submitting: set[str] = set()
         self._lock = threading.RLock()
         self._limit: int | None = None
         # Harvest into the *session workspace*, which is what both the docs
@@ -2132,12 +2173,21 @@ class ComputeManager:
         proc = subprocess.Popen(
             argv, stdin=subprocess.PIPE, env=env, start_new_session=True
         )
-        proc.stdin.write((json.dumps({"op": "auth", **creds}) + "\n").encode("utf-8"))
-        proc.stdin.close()
+        try:
+            with proc.stdin as pipe:
+                pipe.write((json.dumps({"op": "auth", **creds}) + "\n").encode("utf-8"))
+        except BrokenPipeError:
+            pass  # It died first. Its exit code and missing reply say so below.
         try:
             proc.wait(timeout=deadline)
         except subprocess.TimeoutExpired:
-            proc.kill()
+            # The helper leads its own session, so its group is everything it
+            # started. Killing only the leader left a provider's command-line
+            # tool running, and still creating or billing.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (OSError, AttributeError):
+                proc.kill()
             try:
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
@@ -2277,13 +2327,91 @@ class ComputeManager:
             dst = _safe_stage_name(
                 inp.get("dst_filename") or Path(src).name, label="input dst_filename"
             )
+            if dst in _RESERVED_STAGE_NAMES:
+                raise ComputeError(
+                    f"input dst_filename {dst!r} is used by the job itself; "
+                    "give the input another dst_filename",
+                    "invalid_request",
+                )
+            if (work / dst).exists():
+                raise ComputeError(
+                    f"two inputs would both be staged as {dst!r}; "
+                    "give one of them another dst_filename",
+                    "invalid_request",
+                )
             shutil.copy2(src_path, work / dst)
         tgz = stage / "in.tar.gz"
         with tarfile.open(tgz, "w:gz") as tf:
             tf.add(work, arcname=".")
         return tgz
 
+    def _forget_sandbox(self, pid: str, sandbox_id: str | None) -> None:
+        """Stop offering a sandbox that is gone, so the next submit makes one."""
+        with self._lock:
+            if sandbox_id and self._sandboxes.get(pid) == sandbox_id:
+                self._sandboxes.pop(pid)
+                self._sandbox_deadlines.pop(pid, None)
+
+    @contextmanager
+    def _submit_slot(self, pid: str):
+        """Hold the provider's one warm sandbox for one submit at a time.
+
+        Two submits at once both saw an idle sandbox (or none) and then wiped
+        each other's work, or left a second sandbox running unused.
+        """
+        with self._lock:
+            if pid in self._submitting:
+                raise ComputeError(
+                    f"another submit to byoc:{pid} is still under way; submit "
+                    f"again once it has returned",
+                    "sandbox_busy",
+                    indeterminate=False,
+                )
+            deadline = self._sandbox_deadlines.get(pid)
+            if deadline is not None and time.time() >= deadline:
+                self._forget_sandbox(pid, self._sandboxes.get(pid))
+            self._refuse_busy_sandbox(pid)
+            self._submitting.add(pid)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._submitting.discard(pid)
+
+    def _refuse_busy_sandbox(self, pid: str) -> None:
+        """Refuse a submit that would wipe the work of a job still running.
+
+        Both jobs would then report the second one's outputs as their own.
+        """
+        with self._lock:
+            busy = self._sandbox_jobs.get(self._sandboxes.get(pid) or "")
+            if busy is None:
+                return
+            job = self._jobs.get(busy)
+            # Not tracked yet means that its submit is still under way.
+            if job is not None and not states.is_live(job.get("status")):
+                return
+        raise ComputeError(
+            f"the byoc:{pid} sandbox is still held by job {busy}, and a new "
+            f"submit would erase its work. Poll that job with .result() until "
+            f"it is terminal, or .cancel() it, then submit again",
+            "sandbox_busy",
+            indeterminate=False,
+        )
+
     def _submit_byoc(
+        self,
+        pid: str,
+        kw: dict,
+        *,
+        trusted_version_paths: dict[str, str] | None = None,
+    ) -> dict:
+        with self._submit_slot(pid):
+            return self._submit_byoc_held(
+                pid, kw, trusted_version_paths=trusted_version_paths
+            )
+
+    def _submit_byoc_held(
         self,
         pid: str,
         kw: dict,
@@ -2354,7 +2482,18 @@ class ComputeManager:
                 }
                 if deadline:
                     submit_req["sandbox_deadline_epoch"] = int(deadline)
-                self._run_helper(prov, "submit", submit_req, creds, stage)
+                self._sandbox_jobs[sid] = job_id
+                try:
+                    self._run_helper(prov, "submit", submit_req, creds, stage)
+                except ComputeError as exc:
+                    if exc.error_kind not in ("transient", *_INDETERMINATE_KINDS):
+                        # The helper says the job did not start.
+                        self._sandbox_jobs.pop(sid, None)
+                    if exc.error_kind in ("not_found", "ownership_mismatch"):
+                        # Expired or removed at the provider: it can no longer
+                        # name its owner. Offering it again fails every time.
+                        self._forget_sandbox(pid, sid)
+                    raise
         except BaseException as exc:
             # Without this the row stays at `staging` forever: no terminal
             # state, no event, and -- worse -- a sandbox the provider may
@@ -2939,12 +3078,16 @@ class ComputeManager:
         # writes .rc *before* it exits: a live pid is authoritatively running,
         # and a dead pid means .rc is already durable if it will ever be. The
         # reverse order would race a just-finished job into `unknown`.
+        # The one exception is a live pid with an .rc beside it: writing .rc is
+        # the wrapper's last act, so the host has since given that pid to an
+        # unrelated process and it says nothing about this job.
         # The `.timeout` marker rides back with the exit code: the wrapper
         # writes it only when the deadline it was given is what ended the run,
         # so the host never has to infer a walltime kill from the number 124 —
         # which a command is free to exit with on its own, deadline or not.
         probe = (
-            f"if kill -0 {shlex.quote(pid)} 2>/dev/null; then echo RUNNING; "
+            f"if [ ! -f {workdir}/.rc ] && "
+            f"kill -0 {shlex.quote(pid)} 2>/dev/null; then echo RUNNING; "
             f"elif [ -f {workdir}/.rc ]; then "
             f'printf "RC %s %s\\n" "$(cat {workdir}/.rc)" '
             f'"$([ -f {workdir}/.timeout ] && echo TIMEOUT || echo -)"; '
@@ -3502,7 +3645,10 @@ class ComputeManager:
             )
         try:
             proc = _run_capped(
-                self._ssh_argv(job["alias"], _ssh_cancel_script(pgid, pid)),
+                self._ssh_argv(
+                    job["alias"],
+                    _ssh_cancel_script(pgid, pid, str(job.get("workdir") or "")),
+                ),
                 timeout=self._CANCEL_TIMEOUT_S,
             )
         except (subprocess.TimeoutExpired, OSError) as e:
@@ -3635,6 +3781,11 @@ class ComputeManager:
                         indeterminate=True,
                     )
                 self._terminate_sandbox(rest, sandbox_id)
+                with self._lock:
+                    # Gone, so the next submit needs a new one.
+                    if self._sandboxes.get(rest) == sandbox_id:
+                        self._sandboxes.pop(rest)
+                        self._sandbox_deadlines.pop(rest, None)
         except ComputeError as error:
             # Every terminate failure is an unconfirmed stop, a provider's
             # `not_found` for a sandbox this side still holds included: that

@@ -28,6 +28,7 @@ from openai4s.execution.watchdog import (
 )
 from openai4s.kernel import KernelLease, KernelSupervisor
 from openai4s.server.artifacts import ArtifactOperationError, artifact_receipt_map
+from openai4s.server.errors import record_diagnostic
 
 NOTEBOOK_DIVIDER = "----- output -----"
 LIVE_CELL_OUTPUT_CHARS = 1_000_000
@@ -43,6 +44,17 @@ def _bounded_live_output(value: Any) -> str:
     if len(text) <= LIVE_CELL_OUTPUT_CHARS:
         return text
     return text[:LIVE_CELL_OUTPUT_CHARS] + LIVE_OUTPUT_TRUNCATION
+
+
+def _with_unsaved_note(result: dict[str, Any], names: list[str]) -> str:
+    """The Cell's stderr plus one line on the files that were not saved."""
+
+    shown = ", ".join(names[:10]) + (", ..." if len(names) > 10 else "")
+    note = (
+        f"[openai4s] No version was saved of: {shown}. The file could not be read "
+        "or changed while it was copied."
+    )
+    return "\n".join(part for part in (result.get("stderr"), note) if part)
 
 
 def _runtime_files_read(result: dict[str, Any]) -> list[str]:
@@ -562,6 +574,9 @@ class CellExecutionService:
                 exc, surface="cell:worker", error_code=code
             )
             failed_result = _error_result(cell_id, _worker_failure_text(exc, public))
+            capture = self._capture_after_failure(
+                session, request, emit, index, cell_id, before, exc, title, kernel_id
+            )
             try:
                 # A worker/protocol failure is still an immutable Cell
                 # transaction.  Persist its source and terminal observation so
@@ -573,7 +588,7 @@ class CellExecutionService:
                     index,
                     kernel_id,
                     failed_result,
-                    CaptureResult(),
+                    capture,
                 )
             except BaseException as record_exc:
                 self._finish_attempt(attempt_id, "record_failed", record_exc)
@@ -592,7 +607,7 @@ class CellExecutionService:
                     cell_id,
                     kernel_id,
                     failed_result,
-                    CaptureResult(),
+                    capture,
                     generation_id,
                 )
             raise
@@ -628,6 +643,8 @@ class CellExecutionService:
                 artifact_receipts,
             )
             capture.files_read = _runtime_files_read(result)
+            if capture.not_saved:
+                result["stderr"] = _with_unsaved_note(result, capture.not_saved)
             if attempt_id is not None:
                 self.ports.mark_attempt_capture(attempt_id)
             if capture.artifacts and request.stream:
@@ -688,6 +705,40 @@ class CellExecutionService:
             state_revision=index,
             generation_id=generation_id,
         )
+
+    def _capture_after_failure(
+        self,
+        session: CellSession,
+        request: CellRequest,
+        emit: EventSink,
+        index: int,
+        cell_id: str,
+        before: Any,
+        failure: BaseException,
+        title: str,
+        kernel_id: str,
+    ) -> CaptureResult:
+        """The files a timed-out or crashed Cell left behind.
+
+        The next Cell compares against a snapshot that already holds them, so
+        this is their only chance to become Artifacts. Skipped while the Cell
+        may still be running: its files are then still being written.
+        """
+
+        if isinstance(failure, (KernelNotResetTimeout, KernelNotResetCancellation)):
+            return CaptureResult()
+        capture = CaptureResult()
+        try:
+            capture = self.ports.capture(
+                session, index, cell_id, before, emit, request.language, []
+            )
+            if capture.artifacts and request.stream:
+                self.ports.emit_artifact_step(
+                    session, title, capture.artifacts, emit, kernel_id, request.language
+                )
+        except Exception as error:  # noqa: BLE001 - the Cell's own failure wins
+            record_diagnostic(error, surface="cell:capture_after_failure")
+        return capture
 
     def _start_stream(
         self,

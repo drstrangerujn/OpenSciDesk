@@ -18,6 +18,7 @@ import {
   kernelFilter,
 } from "../../stores/notebook";
 import { currentId } from "../../stores/session";
+import { running } from "../../stores/stream";
 import { executionQueue } from "../../stores/timeline";
 import { activeTab, dock } from "../../stores/ui";
 import { openAside } from "../aside/state";
@@ -65,8 +66,10 @@ import {
   followLiveOutput,
   measureNotebookFollow,
   nbRender,
+  notebookOnScreen,
   setNotebookRenderImpl,
 } from "./scroll";
+import { PENDING_CELL_PX, nextMountLimit, watchPendingCells } from "./mount";
 import { bytes } from "../artifacts/api";
 import { filesT } from "../artifacts/copy";
 import { GridRevealImage } from "../artifacts/image-reveal";
@@ -466,20 +469,34 @@ function TableMount({ fname, cell }: { fname: string; cell: NotebookCell }) {
 
 const MemoCellView = memo(CellView);
 
-/** Paints the entries it is handed (the reading gate's list), never the cell stores. */
-export function CellList({ entries }: { entries: NotebookCell[] }) {
+function shownEntries(entries: NotebookCell[]): NotebookCell[] {
   const filter = kernelFilter.value;
-  const shown = filter
-    ? entries.filter((e) => (e.kernel_id || "python") === filter)
-    : entries;
+  return filter ? entries.filter((e) => (e.kernel_id || "python") === filter) : entries;
+}
+
+/**
+ * Paints the entries it is handed (the reading gate's list), never the cell
+ * stores. While the mount is progressive (mount.ts), `limit` cells are real
+ * and one empty block holds the place of the rest.
+ */
+export function CellList({ entries, limit = Infinity }: { entries: NotebookCell[]; limit?: number }) {
+  const shown = shownEntries(entries);
   if (!shown.length) return <div class="dock-empty">{t("nb.empty")}</div>;
-  return (
-    <>
-      {shown.map((cell) => (
-        <MemoCellView key={nbCellKey(cell)} cell={cell} />
-      ))}
-    </>
-  );
+  const pending = Math.max(0, shown.length - limit);
+  const list = (pending ? shown.slice(0, limit) : shown).map((cell) => (
+    <MemoCellView key={nbCellKey(cell)} cell={cell} />
+  ));
+  if (pending) {
+    list.push(
+      <div
+        key="notebook-pending"
+        class="notebook-pending"
+        aria-hidden="true"
+        style={{ height: pending * PENDING_CELL_PX + "px" }}
+      />,
+    );
+  }
+  return <>{list}</>;
 }
 
 function toggleExecutedCodeLocal(): void {
@@ -820,7 +837,7 @@ function KernelSync({ envs }: { envs: boolean }) {
   return null;
 }
 
-export function NotebookDock({ entries }: { entries: NotebookCell[] }) {
+export function NotebookDock({ entries, limit }: { entries: NotebookCell[]; limit?: number }) {
   const execOpen = !!(execSources.value && (execSources.value as { open?: boolean }).open);
   const repl = replEnabled.value;
   return (
@@ -831,7 +848,7 @@ export function NotebookDock({ entries }: { entries: NotebookCell[] }) {
         <ExecutedCodeSlot />
       ) : (
         <>
-          <CellList entries={entries} />
+          <CellList entries={entries} limit={limit} />
           <OwnerChips />
           {repl ? <ReplPanel /> : <StatusStrip />}
         </>
@@ -852,8 +869,30 @@ export function renderNotebook(): void {
   const body = nb.parentElement as unknown as ScrollBox | null;
   const follow = measureNotebookFollow(body);
   bindNotebookScroll(body);
-  render(<NotebookDock entries={notebookViewEntries()} />, nb);
+  paintNotebook(nb, body, follow);
   followLiveOutput(body, follow);
+}
+
+function paintNotebook(nb: HTMLElement, body: ScrollBox | null, follow: boolean): void {
+  const entries = notebookViewEntries();
+  const frameId = currentId.value || null;
+  const limit = nextMountLimit({
+    frameId,
+    total: shownEntries(entries).length,
+    scrolled: !body || body.scrollTop > 0,
+    following: running.value && follow,
+    repaint: () => {
+      // The executed-code view, another tab and another session each own the
+      // pane now; the render that brings this list back resumes the mount.
+      const execOpen = !!(execSources.value && (execSources.value as { open?: boolean }).open);
+      if (execOpen || !notebookOnScreen() || (currentId.value || null) !== frameId) return;
+      paintNotebook(nb, body, false);
+    },
+  });
+  if (limit === Infinity) nb.removeAttribute?.("aria-busy");
+  else nb.setAttribute?.("aria-busy", "true");
+  watchPendingCells(body, limit !== Infinity);
+  render(<NotebookDock entries={entries} limit={limit} />, nb);
 }
 
 setNotebookRenderImpl(renderNotebook);

@@ -1,15 +1,16 @@
 import { signal } from "@preact/signals";
-import { useEffect } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { LANG } from "../../i18n/runtime";
 import { openCustomize } from "../customize";
 import { customizeExpertMode } from "../customize/state";
 import { showToast } from "../chrome/toast";
 import { asyncReviewEnabled } from "../../stores/capabilities";
 import { currentId } from "../../stores/session";
+import { running } from "../../stores/stream";
 import { osd, type ModelProfile, type ModelSlots, type ReviewMode, type SessionSpecialistPayload, type SlotResponse } from "./api";
 import { plainCopy } from "./plain-copy";
 import { useRead } from "./ui";
-import { UsagePill } from "./UsagePanel";
+import { UsagePill, type SessionUsagePayload } from "./UsagePanel";
 
 /** Labels resolve through plainCopy at call time, so a language switch repaints them. */
 export function reviewModeLabels(): Record<ReviewMode, string> {
@@ -335,40 +336,70 @@ export function SpecialistPill() {
   );
 }
 
+async function loadSessionUsage(sessionId: string): Promise<SessionUsagePayload> {
+  const payload = await osd.usage.session(sessionId);
+  if (payload && typeof payload.total_tokens === "number") return payload;
+  return {
+    session_id: sessionId,
+    input_tokens: 0,
+    cached_tokens: 0,
+    output_tokens: 0,
+    total_tokens: 0,
+    event_count: 0,
+    estimated_cost_usd: null,
+    unpriced_tokens: 0,
+    by_model: {},
+    by_role: {},
+    by_billing_mode: {},
+    daily_series: [],
+  };
+}
+
+/** Goes up when a turn ends and when a background review of `sessionId` reports. */
+function useUsageRevision(sessionId: string | null | undefined): number {
+  const [revision, setRevision] = useState(0);
+  const busy = running.value;
+  const wasBusy = useRef(busy);
+  useEffect(() => {
+    if (wasBusy.current && !busy) setRevision((value) => value + 1);
+    wasBusy.current = busy;
+  }, [busy]);
+  useEffect(() => {
+    if (!sessionId) return;
+    const onReview = (event: Event) => {
+      const detail = (event as CustomEvent<Record<string, unknown> | undefined>).detail;
+      if ((detail?.session_id ?? detail?.root_frame_id) === sessionId) {
+        setRevision((value) => value + 1);
+      }
+    };
+    window.addEventListener("osd:review-updated", onReview);
+    return () => window.removeEventListener("osd:review-updated", onReview);
+  }, [sessionId]);
+  return revision;
+}
+
 export function DualSlotBar() {
   const expert = customizeExpertMode.value;
   const slots = useSlots();
   const sessionId = currentId.value;
+  const usageRevision = useUsageRevision(sessionId);
   const reviewerConfigured = Boolean(slots.data?.slots.reviewer_profile_id || slots.data?.reviewer);
-  if (!expert && !reviewerConfigured) return null;
+  const showReviewControls = expert || reviewerConfigured;
+  if (!showReviewControls && !sessionId) return null;
   return (
     <div class="osd osd-dual-slot" onClick={(event) => event.stopPropagation()}>
-      <SpecialistPill />
-      <FastReviewPillContent slots={slots} />
-      <AsyncReviewPill />
+      {showReviewControls ? (
+        <>
+          <SpecialistPill />
+          <FastReviewPillContent slots={slots} />
+          <AsyncReviewPill />
+        </>
+      ) : null}
       {sessionId ? (
         <UsagePill
           sessionId={sessionId}
-          loadSession={async (sid) => {
-            const payload = await osd.usage.session(sid);
-            if (!payload || typeof payload.total_tokens !== "number") {
-              return {
-                session_id: sid,
-                input_tokens: 0,
-                cached_tokens: 0,
-                output_tokens: 0,
-                total_tokens: 0,
-                event_count: 0,
-                estimated_cost_usd: null,
-                unpriced_tokens: 0,
-                by_model: {},
-                by_role: {},
-                by_billing_mode: {},
-                daily_series: [],
-              };
-            }
-            return payload;
-          }}
+          loadSession={loadSessionUsage}
+          refreshKey={usageRevision}
           onOpenPanel={() => {
             if (typeof window !== "undefined") {
               window.dispatchEvent(new CustomEvent("osd:overlay", { detail: "usage" }));

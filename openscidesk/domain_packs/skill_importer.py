@@ -35,6 +35,7 @@ USER_SKILLS_DIR_NAME = "user-skills"
 
 _MAX_ENTRY_BYTES = 64 * 1024 * 1024
 _MAX_TOTAL_BYTES = 256 * 1024 * 1024
+_MAX_MANIFEST_BYTES = 1024 * 1024
 _MAX_TAR_MEMBERS = 10_000
 _MAX_SKILLS_PER_ARCHIVE = 256
 _MAX_TAR_BYTES = _MAX_TOTAL_BYTES + 16 * 1024 * 1024
@@ -245,6 +246,10 @@ def _scan_zip_found(path: Path, origin_label: str) -> list[FoundSkill]:
             parts = PurePosixPath(rel).parts
             if parts[-1] != SKILL_FILE_NAME:
                 continue
+            if info.file_size > _MAX_MANIFEST_BYTES:
+                raise ValueError(f"{SKILL_FILE_NAME} is too large: {info.filename!r}")
+            if len(found) >= _MAX_SKILLS_PER_ARCHIVE:
+                raise ValueError("zip archive contains too many skills")
             prefix = "/".join(parts[:-1])
             text = zf.read(info).decode("utf-8", errors="replace")
             meta = parse_skill_md(text)

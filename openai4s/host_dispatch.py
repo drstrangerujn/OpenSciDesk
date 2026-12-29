@@ -70,6 +70,7 @@ from openai4s.tools.registry import (
     format_tool_result,
     get_tool_by_host_method,
 )
+from openai4s.tools.web_fetch import url_domain as _url_domain
 
 
 class _HeadlessArtifactWriterCoordinator:
@@ -151,7 +152,7 @@ def _full_json_text(v: Any) -> str:
 
 
 def _domain(url: str) -> str:
-    return re.sub(r"^https?://(www\.)?", "", url or "").split("/")[0]
+    return _url_domain(url)
 
 
 def _configured_bash_allowed_roots() -> list[str]:

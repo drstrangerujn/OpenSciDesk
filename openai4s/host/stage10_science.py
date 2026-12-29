@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import stat
 import threading
 import time
@@ -225,9 +226,7 @@ def _ncbi(params: Mapping[str, Any]) -> str:
     query = dict(params)
     query.setdefault("tool", "openai4s")
     query.setdefault("retmode", "json")
-    api_key = _ncbi_api_key()
-    if api_key:
-        query.setdefault("api_key", api_key)
+    # Without the key: this URL is shown to the model and saved with results.
     return f"{_NCBI}/{query.pop('op')}?{urllib.parse.urlencode(query)}"
 
 
@@ -273,6 +272,42 @@ def _retry_after_seconds(error: BaseException, fallback: float) -> float:
     except (TypeError, ValueError):
         parsed = fallback
     return max(0.0, min(parsed, 4.0))
+
+
+_DOI_PREFIX = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE)
+
+
+def _normalize_doi(value: Any) -> str:
+    """Normalize a DOI string while preserving balanced parentheses."""
+
+    text = _string(value)
+    if not text:
+        return ""
+    text = _DOI_PREFIX.sub("", text).rstrip(".,;: \t\r\n")
+    balance = text.count("(") - text.count(")")
+    while balance < 0 and text.endswith(")"):
+        text = text[:-1].rstrip(".,;: \t\r\n")
+        balance += 1
+    return text.lower()
+
+
+def _clinvar_classification(row: Mapping[str, Any]) -> tuple[str, str]:
+    """Extract (clinical_significance, review_status) without dict reprs."""
+
+    significance = ""
+    review_status = _string(row.get("review_status"))
+    for key in ("clinical_significance", "germline_classification"):
+        raw = row.get(key)
+        if isinstance(raw, Mapping):
+            if not significance:
+                significance = _string(raw.get("description") or raw.get("value"))
+            if not review_status:
+                review_status = _string(raw.get("review_status"))
+        elif raw is not None and not significance:
+            text = _string(raw)
+            if text:
+                significance = text
+    return significance, review_status
 
 
 def search_clinvar(
@@ -325,6 +360,7 @@ def search_clinvar(
         if not accession:
             continue
         title = _string(row.get("title") or row.get("variation_set_name") or accession)
+        clinical_significance, review_status = _clinvar_classification(row)
         records.append(
             _record(
                 accession,
@@ -335,11 +371,8 @@ def search_clinvar(
                     "uid": uid,
                     "accession": accession,
                     "gene": _string(row.get("genes") or row.get("gene_sort")),
-                    "clinical_significance": _string(
-                        row.get("clinical_significance")
-                        or row.get("germline_classification")
-                    ),
-                    "review_status": _string(row.get("review_status")),
+                    "clinical_significance": clinical_significance,
+                    "review_status": review_status,
                 },
             )
         )
@@ -428,8 +461,8 @@ def search_pubmed(
                     "pmid": pmid,
                     "journal": _string(row.get("fulljournalname") or row.get("source")),
                     "pubdate": _string(row.get("pubdate")),
-                    "doi": article_ids.get("doi") or _string(
-                        (row.get("elocationid") or "").replace("doi: ", "")
+                    "doi": _normalize_doi(
+                        article_ids.get("doi") or row.get("elocationid")
                     ),
                     "pmcid": article_ids.get("pmc"),
                     "authors": authors,
@@ -520,6 +553,9 @@ def _json(service: Any, url: str, timeout: float) -> Any:
     """
     from openai4s.host.science import ScienceConnectorService
 
+    api_key = _ncbi_api_key()
+    if api_key and url.startswith(_NCBI):
+        url += "&" + urllib.parse.urlencode({"api_key": api_key})
     is_live = getattr(service, "_fetch", None) == ScienceConnectorService._default_fetch
     delays = _NCBI_RETRY_DELAYS if is_live else ()
     for attempt in range(len(delays) + 1):

@@ -17,6 +17,7 @@ import { addOpenTab, setActiveTab } from "../artifacts/ui";
 import type { ArtifactRow } from "../artifacts/types";
 import { renderMd } from "../md/render";
 import { iconEl, notebookExportLink } from "../notebook/chrome";
+import { completeNotebookMount } from "../notebook/mount";
 import { cellNode, renderNotebook } from "../notebook/Notebook";
 import type { NotebookCell } from "../notebook/types";
 import { publicText } from "../scrub/scrub";
@@ -434,6 +435,7 @@ function recordedCodeLink(a: ArtifactRow, producer: Record<string, unknown> | nu
     kernelFilter.value = null;
     setActiveTab("notebook");
     renderNotebook();
+    completeNotebookMount();
     requestAnimationFrame(() => {
       if (!valid() || navigation !== _openGen.value) return;
       const root = document.getElementById("dock-notebook");

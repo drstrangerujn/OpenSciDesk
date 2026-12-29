@@ -47,6 +47,18 @@ _ERROR_LINE_TOKENS = (
 # helper; it is NEVER written into the script template itself.
 _ASKPASS_TEMPLATE = "#!/bin/sh\nprintf '%s\\n' \"$OSD_SSH_ONETIME_PASS\"\n"
 
+# With a jump host, ssh starts a second ssh that inherits this environment and
+# may ask the same helper for the *jump host's* password.  Answer only prompts
+# that OpenSSH itself labels with the target login.
+_JUMP_ASKPASS_TEMPLATE = (
+    "#!/bin/sh\n"
+    'case "$1" in\n'
+    "  \"$OSD_SSH_TARGET's password:\"*|\"($OSD_SSH_TARGET) \"*) ;;\n"
+    "  *) exit 1 ;;\n"
+    "esac\n"
+    "printf '%s\\n' \"$OSD_SSH_ONETIME_PASS\"\n"
+)
+
 # Public key arrives over stdin, so the line is never interpolated into argv or
 # a remote shell command. Appending is idempotent and only touches the managed
 # user's own ~/.ssh/authorized_keys with strict permissions.
@@ -60,6 +72,10 @@ _REMOTE_APPEND_COMMAND = (
     "IFS= read -r KEY\n"
     '[ -n "$KEY" ] || { printf "%s\\n" "OSD_SSH_EMPTY_KEY" >&2; exit 2; }\n'
     'if ! grep -Fqx -- "$KEY" "$HOME/.ssh/authorized_keys"; then\n'
+    # A last line without a newline would otherwise swallow the new key.
+    '  if [ -n "$(tail -c 1 "$HOME/.ssh/authorized_keys")" ]; then\n'
+    "    printf '\\n' >> \"$HOME/.ssh/authorized_keys\"\n"
+    "  fi\n"
     "  printf '%s\\n' \"$KEY\" >> \"$HOME/.ssh/authorized_keys\"\n"
     "fi\n"
     'printf "%s\\n" "OSD_SSH_KEY_DEPLOYED"\n'
@@ -90,6 +106,20 @@ def _resolve_runner(runner: Callable | None) -> Callable:
     if runner is None or runner is _DEFAULT_RUNNER:
         return subprocess.run
     return runner
+
+
+def _timeouts(timeout: Any, total_timeout: Any, extra: int) -> tuple[int, int]:
+    """Seconds to reach the server, and seconds for the whole ssh command.
+
+    Logging in and running the remote command take time after the connection
+    stands. With one shared limit a slow network used up all of it.
+    """
+    try:
+        connect = max(1, int(timeout))
+        total = connect + extra if total_timeout is None else int(total_timeout)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Timeout must be a positive number of seconds.") from exc
+    return connect, max(connect, total)
 
 
 def _scrub_password(text: Any, password: str) -> str:
@@ -148,6 +178,7 @@ def deploy_ssh_key_with_onetime_password(
     ssh_dir: Path | str | None = None,
     timeout: int = 20,
     runner: Callable = subprocess.run,
+    total_timeout: int | None = None,
 ) -> dict[str, Any]:
     """Deploy the local public key once using a one-time password at runtime.
 
@@ -155,6 +186,9 @@ def deploy_ssh_key_with_onetime_password(
     short-lived askpass helper. It is never persisted, echoed in errors, or
     returned. On a successful key deployment the managed SSH config alias is
     saved and passwordless login is verified.
+
+    ``timeout`` limits the connection, ``total_timeout`` (default 15 seconds
+    more) the login and the remote command as well.
     """
 
     clean_alias = validate_alias(alias)
@@ -163,10 +197,7 @@ def deploy_ssh_key_with_onetime_password(
     clean_port = validate_port(port)
     clean_jump = validate_proxy_jump(proxy_jump)
     secret = _validate_password(password)
-    try:
-        timeout_s = max(1, int(timeout))
-    except (TypeError, ValueError) as exc:
-        raise ValueError("Timeout must be a positive number of seconds.") from exc
+    timeout_s, total_s = _timeouts(timeout, total_timeout, 15)
 
     key_info = read_or_create_ssh_key(ssh_dir=ssh_dir, create=True)
     if not key_info.get("has_key") or not key_info.get("public_key"):
@@ -180,7 +211,9 @@ def deploy_ssh_key_with_onetime_password(
         if os.name == "posix":
             os.chmod(tmp_dir, 0o700)
         askpass_path = Path(tmp_dir) / "askpass.sh"
-        askpass_path.write_text(_ASKPASS_TEMPLATE, encoding="utf-8")
+        askpass_path.write_text(
+            _JUMP_ASKPASS_TEMPLATE if clean_jump else _ASKPASS_TEMPLATE, encoding="utf-8"
+        )
         if os.name == "posix":
             os.chmod(askpass_path, 0o700)
 
@@ -208,6 +241,7 @@ def deploy_ssh_key_with_onetime_password(
         env["SSH_ASKPASS_REQUIRE"] = "force"
         env["DISPLAY"] = "none"
         env["OSD_SSH_ONETIME_PASS"] = secret
+        env["OSD_SSH_TARGET"] = f"{clean_user}@{clean_host.lower()}"
 
         try:
             proc = _resolve_runner(runner)(
@@ -216,7 +250,7 @@ def deploy_ssh_key_with_onetime_password(
                 capture_output=True,
                 text=True,
                 check=False,
-                timeout=timeout_s,
+                timeout=total_s,
                 env=env,
             )
         except Exception as exc:
@@ -601,14 +635,16 @@ def probe_remote_research_env(
     ssh_dir: Path | str | None = None,
     timeout: int = 15,
     runner: Callable = subprocess.run,
+    total_timeout: int | None = None,
 ) -> dict[str, Any]:
-    """Run one read-only SSH probe and return parsed research environment info."""
+    """Run one read-only SSH probe and return parsed research environment info.
+
+    ``timeout`` limits the connection, ``total_timeout`` (default 30 seconds
+    more, for ``conda env list`` on a cold network disk) the whole probe.
+    """
 
     clean_alias = validate_alias(alias)
-    try:
-        timeout_s = max(1, int(timeout))
-    except (TypeError, ValueError) as exc:
-        raise ValueError("Timeout must be a positive number of seconds.") from exc
+    timeout_s, total_s = _timeouts(timeout, total_timeout, 30)
 
     ssh_bin = shutil.which("ssh")
     if not ssh_bin:
@@ -642,7 +678,7 @@ def probe_remote_research_env(
             capture_output=True,
             text=True,
             check=False,
-            timeout=timeout_s,
+            timeout=total_s,
         )
     except subprocess.TimeoutExpired:
         return {
@@ -650,7 +686,7 @@ def probe_remote_research_env(
             "ok": False,
             "alias": clean_alias,
             "error_code": "timeout",
-            "error": f"SSH probe timed out after {timeout_s}s",
+            "error": f"SSH probe timed out after {total_s}s",
         }
     except Exception as exc:
         return {

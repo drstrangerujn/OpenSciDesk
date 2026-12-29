@@ -36,6 +36,15 @@ from openai4s.observability import carry_context
 MAX_PEEK_CHARS = 1_000_000
 _TRUNCATION_MARKER = f"\n...(truncated at {MAX_PEEK_CHARS} characters)"
 
+#: Output that finished jobs may keep in memory together. Beyond it the oldest
+#: ones give theirs up; without a limit a long session kept all of it.
+MAX_FINISHED_CHARS = 8_000_000
+#: What such a job keeps when it has no durable receipt to read back.
+RELEASED_HEAD_CHARS = 4_000
+_RELEASED_MARKER = (
+    f"\n...(only the first {RELEASED_HEAD_CHARS} characters were kept in memory)"
+)
+
 #: Process-wide exec ids whose worker this process still owns. Slot claim
 #: inserts; publishing a terminal state, or failing the launch, removes.
 #: A non-terminal receipt whose id is absent reads as ``outcome_unknown``.
@@ -99,6 +108,8 @@ class _BackgroundJob:
         "_lifetime",
         "persistent",
         "receipt_degraded",
+        "receipt_written",
+        "_marker",
         "_buf_bytes",
         "_flushed_bytes",
         "_last_flush_ms",
@@ -130,6 +141,8 @@ class _BackgroundJob:
         self._lifetime: Any = None
         self.persistent = persistent
         self.receipt_degraded = False
+        self.receipt_written = False
+        self._marker = _TRUNCATION_MARKER
 
     def _on_chunk(self, text: str) -> None:
         if not text:
@@ -149,14 +162,25 @@ class _BackgroundJob:
     def stdout_so_far(self) -> str:
         with self._lock:
             value = "".join(self._buf)
-            return value + _TRUNCATION_MARKER if self._buf_truncated else value
+            return value + self._marker if self._buf_truncated else value
+
+    def release_output(self) -> None:
+        """Keep only the head of a finished job's output."""
+        with self._lock:
+            self.result = None
+            if self._buf_len <= RELEASED_HEAD_CHARS:
+                return
+            self._buf = ["".join(self._buf)[:RELEASED_HEAD_CHARS]]
+            self._buf_len = RELEASED_HEAD_CHARS
+            self._buf_truncated = True
+            self._marker = _RELEASED_MARKER
 
     def peek(self) -> dict:
         """Non-blocking snapshot of the running cell."""
         with self._lock:
             stdout = "".join(self._buf)
             if self._buf_truncated:
-                stdout += _TRUNCATION_MARKER
+                stdout += self._marker
             snapshot = {
                 "exec_id": self.exec_id,
                 "status": self.status,
@@ -420,6 +444,7 @@ class BackgroundExecutor:
                         job.interrupted = terminal_interrupted
                         job.ended_at = ended_at
                         job.status = terminal_status
+                    self._release_old_output()
 
         try:
             thread = threading.Thread(target=carry_context(_run), daemon=True)
@@ -621,13 +646,35 @@ class BackgroundExecutor:
                         output=text,
                         truncated=truncated,
                     )
-                    wrote = True
+                    wrote = job.receipt_written = True
                 except Exception:
                     job.receipt_degraded = True
         finally:
             _forget_live(job.exec_id)
         if wrote:
             self._prune_after_terminal()
+
+    def _release_old_output(self) -> None:
+        """Bound what finished jobs hold, newest first.
+
+        A job with a receipt leaves the registry: ``exec_peek`` then answers
+        from the receipt. One without keeps the head of its output.
+        """
+
+        with self._lock:
+            finished = [j for j in self._jobs.values() if j.status != "running"]
+            finished.sort(key=lambda j: j.ended_at or 0, reverse=True)
+            held = 0
+            for job in finished:
+                held += job._buf_len
+                if held <= MAX_FINISHED_CHARS:
+                    continue
+                held -= job._buf_len
+                if job.receipt_written:
+                    self._jobs.pop(job.exec_id, None)
+                else:
+                    job.release_output()
+                    held += job._buf_len
 
     def _get(self, exec_id: str) -> _BackgroundJob:
         with self._lock:

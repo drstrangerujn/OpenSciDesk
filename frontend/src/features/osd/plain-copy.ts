@@ -320,7 +320,7 @@ const PLAIN_TABLE: CopyTable = {
     "osd.style.roundsHint": "审阅指出问题后，主模型带工具自动修正的最大轮数；每轮须实际解决上轮问题才会继续，否则立即停止。",
     "osd.style.shortMinLabel": "短回复独立审阅最低配额",
     "osd.style.shortMinRatio": "仅按比例上限（默认）",
-    "osd.style.shortMinRecommended": "384 tokens（推荐 · 短回复也执行独立审阅）",
+    "osd.style.shortMinRecommended": "384 个 Token（推荐 · 短回复也执行独立审阅）",
     "osd.style.shortMinHint": "为较短的科研答复保留最低审阅额度，避免被跳过。",
     "osd.style.savePolicy": "保存审阅策略",
     "osd.style.viewAudits": "查看当前会话审计记录",
@@ -465,7 +465,7 @@ const PLAIN_TABLE: CopyTable = {
     "osd.jobs.openCompute": "打开计算环境设置",
 
     // Compute settings.
-    "osd.compute.scheduler.ssh_detached": "SSH 后台运行 (nohup)",
+    "osd.compute.scheduler.ssh_detached": "SSH 后台运行（nohup）",
     "osd.compute.scheduler.at": "at 定时队列",
     "osd.compute.scheduler.slurm": "Slurm 集群",
     "osd.compute.scheduler.pbs": "PBS 集群",

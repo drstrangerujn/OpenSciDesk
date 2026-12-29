@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { setCustomizeExpertMode } from "../customize/state";
 import { osd, type LiteratureRecord, type McpExport, type McpPreset, type McpServer, type ConnectorPreference, type WebProviderInput } from "./api";
+import { LabMcpTemplatesCard } from "./LabMcpTemplatesCard";
 import { downloadText, Feedback, jsonObject, publicHref, Section, useAction, useRead } from "./ui";
 
 export function ConnectorSettings({ expert = true }: { expert?: boolean } = {}) {
@@ -88,7 +89,10 @@ export function ConnectorSettings({ expert = true }: { expert?: boolean } = {}) 
       <WebPoolEditor data={web.data?.web_pool} busy={web.busy} error={web.error} reload={web.reload} defaultOpen={!expert} />
     </Section>
     <ToolUniverseCard />
-    {expert ? <McpRegistry /> : null}
+    {expert ? <>
+      <McpRegistry />
+      <LabMcpTemplatesCard />
+    </> : null}
   </>;
 }
 

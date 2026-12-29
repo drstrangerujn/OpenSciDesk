@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
+from openai4s.server import team_policy
 from openai4s.server.contract import RouteSpec
 from openscidesk import PRODUCT_NAME, __version__
 
@@ -39,6 +40,13 @@ def handle(
 ) -> bool:
     if not (sub == "/osd" or sub.startswith("/osd/")):
         return False
+    # The gateway dispatches here before its own instance-config guard runs, so
+    # the shared policy table has to be asked again for this namespace.
+    if team_policy.is_admin_only_surface(
+        str(method or "").upper(), sub
+    ) and not team_policy.may_change_instance_config(handler):
+        handler._json({"error": "admin only", "code": "admin_only"}, 403)
+        return True
     if HEALTH_ROUTE.match(method, sub) is not None:
         handler._json(
             {
@@ -151,6 +159,40 @@ def handle(
 
         rest = "/doctor" if sub == "/osd/doctor" else sub.removeprefix("/osd/doctor")
         return env_doctor.handle(
+            handler,
+            method,
+            rest,
+            query,
+            cfg,
+            store,
+            runner,
+        )
+    if sub == "/osd/templates" or sub.startswith("/osd/templates/"):
+        from openscidesk import research_templates
+
+        rest = (
+            "/"
+            if sub == "/osd/templates"
+            else sub.removeprefix("/osd/templates")
+        )
+        return research_templates.handle(
+            handler,
+            method,
+            rest,
+            query,
+            cfg,
+            store,
+            runner,
+        )
+    if sub == "/osd/toolkit" or sub.startswith("/osd/toolkit/"):
+        from openscidesk import research_toolkit_routes
+
+        rest = (
+            "/"
+            if sub == "/osd/toolkit"
+            else sub.removeprefix("/osd/toolkit")
+        )
+        return research_toolkit_routes.handle(
             handler,
             method,
             rest,

@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, ContextManager, Protocol
 
 from openai4s import execution_principal
+from openai4s.artifact_paths import snapshot_name
 from openai4s.artifact_restore import (
     ArtifactRestoreDenied,
     ArtifactRestoreRefused,
@@ -1489,7 +1490,7 @@ class HostDataService:
         # takes the kernel's copy fast path, so the second read costs I/O, not
         # memory.
         version_stub = uuid.uuid4().hex[:12]
-        safe_filename = re.sub(r"[^A-Za-z0-9._-]+", "_", filename or "artifact")
+        safe_filename = snapshot_name(filename)
         config = self._config()
         destination = config.artifacts_dir / f"v-{version_stub}__{safe_filename}"
         trusted_delivery = self._trusted_delivery_enabled()
@@ -1872,11 +1873,7 @@ class HostDataService:
         try:
             if trusted_delivery:
                 config = self._config()
-                safe_filename = re.sub(
-                    r"[^A-Za-z0-9._-]+",
-                    "_",
-                    str(spec.get("filename") or output.name or "artifact"),
-                )
+                safe_filename = snapshot_name(str(spec.get("filename") or output.name))
                 snapshot = (
                     config.artifacts_dir / f"v-{uuid.uuid4().hex[:12]}__{safe_filename}"
                 )

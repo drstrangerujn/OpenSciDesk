@@ -159,7 +159,10 @@ def test_crossref_detects_update_to_retraction_and_emits_bibtex():
     record = verify_doi("https://doi.org/10.1000/ABC", transport=transport)
 
     assert record["doi"] == "10.1000/abc"
-    assert record["is_retracted"] is True
+    # PR #48: `update-to` pointing to a different DOI identifies a retraction notice,
+    # not a retracted article.
+    assert record["is_retracted"] is False
+    assert record["is_retraction_notice"] is True
     assert "retraction" in record["retraction_detail"]
     assert record["is_referenced_by_count"] == 7
     assert record["year"] == "2020"
@@ -169,6 +172,7 @@ def test_crossref_detects_update_to_retraction_and_emits_bibtex():
     assert "title = {A retracted paper}" in bib
     assert "author = {Doe, Jane}" in bib
     assert "doi = {10.1000/abc}" in bib
+    assert "note = {Retraction notice}" in bib
 
 
 def test_ledger_deduplicates_and_exports_bibtex_and_ris(tmp_path):
@@ -404,8 +408,8 @@ def test_reactome_normalizes_grouped_entries():
                             {
                                 "stId": "R-HSA-109582",
                                 "name": "Hemostasis",
-                                "schemaClass": "Pathway",
-                                "speciesName": "Homo sapiens",
+                                "exactType": "Pathway",
+                                "species": ["Homo sapiens"],
                             }
                         ]
                     }

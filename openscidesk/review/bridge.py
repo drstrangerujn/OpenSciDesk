@@ -22,7 +22,7 @@ from openscidesk.dual_slot.profiles import (
 )
 from openscidesk.dual_slot.routes import load_profiles
 
-from .deterministic_gates import run_deterministic_gates
+from .deterministic_gates import blocks_review, run_deterministic_gates
 from .fast_auditor import finding_fingerprint, run_fast_audit, should_trigger_review
 from .plan_freeze import list_analysis_plans, verify_plan_chain
 from .prompt_config import load_review_prompt_config
@@ -657,7 +657,7 @@ def run_osd_turn_review(
                 if actual_reviewer is not None:
                     if not _matches_runtime(reviewer_profile, actual_reviewer):
                         return finish("unavailable", "reviewer_slot_changed")
-                if gate["passed"]:
+                if not blocks_review(gate):
                     available = max(0, state["cap"] - state["spent"])
                     probes = 3 - state["probes"]
                     if state["cap"] < 256:
@@ -712,14 +712,16 @@ def run_osd_turn_review(
                 if prints.intersection(state["fingerprints"]):
                     return finish("completed_with_issues", "loop_detected")
                 state["fingerprints"].extend(sorted(prints))
-                if slots.review_mode != "auto_fix" or repair_fn is None:
+                # The author cannot repair a reference nobody could look up.
+                repairable = [f for f in material if f["category"] != "citation_unverified"]
+                if slots.review_mode != "auto_fix" or repair_fn is None or not repairable:
                     return finish(
                         "completed_with_issues",
-                        "l1_failed" if not gate["passed"] else "review_only",
+                        "l1_failed" if blocks_review(gate) else "review_only",
                     )
                 if result["repair_rounds"] >= slots.max_repair_rounds:
                     return finish("completed_with_issues", "repair_limit")
-                revised = repair_fn(text, material)
+                revised = repair_fn(text, repairable)
                 if not isinstance(revised, str) or not revised.strip():
                     return finish("completed_with_issues", "repair_failed")
                 text = revised

@@ -5,6 +5,11 @@ from __future__ import annotations
 import re
 from typing import Any, Mapping
 
+from .lab_templates import (
+    LAB_MCP_CATEGORIES,
+    build_mcp_json_config,
+    list_lab_mcp_templates,
+)
 from .manager import MCPRegistryError, MCPRegistryManager
 from .presets import (
     BUILTIN_PRESETS,
@@ -58,6 +63,15 @@ def _query_flag(query: Mapping[str, Any], name: str) -> bool:
     if isinstance(raw, (list, tuple)):
         raw = raw[0] if raw else None
     return str(raw or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _query_text(query: Mapping[str, Any], name: str) -> str | None:
+    raw = query.get(name) if isinstance(query, Mapping) else None
+    if isinstance(raw, (list, tuple)):
+        raw = raw[0] if raw else None
+    if raw is None:
+        return None
+    return str(raw)
 
 
 def handle(
@@ -245,6 +259,53 @@ def handle(
                 return True
             _json(handler, {"deleted": True, "id": server_id})
             return True
+
+    if sub == "/lab-templates" and method == "GET":
+        try:
+            templates = list_lab_mcp_templates(category=_query_text(query, "category"))
+        except ValueError as error:
+            _error(
+                handler,
+                MCPRegistryError(str(error), status=400, code="invalid_lab_mcp_category"),
+            )
+            return True
+        _json(
+            handler,
+            {
+                "ok": True,
+                "templates": templates,
+                "categories": sorted(LAB_MCP_CATEGORIES),
+            },
+        )
+        return True
+
+    if sub == "/lab-templates/export" and method == "POST":
+        body = _body(handler)
+        redact = body.get("redact_secrets", True)
+        if not isinstance(redact, bool):
+            _error(
+                handler,
+                MCPRegistryError(
+                    "redact_secrets must be a boolean",
+                    status=400,
+                    code="invalid_lab_mcp_export",
+                ),
+            )
+            return True
+        try:
+            config = build_mcp_json_config(
+                body.get("template_ids"),
+                env_values=body.get("env_values"),
+                redact_secrets=redact,
+            )
+        except ValueError as error:
+            _error(
+                handler,
+                MCPRegistryError(str(error), status=400, code="invalid_lab_mcp_export"),
+            )
+            return True
+        _json(handler, {"ok": True, "config": config})
+        return True
 
     if sub == "/import-json" and method == "POST":
         body = _body(handler)

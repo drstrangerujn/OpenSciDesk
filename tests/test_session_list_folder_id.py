@@ -134,6 +134,9 @@ def test_the_session_list_places_a_moved_session_in_its_folder(tmp_path):
             # And the model configuration a first send pins (D2).
             pinned = call("POST", f"/frames/{frame_id}/model-binding", {})
             assert pinned["binding"]["bound"] is True, pinned
+            # What the composer's reasoning and speed controls store. After the
+            # pin, which clears whatever the model does not offer.
+            runner.store.update_frame(frame_id, effort="high", service_tier="priority")
             sessions[label] = frame_id
         filed, loose = sessions["Filed"], sessions["Loose"]
         folder = call("POST", f"/projects/{project_id}/folders", {"name": "Assays"})

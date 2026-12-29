@@ -143,8 +143,14 @@ def publish_child_outputs(
     else:
         output_paths = [entry["path"] for entry in after.get("entries") or []]
     refs: list[dict[str, Any]] = []
+    # Every session starts again at "child-1-1", so the child id alone would put
+    # two sessions' files in one folder, where the later overwrites the earlier.
     durable_root = (
-        Path(scratch.cas.root).parent / "artifacts" / "delegation" / scratch.child_id
+        Path(scratch.cas.root).parent
+        / "artifacts"
+        / "delegation"
+        / str(root_frame_id or "cli")
+        / str(child_frame_id or scratch.child_id)
     )
     for relative in output_paths:
         blob_id = captured.get(str(relative))

@@ -94,6 +94,39 @@ fn contains_point(monitor: MonitorRect, x: i64, y: i64) -> bool {
         && y < i64::from(monitor.y) + i64::from(monitor.h)
 }
 
+/// What to save for a window that measures `current`, given the last saved
+/// state `normal`.
+///
+/// A maximized window measures the whole screen. Saving that made
+/// "restore down" after the next start return to a window of screen size, so
+/// the previous size is kept. Its position is kept as well unless the window
+/// was maximized on another monitor, which has to stay the one it opens on.
+pub fn keep_normal_size(current: SavedWindowState, normal: &SavedWindowState) -> SavedWindowState {
+    if !current.maximized {
+        return current;
+    }
+    let screen = MonitorRect {
+        x: current.x,
+        y: current.y,
+        w: current.w,
+        h: current.h,
+    };
+    let center_x = i64::from(normal.x) + i64::from(normal.w) / 2;
+    let center_y = i64::from(normal.y) + i64::from(normal.h) / 2;
+    let (x, y) = if contains_point(screen, center_x, center_y) {
+        (normal.x, normal.y)
+    } else {
+        (current.x, current.y)
+    };
+    SavedWindowState {
+        x,
+        y,
+        w: normal.w,
+        h: normal.h,
+        ..current
+    }
+}
+
 /// Clamp a saved geometry to the currently connected monitors so a window on
 /// a disconnected display is moved back on-screen. Negative monitor origins
 /// (monitors left of the primary) are preserved.
@@ -146,6 +179,44 @@ pub fn clamp_to_monitors(saved: &SavedWindowState, monitors: &[MonitorRect]) -> 
 mod tests {
     use super::*;
     use crate::manifest::test_support::TempDir;
+
+    fn state(x: i32, y: i32, w: u32, h: u32, maximized: bool) -> SavedWindowState {
+        SavedWindowState {
+            x,
+            y,
+            w,
+            h,
+            maximized,
+            zoom: 1.25,
+        }
+    }
+
+    #[test]
+    fn maximizing_keeps_the_size_to_restore() {
+        let normal = state(200, 100, 1360, 880, false);
+        let maximized = keep_normal_size(state(-8, -8, 1936, 1056, true), &normal);
+        assert_eq!(maximized, state(200, 100, 1360, 880, true));
+        // Saved again while still maximized: nothing drifts.
+        assert_eq!(
+            keep_normal_size(state(-8, -8, 1936, 1056, true), &maximized),
+            maximized
+        );
+        // Restored and resized: the new size counts.
+        let resized = state(50, 60, 1000, 700, false);
+        assert_eq!(keep_normal_size(resized, &maximized), resized);
+    }
+
+    #[test]
+    fn maximizing_on_another_monitor_stays_on_it() {
+        let normal = state(200, 100, 1360, 880, false);
+        let maximized = keep_normal_size(state(1920, 0, 2560, 1440, true), &normal);
+        assert_eq!(maximized, state(1920, 0, 1360, 880, true));
+        let monitors = [
+            MonitorRect { x: 0, y: 0, w: 1920, h: 1080 },
+            MonitorRect { x: 1920, y: 0, w: 2560, h: 1440 },
+        ];
+        assert_eq!(clamp_to_monitors(&maximized, &monitors), maximized);
+    }
 
     #[test]
     fn window_state_roundtrip_and_clamp_offscreen() {

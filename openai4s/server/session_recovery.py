@@ -126,6 +126,11 @@ class SessionRecoveryService:
         pause_plans = getattr(self.store, "pause_orphaned_executing_plans", None)
         if callable(pause_plans):
             pause_plans()
+        # A kernel recovery too: left open, it reads as "already running" and
+        # keeps every recovery action of that session disabled.
+        close_recoveries = getattr(self.store, "close_interrupted_recoveries", None)
+        if callable(close_recoveries):
+            close_recoveries()
         # And the same again for Auto Mode. A run left in `running`,
         # `candidate`, `reviewing` or `repairing` is not terminal, so
         # `start_run` refuses every later turn on that branch with "already has

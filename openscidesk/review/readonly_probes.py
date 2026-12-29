@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import csv
 import io
 import json
@@ -13,6 +14,7 @@ import stat
 from collections import Counter
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path, PureWindowsPath
 from typing import BinaryIO, Iterator
 from xml.etree import ElementTree as ET
@@ -178,15 +180,54 @@ class _ColumnStats:
         }
 
 
+def _table_encoding(stream: BinaryIO) -> str:
+    """UTF-8 unless the bytes say otherwise, as Excel saves GB18030 or UTF-16."""
+    start = stream.tell()
+    try:
+        if stream.read(2) in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
+            return "utf-16"
+        stream.seek(start)
+        decoder = codecs.getincrementaldecoder("utf-8")()
+        while block := stream.read(1024 * 1024):
+            decoder.decode(block)
+        decoder.decode(b"", final=True)
+    except UnicodeDecodeError:
+        return "gb18030"
+    finally:
+        stream.seek(start)
+    return "utf-8-sig"
+
+
+def _table_delimiter(text: io.TextIOWrapper, suffix: str) -> str:
+    """Comma, or the semicolon Excel writes where the comma is the decimal mark."""
+    if suffix == ".tsv":
+        return "\t"
+    first = text.readline()
+    text.seek(0)
+    if "," in first:
+        return ","
+    return next((mark for mark in (";", "\t") if mark in first), ",")
+
+
 def scan_table(
     stream: BinaryIO, suffix: str, columns: list[str] | None = None, limit: int = 0
 ) -> dict:
-    text = io.TextIOWrapper(stream, encoding="utf-8-sig", newline="")
+    text = io.TextIOWrapper(stream, encoding=_table_encoding(stream), newline="")
     try:
         reader = csv.reader(
-            text, delimiter="\t" if suffix == ".tsv" else ",", strict=True
+            text, delimiter=_table_delimiter(text, suffix), strict=True
         )
         header = next(reader, [])
+        first_row = next((row for row in reader if row), None)
+        # The row names pandas `to_csv` and R `write.csv` save by default have an
+        # empty header; R `write.table` leaves that header cell out.
+        if header and first_row is not None and len(first_row) == len(header) + 1:
+            header = ["", *header]
+        if len(header) > 1 and not header[0].strip():
+            name = "Unnamed: 0"  # The name pandas gives it on reading.
+            while name in header:
+                name += ".1"
+            header[0] = name
         if (
             not header
             or any(not name.strip() for name in header)
@@ -202,7 +243,7 @@ def scan_table(
         stats = [_ColumnStats() for _ in header]
         rows = []
         row_count = inf_count = 0
-        for row in reader:
+        for row in chain([first_row or []], reader):
             if not row:
                 continue
             if len(row) != len(header):

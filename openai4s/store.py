@@ -53,6 +53,7 @@ import sqlite3
 import sys
 import threading
 import time
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -824,6 +825,8 @@ QUERY_DENYLIST = frozenset(
         "session_branches",
         "session_branch_selection",
         "session_checkpoints",
+        # The source and hashes those checkpoints share.
+        "session_recipe_parts",
         "checkpoint_state_snapshots",
         "snapshot_operations",
         "recovery_journal",
@@ -892,6 +895,9 @@ def _strip_sql_literals(sql: str) -> str:
 _DENY_WORD_RE = re.compile(
     r"\b(?:" + "|".join(re.escape(t) for t in sorted(QUERY_DENYLIST)) + r")\b"
 )
+
+# A credential broker reference, alone in a value or inside a JSON document.
+_SECRET_REF = re.compile(r"secret://v[12]/[A-Za-z0-9._/-]+")
 
 
 def _now_ms() -> int:
@@ -1807,6 +1813,7 @@ class Store:
                     42: ("rl_phase_bindings", self._skip_retired_schema),
                     43: ("rl_run_results", self._skip_retired_schema),
                     44: ("frame_service_tier", self._apply_frame_service_tier),
+                    45: ("session_scope_indexes", self._apply_session_scope_indexes),
                 },
             )
             if report["migrated"]:
@@ -2410,6 +2417,24 @@ class Store:
                 raise MigrationError(
                     f"frames.service_tier could not be added: {e}"
                 ) from e
+
+    def _apply_session_scope_indexes(self, conn: sqlite3.Connection) -> None:
+        """Version 45: indexes for the tables read by session.
+
+        Each of these reads one session's rows out of a table that holds every
+        session's, under the Store lock, and had to walk the whole table.
+        Additive ``CREATE INDEX IF NOT EXISTS``; ``DROP INDEX`` is the reverse
+        and leaves every row untouched.
+
+        Runs inside the transaction owned by ``run_migrations``.
+        """
+        for name, columns in (
+            ("ix_artifacts_root", "artifacts(root_frame_id, filename, created_at)"),
+            ("ix_ver_frame", "artifact_versions(frame_id)"),
+            ("ix_frames_root", "frames(root_frame_id)"),
+            ("ix_host_calls_frame", "host_call_log(frame_id, created_at)"),
+        ):
+            conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON {columns}")
 
     def _apply_frame_model_binding(self, conn: sqlite3.Connection) -> None:
         """Version 10: record which model configuration a session actually used.
@@ -3459,6 +3484,7 @@ class Store:
         limit: int = 50,
         before: tuple[int, str] | None = None,
         visible_to_user_id: str | None = None,
+        frame_ids: Sequence[str] | None = None,
     ) -> list[dict]:
         return self._frames.browse_frames(
             project_id=project_id,
@@ -3467,6 +3493,7 @@ class Store:
             limit=limit,
             before=before,
             visible_to_user_id=visible_to_user_id,
+            frame_ids=frame_ids,
         )
 
     def frame_detail(
@@ -3715,6 +3742,19 @@ class Store:
             limit=limit,
             include_events=include_events,
         )
+
+    def action_timeline_page(self, root_frame_id: str, **filters: Any) -> dict:
+        return self._actions.timeline_page(root_frame_id, **filters)
+
+    def action_timeline_keys(
+        self, root_frame_id: str, *, limit: int
+    ) -> list[tuple[int, int | None]]:
+        return self._actions.timeline_keys(root_frame_id, limit=limit)
+
+    def action_timeline_groups(
+        self, root_frame_id: str, ordinals: Sequence[int]
+    ) -> dict:
+        return self._actions.timeline_groups(root_frame_id, ordinals)
 
     def list_action_events(self, group_id: str) -> list[dict]:
         return self._actions.list_events(group_id)
@@ -4194,6 +4234,19 @@ class Store:
             limit=limit,
         )
 
+    def list_session_checkpoint_summaries(
+        self,
+        root_frame_id: str,
+        *,
+        branch_id: str | None = None,
+        limit: int = 100,
+    ) -> list[dict]:
+        return self._session_snapshots.list_checkpoint_summaries(
+            root_frame_id,
+            branch_id=branch_id,
+            limit=limit,
+        )
+
     def retained_workspace_tree_ids(self) -> tuple[str, ...]:
         return self._session_snapshots.retained_tree_ids()
 
@@ -4246,6 +4299,10 @@ class Store:
     # --- append-only Kernel recovery journal ---------------------------
     def append_recovery_event(self, **fields: Any) -> dict:
         return self._recovery_journal.append(**fields)
+
+    def close_interrupted_recoveries(self) -> int:
+        """Startup reconciliation: no recovery survives the process that ran it."""
+        return self._recovery_journal.close_interrupted()
 
     def list_recovery_events(
         self,
@@ -4377,6 +4434,9 @@ class Store:
             env_snapshot_id=env_snapshot_id,
             snapshot_path=snapshot_path,
         )
+
+    def record_cell_artifacts_together(self) -> AbstractContextManager[None]:
+        return self._artifacts.record_cell_artifacts_together()
 
     def record_cell_artifact(
         self,
@@ -4928,6 +4988,24 @@ class Store:
             frame_id=frame_id,
         )
 
+    def add_lineage_edges(
+        self,
+        edges: Sequence[tuple[str, str]],
+        *,
+        producing_cell_id: str | None = None,
+        frame_id: str | None = None,
+    ) -> None:
+        self._artifacts.add_lineage_edges(
+            edges, producing_cell_id=producing_cell_id, frame_id=frame_id
+        )
+
+    def versions_for_paths(
+        self, paths: Sequence[str], *, root_frame_id: str | None, project_id: str
+    ) -> dict[str, str]:
+        return self._artifacts.versions_for_paths(
+            paths, root_frame_id=root_frame_id, project_id=project_id
+        )
+
     def lineage_inputs(
         self,
         version_id: str,
@@ -5036,6 +5114,44 @@ class Store:
             "compute_owners": {row[0] for row in owners},
         }
 
+    def sessions_at_work(self, limit: int) -> dict[str, list[str]]:
+        """Sessions with unfinished or failed work, whenever they were created.
+
+        ``workspaces`` holds the ``owner_key`` of each live remote job, since a
+        job does not name its session. ``limit`` bounds each list, latest first.
+        """
+
+        from openai4s.compute.states import LIVE_STATES
+
+        live = ",".join("?" * len(LIVE_STATES))
+        with self._lock:
+            kernels = self._conn.execute(
+                "SELECT g.root_frame_id FROM kernel_generations g "
+                "WHERE g.state IN ('partial','failed') AND NOT EXISTS ("
+                "SELECT 1 FROM kernel_generations n "
+                "WHERE n.root_frame_id=g.root_frame_id AND n.branch_id=g.branch_id "
+                "AND n.language=g.language AND n.ordinal>g.ordinal) "
+                "GROUP BY g.root_frame_id "
+                "ORDER BY MAX(g.last_activity_at) DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            children = self._conn.execute(
+                "SELECT root_frame_id FROM delegation_children "
+                "WHERE status IN ('running','pending') "
+                "GROUP BY root_frame_id ORDER BY MAX(created_at) DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            jobs = self._conn.execute(
+                "SELECT owner_key FROM compute_jobs "
+                f"WHERE status IN ({live}) AND owner_key IS NOT NULL "
+                "GROUP BY owner_key ORDER BY MAX(created_at) DESC LIMIT ?",
+                (*LIVE_STATES, limit),
+            ).fetchall()
+        return {
+            "sessions": [str(row[0]) for row in (*kernels, *children)],
+            "workspaces": [str(row[0]) for row in jobs],
+        }
+
     def list_settings_with_prefix(self, prefix: str) -> list[tuple[str, str]]:
         escaped = (
             str(prefix)
@@ -5053,6 +5169,18 @@ class Store:
             for row in rows
             if row["value"] is not None
         ]
+
+    def list_secret_refs(self) -> list[str]:
+        """Every broker reference held by a setting or a member's own key."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT value FROM settings WHERE value LIKE '%secret://v%' "
+                "UNION ALL SELECT secret_ref FROM user_llm_keys"
+            ).fetchall()
+        refs = (
+            ref for row in rows for ref in _SECRET_REF.findall(str(row[0] or ""))
+        )
+        return list(dict.fromkeys(refs))
 
     # --- web shares (public read-only snapshots) -------------------------
     def get_share(self, share_id: str) -> dict | None:
@@ -6147,31 +6275,44 @@ class Store:
         if set(updates) & set(removals):
             raise ValueError("an env name cannot be updated and removed together")
 
-        previous_env = current.get("env")
-        merged_env = dict(previous_env) if isinstance(previous_env, dict) else {}
+        # Storing a secret may run a keychain program, so it stays outside the lock.
         brokered = broker_connector_env(self, connector_id, updates)
-        retired: list[str] = []
-        for key in removals:
-            old = merged_env.pop(key, None)
-            if isinstance(old, str) and old:
-                retired.append(old)
-        for key, value in brokered.items():
-            old = merged_env.get(key)
-            merged_env[key] = value
-            if isinstance(old, str) and old and old != value:
-                retired.append(old)
+        with self._lock:
+            # Read again under the lock. A change made since the first read, such
+            # as switching the connector off, must not be written back.
+            current = self._connectors.get(connector_id)
+            if current is None:
+                # Deleted meanwhile: do not leave its new secrets behind.
+                forget_connector_env(self, {"env": brokered})
+                return None
+            previous_env = current.get("env")
+            merged_env = dict(previous_env) if isinstance(previous_env, dict) else {}
+            retired: list[str] = []
+            for key in removals:
+                old = merged_env.pop(key, None)
+                if isinstance(old, str) and old:
+                    retired.append(old)
+            for key, value in brokered.items():
+                old = merged_env.get(key)
+                merged_env[key] = value
+                if isinstance(old, str) and old and old != value:
+                    retired.append(old)
 
-        updated = self._connectors.upsert(
-            connector_id=connector_id,
-            name=current["name"] if name is None else name,
-            description=(
-                current.get("description", "") if description is None else description
-            ),
-            command=current.get("command") if command is None else command,
-            args=current.get("args") if args is None else args,
-            env=merged_env,
-            enabled=current.get("enabled", True) if enabled is None else bool(enabled),
-        )
+            updated = self._connectors.upsert(
+                connector_id=connector_id,
+                name=current["name"] if name is None else name,
+                description=(
+                    current.get("description", "")
+                    if description is None
+                    else description
+                ),
+                command=current.get("command") if command is None else command,
+                args=current.get("args") if args is None else args,
+                env=merged_env,
+                enabled=(
+                    current.get("enabled", True) if enabled is None else bool(enabled)
+                ),
+            )
         for value in retired:
             if is_ref(value) and value not in merged_env.values():
                 try:
@@ -6425,9 +6566,16 @@ class Store:
                 SELECT * FROM main.frames
                  WHERE frame_id = {root_sql} OR root_frame_id = {root_sql}""",
             f"""CREATE TEMP VIEW my_env_snapshots AS
-                SELECT s.* FROM main.env_snapshots s
-                  JOIN main.frames f ON f.frame_id = s.frame_id
-                 WHERE f.frame_id = {root_sql} OR f.root_frame_id = {root_sql}""",
+                SELECT * FROM main.env_snapshots WHERE snapshot_id IN (
+                  SELECT v.env_snapshot_id FROM main.artifact_versions v
+                    JOIN main.artifacts a ON a.artifact_id = v.artifact_id
+                   WHERE a.root_frame_id = {root_sql}
+                     AND a.project_id = {project_sql}
+                  UNION
+                  SELECT o.env_snapshot_id FROM main.artifact_capture_observations o
+                    JOIN main.artifacts a ON a.artifact_id = o.artifact_id
+                   WHERE a.root_frame_id = {root_sql}
+                     AND a.project_id = {project_sql})""",
             # Both tables carry `root_frame_id` themselves, so this is a
             # filter and not a join. The join was tried first and returned
             # nothing: a message's `frame_id` is nullable (a turn's messages

@@ -49,6 +49,7 @@ from .async_review import get_async_review_config, partition_review_findings
 from .convergence import ConvergenceTracker
 from .deterministic_gates import (
     GateReceipt,
+    blocks_review,
     is_internal_plumbing_artifact,
     run_deterministic_gates,
 )
@@ -1056,7 +1057,7 @@ def run_converging_turn_review(
         evidence_bundle: dict[str, Any] = {}
         current_document_texts: dict[str, str] | None = None
 
-        if not l0_passed:
+        if blocks_review(gate):
             verdict = "fail"
         elif author is None or reviewer is None:
             verdict = "unavailable"

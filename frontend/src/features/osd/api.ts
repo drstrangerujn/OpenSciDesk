@@ -705,6 +705,10 @@ export const osd = {
     exportProfile: () => get<import("./LabProfileCard").LabProfileBundle>("/lab-profile/export"),
     importProfile: (payload: Record<string, unknown>) =>
       send<import("./LabProfileCard").LabProfileImportResult>("/lab-profile/import", payload),
+    systemPrompt: (signal?: AbortSignal) =>
+      get<{ ok: boolean; custom_system_prompt: string }>("/lab-profile/system-prompt", signal),
+    removeSystemPrompt: () =>
+      send<{ ok: boolean; removed: boolean }>("/lab-profile/system-prompt/remove", {}),
     writingPreset: (signal?: AbortSignal) =>
       get<{ ok: boolean; default_profile: WritingProfile; current_profile: WritingProfile; bundled_skill: import("./LabProfileCard").WritingPresetStatus }>("/lab-profile/writing-preset", signal),
     applyWritingPreset: (force = false) =>
@@ -727,12 +731,12 @@ export const osd = {
     sshProbe: (alias: string) =>
       send<import("./SshBootstrapWizard").RemoteEnvProbe>("/compute/ssh-probe", { alias }, "POST", undefined, 60_000),
     envPresets: (mirror: import("./SshBootstrapWizard").MirrorId = "tsinghua", signal?: AbortSignal) =>
-      get<{ mirror: string; presets: import("./SshBootstrapWizard").EnvPreset[] }>("/compute/env-presets", signal, { mirror }),
+      get<{ mirror: string } & import("./SshBootstrapWizard").EnvCatalog>("/compute/env-presets", signal, { mirror }),
     envPresetPlan: (body: { preset_id: string; mirror?: import("./SshBootstrapWizard").MirrorId; include_r?: boolean }) =>
       send<Record<string, unknown>>("/compute/env-presets/plan", body),
   },
   deliverables: {
-    exportBundle: (body: Scope & { title?: string; bundle_name?: string; files?: string[]; table_csv_paths?: string[]; make_zip?: boolean }) =>
+    exportBundle: (body: Scope & { title?: string; bundle_name?: string; files?: string[]; table_csv_paths?: string[]; make_zip?: boolean; include_figures?: boolean; include_tables?: boolean; include_methods?: boolean }) =>
       send<{ ok: boolean } & import("./DeliverableExportModal").DeliverableExportResult>("/docs/export-deliverable", body, "POST", undefined, 120_000),
   },
 };

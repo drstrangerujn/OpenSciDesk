@@ -432,12 +432,13 @@ def handle(handler, method, rest, query, cfg, store, runner) -> bool:
             alias = validate_alias(body.get("alias"))
             result = probe_remote_research_env(alias)
         elif rest == "/env-presets":
-            from .mirror_presets import list_presets
+            from .mirror_presets import list_mirrors, list_presets
 
             raw_mirror = (query.get("mirror") or ["tsinghua"])[0] or "tsinghua"
             result = {
                 "mirror": raw_mirror,
                 "presets": list_presets(mirror=raw_mirror),
+                "mirrors": list_mirrors(),
             }
         elif rest == "/env-presets/plan":
             from openscidesk.conda_isolation import discover_conda_exe
@@ -502,6 +503,11 @@ def handle(handler, method, rest, query, cfg, store, runner) -> bool:
     except NimError as exc:
         status = 429 if exc.status == 429 else 502
         handler._json({"error": str(exc), "code": "bionemo_upstream_error"}, status)
+    except subprocess.TimeoutExpired as exc:
+        # str(exc) would repeat the whole remote command.
+        handler._json(
+            {"error": f"SSH connection timed out after {exc.timeout:g} seconds."}, 504
+        )
     except (OSError, ArtifactOperationError, RuntimeError) as exc:
         handler._json({"error": str(exc) or "compute data could not be read or written"}, 500)
     else:

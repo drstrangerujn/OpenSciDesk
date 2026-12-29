@@ -1,6 +1,7 @@
 import { showToast } from "../chrome/toast";
 import { lazy, Suspense } from "preact/compat";
 import { useEffect, useRef, useState } from "preact/hooks";
+import { LANG } from "../../i18n/runtime";
 import { AsideDrawer } from "../aside/AsideDrawer";
 import { useReadingNav } from "../md/reading-nav";
 import { renderMd } from "../md/render";
@@ -63,6 +64,25 @@ function documentType(path?: string | null): DocumentType | undefined {
   if (/\.pdf$/i.test(path ?? "")) return "pdf";
   if (/\.(tex|latex)$/i.test(path ?? "")) return "latex";
   if (/\.(md|markdown|txt)$/i.test(path ?? "")) return "markdown";
+}
+
+const DATA_HEALTH_EXT = /\.(csv|tsv|xlsx|h5ad|rds|bib|ris|pdf)$/i;
+
+function supportsDataHealth(file: ArtifactRow): boolean {
+  return Boolean(file.filename && DATA_HEALTH_EXT.test(file.filename));
+}
+
+function openDataHealth(scope: Scope, file: ArtifactRow): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent("osd:data-health", {
+    detail: {
+      path: file.filename,
+      session_id: scope.session_id,
+      project_id: scope.project_id,
+      artifact_id: file.artifact_id,
+      version_id: file.latest_version_id,
+    },
+  }));
 }
 
 function candidateFile(files: ArtifactRow[], path: string) {
@@ -218,6 +238,10 @@ function RichViewer({ scope, files, selected, selection, choose, review }: {
   // A pinned artifact and its current head can coexist in the file picker.
   if (picked?.filename && documentType(picked.filename)
     && !docs.some((row) => artifactTabKey(row) === artifactTabKey(picked))) docs.unshift(picked);
+  const healthFiles = files.filter((row) => supportsDataHealth(row));
+  if (picked?.filename && supportsDataHealth(picked)
+    && !healthFiles.some((row) => artifactTabKey(row) === artifactTabKey(picked))) healthFiles.unshift(picked);
+  const healthLabel = LANG === "en" ? "Data Health" : "数据体检";
   const active = selection ?? (picked?.filename && documentType(picked.filename)
     ? { path: picked.filename, type: documentType(picked.filename)!, file: picked } : undefined);
   const file = active?.file;
@@ -245,6 +269,17 @@ function RichViewer({ scope, files, selected, selection, choose, review }: {
         {docs.map((row) => <option key={artifactTabKey(row)} value={artifactTabKey(row)}>{row.filename}{row._exactVersion ? plainCopy("osd.docs.pinnedSuffix") : ""}</option>)}
       </select>
     </label>}
+    {!!healthFiles.length && <div class="osd-data-health-files">
+      <p class="osd-muted">{LANG === "en" ? "Data files" : "数据文件"}</p>
+      <ul class="osd-data-health-file-list">
+        {healthFiles.map((row) => <li key={artifactTabKey(row)} class="osd-data-health-file" data-health-file={row.filename ?? ""}>
+          <span>{row.filename}</span>
+          <button type="button" class="outline-btn small osd-data-health-trigger"
+            data-health-file={row.filename ?? ""} title={`${healthLabel} ${row.filename ?? ""}`}
+            onClick={() => openDataHealth(scope, row)}>{healthLabel}</button>
+        </li>)}
+      </ul>
+    </div>}
     <form class="osd-actions osd-open-document" onSubmit={(event) => {
       event.preventDefault();
       const value = path.trim();

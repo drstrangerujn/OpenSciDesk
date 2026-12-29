@@ -62,7 +62,7 @@ def test_launcher_resolution_priority_and_compact_mode(tmp_path, monkeypatch):
     monkeypatch.setattr(launcher, "_which", lambda name, path: "/usr/bin/uvx" if name == "uvx" else None)
     cmd, kind, _env, cwd = launcher.resolve_tooluniverse_command(data_dir, env={"PATH": ""})
     assert kind == "uvx"
-    assert cmd == ["/usr/bin/uvx", "--from", "tooluniverse", "tooluniverse-smcp-stdio", "--compact-mode"]
+    assert cmd == ["/usr/bin/uvx", "--from", launcher.TOOLUNIVERSE_REQUIREMENT, "tooluniverse-smcp-stdio", "--compact-mode"]
     assert cwd == data_dir / "tooluniverse"
 
     # 3) System executable beats uvx
@@ -295,6 +295,9 @@ def test_prompt_synthesis_includes_tooluniverse_guidance_only_when_enabled(tmp_p
 
 def test_doctor_json_reports_mcp_summary(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(launcher, "_which", lambda name, path: None)
+    # The launcher writes its defaults into the environment. On a copy, they do
+    # not reach the tests that run after this one.
+    monkeypatch.setattr(os, "environ", os.environ.copy())
     rc = cli._doctor(["--json", "--osd-only", "--data-dir", str(tmp_path)])
     out = capsys.readouterr().out
     payload = json.loads(out)

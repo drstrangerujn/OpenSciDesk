@@ -20,6 +20,7 @@ import os
 import re
 import sqlite3
 import stat
+import tempfile
 import threading
 import time
 import unicodedata
@@ -33,6 +34,11 @@ from typing import Any, Callable
 
 from openai4s import package_diagnosis
 from openai4s.server import package_runtime
+from openai4s.server.artifact_workbench import (
+    WorkbenchError,
+    _locator_object,
+    normalize_locator,
+)
 from openai4s.server.auto_mode_portability import (
     EFFECTIVE_AUTO_MODE_OFF,
     AutoModePortabilityError,
@@ -52,7 +58,9 @@ PACKAGE_SCHEMA_VERSION = 1
 MAX_ARCHIVE_BYTES = 128 << 20
 MAX_UNCOMPRESSED_BYTES = 256 << 20
 MAX_ENTRY_BYTES = 64 << 20
-MAX_ENTRIES = 4096
+# Each distinct file and each checkpoint is one entry, so an ordinary session
+# has thousands.  The bytes above are what bounds the work.
+MAX_ENTRIES = 65_536
 MAX_COMPRESSION_RATIO = 200
 
 _RECORD_LIMITS = {
@@ -70,7 +78,9 @@ _RECORD_LIMITS = {
     "completion_deliveries": 50_000,
     "completion_delivery_artifacts": 100_000,
     "environment_snapshots": 50_000,
-    "workspace_entries": 100_000,
+    # Counted over every checkpoint: 1,000 files and 1,000 checkpoints make a
+    # million, though the package holds each file once.
+    "workspace_entries": 2_000_000,
     "generations": 25_000,
     "lineage_edges": 100_000,
     "plans": 5_000,
@@ -129,6 +139,24 @@ _PRIVATE_KEY_BLOCK = re.compile(
     re.DOTALL,
 )
 _REDACTED = "[REDACTED]"
+#: Ordinary words that merely contain a keyword of `_ENV_SECRET`: a secreted
+#: protein, the secretory pathway, a gamma-secretase, a tokenizer.
+_NOT_A_SECRET_WORD = re.compile(
+    r"(?i:token(?:iz|is)[a-z]*)|(?i:secret(?:ed|es|ing|ions?|ory|omes?|ins?|"
+    r"ases?|agogues?|ary))(?![a-z])"
+)
+_SECRET_WORD = re.compile(r"(?i)API_KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|PRIVATE_KEY")
+#: `max_tokens = 4096`: a count. No issued token is this short.
+_COUNT_VALUE = re.compile(r"[+-]?[0-9][0-9_]{0,6}(?:\.[0-9]{1,3})?[),\]}]*")
+#: `tokens = text.split()`: code, not a value. A literal long enough to be a
+#: token inside it (`tokens = ["..."]`) still counts as one.
+_CODE_VALUE = re.compile(r"[A-Za-z_.]*(?:[(\[{].*)?[),\]}]*")
+_LONG_LITERAL = re.compile(r"[\"'][^\"']{8,}")
+#: `hf_hub_download`, `sk_learn_helpers`: identifiers. Issued tokens with these
+#: prefixes mix cases or digits, or run on far longer than a word.
+_PREFIXED_IDENTIFIER = re.compile(
+    r"(?:hf|sk|ark)(?:_[a-z]{1,15})+|(?:HF|SK|ARK)(?:_[A-Z]{1,15})+"
+)
 IMPORT_QUARANTINE_SETTING_PREFIX = "session:import-quarantine:"
 _DELIVERY_IMPORT_PENDING_CONTENT = (
     "Completion delivery is pending package verification."
@@ -230,6 +258,22 @@ def restore_annotation(row: Mapping[str, Any]) -> dict[str, Any]:
     only safe state is the one a user can act on.
     """
     return settle_restored_annotation(row)
+
+
+def _imported_anchor(row: Mapping[str, Any]) -> tuple[str, str | None]:
+    """The kind and locator of an imported note, checked like a new one.
+
+    A note whose anchor cannot be used still imports, as a plain image note.
+    """
+    kind = str(row.get("kind") or "image")
+    locator = _locator_object(row.get("locator"))
+    if locator:
+        try:
+            locator = normalize_locator(kind, locator)
+            return kind, json.dumps(locator, ensure_ascii=False, sort_keys=True)
+        except WorkbenchError:
+            pass
+    return "image", None
 
 
 class SessionPackageError(ValueError):
@@ -573,6 +617,38 @@ def _is_secret_key(key: str) -> bool:
     return _SECRET_KEY.search(key) is not None
 
 
+def _redact_token(match: re.Match[str]) -> str:
+    text = match.group(0)
+    return text if _PREFIXED_IDENTIFIER.fullmatch(text) else _REDACTED
+
+
+def _redact_assignment(match: re.Match[str]) -> str:
+    """Hide the value of ``NAME = value`` when the name says it is a secret.
+
+    Analysis code is full of names that only look like one. Changing those
+    lines makes an exported script wrong, and a file that holds one would be
+    left out of the package.
+    """
+
+    name, value = match.group(1), match.group(2)
+    words = {
+        word.group(0).upper()
+        for word in _SECRET_WORD.finditer(_NOT_A_SECRET_WORD.sub("", name))
+    }
+    if not words:
+        return match.group(0)
+    if words == {"TOKEN"}:
+        if _COUNT_VALUE.fullmatch(value):
+            return match.group(0)
+        if (
+            name.endswith("tokens")
+            and _CODE_VALUE.fullmatch(value)
+            and not _LONG_LITERAL.search(value)
+        ):
+            return match.group(0)
+    return f"{name}={_REDACTED}"
+
+
 def _safe_text(value: Any) -> str:
     text = str(value or "")
     # A long session repeats its Cell sources in every checkpoint, so nearly
@@ -581,8 +657,8 @@ def _safe_text(value: Any) -> str:
         return text
     text = _PRIVATE_KEY_BLOCK.sub(_REDACTED, text)
     text = _BEARER_SECRET.sub(f"Bearer {_REDACTED}", text)
-    text = _TOKEN_SECRET.sub(_REDACTED, text)
-    text = _ENV_SECRET.sub(lambda match: f"{match.group(1)}={_REDACTED}", text)
+    text = _TOKEN_SECRET.sub(_redact_token, text)
+    text = _ENV_SECRET.sub(_redact_assignment, text)
     text = _JSON_SECRET.sub(lambda match: f'{match.group(1)}"{_REDACTED}"', text)
     return text
 
@@ -745,20 +821,62 @@ def _is_secret_path(value: str) -> bool:
 
 
 def _safe_artifact_filename(value: Any) -> str:
+    """Check an artifact's name, which is its path inside the workspace."""
+
     if not isinstance(value, str):
         raise SessionPackageError("artifact filename must be a string")
-    filename = value.strip()
     if (
-        not filename
-        or filename != value
-        or len(filename.encode("utf-8")) > 255
-        or filename in {".", ".."}
-        or re.search(r'[<>:"/\\|?*\x00-\x1f]', filename)
-        or PurePosixPath(filename).name != filename
-        or _is_secret_path(filename)
+        len(value.encode("utf-8", errors="surrogatepass")) > 1024
+        or any(
+            not part
+            or part != part.strip()
+            or part in {".", ".."}
+            or len(part.encode("utf-8", errors="surrogatepass")) > 255
+            for part in value.split("/")
+        )
+        or re.search(r'[<>:"\\|?*\x00-\x1f]', value)
+        or _is_secret_path(value)
     ):
         raise SessionPackageError("secret or unsafe artifact filename")
-    return filename
+    return value
+
+
+def _artifact_exclusion_reason(filename: str) -> str:
+    """Say why ``_safe_artifact_filename`` refused this name."""
+
+    if any(_is_secret_path(part) for part in filename.split("/") if part.strip(". ")):
+        return "secret_filename"
+    return "unsupported_filename"
+
+
+def _folded_name(value: str) -> str:
+    return unicodedata.normalize("NFKC", value).casefold()
+
+
+def _names_ignore_case(folder: Path) -> bool:
+    """Whether ``folder`` is on a disk where ``A`` and ``a`` are one file."""
+
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(prefix="case-probe-", dir=folder) as probe:
+            path = Path(probe.name)
+            return path.with_name(path.name.swapcase()).exists()
+    except OSError:
+        return True
+
+
+def read_artifact_bytes(candidate: Any) -> bytes | None:
+    """Read an artifact, or None if it is missing or too large to package."""
+
+    if not candidate:
+        return None
+    try:
+        path = Path(str(candidate))
+        if path.stat().st_size > MAX_ENTRY_BYTES:
+            return None
+        return path.read_bytes()
+    except OSError:
+        return None
 
 
 def _secret_text_bytes(data: bytes) -> bool:
@@ -770,29 +888,72 @@ def _secret_text_bytes(data: bytes) -> bool:
     return _safe_text(text) != text
 
 
+# Names used by connector environments, HTTP headers and the web search pool,
+# which are looser than the field names above: GITHUB_TOKEN, X-Auth-Key, keys.
+_STORED_SECRET_KEY = re.compile(
+    r"(?:token|password|passwd|secret|credentials?|authorization|"
+    r"(?:^|[_-])(?:api)?keys?)$",
+    re.IGNORECASE,
+)
+
+
 def known_secret_bytes(store: Any) -> tuple[bytes, ...]:
     """Return configured secret values without ever serializing them."""
 
-    values: set[str] = set()
+    from openai4s.security.secret_broker import is_ref
+    from openai4s.security.secret_migration import SETTINGS_SECRETS
 
-    def collect(value: Any, *, secret_key: bool = False) -> None:
+    values: set[str] = set()
+    seen_refs: set[str] = set()
+
+    def read_ref(ref: str) -> str:
+        try:
+            return store.secrets.get(ref) or ""
+        except Exception:  # noqa: BLE001 - an unreadable secret is an absent one
+            return ""
+
+    def collect(
+        value: Any, *, secret_key: bool = False, names: re.Pattern[str] = _SECRET_KEY
+    ) -> None:
         if isinstance(value, Mapping):
             for key, item in value.items():
-                collect(item, secret_key=bool(_SECRET_KEY.search(str(key))))
+                collect(item, secret_key=bool(names.search(str(key))), names=names)
         elif isinstance(value, list):
             for item in value:
-                collect(item, secret_key=secret_key)
+                collect(item, secret_key=secret_key, names=names)
+        elif is_ref(value):
+            collect_ref(value)
         elif secret_key and isinstance(value, str) and len(value) >= 8:
             values.add(value)
+
+    def collect_stored(value: str) -> None:
+        # Some features keep one credential, others a JSON document of them.
+        try:
+            document = json.loads(value)
+        except ValueError:
+            document = None
+        if isinstance(document, (dict, list)):
+            collect(document, names=_STORED_SECRET_KEY)
+        elif len(value) >= 8:
+            values.add(value)
+
+    def collect_ref(ref: str) -> None:
+        if ref in seen_refs:
+            return
+        seen_refs.add(ref)
+        stored = read_ref(ref)
+        if stored:
+            collect_stored(stored)
 
     for name, value in os.environ.items():
         if _SECRET_KEY.search(name) and len(value) >= 8:
             values.add(value)
-    for setting in ("llm_api_key", "agent_plan_key", "model_profiles"):
+    credentials = {setting for setting, _scope in SETTINGS_SECRETS}
+    for setting in (*sorted(credentials), "model_profiles"):
         raw = store.get_setting(setting)
         if not raw:
             continue
-        if setting in {"llm_api_key", "agent_plan_key"}:
+        if setting in credentials:
             # Resolve through the broker first. Once migrated this row holds
             # a reference, and adding *that* to the redaction set would
             # redact a harmless opaque string while leaving the real key —
@@ -813,6 +974,32 @@ def known_secret_bytes(store: Any) -> tuple[bytes, ...]:
             collect(json.loads(raw))
         except (TypeError, ValueError):
             continue
+    # Every other feature that files a credential with the broker keeps the
+    # reference in its settings row, on its own or inside a JSON document.
+    for ref in store.list_secret_refs():
+        collect_ref(ref)
+    for connector in store.list_connectors():
+        # Every variable is brokered, so only its name tells a credential from
+        # a plain option such as a path or a locale.
+        saved = connector.get("env")
+        environment = {
+            name: read_ref(value) if is_ref(value) else value
+            for name, value in (saved.items() if isinstance(saved, dict) else ())
+        }
+        collect(environment, names=_STORED_SECRET_KEY)
+        for value in environment.values():
+            # A remote connector's headers are one JSON variable.
+            if isinstance(value, str) and value.startswith("{"):
+                try:
+                    collect(json.loads(value), names=_STORED_SECRET_KEY)
+                except ValueError:
+                    pass
+    # "Authorization: Bearer <token>" is stored whole; the token travels alone.
+    for value in list(values):
+        scheme, separator, token = value.partition(" ")
+        if separator and scheme.lower() in {"bearer", "token", "basic"}:
+            if len(token.strip()) >= 8:
+                values.add(token.strip())
     return tuple(
         sorted(
             (value.encode("utf-8") for value in values),
@@ -831,16 +1018,36 @@ def _import_permission_decision(value: Any) -> str:
     return normalized if normalized in {"ask", "deny"} else "ask"
 
 
+def _compresses_too_well(data: bytes) -> bool:
+    """Whether an importer's ratio limit could refuse ``data`` once deflated.
+
+    The archive compresses every entry, so compressing it here as well would
+    double the work. Output only ever grows: once enough has come out to put
+    the ratio in range, the rest cannot change the answer.
+    """
+
+    if not data:
+        return False
+    limit = MAX_COMPRESSION_RATIO / 2
+    stream = zlib.compressobj()
+    view = memoryview(data)
+    size = 0
+    for start in range(0, len(data), 1 << 16):
+        size += len(stream.compress(view[start : start + (1 << 16)]))
+        if size and len(data) / size <= limit:
+            return False
+    return len(data) / max(1, len(zlib.compress(data))) > limit
+
+
 def _zip_bytes(files: Mapping[str, bytes]) -> bytes:
     output = io.BytesIO()
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for name, data in sorted(files.items()):
             info = zipfile.ZipInfo(name)
             info.date_time = (1980, 1, 1, 0, 0, 0)
-            preview = zlib.compress(data) if data else b""
             info.compress_type = (
                 zipfile.ZIP_STORED
-                if data and len(data) / max(1, len(preview)) > MAX_COMPRESSION_RATIO / 2
+                if _compresses_too_well(data)
                 else zipfile.ZIP_DEFLATED
             )
             info.create_system = 3
@@ -872,10 +1079,20 @@ class SessionPackageService:
 
         return known_secret_bytes(self.store)
 
-    def _contains_secret_bytes(self, data: bytes) -> bool:
+    def _contains_secret_bytes(
+        self, data: bytes, known: tuple[bytes, ...] | None = None
+    ) -> bool:
+        """Whether ``data`` holds a credential, by shape or by value.
+
+        ``known`` is ``_known_secret_bytes()`` when a caller checks many
+        entries in one pass: collecting it reads the environment and settings.
+        """
+
         if _secret_text_bytes(data):
             return True
-        return any(secret in data for secret in self._known_secret_bytes())
+        if known is None:
+            known = self._known_secret_bytes()
+        return any(secret in data for secret in known)
 
     def _scan_untrusted_text(self, text: Any) -> str:
         """Annotate imported text that trips the static injection detector.
@@ -1017,10 +1234,12 @@ class SessionPackageService:
                 limit=_RECORD_LIMITS["recovery_journal"] + 1,
             ),
         )
+        known_secrets = self._known_secret_bytes()
         workspace_files, workspace_projection = self._export_workspace(
             root_frame_id,
             active_branch=active_branch,
             checkpoints=checkpoints,
+            known_secrets=known_secrets,
         )
         (
             artifact_files,
@@ -1259,8 +1478,18 @@ class SessionPackageService:
                 branches=(root_frame_id, active_branch),
             )
         )
+        # Blobs were scanned as they were read. A credential configured since
+        # then is looked for in them again; otherwise the answer is the same.
+        scanned = known_secrets
+        known_secrets = self._known_secret_bytes()
         for name, payload in files.items():
-            if self._contains_secret_bytes(payload):
+            if (
+                known_secrets == scanned
+                and name.startswith("workspace/blobs/")
+                and payload is workspace_files.get(name)
+            ):
+                continue
+            if self._contains_secret_bytes(payload, known_secrets):
                 raise SessionPackageError(
                     f"session package export still contains secret material: {name}"
                 )
@@ -1277,8 +1506,7 @@ class SessionPackageService:
             "manifest_sha256": _sha256(_canonical_json(manifest_body)),
         }
         files["manifest.json"] = _canonical_json(manifest)
-        if sum(len(payload) for payload in files.values()) > MAX_UNCOMPRESSED_BYTES:
-            raise SessionPackageError("session package expands beyond its limit")
+        self._check_importable(files)
         data = _zip_bytes(files)
         if len(data) > MAX_ARCHIVE_BYTES:
             raise SessionPackageError("session package archive exceeds its limit")
@@ -1301,6 +1529,27 @@ class SessionPackageService:
             "schema_version": PACKAGE_SCHEMA_VERSION,
             "immutable": True,
         }
+
+    def _check_importable(self, files: Mapping[str, bytes]) -> None:
+        """Refuse to write a package that import would refuse to read."""
+
+        if sum(len(payload) for payload in files.values()) > MAX_UNCOMPRESSED_BYTES:
+            raise SessionPackageError("session package expands beyond its limit")
+        if len(files) > MAX_ENTRIES:
+            raise SessionPackageError(
+                f"session has too many files to package: {len(files):,}, "
+                f"the limit is {MAX_ENTRIES:,}"
+            )
+        for name, payload in files.items():
+            if len(payload) > MAX_ENTRY_BYTES:
+                raise SessionPackageError(
+                    f"{name} is too large to package: {len(payload) >> 20} MB, "
+                    f"the limit is {MAX_ENTRY_BYTES >> 20} MB"
+                )
+        documents = {
+            name: self._load_json(files[name], name) for name in _REQUIRED_JSON
+        }
+        self._validate_documents(documents, files, scan_secrets=False)
 
     def _runtime_scrubber(self) -> Callable[[Any], Any]:
         """Redaction for runtime evidence, which must never fail an export.
@@ -1392,10 +1641,11 @@ class SessionPackageService:
             workspaces=sorted(workspaces),
         )
         sections = collection["sections"]
+        known_secrets = self._known_secret_bytes()
         output: dict[str, bytes] = {}
         for path, document in sorted(documents.items()):
             payload = _canonical_json(document)
-            if self._contains_secret_bytes(payload):
+            if self._contains_secret_bytes(payload, known_secrets):
                 name = path.removeprefix("runtime/").removesuffix(".json")
                 sections[name] = {"status": "omitted", "reason": "secret_filter"}
                 continue
@@ -1434,7 +1684,7 @@ class SessionPackageService:
                 ).encode("utf-8"),
             }
             for path, payload in derived.items():
-                if self._contains_secret_bytes(payload):
+                if self._contains_secret_bytes(payload, known_secrets):
                     sections["diagnosis"] = {
                         "status": "omitted",
                         "reason": "secret_filter",
@@ -1653,6 +1903,7 @@ class SessionPackageService:
         *,
         active_branch: str,
         checkpoints: list[dict[str, Any]],
+        known_secrets: tuple[bytes, ...] | None = None,
     ) -> tuple[dict[str, bytes], dict[str, Any]]:
         source_ids = {
             str(item["workspace_tree_id"])
@@ -1668,27 +1919,45 @@ class SessionPackageService:
         files: dict[str, bytes] = {}
         tree_map: dict[str, str] = {}
         trees: list[dict[str, Any]] = []
+        # Every message and Cell leaves a tree, and nearly all of them name the
+        # same files. A blob is its digest, so what one read of it showed holds
+        # for every other entry: its size, or None if it may not leave.
+        sizes: dict[str, int | None] = {}
+        names: dict[str, tuple[str, bool]] = {}
+        if known_secrets is None:
+            known_secrets = self._known_secret_bytes()
         for source_id in sorted(source_ids):
             tree = self.cas.get_tree(source_id)
             entries = []
             skipped = list(tree.get("skipped") or [])
             for entry in tree.get("entries") or []:
-                relative = _safe_relative(str(entry.get("path") or ""))
-                data = self.cas.get_blob(str(entry.get("blob") or ""))
-                if _is_secret_path(relative) or self._contains_secret_bytes(data):
+                path = str(entry.get("path") or "")
+                if path not in names:
+                    relative = _safe_relative(path)
+                    names[path] = (relative, _is_secret_path(relative))
+                relative, secret_path = names[path]
+                digest = str(entry.get("blob") or "")
+                name = f"workspace/blobs/{digest}"
+                data = None
+                if digest not in sizes:
+                    # Reading a blob checks it against its digest.
+                    data = self.cas.get_blob(digest)
+                    secret = self._contains_secret_bytes(data, known_secrets)
+                    sizes[digest] = None if secret else len(data)
+                size = sizes[digest]
+                if secret_path or size is None:
                     skipped.append(
                         {"path": relative, "reason": "session_package_secret_filter"}
                     )
                     continue
-                digest = _sha256(data)
-                if digest != entry.get("blob"):
-                    raise SessionPackageError("workspace CAS blob checksum mismatch")
-                files[f"workspace/blobs/{digest}"] = data
+                if name not in files:
+                    # Read again only if it was first met under a secret name.
+                    files[name] = self.cas.get_blob(digest) if data is None else data
                 entries.append(
                     {
                         "path": relative,
                         "blob": digest,
-                        "size": len(data),
+                        "size": size,
                         "mode": int(entry.get("mode") or 0o600) & 0o777,
                     }
                 )
@@ -1720,6 +1989,7 @@ class SessionPackageService:
         source_artifacts = self._bounded_records(
             "artifacts", self.store.list_artifacts({"root_frame_id": root_frame_id})
         )
+        known_secrets = self._known_secret_bytes()
         version_count = 0
         for artifact in sorted(
             source_artifacts,
@@ -1732,7 +2002,7 @@ class SessionPackageService:
                 excluded.append(
                     {
                         "artifact_id": str(artifact.get("artifact_id") or ""),
-                        "reason": "secret_filename",
+                        "reason": _artifact_exclusion_reason(filename),
                     }
                 )
                 continue
@@ -1771,16 +2041,11 @@ class SessionPackageService:
                     )
                 }
                 record["filename"] = filename
-                data: bytes | None = None
-                if candidate:
-                    try:
-                        data = Path(str(candidate)).read_bytes()
-                    except OSError:
-                        data = None
+                data = read_artifact_bytes(candidate)
                 if (
                     data is None
                     or len(data) > MAX_ENTRY_BYTES
-                    or self._contains_secret_bytes(data)
+                    or self._contains_secret_bytes(data, known_secrets)
                     or (meta.get("checksum") and _sha256(data) != meta.get("checksum"))
                 ):
                     record.update({"available": False, "snapshot_sha256": None})
@@ -2044,8 +2309,11 @@ class SessionPackageService:
     def _import_bytes(self, data: bytes) -> dict[str, Any]:
         self._injection_flags = 0
         files, manifest = self._read_untrusted(data)
+        known_secrets = self._known_secret_bytes()
         for name, payload in files.items():
-            if name != "manifest.json" and self._contains_secret_bytes(payload):
+            if name != "manifest.json" and self._contains_secret_bytes(
+                payload, known_secrets
+            ):
                 raise SessionPackageError(
                     f"session package contains secret material: {name}"
                 )
@@ -2190,6 +2458,9 @@ class SessionPackageService:
                 active_workspace=active_workspace,
                 cell_map=cell_map,
                 env_map=env_map,
+                workspace_blobs=self._active_workspace_blobs(
+                    documents["snapshots.json"], files
+                ),
             )
             self._import_completion_deliveries(
                 new_root,
@@ -2546,7 +2817,11 @@ class SessionPackageService:
         return value
 
     def _validate_documents(
-        self, documents: Mapping[str, dict[str, Any]], files: Mapping[str, bytes]
+        self,
+        documents: Mapping[str, dict[str, Any]],
+        files: Mapping[str, bytes],
+        *,
+        scan_secrets: bool = True,
     ) -> None:
         def records(
             document_name: str,
@@ -2774,14 +3049,10 @@ class SessionPackageService:
         artifact_ids, _ = identities(artifacts, "artifact_id", "artifact")
         version_ids: set[str] = set()
         available_version_by_id: dict[str, tuple[str, Mapping[str, Any]]] = {}
+        known_secrets = self._known_secret_bytes() if scan_secrets else ()
         version_count = 0
-        artifact_names: set[str] = set()
         for artifact in artifacts:
             filename = _safe_artifact_filename(artifact.get("filename"))
-            folded = unicodedata.normalize("NFKC", filename).casefold()
-            if folded in artifact_names:
-                raise SessionPackageError("artifact filenames collide")
-            artifact_names.add(folded)
             versions = artifact.get("versions")
             if not isinstance(versions, list) or any(
                 not isinstance(version, Mapping) for version in versions
@@ -2836,7 +3107,9 @@ class SessionPackageService:
                         raise SessionPackageError(
                             "artifact snapshot byte metadata is inconsistent"
                         )
-                    if self._contains_secret_bytes(payload):
+                    if scan_secrets and self._contains_secret_bytes(
+                        payload, known_secrets
+                    ):
                         raise SessionPackageError("artifact snapshot contains a secret")
                     available_version_by_id[version_id] = (
                         str(artifact.get("artifact_id")),
@@ -3090,6 +3363,10 @@ class SessionPackageService:
         if not isinstance(active_tree, str) or active_tree not in tree_map:
             raise SessionPackageError("active workspace tree is unavailable")
         workspace_entry_count = 0
+        # Trees name the same blobs over and over: each is checked once.
+        checked_blobs: set[str] = set()
+        known_secrets = self._known_secret_bytes() if scan_secrets else ()
+        ignores_case: bool | None = None
         for _source_id, tree_id in tree_map.items():
             if not isinstance(tree_id, str) or len(tree_id) != 64:
                 raise SessionPackageError("workspace tree id is invalid")
@@ -3108,6 +3385,7 @@ class SessionPackageService:
             ):
                 raise SessionPackageError("workspace tree checksum mismatch")
             seen: set[str] = set()
+            seen_folded: set[str] = set()
             entries = tree.get("entries")
             if not isinstance(entries, list):
                 raise SessionPackageError("workspace tree entries are invalid")
@@ -3120,18 +3398,42 @@ class SessionPackageService:
                 if not isinstance(entry, Mapping):
                     raise SessionPackageError("workspace tree entry is invalid")
                 relative = _safe_relative(str(entry.get("path") or ""))
-                folded = unicodedata.normalize("NFKC", relative).casefold()
-                if folded in seen or _is_secret_path(relative):
+                if relative in seen or _is_secret_path(relative):
                     raise SessionPackageError("unsafe workspace tree entry")
-                seen.add(folded)
+                seen.add(relative)
+                folded = _folded_name(relative)
+                if folded in seen_folded:
+                    # Two files on Linux; on most Macs and on Windows one would
+                    # silently replace the other.
+                    if ignores_case is None:
+                        ignores_case = _names_ignore_case(Path(self.cas.root))
+                    if ignores_case:
+                        raise SessionPackageError(
+                            "this computer cannot keep two files whose names "
+                            f"differ only by letter case: {relative!r}"
+                        )
+                seen_folded.add(folded)
                 digest = str(entry.get("blob") or "")
                 payload = files.get(f"workspace/blobs/{digest}")
-                if payload is None or _sha256(payload) != digest:
+                if payload is None or (
+                    digest not in checked_blobs and _sha256(payload) != digest
+                ):
                     raise SessionPackageError("workspace blob is missing or corrupt")
-                if len(payload) != int(entry.get("size") or -1):
+                # Zero is a valid size (``__init__.py``), so it must not be
+                # confused with a missing one.
+                size = entry.get("size")
+                if (
+                    isinstance(size, bool)
+                    or not isinstance(size, int)
+                    or size != len(payload)
+                ):
                     raise SessionPackageError("workspace blob size mismatch")
-                if self._contains_secret_bytes(payload):
-                    raise SessionPackageError("workspace blob contains a secret")
+                if digest not in checked_blobs:
+                    if scan_secrets and self._contains_secret_bytes(
+                        payload, known_secrets
+                    ):
+                        raise SessionPackageError("workspace blob contains a secret")
+                    checked_blobs.add(digest)
 
         checkpoint_state_ids: set[str] = set()
         for state in checkpoint_states:
@@ -3749,10 +4051,24 @@ class SessionPackageService:
         active_workspace: Path,
         cell_map: Mapping[str, str],
         env_map: Mapping[str, str],
+        workspace_blobs: Mapping[str, str],
     ) -> tuple[dict[str, str], dict[str, str], list[tuple[str, bytes]]]:
         artifact_map: dict[str, str] = {}
         version_map: dict[str, str] = {}
         live_artifacts: list[tuple[str, bytes]] = []
+        # Sub-agents can each save a ``result.csv``.  One artifact owns the
+        # workspace file of that name; the others keep only their snapshots.
+        live_owner: dict[str, int] = {}
+        for artifact_index, artifact in enumerate(manifest.get("artifacts") or []):
+            name = _folded_name(str(artifact.get("filename") or ""))
+            latest = artifact.get("latest_version_id")
+            if name not in live_owner or any(
+                version.get("version_id") == latest
+                and version.get("snapshot_sha256")
+                == workspace_blobs.get(str(artifact.get("filename")))
+                for version in artifact.get("versions") or []
+            ):
+                live_owner[name] = artifact_index
         for artifact_index, artifact in enumerate(manifest.get("artifacts") or []):
             source_artifact = str(artifact.get("artifact_id") or "")
             filename = _safe_artifact_filename(artifact.get("filename"))
@@ -3763,6 +4079,7 @@ class SessionPackageService:
                 raise SessionPackageError(
                     "artifact live path escapes the imported workspace"
                 ) from error
+            owns_live_path = live_owner[_folded_name(filename)] == artifact_index
             new_artifact: str | None = None
             newest_source = str(artifact.get("latest_version_id") or "")
             newest_new: str | None = None
@@ -3783,7 +4100,7 @@ class SessionPackageService:
                     expected_sha256=digest,
                 )
                 record = self.store.save_artifact(
-                    path=str(live_path),
+                    path=str(live_path if owns_live_path else destination),
                     snapshot_path=str(destination),
                     filename=filename,
                     content_type=version.get("content_type")
@@ -3822,7 +4139,7 @@ class SessionPackageService:
                 self.store.set_priority(
                     new_artifact, int(artifact.get("priority") or 0)
                 )
-                if newest_payload is not None:
+                if newest_payload is not None and owns_live_path:
                     live_artifacts.append((filename, newest_payload))
         return artifact_map, version_map, live_artifacts
 
@@ -3999,11 +4316,28 @@ class SessionPackageService:
                 mapping[source_id] = str(record["generation_id"])
         return mapping
 
+    def _active_workspace_blobs(
+        self, snapshots: Mapping[str, Any], files: Mapping[str, bytes]
+    ) -> dict[str, str]:
+        projection = snapshots.get("workspace") or {}
+        tree_id = (projection.get("tree_map") or {}).get(
+            str(projection.get("active_source_tree_id") or "")
+        )
+        raw = files.get(f"workspace/trees/{tree_id}.json")
+        if raw is None:
+            return {}
+        tree = self._load_json(raw, f"workspace tree {tree_id}")
+        return {
+            str(entry["path"]): str(entry["blob"])
+            for entry in tree.get("entries") or []
+        }
+
     def _import_workspace(
         self, snapshots: Mapping[str, Any], files: Mapping[str, bytes]
     ) -> dict[str, str]:
         projection = snapshots.get("workspace") or {}
         mapping: dict[str, str] = {}
+        stored_blobs: set[str] = set()
         for source_id, tree_id in sorted((projection.get("tree_map") or {}).items()):
             tree = self._load_json(
                 files[f"workspace/trees/{tree_id}.json"],
@@ -4011,9 +4345,12 @@ class SessionPackageService:
             )
             for entry in tree.get("entries") or []:
                 digest = str(entry["blob"])
+                if digest in stored_blobs:
+                    continue
                 actual = self.cas.put_blob(files[f"workspace/blobs/{digest}"])
                 if actual != digest:
                     raise SessionPackageError("workspace blob import checksum mismatch")
+                stored_blobs.add(digest)
             stored = self.cas.put_tree(
                 tree.get("entries") or [], skipped=tree.get("skipped") or []
             )
@@ -4464,6 +4801,7 @@ class SessionPackageService:
             artifact_id = artifact_map.get(str(item.get("artifact_id") or ""))
             if not artifact_id:
                 continue
+            kind, locator = _imported_anchor(item)
             annotation = self.store.add_annotation(
                 root_frame_id=new_root,
                 artifact_id=artifact_id,
@@ -4471,6 +4809,8 @@ class SessionPackageService:
                 rel_x=float(item.get("rel_x") or 0),
                 rel_y=float(item.get("rel_y") or 0),
                 body=str(item.get("body") or ""),
+                kind=kind,
+                locator=locator,
             )
             # Normalised on the way in. A package can carry a row that still
             # names a holder -- an older export, or one taken mid-flight -- and
@@ -4768,7 +5108,14 @@ class SessionPackageService:
                 raise SessionPackageError(
                     "artifact live path escapes the imported workspace"
                 ) from error
-            target.parent.mkdir(parents=True, exist_ok=True)
+            # The restored workspace already has the file as the session left it,
+            # or has something else where the artifact's folder used to be.
+            if target.exists():
+                continue
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+            except (FileExistsError, NotADirectoryError):
+                continue
             target.write_bytes(payload)
             os.chmod(target, 0o600)
 

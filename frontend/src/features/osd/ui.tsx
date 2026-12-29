@@ -3,9 +3,16 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { apiErrorText } from "../artifacts/api";
 import { currentId, project } from "../../stores/session";
 import type { Scope } from "./api";
+import { useCloseGuard } from "./useCloseGuard";
 
 export function workspaceScope(): Scope {
   return { project_id: project.value ?? undefined, session_id: currentId.value ?? undefined };
+}
+
+/** Team mode keeps instance-wide surfaces for the administrator; that is no failure. */
+export function isAdminOnly(error: unknown): boolean {
+  const { status, code } = (error ?? {}) as { status?: unknown; code?: unknown };
+  return status === 403 && code === "admin_only";
 }
 
 export function useRead<T>(load: (signal: AbortSignal) => Promise<T>, key: string | number | null = "") {
@@ -79,6 +86,7 @@ export function Dialog({ title, close, drawer, children }: {
   title: string; close: () => void; drawer?: boolean; children: ComponentChildren;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const guard = useCloseGuard(close);
   useEffect(() => {
     const node = dialog.current;
     node?.showModal();
@@ -89,8 +97,7 @@ export function Dialog({ title, close, drawer, children }: {
       ref={dialog}
       class={`osd osd-dialog${drawer ? " osd-drawer" : ""}`}
       aria-label={title}
-      {...({ closedby: "any" } as Record<string, string>)}
-      onCancel={(event) => { event.preventDefault(); close(); }}
+      {...guard.dialogProps}
       onClick={(event) => {
         const node = dialog.current;
         if (!node || "closedBy" in HTMLDialogElement.prototype || event.target !== node) return;
@@ -101,7 +108,7 @@ export function Dialog({ title, close, drawer, children }: {
           event.clientX > rect.right ||
           event.clientY < rect.top ||
           event.clientY > rect.bottom;
-        if (outside) close();
+        if (outside && !guard.isDirty()) close();
       }}
     >
       <header class="osd-dialog-head">

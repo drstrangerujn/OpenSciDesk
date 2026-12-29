@@ -195,6 +195,7 @@ class _IssuedCapability:
     step_id: str | None = None
     step_kind: str = "bash"
     step_title: str = "Running shell command"
+    timeout: float = 0.0
 
     def public_payload(self) -> dict[str, Any]:
         return {
@@ -401,6 +402,7 @@ class BashAuthorizationService:
                 domains=domains,
                 issued_at=now,
                 expires_at=now + self._ttl,
+                timeout=timeout,
             )
             self._issued[token] = capability
             payload = capability.public_payload()
@@ -633,7 +635,9 @@ class BashAuthorizationService:
                 capability.consumed_at is not None
                 and capability.recorded_at is None
                 and now
+                # The command may still be running until its own timeout.
                 >= max(capability.expires_at, capability.consumed_at)
+                + capability.timeout
                 + _RESULT_RETENTION_SECONDS
             )
         ]

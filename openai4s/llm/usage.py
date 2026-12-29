@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import copy as _copy
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Any, Mapping, Union
 
 _LOG = logging.getLogger("openai4s.llm.usage")
@@ -49,6 +49,9 @@ class UsageEvidence:
     #: provenance at all. Defaults True so every existing positional
     #: construction keeps meaning exactly what it meant.
     attested: bool = True
+    #: Which call the counters came from (``provider``/``model``/
+    #: ``billing_mode``). Descriptive only: no meter or quota decision reads it.
+    origin: Mapping[str, str] = field(default_factory=dict)
 
 
 #: What a value gets when it arrives with nothing: counters unknown.
@@ -180,6 +183,17 @@ def copy_usage(value: Any, values: Mapping[str, Any] | None = None) -> UsageMetr
     return UsageMetrics(projected, evidence)
 
 
+def with_origin(usage: UsageMetrics, **origin: Any) -> UsageMetrics:
+    """Name the call that produced ``usage`` without touching its counters."""
+    named = {key: str(value) for key, value in origin.items() if value}
+    return UsageMetrics(dict(usage), replace(usage.evidence, origin=named))
+
+
+def usage_origin(value: Any) -> Mapping[str, str]:
+    evidence = getattr(value, "evidence", None)
+    return evidence.origin if isinstance(evidence, UsageEvidence) else {}
+
+
 def _scan(value: Mapping[str, Any]) -> dict[str, int]:
     """The allow-listed key scan, now reachable only from a *typed* value."""
     result = {
@@ -216,7 +230,14 @@ def measured_usage(value: Any) -> MeasuredUsage:
         return MeasuredUsage({})
     if not (evidence.final and evidence.attested):
         return MeasuredUsage({})
-    return MeasuredUsage(evidence.counters)
+    # The verdict keeps its origin: the turn ledger meters the verdict, not the
+    # reply, and would otherwise record every call as an unknown model.
+    return MeasuredUsage(
+        evidence.counters,
+        UsageEvidence(
+            {}, dict(evidence.counters), final=True, origin=evidence.origin
+        ),
+    )
 
 
 def charge_call(sink: Any, outcome: Any) -> None:

@@ -27,6 +27,7 @@ export function ReviewStyleTab({ expert = true }: { expert?: boolean } = {}) {
     packId ?? "",
   );
   const writingRead = useRead((signal) => osd.review.getWritingProfile(signal));
+  const labPromptRead = useRead((signal) => osd.labProfile.systemPrompt(signal));
   const [draft, setDraft] = useState<ReviewMode>();
   const [capDraft, setCapDraft] = useState<number>();
   const [roundsDraft, setRoundsDraft] = useState<number>();
@@ -441,10 +442,16 @@ export function ReviewStyleTab({ expert = true }: { expert?: boolean } = {}) {
           });
           if (result.ok) {
             writingRead.reload();
+            labPromptRead.reload();
             setWritingSaved(undefined);
             setWritingDraft({});
           }
           return result;
+        }}
+        installedPrompt={labPromptRead.data?.custom_system_prompt}
+        onRemovePrompt={async () => {
+          await osd.labProfile.removeSystemPrompt();
+          labPromptRead.reload();
         }}
         onApplyWritingPreset={async (force) => {
           const res = await osd.labProfile.applyWritingPreset(force);

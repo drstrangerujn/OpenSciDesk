@@ -70,7 +70,9 @@ def _to_gemini_parts(content: Any) -> list[dict]:
     return out
 
 
-def _openai_messages(messages: list[dict]) -> list[dict]:
+def _openai_messages(
+    messages: list[dict], *, replay_reasoning: bool = False
+) -> list[dict]:
     out: list[dict] = []
     for message in messages:
         role = message.get("role")
@@ -104,6 +106,15 @@ def _openai_messages(messages: list[dict]) -> list[dict]:
                     }
                 )
             item["tool_calls"] = wire_calls
+        if role == "assistant" and replay_reasoning:
+            wire_message = (message.get("wire_state") or {}).get("openai_message")
+            reasoning = (
+                wire_message.get("reasoning_content")
+                if isinstance(wire_message, dict)
+                else None
+            )
+            if isinstance(reasoning, str) and reasoning:
+                item["reasoning_content"] = reasoning
         out.append(item)
     return out
 
@@ -260,8 +271,10 @@ def _gemini_contents(
                     )
             wire_state = message.get("wire_state") or {}
             raw_content = wire_state.get("gemini_content")
-            if isinstance(raw_content, dict) and isinstance(
-                raw_content.get("parts"), list
+            if (
+                isinstance(raw_content, dict)
+                and isinstance(raw_content.get("parts"), list)
+                and raw_content["parts"]
             ):
                 contents.append(raw_content)
                 continue
@@ -297,7 +310,8 @@ def _gemini_contents(
                     part["thoughtSignature"] = "skip_thought_signature_validator"
                 part["functionCall"] = function_call
                 parts.append(part)
-            contents.append({"role": "model", "parts": parts})
+            if parts:  # Gemini refuses a turn without any
+                contents.append({"role": "model", "parts": parts})
         else:
             contents.append(
                 {"role": "user", "parts": _to_gemini_parts(message.get("content"))}

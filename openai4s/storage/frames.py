@@ -8,7 +8,7 @@ import json
 import re
 import sqlite3
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, Callable
 
 from openai4s.execution.dependencies import (
@@ -1312,8 +1312,9 @@ class FrameRepository:
         limit: int = 50,
         before: tuple[int, str] | None = None,
         visible_to_user_id: str | None = None,
+        frame_ids: Sequence[str] | None = None,
     ) -> list[dict]:
-        """Newest-first page of frames.
+        """Newest-first page of frames, or of those named in ``frame_ids``.
 
         ``before`` is a keyset cursor — the ``(created_at, frame_id)`` of the
         last row of the previous page — not an offset. An offset would skip or
@@ -1344,6 +1345,9 @@ class FrameRepository:
             before_created, before_id = before
             clauses.append("(created_at < ? OR (created_at = ? AND frame_id < ?))")
             params.extend([before_created, before_created, before_id])
+        if frame_ids is not None:
+            clauses.append(f"frame_id IN ({','.join('?' * len(frame_ids))})")
+            params.extend(frame_ids)
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._lock:
             rows = self._connection.execute(
@@ -1456,20 +1460,24 @@ class FrameRepository:
                 + " ORDER BY f.created_at DESC",
                 tuple(params),
             ).fetchall()
-            matches = []
-            for row in rows:
-                haystack = [row["name"] or ""]
+        # One lock per session searched, and none while matching: this reads
+        # every Cell's code and output, for seconds in a large project, and
+        # the lock is the one each running turn and request also needs.
+        matches = []
+        for row in rows:
+            haystack = [row["name"] or ""]
+            with self._lock:
                 cells = self._connection.execute(
                     "SELECT code,stdout FROM execution_log WHERE frame_id=?",
                     (row["frame_id"],),
                 ).fetchall()
-                for cell in cells:
-                    haystack.append(cell["code"] or "")
-                    haystack.append(cell["stdout"] or "")
-                if regex.search("\n".join(haystack)):
-                    matches.append(dict(row))
-                if len(matches) >= limit:
-                    break
+            for cell in cells:
+                haystack.append(cell["code"] or "")
+                haystack.append(cell["stdout"] or "")
+            if regex.search("\n".join(haystack)):
+                matches.append(dict(row))
+            if len(matches) >= limit:
+                break
         return matches
 
     # --- execution log ----------------------------------------------

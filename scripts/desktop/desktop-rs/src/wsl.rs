@@ -469,6 +469,7 @@ mod runtime {
     use crate::health::{self, HealthIdentity, HealthProbeResult, ProgressDeadline};
     use crate::logging::{self, Logger};
     use crate::manifest::{self, PackageFacts};
+    use crate::ownership::{self, DaemonStatus};
     use crate::process_util::{hidden_command, run_with_timeout, spawn_managed, CmdOutput, ManagedChild};
     use crate::url_policy;
     use crate::win_util::{wide, wsl_exe};
@@ -740,7 +741,8 @@ mod runtime {
                 args.join(" "),
                 out.code,
                 if out.timed_out { " (timed out)" } else { "" },
-                tail(&wsl_text(&out), 40)
+                // `url` and `fast-url` print the sign-in URL with its token.
+                logging::redact_lines(&tail(&wsl_text(&out), 40))
             ));
             Ok(out)
         }
@@ -764,6 +766,33 @@ mod runtime {
                 .and_then(|path| std::fs::read(path).ok())
                 .map(|bytes| is_localhost_forwarding_disabled(&clean_wsl_output(&bytes)))
                 .unwrap_or(false)
+        }
+
+        /// Port of the live server of our own data directory inside WSL.
+        fn own_server_port(&self, state: &RunState, bundle: &str) -> Option<u16> {
+            let out = self.bootstrap(state, false, &["cli", bundle, "status"], SHORT_TIMEOUT).ok()?;
+            match ownership::parse_status(out.code, &clean_wsl_output(&out.stdout)) {
+                DaemonStatus::Running(port) => Some(port),
+                // `url` reads the recorded address and does not ask the server.
+                DaemonStatus::Unresponsive => {
+                    let out = self.bootstrap(state, false, &["cli", bundle, "url"], SHORT_TIMEOUT).ok()?;
+                    url_policy::extract_http_url(&clean_wsl_output(&out.stdout))
+                        .and_then(|url| url_policy::split_http_url(&url))
+                        .map(|parts| parts.port)
+                }
+                DaemonStatus::NotRunning => None,
+            }
+        }
+
+        fn own_healthy_port(
+            &self,
+            state: &RunState,
+            bundle: &str,
+            host: &str,
+            expected: &HealthIdentity,
+        ) -> Option<u16> {
+            self.own_server_port(state, bundle)
+                .filter(|port| health::probe_identity(host, *port, expected))
         }
 
         fn resolve_launch_url(
@@ -826,9 +855,10 @@ mod runtime {
             let forwarding_disabled = self.wslconfig_disables_forwarding();
 
             // Warm reuse fast path: skip wsl --status/--list, preflight and install
-            // when a healthy server of the exact same version is already answering.
-            // Falls through cleanly if WSL URL resolution fails (e.g., a non-WSL
-            // OpenSciDesk instance occupies the preferred port).
+            // when a healthy server of the exact same version is already answering
+            // and it is the server of our own data directory. Falls through cleanly
+            // otherwise: WSL2 forwards one localhost for every distribution and
+            // every signed-in Windows user, so the port may belong to somebody else.
             if !forwarding_disabled {
                 let client_host = self.config.client_host.clone();
                 if matches!(
@@ -844,12 +874,15 @@ mod runtime {
                                 bootstrap_linux,
                                 env: self.build_env(&self.config.bind_host, preferred, &nonce),
                             };
-                            self.resolve_launch_url(&state, &bundle, &client_host, preferred, false, true)
-                                .map(|url| (state, url))
+                            let port = self
+                                .own_healthy_port(&state, &bundle, &client_host, &reuse_expected)
+                                .ok_or_else(|| BackendError::new("the server is not ours"))?;
+                            self.resolve_launch_url(&state, &bundle, &client_host, port, false, true)
+                                .map(|url| (state, port, url))
                         });
                     match reused {
-                        Ok((state, url)) => {
-                            config::save_last_port(&self.config.data_dir, preferred);
+                        Ok((state, port, url)) => {
+                            config::save_last_port(&self.config.data_dir, port);
                             *config::lock_unpoisoned(&self.state) = Some(state);
                             progress(Progress::Status("Opening OpenSciDesk…".into(), 100));
                             self.logger.log(&format!(
@@ -1010,43 +1043,28 @@ mod runtime {
             let mut health_target = (connect_host.clone(), preferred);
             let mut already_running = false;
             match health::classify_identity(&health_target.0, preferred, &reuse_expected) {
-                HealthProbeResult::Healthy(_) => {
-                    already_running = true;
-                    self.logger.log(&format!(
-                        "reusing running server at {}",
-                        logging::redact_url(&format!("http://{}:{}/", health_target.0, preferred))
-                    ));
-                }
                 HealthProbeResult::VersionMismatch(_) => {
                     self.logger.log("stopping stale server with mismatched version");
                     self.stop_cli(&state, &bundle, Duration::from_secs(10));
                     let _ = config::wait_port_free_on(&bind_host, preferred, Duration::from_secs(2));
                 }
-                HealthProbeResult::Foreign | HealthProbeResult::Unreachable if has_running_daemon => {
-                    let status = self.bootstrap(&state, false, &["cli", &bundle, "status"], SHORT_TIMEOUT)?;
-                    if status.success() {
-                        let url_out = self.bootstrap(&state, false, &["cli", &bundle, "url"], SHORT_TIMEOUT)?;
-                        if let Some(parts) = url_policy::extract_http_url(&clean_wsl_output(&url_out.stdout))
-                            .and_then(|u| url_policy::split_http_url(&u))
-                        {
-                            match health::classify_identity(&connect_host, parts.port, &reuse_expected) {
-                                HealthProbeResult::Healthy(_) => {
-                                    health_target.1 = parts.port;
-                                    already_running = true;
-                                }
-                                _ => {
-                                    self.stop_cli(&state, &bundle, Duration::from_secs(10));
-                                    let _ = config::wait_port_free_on(
-                                        &bind_host,
-                                        parts.port,
-                                        Duration::from_secs(2),
-                                    );
-                                }
-                            }
+                // A healthy answer alone does not make the server ours.
+                _ if has_running_daemon => {
+                    if let Some(port) = self.own_server_port(&state, &bundle) {
+                        if health::probe_identity(&connect_host, port, &reuse_expected) {
+                            health_target.1 = port;
+                            already_running = true;
+                            self.logger.log(&format!(
+                                "reusing running server at {}",
+                                logging::redact_url(&format!("http://{connect_host}:{port}/"))
+                            ));
+                        } else {
+                            self.stop_cli(&state, &bundle, Duration::from_secs(10));
+                            let _ = config::wait_port_free_on(&bind_host, port, Duration::from_secs(2));
                         }
                     }
                 }
-                HealthProbeResult::Foreign | HealthProbeResult::Unreachable => {}
+                _ => {}
             }
             if !already_running {
                 let port = config::allocate_port(&bind_host, preferred);

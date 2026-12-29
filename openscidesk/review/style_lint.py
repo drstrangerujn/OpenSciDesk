@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 
 _BANNED = {
     "总而言之": "直接陈述结论",
@@ -21,9 +22,7 @@ _BANNED = {
 }
 
 
-_FENCED_CODE_RE = re.compile(
-    r"(?ms)^[ \t]*(```+|~~~+)[^\n]*\n.*?^[ \t]*\1[ \t]*$"
-)
+_FENCE_LINE_RE = re.compile(r"[ \t]*(`{3,}|~{3,})(.*)", re.DOTALL)
 _INLINE_CODE_RE = re.compile(r"(`+)(?:(?!\1).)+?\1")
 _QUOTED_SPAN_RE = re.compile(r'"[^"\n]{1,400}"|“[^”\n]{1,400}”')
 
@@ -35,9 +34,50 @@ def _mask_preserving_lines(text: str, pattern: re.Pattern[str]) -> str:
     )
 
 
+def _mask_fenced_code(text: str) -> str:
+    """Blank out fenced code blocks in one pass over the lines.
+
+    A block ends at the next line that holds only its fence. An opening fence
+    without such a line is ordinary text, so prose after it is still checked.
+    """
+    lines = text.split("\n")
+    fences = [_FENCE_LINE_RE.fullmatch(line) for line in lines]
+    closing: dict[str, list[int]] = {}
+    for index, fence in enumerate(fences):
+        if fence and not fence.group(2).strip(" \t\r"):
+            closing.setdefault(fence.group(1), []).append(index)
+    index = 0
+    while index < len(lines):
+        fence = fences[index]
+        end = None
+        if fence:
+            # "````" may also be closed by "```" when nothing longer matches.
+            for length in range(len(fence.group(1)), 2, -1):
+                ends = closing.get(fence.group(1)[:length], [])
+                position = bisect_right(ends, index)
+                if position < len(ends):
+                    end = ends[position]
+                    break
+        if end is not None:
+            for inside in range(index, end + 1):
+                lines[inside] = " " * len(lines[inside])
+            index = end
+        index += 1
+    return "\n".join(lines)
+
+
+def _phrase_pattern(phrase: str) -> re.Pattern[str]:
+    """Match a whole phrase; `\\b` only means something next to a word character."""
+    if not phrase.isascii():
+        return re.compile(re.escape(phrase), re.IGNORECASE)
+    start = r"\b" if re.match(r"\w", phrase) else ""
+    end = r"\b" if re.search(r"\w\Z", phrase) else ""
+    return re.compile(f"{start}{re.escape(phrase)}{end}", re.IGNORECASE)
+
+
 def _mask_non_prose(text: str) -> str:
     """Replace code blocks, inline code, and verbatim quotes with spaces, keeping byte offsets intact."""
-    masked = _mask_preserving_lines(text, _FENCED_CODE_RE)
+    masked = _mask_fenced_code(text)
     masked = _mask_preserving_lines(masked, _INLINE_CODE_RE)
     return _mask_preserving_lines(masked, _QUOTED_SPAN_RE)
 
@@ -52,13 +92,7 @@ def lint_scientific_style(
         if phrase.strip() and phrase not in phrases:
             phrases[phrase] = "Use specific, factual wording"
     patterns = [
-        (
-            re.compile(
-                rf"\b{re.escape(phrase)}\b" if phrase.isascii() else re.escape(phrase),
-                re.IGNORECASE,
-            ),
-            suggestion,
-        )
+        (_phrase_pattern(phrase), suggestion)
         for phrase, suggestion in phrases.items()
     ]
     masked_text = _mask_non_prose(text)

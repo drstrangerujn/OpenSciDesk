@@ -141,14 +141,22 @@ def _conda_subprocess_env(data_dir: Path | str | None = None) -> dict[str, str]:
     pkgs = shared_pkgs_dirs(data_dir)
     if pkgs:
         Path(pkgs[0]).mkdir(parents=True, exist_ok=True)
-        env["CONDA_PKGS_DIRS"] = os.pathsep.join(pkgs)
+        # A comma: with ":" the whole list is read as the name of one directory.
+        env["CONDA_PKGS_DIRS"] = ",".join(pkgs)
     root_prefix = managed_conda_envs_dir(data_dir).parent
     root_prefix.mkdir(parents=True, exist_ok=True)
     env["MAMBA_ROOT_PREFIX"] = str(root_prefix)
     return env
 
 
-def _pip_in_prefix(prefix: Path, packages: list[str], *, upgrade: bool = False, timeout: int = 1200) -> tuple[bool, str]:
+def _pip_in_prefix(
+    prefix: Path,
+    packages: list[str],
+    *,
+    upgrade: bool = False,
+    timeout: int = 1200,
+    data_dir: Path | str | None = None,
+) -> tuple[bool, str]:
     py = prefix / "bin" / "python"
     if not py.is_file():
         py = prefix / "bin" / "python3"
@@ -170,7 +178,7 @@ def _pip_in_prefix(prefix: Path, packages: list[str], *, upgrade: bool = False, 
         capture_output=True,
         text=True,
         timeout=timeout,
-        env=_conda_subprocess_env(),
+        env=_conda_subprocess_env(data_dir),
     )
     log = (proc.stdout or "") + (proc.stderr or "")
     return proc.returncode == 0, log[-4000:]
@@ -232,7 +240,7 @@ def install_isolated(
             ch_args.extend(["-c", ch_clean])
 
     sub_env = _conda_subprocess_env(data_dir)
-    created = False
+    created = built = False
     logs: list[str] = []
 
     try:
@@ -244,14 +252,16 @@ def install_isolated(
             cmd = [exe, "create", "-y", "-p", str(prefix), *ch_args, *base_specs]
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=sub_env)
             logs.append((proc.stdout or "") + (proc.stderr or ""))
-            if proc.returncode != 0:
+            built = proc.returncode == 0
+            if not built:
+                shutil.rmtree(prefix, ignore_errors=True)
                 if not use_pip:
                     # Retry creating base Python+pip via Conda and installing requested packages via pip inside prefix
-                    shutil.rmtree(prefix, ignore_errors=True)
                     cmd_py = [exe, "create", "-y", "-p", str(prefix), "-c", "conda-forge", f"python={python_version}", "pip"]
                     proc_py = subprocess.run(cmd_py, capture_output=True, text=True, timeout=timeout, env=sub_env)
                     logs.append((proc_py.stdout or "") + (proc_py.stderr or ""))
                     if proc_py.returncode != 0:
+                        shutil.rmtree(prefix, ignore_errors=True)
                         tail = "\n".join(logs)[-2000:]
                         return {
                             "ok": False,
@@ -262,7 +272,7 @@ def install_isolated(
                             "failed": [{"name": ", ".join(clean_pkgs), "error": tail[-600:]}],
                             "log": tail,
                         }
-                    use_pip = True
+                    built = use_pip = True
                 else:
                     tail = "\n".join(logs)[-2000:]
                     return {
@@ -283,7 +293,7 @@ def install_isolated(
                 use_pip = True
 
         if use_pip:
-            ok_pip, pip_log = _pip_in_prefix(prefix, clean_pkgs, upgrade=upgrade, timeout=timeout)
+            ok_pip, pip_log = _pip_in_prefix(prefix, clean_pkgs, upgrade=upgrade, timeout=timeout, data_dir=data_dir)
             logs.append(pip_log)
             if not ok_pip:
                 tail = "\n".join(logs)[-2000:]
@@ -297,6 +307,10 @@ def install_isolated(
                     "log": tail,
                 }
     except subprocess.TimeoutExpired:
+        # conda-meta is written first, so the next call would take the rest of
+        # an interrupted creation for a finished environment.
+        if created and not built:
+            shutil.rmtree(prefix, ignore_errors=True)
         return {
             "ok": False,
             "name": target_name,

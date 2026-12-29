@@ -152,7 +152,25 @@ _FILTERS = frozenset(
     }
 )
 _SPECIES = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
+_ARXIV_PREFIX = re.compile(
+    r"^(?:https?://(?:www\.|export\.)?arxiv\.org/(?:abs|pdf)/|arxiv:\s*)",
+    re.IGNORECASE,
+)
+_ARXIV_ID = re.compile(
+    r"(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[a-z-]+)?/\d{7})(?:v\d+)?",
+    re.IGNORECASE,
+)
 _MAX_RESPONSE_CHARS = 5_000_000
+
+
+def _normalize_arxiv_id(value: str) -> str:
+    """Return a canonical arXiv ID (new or archive/NNNNNNN) or empty string."""
+
+    text = _ARXIV_PREFIX.sub("", str(value or "").strip())
+    if text.lower().endswith(".pdf"):
+        text = text[:-4]
+    text = text.rstrip(".,;: \t\r\n/").strip()
+    return text if _ARXIV_ID.fullmatch(text) else ""
 
 #: Bumped whenever the shape a record is normalized into changes. Two results
 #: with the same upstream bytes but different normalization versions are not
@@ -452,6 +470,7 @@ class ScienceConnectorService:
         responses is only reproducible if both are named.
         """
         payload = raw if isinstance(raw, str) else ""
+        url = public_url(url)
         digest = str((observed or {}).get("raw_sha256") or "")
         size = (observed or {}).get("raw_bytes")
         if digest and isinstance(size, int):
@@ -695,19 +714,23 @@ class ScienceConnectorService:
                 raise ScienceConnectorError(
                     "arXiv cursor must be a non-negative integer"
                 ) from exc
-        expression = (
-            query
-            if re.search(r"\b(?:all|ti|au|abs|cat|id):", query)
-            else f"all:{query}"
-        )
-        params = urllib.parse.urlencode(
-            {
-                "search_query": expression,
-                "start": start,
-                "max_results": limit,
-                "sortBy": "relevance",
-            }
-        )
+        exact_id = _normalize_arxiv_id(query)
+        if exact_id:
+            params = urllib.parse.urlencode({"id_list": exact_id})
+        else:
+            expression = (
+                query
+                if re.search(r"\b(?:all|ti|au|abs|cat|id):", query)
+                else f"all:{query}"
+            )
+            params = urllib.parse.urlencode(
+                {
+                    "search_query": expression,
+                    "start": start,
+                    "max_results": limit,
+                    "sortBy": "relevance",
+                }
+            )
         url = f"https://export.arxiv.org/api/query?{params}"
         raw = self._text(url, timeout)
         try:
@@ -719,7 +742,7 @@ class ScienceConnectorService:
         results = []
         for entry in root.findall(f"{atom}entry")[:limit]:
             record_url = _element_text(entry, f"{atom}id")
-            identifier = record_url.rsplit("/", 1)[-1]
+            identifier = _normalize_arxiv_id(record_url) or record_url.rsplit("/", 1)[-1]
             if not identifier:
                 continue
             authors = [
@@ -747,7 +770,11 @@ class ScienceConnectorService:
                     },
                 )
             )
-        next_cursor = str(start + len(results)) if len(results) == limit else ""
+        next_cursor = (
+            ""
+            if exact_id
+            else (str(start + len(results)) if len(results) == limit else "")
+        )
         return results, next_cursor, url
 
     def _search_openalex(self, query, limit, cursor, filters, timeout):
@@ -1032,6 +1059,14 @@ class ScienceConnectorService:
                 )
             )
         return results, "", url
+
+
+def public_url(url: str) -> str:
+    """``url`` as it may be recorded: without the caller's own API key."""
+
+    base, separator, query = str(url).partition("?")
+    kept = [part for part in query.split("&") if not part.startswith("api_key=")]
+    return base + separator + "&".join(kept) if separator else base
 
 
 def _bindingdb_affinity(value: Any) -> tuple[str, float | int | None]:

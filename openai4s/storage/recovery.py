@@ -150,6 +150,41 @@ class RecoveryJournalRepository:
         decoded = [self._decode(row) for row in rows]
         return list(reversed(decoded)) if newest else decoded
 
+    def close_interrupted(self) -> int:
+        """End every recovery that a previous daemon left half finished.
+
+        Nothing continues such a recovery, yet its last entry reads as work in
+        progress. A workspace revert keeps its own durable barrier and is left
+        to that.
+        """
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT j.recovery_id,j.root_frame_id,j.branch_id,j.phase,j.status,"
+                "j.source_generation_id,j.candidate_generation_id "
+                "FROM recovery_journal j JOIN ("
+                "SELECT recovery_id,MAX(sequence) AS sequence "
+                "FROM recovery_journal GROUP BY recovery_id"
+                ") last ON last.recovery_id=j.recovery_id "
+                "AND last.sequence=j.sequence "
+                "WHERE j.status NOT IN ('partial','failed','cancelled') "
+                "AND j.phase NOT IN ('session','publish','revert_workspace')"
+            ).fetchall()
+            for row in rows:
+                self.append(
+                    recovery_id=row["recovery_id"],
+                    root_frame_id=row["root_frame_id"],
+                    branch_id=row["branch_id"],
+                    source_generation_id=row["source_generation_id"],
+                    candidate_generation_id=row["candidate_generation_id"],
+                    phase="session",
+                    status="failed",
+                    detail={
+                        "reason": "daemon_restart",
+                        "interrupted_phase": row["phase"],
+                    },
+                )
+        return len(rows)
+
     @staticmethod
     def _text(name: str, value: str) -> str:
         if not isinstance(value, str) or not value.strip():

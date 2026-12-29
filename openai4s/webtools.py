@@ -856,7 +856,22 @@ def web_download(
 _RETRY_PAUSE = 1.5  # seconds before the one retry pass (rate-limits are bursty)
 
 _DOI_RE = re.compile(r"\b(10\.\d{4,9}/[^\s\"'<>]+)", re.I)
-_ARXIV_ID_RE = re.compile(r"\b(\d{4}\.\d{4,5})(v\d+)?\b")
+_ARXIV_ID_RE = re.compile(
+    r"\b((?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[a-z-]+)?/\d{7})(?:v\d+)?)\b",
+    re.I,
+)
+
+
+def _strip_doi_tail(raw: str) -> str:
+    """Strip trailing sentence punctuation and unmatched closing parens."""
+    cleaned = raw.rstrip(".,;: \t\r\n")
+    if not cleaned.endswith(")"):
+        return cleaned
+    balance = cleaned.count("(") - cleaned.count(")")
+    while balance < 0 and cleaned.endswith(")"):
+        cleaned = cleaned[:-1].rstrip(".,;: \t\r\n")
+        balance += 1
+    return cleaned
 
 # Redirector/ad links no engine result should surface.
 _AD_URL_BITS = (
@@ -1189,22 +1204,20 @@ def _identifier_route(query: str, deadline: float) -> tuple[str, list[dict]] | N
     Returns (source, results) or None to fall through to the engines."""
     m = _DOI_RE.search(query)
     if m and _req_timeout(deadline) > 0:
-        results = _crossref_lookup(m.group(1).rstrip(".,;)"), _req_timeout(deadline))
+        results = _crossref_lookup(_strip_doi_tail(m.group(1)), _req_timeout(deadline))
         if results:
             return "crossref", results
     if "arxiv" in query.lower():
         m = _ARXIV_ID_RE.search(query)
         if m and _req_timeout(deadline) > 0:
-            results = _arxiv_lookup(
-                m.group(1) + (m.group(2) or ""), _req_timeout(deadline)
-            )
+            results = _arxiv_lookup(m.group(1), _req_timeout(deadline))
             if results:
                 return "arxiv", results
     return None
 
 
 def _crossref_lookup(doi: str, timeout: float) -> list[dict]:
-    url = "https://api.crossref.org/works/" + urllib.parse.quote(doi)
+    url = "https://api.crossref.org/works/" + urllib.parse.quote(doi, safe="")
     try:
         body, _f, _c = _http_get(url, timeout=timeout)
         msg = json.loads(body.decode("utf-8", errors="replace")).get("message") or {}

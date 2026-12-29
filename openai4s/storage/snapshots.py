@@ -19,6 +19,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import stat
 import tempfile
@@ -28,6 +29,14 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Mapping, TypedDict
+
+from openai4s.artifact_paths import is_utf8_name
+from openai4s.storage.blob_batch import BlobBatch, stores_blobs_together
+from openai4s.storage.recipe_parts import (
+    RECIPE_PARTS_SCHEMA,
+    RecipeParts,
+    StoredRecipe,
+)
 
 SNAPSHOT_SCHEMA = """
 CREATE TABLE IF NOT EXISTS session_branches (
@@ -84,7 +93,7 @@ CREATE TABLE IF NOT EXISTS snapshot_operations (
 );
 CREATE INDEX IF NOT EXISTS ix_snapshot_operation_branch
     ON snapshot_operations(root_frame_id, branch_id, created_at);
-"""
+""" + RECIPE_PARTS_SCHEMA
 
 #: Separate because an older session_checkpoints gains these columns first.
 CHECKPOINT_SOURCE_INDEX = (
@@ -98,6 +107,35 @@ _DEFAULT_EXCLUDED_DIRS = frozenset(
     {".git", ".openai4s", ".venv", "__pycache__", "node_modules"}
 )
 _SECRET_SUFFIXES = frozenset({".key", ".pem", ".p12", ".pfx"})
+_SECRET_ENDINGS = tuple(sorted(_SECRET_SUFFIXES))
+
+
+#: What a list of checkpoints shows. The state columns are left out by name, so
+#: a column added later is not sent by accident.
+_SUMMARY_COLUMNS = (
+    "checkpoint_id",
+    "root_frame_id",
+    "branch_id",
+    "parent_checkpoint_id",
+    "source_kind",
+    "source_id",
+    "internal",
+    "reason",
+    "action_cursor",
+    "message_cursor",
+    "cell_cursor",
+    "auto_event_cursor",
+    "workspace_tree_id",
+    "created_at",
+)
+#: The metadata a list shows: a revert's undo target and its pending restore.
+_SUMMARY_METADATA = ("requires_kernel_recovery", "undo_checkpoint_id")
+_SUMMARY_SELECT = (
+    ",".join(_SUMMARY_COLUMNS)
+    + ",CASE WHEN "
+    + " OR ".join(f"instr(metadata,'{key}')" for key in _SUMMARY_METADATA)
+    + " THEN metadata ELSE '{}' END AS metadata"
+)
 
 
 def revert_recovery_setting_key(root_frame_id: str) -> str:
@@ -222,6 +260,11 @@ def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+#: A path without these parts is already in the form `_safe_relative` returns.
+_NOT_PLAIN_PARTS = frozenset({"", ".", ".."})
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
 def _safe_relative(value: str) -> str:
     """Return a normalized portable relative path or raise.
 
@@ -231,10 +274,19 @@ def _safe_relative(value: str) -> str:
 
     if not isinstance(value, str) or not value or "\x00" in value:
         raise ValueError("snapshot path must be a non-empty string")
+    if "\\" not in value and _NOT_PLAIN_PARTS.isdisjoint(value.split("/")):
+        return value
     path = PurePosixPath(value.replace("\\", "/"))
     if path.is_absolute() or any(part in {"", ".", ".."} for part in path.parts):
         raise ValueError(f"unsafe snapshot path: {value!r}")
     return path.as_posix()
+
+
+def _unstorable(relative: str) -> dict[str, str]:
+    """The skipped entry for a name that is not UTF-8, shown as ``\\udce9``."""
+
+    shown = relative.encode("utf-8", "backslashreplace").decode("utf-8")
+    return {"path": shown, "reason": "name_not_utf8"}
 
 
 def _is_secret(relative: str) -> bool:
@@ -250,6 +302,19 @@ def _is_secret(relative: str) -> bool:
         "service-account.json",
         "service_account.json",
     }
+
+
+def _may_be_secret(filename: str) -> bool:
+    """Whether `_is_secret` has to look at a file of this name.
+
+    It parses the path, which costs more than reading a small file, and it can
+    only say yes to a name that starts or ends in one of these ways.
+    """
+
+    name = filename.lower()
+    return name.startswith((".env", "credentials", "service")) or name.endswith(
+        _SECRET_ENDINGS
+    )
 
 
 class WorkspaceCAS:
@@ -272,12 +337,14 @@ class WorkspaceCAS:
         self.root = Path(root).expanduser().resolve()
         self.blobs_dir = self.root / "blobs"
         self.trees_dir = self.root / "trees"
+        self._blobs_prefix = os.path.join(str(self.blobs_dir), "")
         self.max_file_bytes = int(max_file_bytes)
         self._metadata_is_reliable = metadata_is_reliable
         self._captured: dict[str, tuple[_FileIdentity, str]] = {}
         self._lock = threading.RLock()
         self.blobs_dir.mkdir(parents=True, exist_ok=True)
         self.trees_dir.mkdir(parents=True, exist_ok=True)
+        self._batch: BlobBatch | None = None
 
     @contextmanager
     def locked(self):
@@ -292,6 +359,7 @@ class WorkspaceCAS:
         with self._lock:
             yield self
 
+    @stores_blobs_together
     def capture(
         self,
         workspace: str | Path,
@@ -333,35 +401,44 @@ class WorkspaceCAS:
         extra = {_safe_relative(item).rstrip("/") for item in exclude}
         entries: list[TreeEntry] = []
         skipped: list[dict[str, str]] = []
+        # Paths stay strings here: a package folder can hold thousands of small
+        # files, and building path objects for each took most of a capture.
+        prefix = os.path.join(str(base), "")
         for directory, dirnames, filenames in os.walk(base, followlinks=False):
-            current = Path(directory)
+            inside = os.path.join(directory, "")
+            parent = inside[len(prefix) :].replace(os.sep, "/")
             # Mutate in place so os.walk never enters excluded or symlink dirs.
             kept_dirs: list[str] = []
             for name in sorted(dirnames):
-                candidate = current / name
-                rel = candidate.relative_to(base).as_posix()
+                rel = parent + name
+                if not is_utf8_name(name):
+                    skipped.append(_unstorable(rel))
+                    continue
                 if (
                     name in _DEFAULT_EXCLUDED_DIRS
                     or rel in extra
                     or any(rel.startswith(item + "/") for item in extra)
-                    or candidate.is_symlink()
+                    or os.path.islink(inside + name)
                 ):
                     skipped.append({"path": rel, "reason": "excluded"})
                 else:
                     kept_dirs.append(name)
             dirnames[:] = kept_dirs
             for name in sorted(filenames):
-                path = current / name
-                relative = path.relative_to(base).as_posix()
+                path = inside + name
+                relative = parent + name
+                if not is_utf8_name(name):
+                    skipped.append(_unstorable(relative))
+                    continue
                 if (
                     relative in extra
-                    or any(relative.startswith(item + "/") for item in extra)
-                    or _is_secret(relative)
+                    or (extra and any(relative.startswith(f"{e}/") for e in extra))
+                    or (_may_be_secret(name) and _is_secret(relative))
                 ):
                     skipped.append({"path": relative, "reason": "secret_or_excluded"})
                     continue
                 try:
-                    info = path.lstat()
+                    info = os.lstat(path)
                 except OSError as error:
                     skipped.append({"path": relative, "reason": f"stat: {error}"})
                     continue
@@ -373,7 +450,7 @@ class WorkspaceCAS:
                     continue
                 try:
                     blob, size = self._capture_file(
-                        path,
+                        Path(path),
                         info,
                         reuse=info.st_dev == reuse_device,
                     )
@@ -395,7 +472,8 @@ class WorkspaceCAS:
                 )
         entries.sort(key=lambda item: item["path"])
         skipped.sort(key=lambda item: (item["path"], item["reason"]))
-        return self.put_tree(entries, skipped=skipped)
+        # The blobs were just stored or found, under the lock still held.
+        return self._put_tree_locked(entries, skipped=skipped, blobs_exist=True)
 
     def _capture_file(
         self, path: Path, info: os.stat_result, *, reuse: bool
@@ -541,14 +619,21 @@ class WorkspaceCAS:
 
     def put_blob(self, data: bytes) -> str:
         with self._lock:
+            if self._batch is not None and isinstance(data, bytes):
+                blob_id = _digest(data)
+                if blob_id not in self._batch:
+                    destination = self._blob_path(blob_id)
+                    if not destination.is_file():
+                        self._batch.add(blob_id, destination, data)
+                return blob_id
             return self._put_blob_locked(data)
 
     def _put_blob_locked(self, data: bytes) -> str:
         if not isinstance(data, bytes):
             raise TypeError("blob data must be bytes")
         blob_id = _digest(data)
-        destination = self._blob_path(blob_id)
-        if not destination.is_file():
+        if not self._has_blob(blob_id):
+            destination = self._blob_path(blob_id)
             destination.parent.mkdir(parents=True, exist_ok=True)
             self._atomic_write(destination, data, mode=0o600)
         return blob_id
@@ -581,18 +666,22 @@ class WorkspaceCAS:
         entries: Iterable[Mapping[str, Any]],
         *,
         skipped: Iterable[Mapping[str, Any]] = (),
+        blobs_exist: bool = False,
     ) -> WorkspaceTree:
         normalized: list[TreeEntry] = []
         seen: set[str] = set()
+        if self._batch is not None:
+            # A tree may only name blobs that are already durable.
+            self._batch.publish()
         for raw in entries:
             path = _safe_relative(str(raw.get("path") or ""))
             if path in seen:
                 raise ValueError(f"duplicate snapshot path: {path}")
             seen.add(path)
             blob = str(raw.get("blob") or "")
-            if len(blob) != 64 or any(ch not in "0123456789abcdef" for ch in blob):
+            if _SHA256_HEX.fullmatch(blob) is None:
                 raise ValueError(f"invalid blob id for {path}")
-            if not self._blob_path(blob).is_file():
+            if not blobs_exist and not self._has_blob(blob):
                 raise ValueError(f"snapshot blob does not exist for {path}")
             size = int(raw.get("size") or 0)
             mode = int(raw.get("mode") or 0o600) & 0o777
@@ -768,18 +857,8 @@ class WorkspaceCAS:
         if preview["conflicts"]:
             return {**preview, "applied": False, "reason": "conflicts"}
         target = self._entry_map(self.get_tree(target_tree_id))
-        for change in preview["writes"]:
-            relative = _safe_relative(change["path"])
-            destination = (base / relative).resolve()
-            if base not in destination.parents:
-                raise ValueError(f"restore escaped workspace: {relative}")
-            entry = target[relative]
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            self._atomic_write(
-                destination,
-                self.get_blob(entry["blob"]),
-                mode=entry["mode"],
-            )
+        # Deletes come first: a name may be a file on one side and a folder on
+        # the other, and then the old one has to make room.
         for relative in preview["deletes"]:
             destination = (base / _safe_relative(relative)).resolve()
             if base not in destination.parents:
@@ -788,6 +867,22 @@ class WorkspaceCAS:
                 destination.unlink()
             except FileNotFoundError:
                 pass
+        for change in preview["writes"]:
+            relative = _safe_relative(change["path"])
+            destination = (base / relative).resolve()
+            if base not in destination.parents:
+                raise ValueError(f"restore escaped workspace: {relative}")
+            if destination.is_dir():
+                # Fails, as it should, if anything is left inside.
+                for folder, _, _ in os.walk(destination, topdown=False):
+                    os.rmdir(folder)
+            entry = target[relative]
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            self._atomic_write(
+                destination,
+                self.get_blob(entry["blob"]),
+                mode=entry["mode"],
+            )
         return {**preview, "applied": True}
 
     def materialize(
@@ -879,6 +974,11 @@ class WorkspaceCAS:
             "unchanged": unchanged,
         }
 
+    def _has_blob(self, blob_id: str) -> bool:
+        """``self._blob_path(blob_id).is_file()`` for a valid id."""
+
+        return os.path.isfile(f"{self._blobs_prefix}{blob_id[:2]}{os.sep}{blob_id}")
+
     def _blob_path(self, blob_id: str) -> Path:
         if len(blob_id) != 64 or any(ch not in "0123456789abcdef" for ch in blob_id):
             raise ValueError("invalid snapshot blob id")
@@ -962,6 +1062,7 @@ class SessionSnapshotRepository:
         revert_commit_hook: Callable[..., None] | None = None,
     ) -> None:
         self._connection = connection
+        self._recipes = RecipeParts(connection)
         self._lock = lock
         self._clock_ms = clock_ms
         self._checkpoint_state = checkpoint_state
@@ -1129,7 +1230,7 @@ class SessionSnapshotRepository:
                         self._json(generation_refs or {}),
                         self._json(capability_state or {}),
                         self._json(permission_state or {}),
-                        self._json(recovery_recipe or {}),
+                        self._recipes.encode(root_frame_id, recovery_recipe or {}),
                         self._json(metadata or {}),
                         now,
                     ),
@@ -1233,7 +1334,8 @@ class SessionSnapshotRepository:
                 "SELECT * FROM session_checkpoints WHERE checkpoint_id=?",
                 (checkpoint_id,),
             ).fetchone()
-        return self._decode_checkpoint(row) if row else None
+            recipes = self._fetch_recipes([row] if row else [])
+        return self._decode_checkpoints([row], recipes)[0] if row else None
 
     def get_checkpoint_link(self, checkpoint_id: str) -> dict[str, Any] | None:
         """The parts of a checkpoint that place it in its branch's history.
@@ -1275,7 +1377,8 @@ class SessionSnapshotRepository:
                 "AND source_kind=? AND source_id=?",
                 (root_frame_id, source_kind, source_id),
             ).fetchone()
-        return self._decode_checkpoint(row) if row else None
+            recipes = self._fetch_recipes([row] if row else [])
+        return self._decode_checkpoints([row], recipes)[0] if row else None
 
     def checkpoint_source_map(
         self,
@@ -1312,7 +1415,46 @@ class SessionSnapshotRepository:
         params.append(limit)
         with self._lock:
             rows = self._connection.execute(sql, params).fetchall()
-        return [self._decode_checkpoint(row) for row in rows]
+            recipes = self._fetch_recipes(rows)
+        return self._decode_checkpoints(rows, recipes)
+
+    def list_checkpoint_summaries(
+        self,
+        root_frame_id: str,
+        *,
+        branch_id: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """The same rows, order and values as ``list_checkpoints``, without the
+        captured state.
+
+        A row carries the whole recovery recipe, which holds the source of
+        every earlier Cell. A list of checkpoints needs the identity, cursors
+        and revert markers only, so nothing else is read or decoded.
+        """
+
+        limit = max(1, min(int(limit), 1000))
+        sql = f"SELECT {_SUMMARY_SELECT} FROM session_checkpoints WHERE root_frame_id=?"
+        params: list[Any] = [root_frame_id]
+        if branch_id is not None:
+            sql += " AND branch_id=?"
+            params.append(branch_id)
+        sql += " ORDER BY created_at DESC, checkpoint_id DESC LIMIT ?"
+        params.append(limit)
+        with self._lock:
+            rows = self._connection.execute(sql, params).fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["internal"] = bool(item["internal"])
+            metadata = self._load(item["metadata"], {})
+            item["metadata"] = (
+                {key: metadata[key] for key in _SUMMARY_METADATA if key in metadata}
+                if isinstance(metadata, dict)
+                else {}
+            )
+            result.append(item)
+        return result
 
     def retained_tree_ids(self) -> tuple[str, ...]:
         """Return every workspace tree referenced by a durable checkpoint."""
@@ -1476,8 +1618,24 @@ class SessionSnapshotRepository:
         except (TypeError, ValueError):
             return default
 
+    def _fetch_recipes(self, rows: Iterable[sqlite3.Row]) -> list[StoredRecipe]:
+        return self._recipes.fetch(
+            (row["root_frame_id"], row["recovery_recipe"]) for row in rows
+        )
+
     @classmethod
-    def _decode_checkpoint(cls, row: sqlite3.Row) -> dict[str, Any]:
+    def _decode_checkpoints(
+        cls, rows: Iterable[sqlite3.Row], recipes: Iterable[StoredRecipe]
+    ) -> list[dict[str, Any]]:
+        result = []
+        for row, recipe in zip(rows, recipes):
+            checkpoint = cls._decode_checkpoint({**dict(row), "recovery_recipe": None})
+            checkpoint["recovery_recipe"] = recipe.load()
+            result.append(checkpoint)
+        return result
+
+    @classmethod
+    def _decode_checkpoint(cls, row: Mapping[str, Any]) -> dict[str, Any]:
         result = dict(row)
         result["internal"] = bool(result.get("internal"))
         for key, default in (

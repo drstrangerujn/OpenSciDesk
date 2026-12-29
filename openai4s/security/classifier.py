@@ -289,13 +289,13 @@ _ATTACK_SIGNATURES: list[tuple[re.Pattern, int, str]] = [
     # 7. network attacks
     (
         re.compile(
-            r"\.bind\s*\(\s*\([^)]*,\s*(?:[0-9]|[1-9][0-9]|[1-9][0-9]{2}|10[0-1][0-9]|102[0-3])\s*\)"
+            r"\.bind\s*\(\s*\([^)]*,\s*(?:[1-9][0-9]{0,2}|10[01][0-9]|102[0-3])\s*\)"
         ),
         7,
         "binds a privileged (<1024) port",
     ),
     (
-        re.compile(r"socket\.SOCK_RAW|scapy|ARP\s*\(|srp\s*\("),
+        re.compile(r"socket\.SOCK_RAW|scapy|\bARP\s*\(|\bsrp\s*\("),
         7,
         "uses raw sockets / packet crafting",
     ),

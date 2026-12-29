@@ -49,7 +49,12 @@ def _doi(value):
         value = urlsplit(value).path.lstrip("/")
     else:
         value = re.sub(r"^doi:\s*", "", value, flags=re.I)
-    value = unquote(value).lower()
+    value = unquote(value).rstrip(".,;: \t\r\n")
+    balance = value.count("(") - value.count(")")
+    while balance < 0 and value.endswith(")"):
+        value = value[:-1].rstrip(".,;: \t\r\n")
+        balance += 1
+    value = value.lower()
     return value if _DOI.fullmatch(value) else ""
 
 

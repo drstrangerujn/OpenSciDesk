@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import html
 import re
 import urllib.parse
 from typing import Any, Mapping
 
-from . import ConnectorError, Transport, request_json
+from . import ConnectorError, ConnectorHTTPError, Transport, request_json
 
 __all__ = [
     "lookup_alphafold",
@@ -16,8 +17,11 @@ __all__ = [
 ]
 
 _ALPHAFOLD = "https://alphafold.ebi.ac.uk/api/prediction"
-_GTEX = "https://gtexportal.org/api/v2/expression/medianGeneExpression"
-_GWAS = "https://www.ebi.ac.uk/gwas/rest/api"
+_GTEX = "https://gtexportal.org/api/v2"
+#: A GTEx release holds the gene ids of one GENCODE version; mixing them finds nothing.
+_GTEX_DATASET, _GTEX_GENCODE = "gtex_v10", "v39"
+_GWAS = "https://www.ebi.ac.uk/gwas/rest/api/v2"
+_TAG = re.compile(r"</?[A-Za-z][^<>]*>")
 _REACTOME = "https://reactome.org/ContentService/search/query"
 _DEFAULT_TIMEOUT = 30.0
 
@@ -25,6 +29,11 @@ _DEFAULT_TIMEOUT = 30.0
 def _clean(value: Any, limit: int = 0) -> str:
     text = " ".join(str(value or "").split())
     return text[:limit] if limit else text
+
+
+def _plain(value: Any, limit: int = 0) -> str:
+    """Text without the markup Reactome puts around the words it matched."""
+    return _clean(html.unescape(_TAG.sub("", str(value or ""))), limit)
 
 
 def lookup_alphafold(
@@ -64,6 +73,20 @@ def lookup_alphafold(
     }
 
 
+def _gtex_rows(
+    endpoint: str, params: Mapping[str, Any], transport: Transport | None, timeout: float
+) -> list[Mapping[str, Any]]:
+    payload = request_json(
+        f"{_GTEX}/{endpoint}?{urllib.parse.urlencode(params)}",
+        transport=transport,
+        timeout=timeout,
+    )
+    rows = payload.get("data") if isinstance(payload, Mapping) else None
+    if not isinstance(rows, list):
+        raise ConnectorError("GTEx returned an unexpected schema")
+    return [row for row in rows if isinstance(row, Mapping)]
+
+
 def search_gtex(
     query: str,
     limit: int = 10,
@@ -71,22 +94,40 @@ def search_gtex(
     *,
     timeout: float = _DEFAULT_TIMEOUT,
 ) -> list[dict[str, Any]]:
-    """Read median gene expression rows from the GTEx portal."""
+    """Read the tissues with the highest median expression of one gene."""
 
     text = _clean(query)
     if not text:
         raise ConnectorError("GTEx query must not be empty")
-    params = urllib.parse.urlencode(
-        {"geneSymbol": text, "page": 0, "itemsPerPage": int(limit)}
+    genes = _gtex_rows(
+        "reference/gene",
+        {
+            "geneId": text,
+            "gencodeVersion": _GTEX_GENCODE,
+            "genomeBuild": "GRCh38/hg38",
+        },
+        transport,
+        timeout,
     )
-    payload = request_json(f"{_GTEX}?{params}", transport=transport, timeout=timeout)
-    rows = payload.get("data") if isinstance(payload, Mapping) else None
-    if not isinstance(rows, list):
-        raise ConnectorError("GTEx returned an unexpected schema")
+    gencode_ids = [
+        _clean(row.get("gencodeId")) for row in genes if row.get("gencodeId")
+    ]
+    if not gencode_ids:
+        return []
+    rows = _gtex_rows(
+        "expression/medianGeneExpression",
+        {
+            "gencodeId": gencode_ids[0],
+            "datasetId": _GTEX_DATASET,
+            "page": 0,
+            "itemsPerPage": 250,
+        },
+        transport,
+        timeout,
+    )
+    rows.sort(key=lambda row: -float(row.get("median") or 0))
     records: list[dict[str, Any]] = []
     for row in rows[: int(limit)]:
-        if not isinstance(row, Mapping):
-            continue
         gene = _clean(row.get("geneSymbol") or row.get("gencodeId") or text)
         tissue = _clean(row.get("tissueSiteDetailId") or row.get("tissueSiteDetail"))
         if not gene:
@@ -98,6 +139,7 @@ def search_gtex(
                 "tissue": tissue,
                 "median": row.get("median"),
                 "unit": _clean(row.get("unit")),
+                "dataset": _clean(row.get("datasetId")) or _GTEX_DATASET,
                 "type": "expression",
                 "source": "gtex",
                 "url": "https://gtexportal.org/home/gene/" + urllib.parse.quote(gene),
@@ -109,33 +151,32 @@ def search_gtex(
 def _gwas_studies(
     query: str, limit: int, transport: Transport | None, timeout: float
 ) -> list[dict[str, Any]]:
-    params = urllib.parse.urlencode({"size": int(limit)})
-    payload = request_json(f"{_GWAS}/studies?{params}", transport=transport, timeout=timeout)
-    embedded = payload.get("_embedded") if isinstance(payload, Mapping) else None
-    rows = embedded.get("studies") if isinstance(embedded, Mapping) else None
-    if not isinstance(rows, list):
-        raise ConnectorError("GWAS Catalog returned an unexpected schema")
+    rows: list[Any] = []
+    # Both filters want a whole name. The ontology term also finds studies that
+    # worded their trait differently.
+    for field in ("disease_trait", "efo_trait"):
+        params = urllib.parse.urlencode({field: query, "size": limit})
+        payload = request_json(
+            f"{_GWAS}/studies?{params}", transport=transport, timeout=timeout
+        )
+        if not isinstance(payload, Mapping) or "page" not in payload:
+            raise ConnectorError("GWAS Catalog returned an unexpected schema")
+        # A search without a hit has no `_embedded`.
+        embedded = payload.get("_embedded") or {}
+        rows = embedded.get("studies") or [] if isinstance(embedded, Mapping) else []
+        if rows:
+            break
     records: list[dict[str, Any]] = []
-    for row in rows[: int(limit)]:
-        if not isinstance(row, Mapping):
-            continue
-        trait = row.get("diseaseTrait") or {}
-        trait_name = _clean(trait.get("trait")) if isinstance(trait, Mapping) else _clean(trait)
-        publication = row.get("publicationInfo") or {}
-        if not trait_name and isinstance(publication, Mapping):
-            trait_name = _clean(publication.get("title"))
-        if query and trait_name and query.lower() not in trait_name.lower():
-            continue
-        identifier = _clean(row.get("accessionId"))
+    for row in rows[:limit]:
+        identifier = _clean(row.get("accession_id")) if isinstance(row, Mapping) else ""
         if not identifier:
             continue
         records.append(
             {
                 "id": identifier,
-                "trait": trait_name,
-                "pmid": _clean(publication.get("pubmedId")) if isinstance(publication, Mapping) else "",
-                "author": _clean(publication.get("author")) if isinstance(publication, Mapping) else "",
-                "sample_size": _clean(row.get("initialSampleSize")),
+                "trait": _clean(row.get("disease_trait")),
+                "pmid": _clean(row.get("pubmed_id")),
+                "sample_size": _clean(row.get("initial_sample_size")),
                 "type": "gwas_study",
                 "source": "gwas",
                 "url": f"https://www.ebi.ac.uk/gwas/studies/{identifier}",
@@ -145,42 +186,38 @@ def _gwas_studies(
 
 
 def _gwas_snps(
-    query: str, limit: int, transport: Transport | None, timeout: float
+    query: str, transport: Transport | None, timeout: float
 ) -> list[dict[str, Any]]:
-    params = urllib.parse.urlencode({"rsId": query})
-    payload = request_json(
-        f"{_GWAS}/singleNucleotidePolymorphisms/search/findByRsId?{params}",
-        transport=transport,
-        timeout=timeout,
-    )
-    embedded = payload.get("_embedded") if isinstance(payload, Mapping) else None
-    rows = embedded.get("singleNucleotidePolymorphisms") if isinstance(embedded, Mapping) else None
-    if not isinstance(rows, list):
-        return []
-    records: list[dict[str, Any]] = []
-    for row in rows[: int(limit)]:
-        if not isinstance(row, Mapping):
-            continue
-        rs_id = _clean(row.get("rsId") or query)
-        if not rs_id:
-            continue
-        locations = row.get("locations") or []
-        region = ""
-        if locations and isinstance(locations[0], Mapping):
-            region = _clean(locations[0].get("region")) or _clean(
-                locations[0].get("chromosomeName")
-            )
-        records.append(
-            {
-                "id": rs_id,
-                "rs_id": rs_id,
-                "region": region,
-                "type": "gwas_variant",
-                "source": "gwas",
-                "url": f"https://www.ebi.ac.uk/gwas/variants/{rs_id}",
-            }
+    try:
+        row = request_json(
+            f"{_GWAS}/single-nucleotide-polymorphisms/{query.lower()}",
+            transport=transport,
+            timeout=timeout,
         )
-    return records
+    except ConnectorHTTPError as error:
+        if error.status == 404:
+            return []
+        raise
+    if not isinstance(row, Mapping) or not row.get("rs_id"):
+        raise ConnectorError("GWAS Catalog returned an unexpected schema")
+    rs_id = _clean(row["rs_id"])
+    region = ""
+    for location in row.get("locations") or []:
+        if isinstance(location, Mapping):
+            band = location.get("region")
+            region = _clean(band.get("name")) if isinstance(band, Mapping) else ""
+            region = region or _clean(location.get("chromosome_name"))
+            break
+    return [
+        {
+            "id": rs_id,
+            "rs_id": rs_id,
+            "region": region,
+            "type": "gwas_variant",
+            "source": "gwas",
+            "url": f"https://www.ebi.ac.uk/gwas/variants/{rs_id}",
+        }
+    ]
 
 
 def search_gwas(
@@ -195,10 +232,8 @@ def search_gwas(
     text = _clean(query)
     if not text:
         raise ConnectorError("GWAS query must not be empty")
-    if text.lower().startswith("rs"):
-        records = _gwas_snps(text, int(limit), transport, timeout)
-        if records:
-            return records
+    if re.fullmatch(r"rs\d+", text, re.IGNORECASE):
+        return _gwas_snps(text, transport, timeout)
     return _gwas_studies(text, int(limit), transport, timeout)
 
 
@@ -232,9 +267,9 @@ def search_reactome(
             records.append(
                 {
                     "id": identifier,
-                    "name": _clean(entry.get("name"), 1000) or identifier,
-                    "schema_class": _clean(entry.get("schemaClass")),
-                    "species": _clean(entry.get("speciesName")),
+                    "name": _plain(entry.get("name"), 1000) or identifier,
+                    "schema_class": _clean(entry.get("exactType")),
+                    "species": ", ".join(map(str, entry.get("species") or [])),
                     "type": "pathway",
                     "source": "reactome",
                     "url": f"https://reactome.org/content/detail/{identifier}",

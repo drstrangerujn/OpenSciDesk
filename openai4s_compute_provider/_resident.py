@@ -550,6 +550,38 @@ class ByocResident:
         # ran — selftests pin the vintage-detection arms on it.
         return {"ok": True, "wrapper_deadline_aware": wrapper_new}
 
+    def _scrub_job_credentials(self, sid: str) -> None:
+        """Add the job's own credentials to what `_redact` hides.
+
+        Forwarded user creds (HF_TOKEN etc.) live only in $WORK/.job_env on
+        the sandbox, so every op that returns job output must fetch them first.
+        Source .job_env in a fresh shell and emit env -0 — NUL-delimited
+        K=V handles multiline values that line-wise parsing cannot. Only
+        credential-shaped keys are scrubbed so benign agent job_env survives.
+        """
+        try:
+            envcat = self._p.exec(
+                sid,
+                ["bash", "-c", f"set -a; source {WORK}/.job_env 2>/dev/null; env -0"],
+            )
+            envdump = b"".join(envcat.stdout)
+            envcat.wait()
+            for entry in envdump.split(b"\0"):
+                k, eq, v = entry.partition(b"=")
+                if not eq:
+                    continue
+                ks = k.decode("utf-8", "replace")
+                if not CRED_KEY_RE.search(ks):
+                    continue
+                vs = v.decode("utf-8", "replace")
+                # A log is redacted line by line, so a multi-line key has to be
+                # known by its lines as well.
+                for secret in (vs, *vs.splitlines()):
+                    if len(secret) >= 8 and secret not in self._scrub:
+                        self._scrub.append(secret)
+        except Exception:
+            pass
+
     def _probe_one(
         self, sid: str, *, poll_s: int, flags: bool = True
     ) -> dict[str, Any]:
@@ -572,30 +604,7 @@ class ByocResident:
         )
         if self._drain_wait(probe) != 0:
             return {"ok": True, "ready": False}
-        # Forwarded user creds (HF_TOKEN etc.) live only in $WORK/.job_env on
-        # the sandbox; pull them into the scrub set so _tails() redacts them.
-        # Source .job_env in a fresh shell and emit env -0 — NUL-delimited
-        # K=V handles multiline values that line-wise parsing cannot. Only
-        # credential-shaped keys are scrubbed so benign agent job_env survives.
-        try:
-            envcat = self._p.exec(
-                sid,
-                ["bash", "-c", f"set -a; source {WORK}/.job_env 2>/dev/null; env -0"],
-            )
-            envdump = b"".join(envcat.stdout)
-            envcat.wait()
-            for entry in envdump.split(b"\0"):
-                k, eq, v = entry.partition(b"=")
-                if not eq:
-                    continue
-                ks = k.decode("utf-8", "replace")
-                if not CRED_KEY_RE.search(ks):
-                    continue
-                vs = v.decode("utf-8", "replace")
-                if len(vs) >= 8:
-                    self._scrub.append(vs)
-        except Exception:
-            pass
+        self._scrub_job_credentials(sid)
         # Read .phase first (poll already confirmed it exists) so
         # job_rc / job_wall_s survive a cap-exceeded break or stream error.
         job_rc: int | None = None
@@ -865,7 +874,11 @@ class ByocResident:
             for chunk in fn(str(req["root"]), str(req.get("path") or "/")):
                 if not isinstance(chunk, (bytes, bytearray)):
                     chunk = bytes(chunk)
-                os.write(fd, chunk)
+                rest = memoryview(chunk)
+                while rest:
+                    # One write may take only part (a full disk, or the 2 GiB
+                    # limit of the system call); the rest must not be lost.
+                    rest = rest[os.write(fd, rest) :]
                 written += len(chunk)
                 if written > cap:
                     raise ByocError(
@@ -892,6 +905,7 @@ class ByocResident:
         sid = req["sandbox_id"]
         if self._p.read_owner(sid) != req["install_id"]:
             raise ByocError("ownership_mismatch", self._owner_msg(sid))
+        self._scrub_job_credentials(sid)
         lock = threading.Lock()
         out = os.fdopen(sys.stdout.fileno(), "w", buffering=1, encoding="utf-8")
 
@@ -905,12 +919,25 @@ class ByocResident:
                 r = self._p.exec(
                     sid, ["tail", "-c", str(TAIL_RING_BYTES), "-F", log_path]
                 )
-                buf = b""
+                partial: list[bytes] = []
+                first = True
+
+                def emit_line(line: bytes) -> None:
+                    nonlocal first
+                    text = line.decode("utf-8", "replace")
+                    emit(tag, self._hide_cut_secret(text) if first else text)
+                    first = False
+
                 for chunk in r.stdout:
-                    buf += chunk
-                    *lines, buf = buf.split(b"\n")
+                    *lines, rest = chunk.split(b"\n")
                     for ln in lines:
-                        emit(tag, ln.decode("utf-8", "replace"))
+                        emit_line(b"".join((*partial, ln)))
+                        partial.clear()
+                    if rest:
+                        partial.append(rest)
+                if partial:
+                    # The program ended without a final newline.
+                    emit_line(b"".join(partial))
             except Exception as e:  # noqa: BLE001 — teardown surfaces here
                 emit(tag, f"[tail ended: {self._redact(repr(e))}]")
 
@@ -980,13 +1007,28 @@ class ByocResident:
             return {"stdout_tail": "", "stderr_tail": ""}
         out, _, err = buf.partition(sep)
         return {
-            "stdout_tail": self._redact(out.decode("utf-8", "replace")),
-            "stderr_tail": self._redact(err.decode("utf-8", "replace")),
+            name: self._redact(self._hide_cut_secret(raw.decode("utf-8", "replace")))
+            for name, raw in (("stdout_tail", out), ("stderr_tail", err))
         }
+
+    def _hide_cut_secret(self, text: str) -> str:
+        """Hide the end of a credential that `tail -c` cut in two.
+
+        The cut falls at an arbitrary byte, and `_redact` only knows whole
+        values. Fewer than 4 characters are not worth a false match.
+        """
+        longest = 0
+        for secret in self._scrub:
+            for size in range(len(secret) - 1, max(longest, 3), -1):
+                if text.startswith(secret[-size:]):
+                    longest = size
+                    break
+        return f"***{text[longest:]}" if longest else text
 
     def _redact(self, s: str) -> str:
         s = self._p.token_scrub_regex.sub("***", s)
-        for v in self._scrub:
+        # Longest first: one value may be the beginning of another.
+        for v in sorted(self._scrub, key=len, reverse=True):
             s = s.replace(v, "***")
         return "".join(c if c.isprintable() or c in "\n\t\r" else "?" for c in s)[
             :TAIL_BYTES

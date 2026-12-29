@@ -24,7 +24,7 @@ export function measureNotebookFollow(body: ScrollBox | null | undefined): boole
   return !body || isNearBottom(body);
 }
 
-function notebookOnScreen(): boolean {
+export function notebookOnScreen(): boolean {
   const d = dock.value as { open?: boolean } | null;
   return !!(d && d.open && activeTab.value === "notebook");
 }

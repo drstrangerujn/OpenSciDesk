@@ -2,12 +2,47 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import threading
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, BinaryIO
 
-__all__ = ["PreviewKey", "PreviewResult", "PreviewCache", "if_none_match"]
+__all__ = [
+    "PreviewKey",
+    "PreviewResult",
+    "PreviewCache",
+    "file_identity",
+    "if_none_match",
+]
+
+#: The coarsest file time in common use (FAT). Two writes closer together than
+#: this can leave the same modification time.
+_COARSEST_TIME_NS = 2_000_000_000
+#: Larger files take longer to write than any clock tick, so their time moves.
+_MAX_DIGEST_BYTES = 64 << 20
+
+
+def file_identity(name: str, handle: BinaryIO) -> tuple[str, int, int]:
+    """``(source, stamp, size)`` of an open file that may still be edited.
+
+    Time and size alone miss an edit that keeps the size: right after another
+    write the time may not have moved yet, and tools such as ``rsync -t`` set
+    it back. So the inode and change time count too, and a file written in the
+    last moments is identified by its content.
+    """
+    st = os.fstat(handle.fileno())
+    source = f"{name}|{st.st_ino:x}|{st.st_ctime_ns:x}"
+    newest = max(st.st_mtime_ns, st.st_ctime_ns)
+    if newest > time.time_ns() - _COARSEST_TIME_NS and st.st_size <= _MAX_DIGEST_BYTES:
+        digest = hashlib.blake2b(digest_size=16)
+        handle.seek(0)
+        while chunk := handle.read(1 << 20):
+            digest.update(chunk)
+        handle.seek(0)
+        source += "|" + digest.hexdigest()
+    return source, int(st.st_mtime_ns), int(st.st_size)
 
 
 @dataclass(frozen=True)

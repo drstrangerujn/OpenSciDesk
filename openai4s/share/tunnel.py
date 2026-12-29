@@ -60,6 +60,7 @@ class TunnelClient:
         self._pool: ThreadPoolExecutor | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
+        self._lifecycle_lock = threading.Lock()
         self._connected = threading.Event()
         self._last_error = ""
         self._chunk_bytes = p.DEFAULT_CHUNK_BYTES
@@ -70,9 +71,9 @@ class TunnelClient:
         with self._desired_lock:
             self._desired = dict(shares)
             desired = dict(self._desired)
-        if desired and self._thread is None:
+        if desired:
             self.ensure_connected()
-        elif not desired:
+        else:
             self.close()
             return
         # push a full desired-state re-registration if already connected
@@ -82,9 +83,8 @@ class TunnelClient:
     def add_share(self, share_id: str, meta: dict[str, Any] | None = None) -> None:
         with self._desired_lock:
             self._desired[share_id] = dict(meta or {})
-        if self._thread is None:
-            self.ensure_connected()
-        elif self._connected.is_set():
+        self.ensure_connected()
+        if self._connected.is_set():
             self._safe_send_control(
                 {"type": p.SHARE_REGISTER, "share_id": share_id, "meta": meta or {}}
             )
@@ -99,14 +99,21 @@ class TunnelClient:
             self.close()
 
     def ensure_connected(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop.clear()
-        self._pool = ThreadPoolExecutor(max_workers=self._max_workers)
-        self._thread = threading.Thread(
-            target=self._run, name="openai4s-share-tunnel", daemon=True
-        )
-        self._thread.start()
+        with self._lifecycle_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            # One stop event per thread. A thread that was told to stop may
+            # still be inside a slow connect; clearing a shared event for its
+            # successor would wake it up again as a second connection.
+            self._stop = threading.Event()
+            self._pool = ThreadPoolExecutor(max_workers=self._max_workers)
+            self._thread = threading.Thread(
+                target=self._run,
+                args=(self._stop,),
+                name="openai4s-share-tunnel",
+                daemon=True,
+            )
+            self._thread.start()
 
     def status(self) -> dict[str, Any]:
         with self._desired_lock:
@@ -119,44 +126,44 @@ class TunnelClient:
         }
 
     def close(self) -> None:
-        self._stop.set()
-        ws = self._ws
+        with self._lifecycle_lock:
+            self._stop.set()
+            ws, self._ws = self._ws, None
+            pool, self._pool = self._pool, None
+            self._thread = None
+            self._connected.clear()
         if ws is not None:
             ws.close()
-        pool = self._pool
+        self._cancel_all_pending()
         if pool is not None:
             pool.shutdown(wait=False)
-            self._pool = None
-        self._connected.clear()
-        self._thread = None
 
     def wait_connected(self, timeout: float = 5.0) -> bool:
         return self._connected.wait(timeout)
 
     # ------------------------------------------------------------------ manager
-    def _run(self) -> None:
+    def _run(self, stop: threading.Event) -> None:
         backoff = _BACKOFF_MIN
-        while not self._stop.is_set():
+        while not stop.is_set():
             try:
-                self._session()
+                self._session(stop)
                 backoff = _BACKOFF_MIN
             except WSClientError as error:
                 self._last_error = str(error)
             except Exception as error:  # noqa: BLE001 - never kill the manager
                 self._last_error = f"{type(error).__name__}: {error}"
-            self._connected.clear()
-            self._cancel_all_pending()
-            if self._stop.is_set():
+            if stop.is_set():
                 break
+            self._cancel_all_pending()
             with self._desired_lock:
                 if not self._desired:
                     break
             delay = min(backoff, _BACKOFF_MAX) * (0.8 + 0.4 * random.random())
-            if self._stop.wait(delay):
+            if stop.wait(delay):
                 break
             backoff = min(backoff * 2, _BACKOFF_MAX)
 
-    def _session(self) -> None:
+    def _session(self, stop: threading.Event) -> None:
         ws = WSClient.connect(
             self._relay_url,
             headers={
@@ -165,7 +172,11 @@ class TunnelClient:
             },
             allow_insecure=self._allow_insecure,
         )
-        self._ws = ws
+        with self._lifecycle_lock:
+            if stop.is_set():  # closed while the connect was still running
+                ws.close()
+                return
+            self._ws = ws
         try:
             self._safe_send_control(
                 {"type": p.HELLO, "proto": p.PROTO_VERSION, "agent": "openai4s"}
@@ -185,19 +196,32 @@ class TunnelClient:
             )
             heartbeat = float(welcome.get("heartbeat_s") or p.DEFAULT_HEARTBEAT_S)
             ws.settimeout(max(5.0, 2.5 * heartbeat))
+            with self._lifecycle_lock:
+                if stop.is_set():
+                    return
+                # Before the shares are read: from here on add_share and
+                # remove_share send their own message, so a change made during
+                # the registration below is not lost.
+                self._connected.set()
             with self._desired_lock:
                 desired = dict(self._desired)
             self._register_all(desired)
-            self._connected.set()
-            self._read_loop(ws)
+            with self._desired_lock:
+                removed = [sid for sid in desired if sid not in self._desired]
+            for share_id in removed:
+                self._safe_send_control(
+                    {"type": p.SHARE_UNREGISTER, "share_id": share_id}
+                )
+            self._read_loop(ws, stop)
         finally:
-            self._connected.clear()
             ws.close()
-            if self._ws is ws:
-                self._ws = None
+            with self._lifecycle_lock:
+                if self._ws is ws:
+                    self._ws = None
+                    self._connected.clear()
 
-    def _read_loop(self, ws: WSClient) -> None:
-        while not self._stop.is_set():
+    def _read_loop(self, ws: WSClient, stop: threading.Event) -> None:
+        while not stop.is_set():
             frame = ws.recv(max_len=p.MAX_FRAME_BYTES)
             if frame is None:
                 return
@@ -218,8 +242,12 @@ class TunnelClient:
     def _dispatch(self, msg: dict[str, Any]) -> None:
         kind = msg.get("type")
         if kind == p.HTTP_REQUEST:
-            if self._pool is not None:
-                self._pool.submit(self._serve, msg)
+            pool = self._pool
+            if pool is not None:
+                try:
+                    pool.submit(self._serve, msg)
+                except RuntimeError:  # closed by another thread meanwhile
+                    pass
         elif kind == p.HTTP_CANCEL:
             self._cancel(int(msg.get("id") or -1))
         elif kind == p.CREDIT:

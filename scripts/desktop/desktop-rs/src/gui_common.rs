@@ -320,7 +320,7 @@ pub fn create_main_window(
 
 /// Snapshot current window geometry and zoom with `fallback` for missing values.
 /// When minimized, preserve the last non-minimized rectangle so Win32 `-32000`
-/// coordinates are never persisted.
+/// coordinates are never persisted. When maximized, keep the size to go back to.
 pub fn capture_window_state(
     window: &Window,
     zoom: f64,
@@ -335,14 +335,15 @@ pub fn capture_window_state(
     }
     let pos = window.outer_position().ok();
     let size = window.inner_size();
-    SavedWindowState {
+    let current = SavedWindowState {
         x: pos.map(|p| p.x).unwrap_or(fallback.x),
         y: pos.map(|p| p.y).unwrap_or(fallback.y),
         w: if size.width > 0 { size.width } else { fallback.w },
         h: if size.height > 0 { size.height } else { fallback.h },
         maximized: window.is_maximized(),
         zoom,
-    }
+    };
+    window_state::keep_normal_size(current, fallback)
 }
 
 /// Reload the current page without dropping the current route.
@@ -534,7 +535,7 @@ pub fn run_gui_shell<H: GuiHost, K: 'static>(
                         reload_webview(wv);
                     }
                 }
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", test))]
                 ShellEffect::SetZoom(zoom) => {
                     if let Some(wv) = &webview {
                         let _ = wv.zoom(zoom);

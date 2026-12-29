@@ -70,6 +70,19 @@ describe("Notebook output judged binary", () => {
   });
 });
 
+describe("Notebook progressive mount", () => {
+  it("lists the first cells and holds the place of the rest, then exactly the full list", () => {
+    const entries = Array.from({ length: 5 }, (_, i) => ({ producing_cell_id: "c" + i, cell_index: i }));
+    const partial = listed(CellList({ entries, limit: 2 }));
+    expect(partial.map((node) => node.key)).toEqual(["c0", "c1", "notebook-pending"]);
+    expect(partial[2]!.props).toMatchObject({ "aria-hidden": "true" });
+    const full = listed(CellList({ entries, limit: Infinity }));
+    expect(full.map((node) => node.key)).toEqual(["c0", "c1", "c2", "c3", "c4"]);
+    expect(full[0]!.type).toBe(partial[0]!.type);
+    expect(listed(CellList({ entries })).map((node) => node.key)).toEqual(full.map((node) => node.key));
+  });
+});
+
 describe("Notebook cell identity across completion", () => {
   it("keeps one component under the cell's key from its first chunk to its record", () => {
     const base = { producing_cell_id: "c1", cell_id: "c1", cell_index: 1, source: "print(1)" };

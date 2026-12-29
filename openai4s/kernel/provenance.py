@@ -376,6 +376,14 @@ class _ProvFileWriter:
             self._tags |= get_tags(ln)
         return self._fh.writelines(seq)
 
+    # Python looks these two up on the class, so __getattr__ cannot supply them.
+    # They are needed for a file opened to write and read ("w+", "a+").
+    def __iter__(self) -> "_ProvFileWriter":
+        return self
+
+    def __next__(self) -> Any:
+        return next(self._fh)
+
     def __getattr__(self, item: str) -> Any:
         return getattr(self._fh, item)
 
@@ -410,9 +418,12 @@ class _ProvFileReader:
     def readlines(self, *a: Any, **k: Any) -> Any:
         return [_tag_scalar(ln, self._tags) for ln in self._fh.readlines(*a, **k)]
 
-    def __iter__(self):
-        for ln in self._fh:
-            yield _tag_scalar(ln, self._tags)
+    # A file is its own iterator: ``next(f)`` is how a header line is skipped.
+    def __iter__(self) -> "_ProvFileReader":
+        return self
+
+    def __next__(self) -> Any:
+        return _tag_scalar(next(self._fh), self._tags)
 
     def __getattr__(self, item: str) -> Any:
         return getattr(self._fh, item)

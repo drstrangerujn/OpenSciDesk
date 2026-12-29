@@ -13,6 +13,15 @@ from types import ModuleType
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def own_data_dir(monkeypatch, tmp_path):
+    """Keep these tests out of the developer's own ``~/.openai4s``."""
+    from openai4s import config
+
+    monkeypatch.setenv("OPENAI4S_DATA_DIR", str(tmp_path / "openai4s-data"))
+    monkeypatch.setattr(config, "_CONFIG", None)
+
+
 def test_telemetry_cannot_transmit(monkeypatch):
     from openai4s.config import Config
     from openai4s.store import get_store

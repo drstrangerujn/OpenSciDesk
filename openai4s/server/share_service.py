@@ -19,6 +19,7 @@ import json
 import os
 import secrets
 import shutil
+import sqlite3
 import threading
 import time
 from collections.abc import Callable
@@ -145,27 +146,31 @@ class ShareService:
         if self.store.active_share_for_frame(root_frame_id) is not None:
             existing = self.store.active_share_for_frame(root_frame_id)
             raise ShareConflict(str(existing["share_id"]))
-        return self._publish(
-            new_share_id(),
-            root_frame_id,
-            title=title,
-            create=True,
-            expires_at=expires_at,
-        )
+        try:
+            return self._publish(
+                new_share_id(),
+                root_frame_id,
+                title=title,
+                create=True,
+                expires_at=expires_at,
+            )
+        except sqlite3.IntegrityError:
+            # Another request created the session's share after the check above.
+            existing = self.store.active_share_for_frame(root_frame_id)
+            if existing is None:
+                raise
+            raise ShareConflict(str(existing["share_id"])) from None
 
     def update(self, share_id: str, *, expires_at: Any = _KEEP) -> dict[str, Any]:
         row = self.store.get_share(share_id)
         if row is None or row["status"] == "revoked":
             raise KeyError(share_id)
-        # A bare update refreshes the snapshot and keeps the existing expiry;
-        # passing expires_at (int or None) overrides it.
-        resolved = row.get("expires_at") if expires_at is _KEEP else expires_at
         return self._publish(
             share_id,
             str(row["root_frame_id"]),
             title=row.get("title"),
             create=False,
-            expires_at=resolved,
+            expires_at=expires_at,
         )
 
     def _publish(
@@ -175,10 +180,21 @@ class ShareService:
         *,
         title: str | None,
         create: bool,
-        expires_at: int | None = None,
+        expires_at: Any = None,
     ) -> dict[str, Any]:
         lock = self._lock_for(share_id)
         with lock:
+            if not create:
+                # The wait for this lock can last as long as another publish,
+                # and a revocation (or the session's deletion) may have been
+                # ahead of us. Publishing now would make the share public again.
+                row = self.store.get_share(share_id)
+                if row is None or row["status"] == "revoked":
+                    raise KeyError(share_id)
+                # A bare update refreshes the snapshot and keeps the existing
+                # expiry; passing expires_at (int or None) overrides it.
+                if expires_at is _KEEP:
+                    expires_at = row.get("expires_at")
             snapshot_id = self._new_snapshot_id()
             # 1. DB intent (publishing). The partial unique index rejects a second
             #    active share for the same frame.
@@ -227,15 +243,16 @@ class ShareService:
                 else:
                     self._reconcile_row_after_failure(share_id)
                 raise
-        # 6. Tunnel desired-state (non-blocking; reachability shown via status).
-        if self.tunnel is not None:
-            try:
-                self.tunnel.add_share(share_id)
-            except Exception:  # noqa: BLE001 - reachability is surfaced separately
-                pass
-        # 7. GC old snapshots with no active lease.
-        self._gc(share_id)
-        return self.public_record(share_id)
+            # 6. Tunnel desired-state (non-blocking; reachability shown via
+            #    status). Under the lock, so a later revocation is also later here.
+            if self.tunnel is not None:
+                try:
+                    self.tunnel.add_share(share_id)
+                except Exception:  # noqa: BLE001 - reachability surfaced separately
+                    pass
+            # 7. GC old snapshots with no active lease.
+            self._gc(share_id)
+            return self.public_record(share_id)
 
     def _meta(
         self,
@@ -332,29 +349,27 @@ class ShareService:
         lock = self._lock_for(share_id)
         with lock:
             self.store.mark_share_revoked(share_id)
-        if self.tunnel is not None:
-            try:
-                self.tunnel.remove_share(share_id)
-            except Exception:  # noqa: BLE001
-                pass
-        self._gc(share_id, drop_all=True)
+            if self.tunnel is not None:
+                try:
+                    self.tunnel.remove_share(share_id)
+                except Exception:  # noqa: BLE001
+                    pass
+            self._gc(share_id, drop_all=True)
         return {"ok": True, "already": already}
 
     def revoke_for_session(self, root_frame_id: str) -> None:
         for row in self.store.list_shares_for_frame(root_frame_id):
+            share_id = str(row["share_id"])
             if row["status"] != "revoked":
                 try:
-                    self.revoke(str(row["share_id"]))
+                    self.revoke(share_id)
                 except Exception:  # noqa: BLE001 - deletion must proceed
                     pass
-            self.store.delete_share(str(row["share_id"]))
-        self._remove_share_tree(root_frame_id)
-
-    def _remove_share_tree(self, root_frame_id: str) -> None:
-        for row in self.store.list_shares_for_frame(root_frame_id):
-            path = self._dir(str(row["share_id"]))
-            if path.exists():
-                shutil.rmtree(path, ignore_errors=True)
+            # A reader's lease keeps a revoked snapshot on disk, and after a
+            # restart only the row leads back to it. Remove the files before
+            # the row; an open download keeps its own file handle.
+            shutil.rmtree(self._dir(share_id), ignore_errors=True)
+            self.store.delete_share(share_id)
 
     # ---------------------------------------------------------------- reads
     def list_for_frame(self, root_frame_id: str) -> list[dict[str, Any]]:
@@ -395,6 +410,10 @@ class ShareService:
 
         row = self.store.get_share(share_id)
         if row is None or row["status"] != "ready":
+            return None
+        # The sweeper runs once a minute; the promised end is exact.
+        expires_at = row.get("expires_at")
+        if expires_at is not None and self._clock() * 1000 >= expires_at:
             return None
         pointer = self._read_pointer(share_id)
         if pointer is None:

@@ -236,11 +236,16 @@ class TableMaterializationCache:
                 if entry is not None:
                     self._parsed.move_to_end(cache_key)
                     return entry[0]
-            value = loader()
-            size = max(64, int(measure(value)))
+            try:
+                value = loader()
+                size = max(64, int(measure(value)))
+            finally:
+                # Also after a failed parse: the key changes with the file, so
+                # a lock left behind here would never be used or freed again.
+                with self._lock:
+                    if self._key_locks.get(cache_key) is key_lock:
+                        del self._key_locks[cache_key]
             with self._lock:
-                if self._key_locks.get(cache_key) is key_lock:
-                    del self._key_locks[cache_key]
                 if size > (self.max_bytes // 4 if largest is None else largest):
                     # One huge parse must not flush the resident working set
                     # (the same admission rule ``PreviewCache`` applies).

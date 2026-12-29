@@ -288,6 +288,25 @@ class TeamRepository:
             "created_at": now,
         }
 
+    def discard_new_user(self, user_id: str) -> None:
+        """Undo `create_user` for an account whose setup did not finish.
+
+        Only for an account nobody has used yet. One in use is disabled, never
+        deleted, so that its sessions and audit entries keep an owner.
+        """
+        with self._lock:
+            try:
+                for statement in (
+                    "DELETE FROM auth_sessions WHERE user_id=?",
+                    "DELETE FROM project_members WHERE user_id=?",
+                    "DELETE FROM users WHERE id=?",
+                ):
+                    self._connection.execute(statement, (user_id,))
+                self._connection.commit()
+            except Exception:
+                self._connection.rollback()
+                raise
+
     def get_user(self, user_id: str) -> dict | None:
         with self._lock:
             row = self._connection.execute(

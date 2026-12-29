@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from difflib import SequenceMatcher
 from html import escape
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
 from . import zotero_docx_core as core
+from .text_match import TextMatcher
 
 _DOCUMENT = "word/document.xml"
 
@@ -163,7 +163,7 @@ def _redistribute(old: list[str], new: str) -> list[str]:
     for part in old[:-1]:
         offset += len(part)
         bounds.append(offset)
-    opcodes = iter(SequenceMatcher(None, text, new, autojunk=False).get_opcodes())
+    opcodes = iter(TextMatcher(text, new).get_opcodes())
     opcode = next(opcodes, ("equal", 0, 0, 0, 0))
     positions = [0]
     for bound in bounds:

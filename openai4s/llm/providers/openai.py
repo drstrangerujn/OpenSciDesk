@@ -52,7 +52,9 @@ def _chat_openai(
     url = f"{base.rstrip('/')}/chat/completions"
     payload: dict[str, Any] = {
         "model": model,
-        "messages": _openai_messages(messages),
+        "messages": _openai_messages(
+            messages, replay_reasoning=_replays_reasoning(model)
+        ),
     }
     if getattr(cfg, "prompt_cache_key", None) and _official_openai_host(base):
         payload["prompt_cache_key"] = cfg.prompt_cache_key
@@ -152,6 +154,16 @@ def _chat_openai(
         "wire_state": wire_state,
         "raw": body,
     }
+
+
+# These models think by default and want their earlier `reasoning_content` back.
+# DeepSeek documents a 400 for a request with `tools` that leaves it out:
+# https://api-docs.deepseek.com/guides/thinking_mode
+_REPLAYS_REASONING_MODEL = re.compile(r"(?:^|[/_.-])(?:deepseek|kimi)[-_.]")
+
+
+def _replays_reasoning(model: Any) -> bool:
+    return bool(_REPLAYS_REASONING_MODEL.search(str(model or "").strip().lower()))
 
 
 def _openai_reasoning_model(model: Any) -> bool:
@@ -395,6 +407,8 @@ def _chat_openai_stream(
             "tool_calls": openai_calls,
         }
     }
+    if reasoning and _replays_reasoning(payload.get("model")):
+        wire_state["openai_message"]["reasoning_content"] = "".join(reasoning)
     return {
         "content": content,
         "reasoning": "".join(reasoning) or None,

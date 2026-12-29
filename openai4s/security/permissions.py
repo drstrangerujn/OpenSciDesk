@@ -27,10 +27,15 @@ from __future__ import annotations
 import os
 import stat
 import sys
+import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import TypeVar
 
 DIR_MODE = 0o700
 FILE_MODE = 0o600
+
+T = TypeVar("T")
 
 _POSIX = os.name == "posix"
 
@@ -141,6 +146,46 @@ def fsync_dir(directory: "Path") -> None:
         os.close(fd)
 
 
+def publish_once(temporary: Path, path: Path) -> bool:
+    """Give the finished file ``temporary`` the name ``path``, unless it is taken.
+
+    Returns False when it is. A hard link does this in one step. Where the
+    filesystem has none (exFAT, FAT, some network drives), an exclusive create
+    still picks a single winner, but the name exists for a moment before its
+    content does; `read_published` waits for that.
+    """
+    try:
+        os.link(temporary, path)
+        return True
+    except FileExistsError:
+        return False
+    except OSError:
+        data = temporary.read_bytes()
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, FILE_MODE)
+    except FileExistsError:
+        return False
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    return True
+
+
+def read_published(read: Callable[[], T | None]) -> T | None:
+    """What ``read`` finds in a file whose name was already taken."""
+    for _attempt in range(20):
+        value = read()
+        if value is not None:
+            return value
+        time.sleep(0.05)
+    return None
+
+
 __all__ = [
     "DIR_MODE",
     "FILE_MODE",
@@ -150,5 +195,7 @@ __all__ = [
     "harden_file",
     "is_owner_only",
     "posture",
+    "publish_once",
+    "read_published",
     "verify",
 ]

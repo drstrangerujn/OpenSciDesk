@@ -119,7 +119,12 @@ export function Shell() {
           onSelectPrompt={(prompt) => {
             const box = document.getElementById("composer") as HTMLTextAreaElement | null;
             if (box) {
-              box.value = prompt;
+              // Replace the last template prompt, but keep what the user typed.
+              const last = box.dataset.templatePrompt;
+              let draft = box.value.trimEnd();
+              if (last && draft.endsWith(last)) draft = draft.slice(0, -last.length).trimEnd();
+              box.value = draft ? `${draft}\n\n${prompt}` : prompt;
+              box.dataset.templatePrompt = prompt.trimEnd();
               box.dispatchEvent(new Event("input", { bubbles: true }));
             }
             if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {

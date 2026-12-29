@@ -40,6 +40,8 @@ from pathlib import Path
 from urllib.parse import unquote
 from xml.etree import ElementTree as etree
 
+from openai4s.security.permissions import publish_once
+
 # transitional 是常见形态；strict 用另一套 URI，两者都认，别的一律拒绝
 NS_TRANSITIONAL = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
 NS_STRICT = 'http://purl.oclc.org/ooxml/wordprocessingml/main'
@@ -59,6 +61,11 @@ PREF_CHUNK = 255          # Word 单个自定义属性上限
 MAX_CHANGE_RATIO = 0.5    # 改动字符数超过正文一半就当成失控
 MIN_CHARS_FOR_RATIO = 2000  # 太短的文档不做覆盖率判断, 否则改一句就超标
 MAX_EXPANSION = 3.0       # 输出/原文 长度比上限, 抓改写函数跑飞
+
+# A few KB of ZIP can hold gigabytes. Parsing takes about 100 bytes of memory
+# for each byte of XML; a book of 1000 pages has some 15 MB of it.
+MAX_XML_PART_BYTES = 16 << 20
+MAX_UNPACKED_BYTES = 512 << 20
 
 
 class Refused(Exception):
@@ -219,11 +226,26 @@ def _storage_mode(prefs):
     return None
 
 
+def _refuse_oversized(zf):
+    """Refuse by the declared sizes; zipfile never unpacks more than those."""
+    total = 0
+    for info in zf.infolist():
+        total += info.file_size
+        is_xml = info.filename.lower().endswith(('.xml', '.rels'))
+        if is_xml and info.file_size > MAX_XML_PART_BYTES:
+            raise Refused('%s is too large to open (%d MB of XML; the limit is %d MB).' % (
+                info.filename, info.file_size >> 20, MAX_XML_PART_BYTES >> 20))
+    if total > MAX_UNPACKED_BYTES:
+        raise Refused('The document is too large to open (%d MB unpacked; the limit is %d MB).'
+                      % (total >> 20, MAX_UNPACKED_BYTES >> 20))
+
+
 def precheck(path, *, allow_no_zotero=False):
     """体检。返回一份报告，任何一项不满足直接 Refused。"""
     rep = {'path': str(path), 'parts': [], 'fields': 0, 'bibl': 0, 'ns': None,
            'storage_mode': None, 'style': None, 'has_revisions': False}
     with zipfile.ZipFile(path) as zf:
+        _refuse_oversized(zf)
         names = zf.namelist()
         if len(names) != len(set(names)):
             raise Refused('包里有重名条目，拒绝处理。')
@@ -878,10 +900,8 @@ def process(src, dst, fn=None, new_style=None, dry_run=False, overwrite=False,
         if overwrite:
             os.replace(tmp, dst)
         else:
-            try:
-                os.link(tmp, dst)
-            except FileExistsError as exc:
-                raise Refused('目标文件已存在，拒绝覆盖。') from exc
+            if not publish_once(tmp, dst):
+                raise Refused('目标文件已存在，拒绝覆盖。')
     finally:
         if tmp.exists():
             tmp.unlink()

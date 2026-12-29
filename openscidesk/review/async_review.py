@@ -18,6 +18,7 @@ from openscidesk.dual_slot.routes import default_author, load_profiles
 
 from .deterministic_gates import (
     GateReceipt,
+    blocks_review,
     is_internal_plumbing_artifact,
     run_deterministic_gates,
 )
@@ -62,6 +63,9 @@ _USER_INPUT_CATEGORY_HINTS = frozenset(
         "missing_source_data",
         "ambiguous_requirement",
         "placeholder_user_input",
+        # The author model cannot repair a lookup that failed; asked to, it may
+        # drop a genuine reference. The user can check it.
+        "citation_unverified",
     }
 )
 _USER_INPUT_TEXT_RE = re.compile(
@@ -685,7 +689,7 @@ class AsyncReviewCoordinator:
                 return "completed_with_issues", findings, "l0_failed"
             return "l0_only", findings, "t0_l0_passed"
 
-        if not gate.get("passed", True):
+        if blocks_review(gate):
             return "completed_with_issues", findings, "l0_failed"
 
         active_reviewer_fn = reviewer_fn or self.reviewer_fn

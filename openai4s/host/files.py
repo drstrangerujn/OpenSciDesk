@@ -16,11 +16,13 @@ import codecs
 import errno
 import fnmatch
 import os
+import re
 import secrets
 import stat
 import time
 import unicodedata
 from collections import deque
+from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -123,6 +125,25 @@ _UNATTENDED_SECRET_BASENAMES = frozenset(
         "config.json",
     }
 )
+
+
+#: The same patterns as one expression: a workspace scan tries every name.
+_SECRET_BASENAME = re.compile("|".join(map(fnmatch.translate, _SECRET_BASENAMES)))
+
+#: The last name of every credential directory or sequence. A path that holds
+#: none of them is not inside one.
+_SECRET_DIR_ENDINGS = (
+    _SECRET_DIR_SEGMENTS
+    | _INSTANCE_SECRET_DIR_NAMES
+    | {sequence[-1] for sequence in _SECRET_DIR_SEQUENCES}
+)
+
+#: A background job may write into the workspace while a file tool inspects it.
+_MAX_DIRECTORY_SCANS = 50
+_MAX_WORKSPACE_SCANS = 5
+#: Linux before 6.13 stamps file times once per timer tick: 10 ms at the
+#: slowest common setting (CONFIG_HZ=100).
+_CTIME_TICK_NS = 10_000_000
 
 
 def _normalize_policy_segment(value: str) -> str:
@@ -500,12 +521,8 @@ class _SecretAliasSnapshot:
                     return start + span
         return None
 
-    def _is_secret_basename(self, name: str) -> bool:
-        normalized = _normalize_policy_segment(name)
-        hard_secret = any(
-            fnmatch.fnmatchcase(normalized, pattern) for pattern in _SECRET_BASENAMES
-        )
-        return hard_secret or (
+    def _is_secret_basename(self, normalized: str) -> bool:
+        return _SECRET_BASENAME.match(normalized) is not None or (
             self._include_unattended_basenames
             and normalized in _UNATTENDED_SECRET_BASENAMES
         )
@@ -552,6 +569,70 @@ class _SecretAliasSnapshot:
             )
         return matches
 
+    def _list_directory(
+        self, directory: Path, visited: set[tuple[int, int]]
+    ) -> tuple[tuple[int, int], list[os.DirEntry[str]]]:
+        """One complete listing of ``directory``, which must not change meanwhile.
+
+        Only the listing itself has to be undisturbed, not the classification
+        of its names, and a listing that a running job disturbed is read again.
+        On kernels with coarse file timestamps (e.g. Linux before 6.13), a
+        mutation within the same timer tick leaves ``st_ctime_ns`` unchanged,
+        so a recent directory is accepted only after two consecutive listings
+        produce the same ``(name, inode)`` set.
+        """
+
+        previous_before: tuple[int, int, int, int, int] | None = None
+        previous_entries: set[tuple[str, int]] | None = None
+        for _ in range(_MAX_DIRECTORY_SCANS):
+            started_ns = time.time_ns()
+            before = self._signature(directory, missing_ok=True)
+            if before is None:
+                raise FileNotFoundError(directory)
+            if not stat.S_ISDIR(before[-1]):
+                raise _UnsafeAliasInspection(
+                    "secret alias inventory encountered a non-directory"
+                )
+            if (before[0], before[1]) in visited:
+                return (before[0], before[1]), []
+            try:
+                with os.scandir(directory) as found:
+                    # One more than the budget, so that the caller refuses.
+                    entries = list(islice(found, self._remaining_entries + 1))
+            except FileNotFoundError:
+                raise
+            except OSError as error:
+                raise _UnsafeAliasInspection(
+                    "secret alias inventory could not scan the workspace"
+                ) from error
+            if self._signature(directory, missing_ok=True) != before:
+                previous_before = None
+                previous_entries = None
+                continue
+            # If the listing already overflows the budget, let the caller refuse
+            # without issuing a verification scan or inspecting extra entries.
+            if len(entries) > self._remaining_entries:
+                return (before[0], before[1]), entries
+            # If st_ctime_ns was already strictly older than one coarse tick
+            # when this listing began, any mutation during it must advance
+            # st_ctime_ns. Otherwise (including if the clock moved backwards),
+            # require two matching (name, inode) snapshots before trusting it.
+            if started_ns - before[3] > _CTIME_TICK_NS:
+                return (before[0], before[1]), entries
+            try:
+                entry_keys = {(entry.name, entry.inode()) for entry in entries}
+            except OSError as error:
+                raise _UnsafeAliasInspection(
+                    "secret alias inventory could not classify an entry"
+                ) from error
+            if previous_before == before and previous_entries == entry_keys:
+                return (before[0], before[1]), entries
+            previous_before = before
+            previous_entries = entry_keys
+        raise _UnsafeAliasInspection(
+            "secret alias inventory changed while it was scanned"
+        )
+
     def _scan_workspace(
         self,
     ) -> tuple[set[Path], set[Path], dict[Path, str], set[Path]]:
@@ -561,67 +642,63 @@ class _SecretAliasSnapshot:
         exact_candidates: set[Path] = set()
         sequence_candidates: dict[Path, str] = {}
         sequence_aliases: set[Path] = set()
-        stack = [self.workspace]
+        # With each directory, the length of its credential root (None: outside).
+        stack: list[tuple[Path, int | None]] = [(self.workspace, None)]
         visited: set[tuple[int, int]] = set()
+        restarts = 0
 
         while stack:
-            directory = stack.pop()
-            before = self._signature(directory)
-            assert before is not None
-            if not stat.S_ISDIR(before[-1]):
-                raise _UnsafeAliasInspection(
-                    "secret alias inventory encountered a non-directory"
-                )
-            identity = (before[0], before[1])
-            if identity in visited:
+            directory, inside_root = stack.pop()
+            try:
+                identity, entries = self._list_directory(directory, visited)
+            except FileNotFoundError:
+                # A running job removed or moved a directory. It may now sit in
+                # a directory already read, so read the workspace again. What
+                # was found stays.
+                restarts += 1
+                if restarts >= _MAX_WORKSPACE_SCANS:
+                    raise _UnsafeAliasInspection(
+                        "secret alias inventory changed while it was scanned"
+                    ) from None
+                stack = [(self.workspace, None)]
+                visited.clear()
                 continue
             visited.add(identity)
-            try:
-                with os.scandir(directory) as entries:
-                    for entry in entries:
-                        self._consume_entry()
-                        path = directory / entry.name
-                        relative = path.relative_to(self.workspace)
-                        parts = relative.parts
-                        root_length = self._secret_root_length(parts)
-                        nofollow_directory = self._entry_is_dir(entry, follow=False)
+            for entry in entries:
+                self._consume_entry()
+                normalized = _normalize_policy_segment(entry.name)
+                nofollow_directory = self._entry_is_dir(entry, follow=False)
 
-                        if root_length is not None:
-                            root = self.workspace.joinpath(*parts[:root_length])
-                            subtree_candidates.add(root)
-                            if len(parts) > root_length:
-                                if self._entry_is_dir(entry, follow=True):
-                                    subtree_candidates.add(path)
-                                else:
-                                    exact_candidates.add(path)
-                        elif self._is_secret_basename(entry.name):
+                # Nearly every name is ordinary, so a path is built only for
+                # the few that are not. Outside a credential root, only a name
+                # that is one or ends a sequence can start one.
+                root_length = inside_root
+                if root_length is None and normalized in _SECRET_DIR_ENDINGS:
+                    root_length = self._secret_root_length(
+                        (directory / entry.name).relative_to(self.workspace).parts
+                    )
+                if root_length is not None:
+                    path = directory / entry.name
+                    parts = path.relative_to(self.workspace).parts
+                    subtree_candidates.add(
+                        self.workspace.joinpath(*parts[:root_length])
+                    )
+                    if len(parts) > root_length:
+                        if self._entry_is_dir(entry, follow=True):
+                            subtree_candidates.add(path)
+                        else:
                             exact_candidates.add(path)
+                elif self._is_secret_basename(normalized):
+                    exact_candidates.add(directory / entry.name)
 
-                        normalized = _normalize_policy_segment(entry.name)
-                        sequence = next(
-                            (
-                                item
-                                for item in _SECRET_DIR_SEQUENCES
-                                if item[0] == normalized
-                            ),
-                            None,
-                        )
-                        if sequence is not None:
-                            sequence_candidates[path] = normalized
-                            if not nofollow_directory:
-                                sequence_aliases.add(path)
+                if any(item[0] == normalized for item in _SECRET_DIR_SEQUENCES):
+                    path = directory / entry.name
+                    sequence_candidates[path] = normalized
+                    if not nofollow_directory:
+                        sequence_aliases.add(path)
 
-                        if nofollow_directory:
-                            stack.append(path)
-            except OSError as error:
-                raise _UnsafeAliasInspection(
-                    "secret alias inventory could not scan the workspace"
-                ) from error
-            after = self._signature(directory)
-            if before != after:
-                raise _UnsafeAliasInspection(
-                    "secret alias inventory changed while it was scanned"
-                )
+                if nofollow_directory:
+                    stack.append((directory / entry.name, root_length))
 
         return (
             subtree_candidates,

@@ -62,32 +62,39 @@ class ActionTimelineService:
         ):
             raise ValueError("limit must be an integer between 1 and 500")
 
-        groups = self.store.list_action_groups(root_frame_id, **filters)
-        if before_ordinal is not None:
-            groups = [
-                group
-                for group in groups
-                if int(group.get("ordinal") or 0) < before_ordinal
-            ]
-        total_count = len(groups)
-        # Initial reads show the most recent research state. Cursor reads move
-        # forward from their explicit ordinal and therefore keep the first page.
-        groups = groups[:limit] if after_ordinal is not None else groups[-limit:]
-        # Scope the attempts to the same branch as the groups. Omitting it made
-        # list_attempts default branch_id to root_frame_id -- the main branch --
-        # so every group on a fork projected an empty attempts list, and the UI
-        # showed a blank timing chart with no durations.
-        attempts = self.store.list_execution_attempts(
-            root_frame_id=root_frame_id, branch_id=branch_id
-        )
-        attempts_by_group: dict[str, list[dict]] = defaultdict(list)
-        for attempt in attempts:
-            attempts_by_group[str(attempt.get("group_id") or "")].append(attempt)
-
-        projected = [
-            self._group(group, attempts_by_group.get(str(group.get("group_id")), []))
-            for group in groups
-        ]
+        read_page = getattr(self.store, "action_timeline_page", None)
+        if callable(read_page):
+            page = read_page(
+                root_frame_id,
+                branch_id=branch_id,
+                after_ordinal=filters.get("after_ordinal"),
+                before_ordinal=before_ordinal,
+                limit=limit,
+            )
+            groups, attempts = page["groups"], page["attempts"]
+            total_count = page["total_count"]
+        else:
+            # Compatibility stores without a page reader hand over the branch.
+            groups = self.store.list_action_groups(root_frame_id, **filters)
+            if before_ordinal is not None:
+                groups = [
+                    group
+                    for group in groups
+                    if int(group.get("ordinal") or 0) < before_ordinal
+                ]
+            total_count = len(groups)
+            # Initial reads show the most recent research state. Cursor reads
+            # move forward from their explicit ordinal and therefore keep the
+            # first page.
+            groups = groups[:limit] if after_ordinal is not None else groups[-limit:]
+            # Scope the attempts to the same branch as the groups. Omitting it
+            # made list_attempts default branch_id to root_frame_id -- the main
+            # branch -- so every group on a fork projected an empty attempts
+            # list, and the UI showed a blank timing chart with no durations.
+            attempts = self.store.list_execution_attempts(
+                root_frame_id=root_frame_id, branch_id=branch_id
+            )
+        projected = self._project(groups, attempts)
         return {
             "root_frame_id": root_frame_id,
             "branch_id": branch_id or root_frame_id,
@@ -101,6 +108,36 @@ class ActionTimelineService:
             "last_ordinal": projected[-1]["ordinal"] if projected else None,
             "running": any(group["status"] == "running" for group in projected),
         }
+
+    def recent_keys(
+        self, root_frame_id: str, *, limit: int
+    ) -> list[tuple[int, int | None]] | None:
+        """``(ordinal, created_at)`` of the groups ``get()`` would show.
+
+        For a view over many sessions, which shows a few groups of each and
+        reads those with :meth:`groups_at`. ``None`` when the store has no
+        such reader.
+        """
+        read_keys = getattr(self.store, "action_timeline_keys", None)
+        if not callable(read_keys):
+            return None
+        return read_keys(root_frame_id, limit=limit)
+
+    def groups_at(self, root_frame_id: str, ordinals: Sequence[int]) -> list[dict]:
+        """The named groups of a session's main branch, as ``get()`` shows them."""
+        found = self.store.action_timeline_groups(root_frame_id, ordinals)
+        return self._project(found["groups"], found["attempts"])
+
+    def _project(
+        self, groups: Sequence[Mapping[str, Any]], attempts: Sequence[dict]
+    ) -> list[dict]:
+        attempts_by_group: dict[str, list[dict]] = defaultdict(list)
+        for attempt in attempts:
+            attempts_by_group[str(attempt.get("group_id") or "")].append(attempt)
+        return [
+            self._group(group, attempts_by_group.get(str(group.get("group_id")), []))
+            for group in groups
+        ]
 
     def _group(self, group: Mapping[str, Any], attempts: Sequence[dict]) -> dict:
         # `model_call` is the provider call's own telemetry (timing, attempts,

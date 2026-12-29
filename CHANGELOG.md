@@ -4,6 +4,37 @@ All notable changes to OpenSciDesk are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-28 (Unreleased / Lab Turnkey Desktop Edition)
+
+### Added
+- **Lab Turnkey quickstart docs**:
+  - Added [docs/lab-quickstart.md](docs/lab-quickstart.md) and [docs/lab-quickstart_zh.md](docs/lab-quickstart_zh.md) for non-CS lab members, covering Windows `.exe` / macOS `.dmg` installation, model login, usage costs, Python / R environments, self-configured SSH servers, clinical data PII checks, Lab Profile sharing, deliverable export, and the four-light doctor.
+- **Transparent token and cost ledger (`openscidesk/usage_stats.py`, `osd_usage.db`)**:
+  - Added a local WAL-mode SQLite usage ledger normalizing OpenAI, Anthropic, and Gemini token counts into input, cached, output, and total tokens, with `GET /api/v1/osd/usage/summary?window={day,week,month,all}`, session summaries, and `GET` / `PUT /api/v1/osd/usage/pricing` custom model-prefix pricing.
+  - Added the composer **Usage & Cost** pill and panel (`frontend/src/features/osd/UsagePanel.tsx`) with rolling windows, daily chart, per-model / per-role rows, custom pricing editor, and **Plan / Local** / **Unpriced** labels instead of `$0` for subscription, local, and unknown models.
+- **One-click environment presets and mirrors (`openscidesk/compute/mirror_presets.py`)**:
+  - Added Tsinghua TUNA, USTC, and official PyPI / Conda / CRAN mirror profiles plus `clinical_stats`, `single_cell_omics`, and `writing_lit_review` research environment presets, exposed through `/api/v1/osd/compute/env-presets` and `/env-presets/plan` with argv-list install steps, Conda / uv / venv backend selection, optional R packages, and self-tests.
+- **Self-configured SSH bootstrap and remote probe (`openscidesk/compute/ssh_bootstrap.py`)**:
+  - Added `/api/v1/osd/compute/ssh-bootstrap` and `/ssh-probe` plus the remote SSH wizard (`SshBootstrapWizard.tsx`) with one-time password key deployment (memory-only, stdin public key append, `700`/`600` permissions, managed `~/.ssh/config` alias, passwordless verification) and read-only probe of OS, CPU, memory, GPU, Python, R, and Conda / virtual environments.
+- **Clinical PII pre-check and reversible anonymization (`openscidesk/preview/data_health.py`)**:
+  - Added local zero-token health cards (`GET /api/v1/osd/preview/data-health`) for CSV / TSV / XLSX, BibTeX, RIS, PDF, `.h5ad`, and `.rds`, including `UTF-8-SIG` / `UTF-8` / `GB18030` detection, column statistics, format header checks, and PII detection with masked previews only.
+  - Added reversible tabular anonymization (`POST /api/v1/osd/preview/anonymize`) with per-category readable IDs, local-only mapping files stored outside the workspace with `0600` file / `0700` directory permissions, and local de-anonymization.
+- **Built-in `cn-academic-writing` standard and shareable Lab Profile (`openscidesk/lab_profile.py`, `skills/cn-academic-writing/`)**:
+  - Bundled the `cn-academic-writing` skill (SKILL.md, writing check and humanizer scripts, references) and seeded a default evidence-verb-aligned, anti-template academic writing profile that preserves user customizations.
+  - Added `.osd-profile` export / import (`GET /api/v1/osd/lab-profile/export`, `POST /import`, writing preset routes) with recursive scrubbing of API keys, tokens, passwords, private keys, SSH host metadata, and IPv4 addresses before export and import.
+- **Publication-ready deliverable bundle (`openscidesk/documents/deliverable_bundle.py`)**:
+  - Added `POST /api/v1/osd/docs/export-deliverable` and the one-click export modal producing `01_figures/` (PNG DPI and vector-sibling warnings), `02_tables/` (three-line Word `.docx` tables from CSV / TSV), `03_methods/STATISTICAL_METHODS_DRAFT.md` (deterministic bilingual methods skeleton with `[TODO: ...]` placeholders), `MANIFEST.json` (sizes, SHA-256, warnings, detected methods), and a deterministic ZIP.
+- **Four-light Environment Doctor and error translator (`openscidesk/env_doctor.py`)**:
+  - Added `GET /api/v1/osd/doctor` with Model & Auth, Runtime, Scholarly Tools, and Storage lights and `POST /api/v1/osd/doctor/translate-error` plain-language translations for SSH auth, missing Python / R packages, encoding, memory, disk, 401/403/429, network timeout, and file-not-found errors, surfaced through `EnvDoctorBar.tsx` in Diagnostics.
+- **Desktop lab UI and learned-research entry points**:
+  - Added `LabHomeCards.tsx`, `ResearchModeBar.tsx`, `DataHealthModal.tsx`, `DeliverableExportModal.tsx`, `LabProfileCard.tsx`, `UsagePanel.tsx`, `EnvDoctorBar.tsx`, and `SshBootstrapWizard.tsx`, and rebuilt the bundled frontend assets.
+
+### Changed
+- **Phase 1 full-stack performance optimizations (24 merged changes)**:
+  - Backend storage and queries: batched fresh-store DDL in explicit `BEGIN IMMEDIATE` transactions (8.4x–14x first-launch speedup); prevented SQLite FTS5 subquery flattening in `EvidenceMemory.recall_items` (48x–265x); iterative checkpoint-chain projection (71x, fixing 275-turn HTTP 500); batched `/attention` candidate-session queries replacing N+1 queries (15.5x–27x); scoped stale-index archive fallback scans (11x–18.3x); prefiltered private directory names before secret-path resolution (about 21x); reused SHA-256-verified skill parses and batched capability snapshots (17x–21x); deduplicated checkpoint recovery recipe steps in `session_recipe_parts` (22.5x smaller recovery recipe database); cached immutable cell analysis facts in recovery recipes (109x–247x); prebuilt row indices for review-gate placeholder scans.
+  - Workspace, artifacts, and checkpoints: pruned ignored package / virtualenv / git subtrees in `ArtifactManager.snapshot` (274x–677x); reused SHA-256 hashes of unchanged files in checkpoint captures (178x); batched new checkpoint blobs with 64-file `posix_fadvise` + fsync groups; optimized workspace capture path traversal and sensitive-name prefilters; batched cell artifact registration in 64-file fsync groups and single transactions (4.9x–13x); skipped unchanged notebook log dependency re-analysis (8.4x–26x); incremental notebook live output append and binary checks (8x–389x); eliminated quadratic `SequenceMatcher` rescans on record-shaped artifact diffs (55x–1579x); multi-scale sliding-window DOCX split-run editing (127x).
+  - Transport, previews, and UI: O(delta) WebSocket live-stream resume buffering (15x–134x); prefiltered credential redaction and memoized clean strings in session export (4.4x–66x); prepared table metadata/order once with block-packed row paging (387x–3104x); on-demand `?view=summary` branch lists for long sessions (582x); eliminated universal `:has()` and sibling CSS invalidation on live updates (19x).
+
 ## [0.5.0] - 2026-12-18
 
 ### Added

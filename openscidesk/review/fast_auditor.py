@@ -18,7 +18,7 @@ from openscidesk.dual_slot.profiles import (
     complete_profile,
 )
 
-from .deterministic_gates import GateReceipt, run_deterministic_gates
+from .deterministic_gates import GateReceipt, blocks_review, run_deterministic_gates
 from .readonly_probes import (
     inspect_table_slice,
     quote_pdf_page,
@@ -657,7 +657,7 @@ def run_review_and_repair_loop(
             }
         audit = None
         findings = gate["findings"]
-        if gate["passed"]:
+        if not blocks_review(gate):
             audit = run_fast_audit(
                 user_prompt,
                 candidate_text,
@@ -678,8 +678,13 @@ def run_review_and_repair_loop(
                 custom_reviewer_prompt=custom_reviewer_prompt,
                 short_turn_min_tokens=short_turn_min_tokens,
             )
-            findings = audit["findings"]
+            findings = [
+                *audit["findings"],
+                *(item for item in gate["findings"] if item not in audit["findings"]),
+            ]
         blocking = [finding for finding in findings if finding["severity"] in _BLOCKING]
+        # The author cannot repair a reference nobody could look up.
+        repairable = [f for f in blocking if f["category"] != "citation_unverified"]
         result.update(
             audit=audit,
             findings=findings,
@@ -698,7 +703,7 @@ def run_review_and_repair_loop(
             reason = audit["stop_reason"]
         elif not blocking:
             reason = "review_failed"
-        elif review_mode == "review_only":
+        elif review_mode == "review_only" or not repairable:
             reason = "review_only"
         else:
             current = {finding_fingerprint(finding) for finding in blocking}
@@ -712,7 +717,7 @@ def run_review_and_repair_loop(
                 seen.update(current)
                 result["repair_rounds"] += 1
                 try:
-                    repaired = repair_fn(candidate_text, blocking)
+                    repaired = repair_fn(candidate_text, repairable)
                 except Exception:
                     repaired = None
                 if isinstance(repaired, str) and repaired.strip():

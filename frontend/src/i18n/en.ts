@@ -26,7 +26,7 @@ const dict: Record<string, string> = {
   "annot.noSession": "Please open a session first",
   "annot.remove.err": "Remove failed: {0}",
   "annot.save.err": "Annotation save failed: {0}",
-  "annot.save.err404": "Save failed: backend annotation API not loaded, please restart the service (python3 -m openai4s serve)",
+  "annot.save.err404": "Save failed: backend annotation API not loaded, please restart the service (openscidesk serve)",
   "annot.status.open": "Pending",
   "annot.status.pending": "Sending",
   "annot.status.unknown": "Unknown",

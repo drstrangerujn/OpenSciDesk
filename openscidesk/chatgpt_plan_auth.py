@@ -121,8 +121,15 @@ def _check_dir(directory: Path, *, private: bool) -> None:
 
 
 def _private_fd(path: Path, flags: int) -> int:
-    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    info = os.fstat(fd)
+    for _ in range(5):
+        fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        info = os.fstat(fd)
+        if info.st_nlink:
+            break
+        # `_write` replaced the file between the two calls: open the new one.
+        os.close(fd)
+    else:
+        raise PlanAuthError("The ChatGPT credential record keeps changing.")
     if (
         not stat.S_ISREG(info.st_mode)
         or info.st_uid != os.geteuid()
@@ -165,7 +172,15 @@ def _write(path: Path, data: dict) -> None:
 
 
 @contextmanager
-def _locked(data_dir: Path, *, create: bool = False) -> Iterator[Path]:
+def _locked(
+    data_dir: Path, *, create: bool = False, wait: bool = True
+) -> Iterator[Path]:
+    """Hold the credential directory for a change.
+
+    A refresh keeps the lock during its requests to OpenAI, because a refresh
+    token works only once. ``wait=False`` runs the same ownership checks
+    without waiting for that; use it only to read.
+    """
     # Lazy import preserves the stdlib package's ability to import on Windows.
     import fcntl
 
@@ -179,7 +194,8 @@ def _locked(data_dir: Path, *, create: bool = False) -> Iterator[Path]:
     _check_dir(root, private=True)
     flags = os.O_RDWR | (os.O_CREAT if create else 0)
     with os.fdopen(_private_fd(root / "credentials.lock", flags), "r+b") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        if wait:
+            fcntl.flock(lock, fcntl.LOCK_EX)
         yield root
 
 
@@ -1306,7 +1322,10 @@ def plan_status(data_dir: Path) -> dict:
     try:
         _require_owner_installation()
         _jwt()
-        with _locked(data_dir) as root:
+        # Every file is replaced as a whole and an account's record is written
+        # before `host.json` names it, so reading needs no lock. The settings
+        # page asks for this while a refresh may be waiting for the network.
+        with _locked(data_dir, wait=False) as root:
             host = _host(root)
             active = host["active"]
             now = time.time()

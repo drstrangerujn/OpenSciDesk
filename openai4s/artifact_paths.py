@@ -35,6 +35,19 @@ def is_internal_plumbing_artifact(path: str) -> bool:
     return _is_ephemeral_job_log(path) or bool(_INTERNAL_JSON_NAME.fullmatch(name))
 
 
+def snapshot_name(filename: str | None) -> str:
+    """The readable end of a saved version's file name.
+
+    ``filename`` is a path inside the workspace, folders included, while a disk
+    allows 255 bytes for one name. The longest prefix put before this (a pending
+    or frozen copy) takes 43, so 212 is what always fitted; a longer path keeps
+    its end, which has the file's own name and extension.
+    """
+
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", filename or "artifact")
+    return safe if len(safe) <= 212 else safe[-212:]
+
+
 def ignored_artifact_segment(name: str) -> bool:
     """Whether a directory of this name hides everything beneath it."""
 
@@ -43,6 +56,22 @@ def ignored_artifact_segment(name: str) -> bool:
         or name in JUNK_DIR_SEGMENTS
         or name.endswith((".egg-info", ".dist-info"))
     )
+
+
+def is_utf8_name(name: str) -> bool:
+    """Whether a file name can be stored in the database or sent as JSON.
+
+    A Linux name is any bytes. One that is not UTF-8, often from an older
+    Windows or instrument PC, reaches Python with lone surrogates in it.
+    """
+
+    if name.isascii():
+        return True
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def ignored_artifact_path(path: Path) -> bool:

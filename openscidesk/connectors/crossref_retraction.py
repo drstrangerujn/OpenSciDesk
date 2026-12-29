@@ -11,19 +11,43 @@ from . import ConnectorError, ConnectorHTTPError, Transport, request_json
 __all__ = [
     "bibtex_from_record",
     "doi_to_bibtex",
+    "is_doi",
     "normalize_doi",
+    "registration_agency",
     "verify_doi",
 ]
 
 _CROSSREF = "https://api.crossref.org/works"
 _DEFAULT_TIMEOUT = 30.0
+# Crossref names the notice under `updated-by` of the article it withdraws, and
+# the article under `update-to` of the notice.
+_WITHDRAWN = frozenset({"retraction", "retracted", "withdrawal", "removal"})
+_WITHDRAWN_TITLE = re.compile(r"(?:RETRACTED|WITHDRAWN)(?: ARTICLE)?\s*:", re.IGNORECASE)
 _DOI_PREFIX = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE)
+_DOI_EXACT = re.compile(r"^10\.\d{4,9}/\S+$", re.IGNORECASE)
+
+
+def _strip_doi_tail(text: str) -> str:
+    """Strip trailing sentence punctuation and unmatched closing parens."""
+    cleaned = text.rstrip(".,;: \t\r\n")
+    if not cleaned.endswith(")"):
+        return cleaned
+    balance = cleaned.count("(") - cleaned.count(")")
+    while balance < 0 and cleaned.endswith(")"):
+        cleaned = cleaned[:-1].rstrip(".,;: \t\r\n")
+        balance += 1
+    return cleaned
 
 
 def normalize_doi(value: Any) -> str:
     text = str(value or "").strip()
     text = _DOI_PREFIX.sub("", text)
-    return text.strip().lower()
+    return _strip_doi_tail(text.strip()).lower()
+
+
+def is_doi(value: Any) -> bool:
+    """Return True when ``value`` normalizes to a single DOI token."""
+    return bool(_DOI_EXACT.fullmatch(normalize_doi(value)))
 
 
 def _first(value: Any) -> str:
@@ -56,23 +80,45 @@ def _authors(message: Mapping[str, Any]) -> list[str]:
 
 
 def _retraction(message: Mapping[str, Any], title: str) -> tuple[bool, str]:
+    """Whether this work is retracted, and why.
+
+    ``(False, reason)`` with a reason is the notice that retracts *another*
+    work. It is a valid publication and may be cited.
+    """
+    relation = message.get("relation")
+    relation = relation if isinstance(relation, Mapping) else {}
+    own = normalize_doi(message.get("DOI"))
+    notice = ""
+    for update in message.get("updated-by") or []:
+        if not isinstance(update, Mapping):
+            continue
+        kind = str(update.get("type") or "").strip().lower()
+        if kind in _WITHDRAWN:
+            doi = normalize_doi(update.get("DOI"))
+            return True, f"updated-by {kind}{f' ({doi})' if doi else ''}"
     for update in message.get("update-to") or []:
         if not isinstance(update, Mapping):
             continue
         kind = str(update.get("type") or "").strip().lower()
-        if kind in {"retraction", "retracted"}:
+        if kind in _WITHDRAWN:
             doi = normalize_doi(update.get("DOI"))
-            return True, f"update-to retraction{f' ({doi})' if doi else ''}"
-    relation = message.get("relation") or {}
-    if isinstance(relation, Mapping):
-        for key in ("is-retracted-by", "is-retraction-of"):
-            related = relation.get(key) or []
-            if related:
-                first = related[0] if isinstance(related, list) else related
-                doi = normalize_doi((first or {}).get("id") if isinstance(first, Mapping) else first)
+            if doi and doi == own:  # the notice replaced the article in place
+                return True, f"update-to {kind} ({doi})"
+            notice = notice or f"notice of {kind}{f' of {doi}' if doi else ''}"
+    for key in ("is-retracted-by", "is-retraction-of"):
+        related = relation.get(key) or []
+        if related:
+            first = related[0] if isinstance(related, list) else related
+            doi = normalize_doi((first or {}).get("id") if isinstance(first, Mapping) else first)
+            if key == "is-retracted-by":
                 return True, f"{key}{f' ({doi})' if doi else ''}"
-    if str(title or "").strip().upper().startswith("RETRACTED:"):
-        return True, "title prefix RETRACTED:"
+            notice = notice or f"notice of retraction{f' of {doi}' if doi else ''}"
+    # Some journals title the notice itself "RETRACTED: <title of the article>".
+    if notice:
+        return False, notice
+    prefix = _WITHDRAWN_TITLE.match(str(title or "").strip())
+    if prefix:
+        return True, f"title prefix {prefix.group().upper()}"
     return False, ""
 
 
@@ -112,11 +158,39 @@ def verify_doi(
         "type": str(message.get("type") or "work"),
         "is_referenced_by_count": int(message.get("is-referenced-by-count") or 0),
         "is_retracted": is_retracted,
+        "is_retraction_notice": bool(detail) and not is_retracted,
         "retraction_detail": detail,
         "publisher": str(message.get("publisher") or ""),
         "url": str(message.get("URL") or f"https://doi.org/{normalized}"),
         "source": "crossref",
     }
+
+
+def registration_agency(
+    doi: str,
+    transport: Transport | None = None,
+    *,
+    timeout: float = _DEFAULT_TIMEOUT,
+) -> str:
+    """Name the agency a DOI is registered with, or "" if there is no such DOI.
+
+    Crossref has no metadata for the DOIs of the other agencies, and answers
+    404 for them: arXiv, Zenodo, Dryad and Figshare register with DataCite.
+    """
+
+    url = f"{_CROSSREF}/{urllib.parse.quote(normalize_doi(doi), safe='')}/agency"
+    try:
+        payload = request_json(url, transport=transport, timeout=timeout)
+    except ConnectorHTTPError as exc:
+        if exc.status == 404:
+            return ""
+        raise
+    message = payload.get("message") if isinstance(payload, Mapping) else None
+    agency = message.get("agency") if isinstance(message, Mapping) else None
+    name = str(agency.get("id") or "").strip() if isinstance(agency, Mapping) else ""
+    if not name:
+        raise ConnectorError("CrossRef returned an unexpected schema")
+    return name
 
 
 def _clean_field(value: Any) -> str:
@@ -129,6 +203,14 @@ def _clean_field(value: Any) -> str:
     )
 
 
+_LATEX_SPECIAL = re.compile(r"[&%#_$]")
+
+
+def _text_field(value: Any) -> str:
+    """Text that LaTeX prints as it is: ``%`` would start a comment."""
+    return _LATEX_SPECIAL.sub(r"\\\g<0>", _clean_field(value)).replace("^", r"\^{}")
+
+
 def _author_field(authors: Any) -> str:
     values: list[str] = []
     for author in authors or []:
@@ -139,11 +221,12 @@ def _author_field(authors: Any) -> str:
         else:
             name = str(author or "")
         if name.strip():
-            values.append(_clean_field(name))
+            values.append(_text_field(name))
     return " and ".join(values)
 
 
-def _key(record: Mapping[str, Any]) -> str:
+def bibtex_key(record: Mapping[str, Any]) -> str:
+    """The citation key of one record. Different records can have the same."""
     authors = record.get("authors") or []
     first = ""
     if authors:
@@ -157,17 +240,17 @@ def _key(record: Mapping[str, Any]) -> str:
     return f"{token}{year}{title[:24] or 'work'}"
 
 
-def bibtex_from_record(record: Mapping[str, Any]) -> str:
+def bibtex_from_record(record: Mapping[str, Any], *, key: str = "") -> str:
     """Render one normalized record as a clean, deterministic BibTeX entry."""
 
     kind = str(record.get("type") or "article").lower()
     entry_type = "article" if kind in {"article", "journal-article", "work"} else "misc"
     fields: list[tuple[str, str]] = [
-        ("title", _clean_field(record.get("title"))),
+        ("title", _text_field(record.get("title"))),
         ("author", _author_field(record.get("authors"))),
         (
             "journal",
-            _clean_field(record.get("container_title") or record.get("journal") or record.get("venue")),
+            _text_field(record.get("container_title") or record.get("journal") or record.get("venue")),
         ),
         ("year", _clean_field(record.get("year"))),
         ("doi", normalize_doi(record.get("doi"))),
@@ -175,9 +258,11 @@ def bibtex_from_record(record: Mapping[str, Any]) -> str:
     ]
     if record.get("is_retracted"):
         fields.append(("note", "Retracted"))
+    elif record.get("is_retraction_notice"):
+        fields.append(("note", "Retraction notice"))
     rendered = [f"  {name} = {{{value}}}," for name, value in fields if value]
     return (
-        f"@{entry_type}{{{_key(record)},\n"
+        f"@{entry_type}{{{key or bibtex_key(record)},\n"
         + "\n".join(rendered)
         + "\n}\n"
     )

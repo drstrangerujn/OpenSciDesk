@@ -171,7 +171,9 @@ class DelegationProjectionRepository:
                             (result, now, root, child["child_id"]),
                         )
                     try:
-                        self._attempts.stop_live_attempts_locked(stopped_ids)
+                        self._attempts.stop_live_attempts_locked(
+                            stopped_ids, root_frame_id=root
+                        )
                     except sqlite3.OperationalError as error:
                         if "no such table" not in str(error).lower():
                             raise
@@ -558,6 +560,7 @@ class DelegationProjectionRepository:
                 self._attempts.update_attempt_state_locked(
                     child_id,
                     state,
+                    root_frame_id=root,
                     artifact_refs=child.get("artifact_refs"),
                 )
             except sqlite3.OperationalError as error:

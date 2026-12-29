@@ -45,6 +45,10 @@ class SnapshotRepository(Protocol):
         self, root_frame_id: str, *, branch_id: str | None = None, limit: int = 100
     ) -> list[dict[str, Any]]: ...
 
+    def list_checkpoint_summaries(
+        self, root_frame_id: str, *, branch_id: str | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]: ...
+
     def record_operation(self, **fields: Any) -> dict[str, Any]: ...
 
     def get_operation(self, operation_id: str) -> dict[str, Any] | None: ...
@@ -661,14 +665,27 @@ class SessionBranchingService:
             target_checkpoint_id=undo_id,
         )
 
-    def projection(self, root_frame_id: str) -> dict[str, Any]:
+    def projection(
+        self, root_frame_id: str, *, summary: bool = False
+    ) -> dict[str, Any]:
+        """Branches with their latest checkpoints.
+
+        ``summary`` leaves out what each checkpoint captured (see
+        ``list_checkpoint_summaries``).
+        """
+
+        list_checkpoints = (
+            self.repository.list_checkpoint_summaries
+            if summary
+            else self.repository.list_checkpoints
+        )
         branches = self.repository.list_branches(root_frame_id)
         return {
             "root_frame_id": root_frame_id,
             "branches": [
                 {
                     **branch,
-                    "checkpoints": self.repository.list_checkpoints(
+                    "checkpoints": list_checkpoints(
                         root_frame_id,
                         branch_id=branch["branch_id"],
                         limit=100,

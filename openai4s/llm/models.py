@@ -21,6 +21,14 @@ class MissingCredentialError(LLMError):
     """
 
 
+class ReplyBlockedError(LLMError):
+    """The provider answered, but withheld the reply (a safety block, say).
+
+    The message is local text plus the provider's reason code, so it may be
+    shown as it is. The credential and the model are fine.
+    """
+
+
 class TransportError(LLMError):
     """An HTTP/transport failure with its evidence intact.
 

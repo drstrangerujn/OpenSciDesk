@@ -435,6 +435,13 @@ class _Tree:
                         )
                     # An identical copy won the race; nothing new is stored.
                     return
+                except OSError:
+                    # No hard links here, as on an exFAT or network drive. The
+                    # name was free a moment ago, and only another writer of
+                    # the same object could have taken it since.
+                    os.replace(
+                        temporary, parts[-1], src_dir_fd=parent, dst_dir_fd=parent
+                    )
             else:
                 os.replace(temporary, parts[-1], src_dir_fd=parent, dst_dir_fd=parent)
             os.fsync(parent)

@@ -108,7 +108,13 @@ class SessionControlService:
             root, project_id, frame = self._current()
             domain = self._domain()
             if domain is not None:
-                projection = domain.branches(root)
+                # Only public identifiers are returned below, so the captured
+                # state of every checkpoint is not loaded where the runtime can
+                # leave it out.
+                summary = getattr(type(domain), "branch_summary", None)
+                projection = (
+                    summary(domain, root) if summary else domain.branches(root)
+                )
                 raw_branches = projection.get("branches") or []
                 capabilities = projection.get("capabilities") or {}
                 current_branch_id = str(projection.get("current_branch_id") or root)
@@ -120,7 +126,14 @@ class SessionControlService:
                 capabilities = self._fallback_capabilities(bool(raw_branches))
                 current_branch_id = root
                 recovery = {"state": "unavailable"}
-            checkpoints = self.store.list_session_checkpoints(root, limit=limit)
+            summaries = getattr(
+                type(self.store), "list_session_checkpoint_summaries", None
+            )
+            checkpoints = (
+                summaries(self.store, root, limit=limit)
+                if summaries
+                else self.store.list_session_checkpoints(root, limit=limit)
+            )
             permissions = self.store.list_permission_requests(
                 root_frame_id=root,
                 state="pending",

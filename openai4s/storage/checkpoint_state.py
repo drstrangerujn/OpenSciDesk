@@ -1129,8 +1129,8 @@ class CheckpointStateRepository:
                 # matches on the holder. Unresolvable by any UI action.
                 "INSERT INTO annotations(annotation_id,root_frame_id,artifact_id,"
                 "artifact_name,rel_x,rel_y,number,body,status,created_at,"
-                "updated_at,version_id,checksum,reservation_id) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "updated_at,version_id,checksum,reservation_id,kind,locator) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     item["annotation_id"],
                     root_frame_id,
@@ -1146,6 +1146,9 @@ class CheckpointStateRepository:
                     item.get("version_id"),
                     item.get("checksum"),
                     settled.get("reservation_id"),
+                    # Absent in checkpoints older than the PDF and text notes.
+                    item.get("kind") or "image",
+                    item.get("locator"),
                 ),
             )
 

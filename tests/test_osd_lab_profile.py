@@ -304,7 +304,7 @@ def test_export_and_import_scrub_secrets_and_persist_preferences(store, tmp_path
             {"name": "public", "endpoint": "https://example.invalid"},
         ]
         assert load_writing_profile(target)["preferred_terms"] == ["associated with"]
-        assert target.get_setting(lab_profile.SETTING_SYSTEM_PROMPT) == ""
+        assert not target.get_setting(lab_profile.SETTING_SYSTEM_PROMPT)
 
         imported_domain = lab_profile.import_lab_profile(
             target, exported, apply_domain_pack=True, apply_writing=False
@@ -512,3 +512,208 @@ def test_handle_dispatches_all_lab_profile_routes(store):
             lab_profile.handle(handler, method, rest, {}, None, store, None) is False
         )
         assert handler.sent == []
+
+
+# ---------------------------------------------------------------------------
+# Regressions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "secret",
+    [
+        "gho_" + "a1" * 10,
+        "ghs_" + "a1" * 10,
+        "glpat-" + "a1" * 10,
+        "hf_" + "a1" * 10,
+        "xoxb-" + "12345-" * 3 + "abc",
+        "AKIA" + "A1B2" * 4,
+        "sk_live_" + "a1" * 8,
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc",
+        "postgres://lab:s3cret@db.invalid/x",
+        "ssh -p 2222 alice@cluster.invalid",
+        "password=hunter22",
+        "API key: abc12345",
+        "2001:db8::17",
+        "fe80::1ff:fe23:4567:890a",
+    ],
+)
+def test_secrets_in_free_text_are_not_exported(store, secret) -> None:
+    store.set_setting(lab_profile.SETTING_SYSTEM_PROMPT, f"Use this ({secret}) please")
+    exported = lab_profile.export_lab_profile(store)
+    assert secret not in json.dumps(exported)
+    assert "custom_system_prompt" in exported["stripped_fields"]
+
+
+@pytest.mark.parametrize("key", ["passphrase", "db_pwd", "aws_access_key", "ACCESS-KEY"])
+def test_more_credential_key_names_are_stripped(key) -> None:
+    cleaned, stripped = lab_profile.scrub_sensitive_fields({key: "plain"})
+    assert (cleaned, stripped) == ({}, [key])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "She was the standard bearer throughout the trial.",
+        "State the password: required fields only.",
+        "Samples were taken at 10:15:30 and at 11:20.",
+        "Call dplyr::filter() and stats::sd().",
+        "Write to the corresponding author, not to me.",
+    ],
+)
+def test_ordinary_prose_survives_scrubbing(text) -> None:
+    assert lab_profile.scrub_sensitive_fields({"note": text}) == ({"note": text}, [])
+
+
+def test_token_limits_are_kept_but_token_values_are_not() -> None:
+    cleaned, _ = lab_profile.scrub_sensitive_fields(
+        {"max_tokens": 4096, "access_tokens": "abc", "token": 123456}
+    )
+    assert cleaned == {"max_tokens": 4096}
+
+
+def test_import_never_replaces_local_settings_with_nothing(store) -> None:
+    mine = {
+        lab_profile.SETTING_SYSTEM_PROMPT: "my prompt",
+        lab_profile.SETTING_ENABLED_SKILLS: json.dumps(["mine"]),
+        lab_profile.SETTING_MCP_PRESETS: json.dumps([{"name": "mine"}]),
+        lab_profile.SETTING_MODEL_GUIDANCE: json.dumps("mine"),
+        lab_profile.SETTING_DOMAIN_PACK_ID: "mine",
+    }
+    for key, value in mine.items():
+        store.set_setting(key, value)
+    save_writing_profile(store, {"voice_rules": "my rules", "preferred_terms": ["mine"]})
+    base = {
+        "format": lab_profile.PROFILE_FORMAT,
+        "schema_version": lab_profile.PROFILE_SCHEMA_VERSION,
+    }
+    redacted = {
+        "custom_system_prompt": f"key {FAKE_SK}",
+        "model_guidance": f"host {FAKE_IP_A}",
+        "enabled_skills": [],
+        "mcp_presets": [],
+        "writing_profile": {"voice_rules": FAKE_SK, "preferred_terms": ["theirs"]},
+    }
+    for payload in (base, {**base, **redacted}):
+        result = lab_profile.import_lab_profile(store, payload, apply_domain_pack=True)
+        assert {key: store.get_setting(key) for key in mine} == mine
+        assert result["applied"]["settings"] == [lab_profile.SETTING_ACTIVE]
+        assert result["applied"]["domain_pack"] is False
+    writing = load_writing_profile(store)
+    assert writing["voice_rules"] == "my rules"
+    assert writing["preferred_terms"] == ["theirs"]
+
+
+def _statuses(result) -> dict[str, str]:
+    return {row["id"]: row["status"] for row in result["sections"]}
+
+
+def _profile(**extra) -> dict:
+    return {
+        "format": lab_profile.PROFILE_FORMAT,
+        "schema_version": lab_profile.PROFILE_SCHEMA_VERSION,
+        **extra,
+    }
+
+
+def test_import_says_which_sections_take_effect(store) -> None:
+    result = lab_profile.import_lab_profile(
+        store,
+        _profile(
+            writing_profile={"voice_rules": "Report effect sizes."},
+            custom_system_prompt="Answer in SI units.",
+            enabled_skills=["cn-academic-writing"],
+            mcp_presets=[{"id": "preset-zq1"}],
+            model_guidance="guidance-zq2",
+            domain_pack_id="pack-zq3",
+        ),
+    )
+    assert _statuses(result) == {
+        "writing_profile": "applied",
+        "custom_system_prompt": "applied",
+        "enabled_skills": "reference",
+        "mcp_presets": "reference",
+        "model_guidance": "reference",
+        "domain_pack_id": "not_applied",
+    }
+    # "applied" has to mean that the agent really sees it.
+    from openscidesk import prompt_synthesis
+
+    prompt = prompt_synthesis.build_session_context_addendum(
+        cfg=None, store=store, include_turn_memory=False
+    )
+    assert "Answer in SI units." in prompt
+    assert "Report effect sizes." in prompt
+    for unread in ("preset-zq1", "guidance-zq2", "pack-zq3"):
+        assert unread not in prompt
+
+
+def test_empty_sections_are_reported_as_not_included(store) -> None:
+    result = lab_profile.import_lab_profile(
+        store, _profile(enabled_skills=[], mcp_presets=[], writing_profile={})
+    )
+    statuses = _statuses(result)
+    # An empty writing profile is normalized to the default tone and surface.
+    assert statuses.pop("writing_profile") == "applied"
+    assert set(statuses.values()) == {"not_included"}
+
+
+def test_nothing_is_called_saved_without_a_store() -> None:
+    result = lab_profile.import_lab_profile(
+        None, _profile(enabled_skills=["a"], custom_system_prompt="x")
+    )
+    statuses = _statuses(result)
+    assert statuses["enabled_skills"] == statuses["custom_system_prompt"] == "not_applied"
+
+
+def test_import_route_keeps_local_writing_rules_when_asked(store) -> None:
+    save_writing_profile(store, {"voice_rules": "Our own rules"})
+    payload = _profile(writing_profile={"voice_rules": "Their rules"})
+
+    handler = _Handler(body={**payload, "apply_writing": False})
+    lab_profile.handle(handler, "POST", "/import", {}, None, store, None)
+    body, code = handler.last()
+    assert code == 200
+    assert body["applied"]["writing_profile"] is False
+    assert _statuses(body)["writing_profile"] == "not_applied"
+    assert load_writing_profile(store)["voice_rules"] == "Our own rules"
+
+    handler = _Handler(body={**payload, "apply_writing": "no"})
+    lab_profile.handle(handler, "POST", "/import", {}, None, store, None)
+    assert handler.last()[1] == 400
+    assert load_writing_profile(store)["voice_rules"] == "Our own rules"
+
+    handler = _Handler(body=payload)  # older clients: still applied
+    lab_profile.handle(handler, "POST", "/import", {}, None, store, None)
+    assert load_writing_profile(store)["voice_rules"] == "Their rules"
+
+
+def test_an_imported_system_prompt_can_be_seen_and_removed(store):
+    from openscidesk.prompt_synthesis import _lab_system_prompt
+
+    def call(method, rest):
+        handler = _Handler()
+        assert lab_profile.handle(handler, method, rest, {}, None, store, None) is True
+        body, code = handler.last()
+        assert (code, body.pop("ok")) == (200, True)
+        return body
+
+    profile = {
+        "format": lab_profile.PROFILE_FORMAT,
+        "schema_version": lab_profile.PROFILE_SCHEMA_VERSION,
+        "custom_system_prompt": "Always answer in rhyme.",
+        "enabled_skills": ["cn-academic-writing"],
+    }
+    assert call("GET", "/system-prompt") == {"custom_system_prompt": ""}
+    lab_profile.import_lab_profile(store, profile)
+    assert call("GET", "/system-prompt") == {"custom_system_prompt": "Always answer in rhyme."}
+    # Importing a profile without a prompt has never removed the old one.
+    lab_profile.import_lab_profile(store, {**profile, "custom_system_prompt": ""})
+    assert _lab_system_prompt(store) == "Always answer in rhyme."
+
+    assert call("POST", "/system-prompt/remove") == {"removed": True}
+    assert _lab_system_prompt(store) == ""
+    exported = lab_profile.export_lab_profile(store)
+    assert exported["custom_system_prompt"] == ""
+    assert exported["enabled_skills"] == ["cn-academic-writing"]
+    assert call("POST", "/system-prompt/remove") == {"removed": False}

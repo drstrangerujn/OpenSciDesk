@@ -229,14 +229,21 @@ def handle(self, method: str, sub: str, team_auth: Any, store: Any) -> bool:
             store.governance.reinstate_invite(token)
             self._json({"error": str(e)}, 409)
             return True
-        store.governance.set_member(invite["project_id"], user["id"], role="guest")
-        store.team.audit(
-            actor=username,
-            action="invite_redeem",
-            user_id=user["id"],
-            project_id=invite["project_id"],
-        )
-        session_token = store.team.create_auth_session(user["id"])
+        try:
+            store.governance.set_member(invite["project_id"], user["id"], role="guest")
+            session_token = store.team.create_auth_session(user["id"])
+            store.team.audit(
+                actor=username,
+                action="invite_redeem",
+                user_id=user["id"],
+                project_id=invite["project_id"],
+            )
+        except Exception:
+            # Without this the invite was used up for an account that reaches
+            # no project, and its name was taken, so nobody could try again.
+            store.team.discard_new_user(user["id"])
+            store.governance.reinstate_invite(token)
+            raise
         _json_with_cookie(
             self,
             {"user": public_user(user), "project_id": invite["project_id"]},

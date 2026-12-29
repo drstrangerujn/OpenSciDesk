@@ -14,6 +14,10 @@ from typing import Any
 
 from openai4s.storage.snapshots import revert_recovery_setting_key
 
+# SQLite accepts 32,766 variables in one statement unless it was built with a
+# higher limit. A project can hold more ids than that.
+_MAX_VARIABLES = 30_000
+
 
 class SessionDeletionRepository:
     """Delete durable session aggregates without crossing ownership scopes."""
@@ -229,37 +233,26 @@ class SessionDeletionRepository:
 
         version_rows = []
         if artifacts:
-            version_rows = self._connection.execute(
+            version_rows = self._select_any(
                 "SELECT version_id,path,snapshot_path,env_snapshot_id "
-                f"FROM artifact_versions WHERE artifact_id IN {self._marks(artifacts)}",
-                artifacts,
-            ).fetchall()
+                "FROM artifact_versions",
+                {"artifact_id": artifacts},
+            )
         version_ids = self._unique(row["version_id"] for row in version_rows)
         observation_env_rows = []
         if artifacts:
-            observation_env_rows = self._connection.execute(
-                "SELECT env_snapshot_id FROM artifact_capture_observations "
-                f"WHERE artifact_id IN {self._marks(artifacts)} "
-                "AND env_snapshot_id IS NOT NULL",
-                artifacts,
-            ).fetchall()
+            observation_env_rows = self._select_any(
+                "SELECT env_snapshot_id FROM artifact_capture_observations",
+                {"artifact_id": artifacts},
+            )
         cell_ids = ()
         if roots or frames:
-            clauses: list[str] = []
-            params: tuple[Any, ...] = ()
-            if roots:
-                clauses.append(f"root_frame_id IN {self._marks(roots)}")
-                params += roots
-            if frames:
-                clauses.append(f"frame_id IN {self._marks(frames)}")
-                params += frames
             cell_ids = self._unique(
                 row["producing_cell_id"]
-                for row in self._connection.execute(
-                    "SELECT producing_cell_id FROM execution_log WHERE "
-                    + " OR ".join(clauses),
-                    params,
-                ).fetchall()
+                for row in self._select_any(
+                    "SELECT producing_cell_id FROM execution_log",
+                    {"root_frame_id": roots, "frame_id": frames},
+                )
             )
         env_snapshot_ids = self._unique(
             row["env_snapshot_id"]
@@ -296,6 +289,18 @@ class SessionDeletionRepository:
 
         if roots:
             root_where = f"root_frame_id IN {self._marks(roots)}"
+            # Budget rows name only the run, so they go before the runs do.
+            for table in (
+                "auto_mode_budget_reservations",
+                "auto_mode_budget_events",
+                "auto_mode_budget_state",
+            ):
+                self._delete_counted(
+                    deleted_rows,
+                    table,
+                    f"run_id IN (SELECT run_id FROM auto_mode_runs WHERE {root_where})",
+                    roots,
+                )
             # Remove Auto Mode bindings before deleting action-ledger rows.
             # Sealed repair ledgers reject event/attempt DELETE while their
             # binding exists; aggregate deletion intentionally removes the
@@ -318,48 +323,25 @@ class SessionDeletionRepository:
             )
         if group_ids:
             for table in ("action_events", "execution_attempts"):
-                self._delete_counted(
-                    deleted_rows,
-                    table,
-                    f"group_id IN {self._marks(group_ids)}",
-                    group_ids,
-                )
+                self._delete_any(deleted_rows, table, {"group_id": group_ids})
         # A saved DataPro result has the same lifecycle as its owning session,
         # project, or Artifact. Delete entries first because legacy installs
         # may have opened the database with foreign-key enforcement disabled.
-        datapro_clauses: list[str] = []
-        datapro_params: tuple[Any, ...] = ()
-        if roots:
-            datapro_clauses.append(f"root_frame_id IN {self._marks(roots)}")
-            datapro_params += roots
-        if artifacts:
-            datapro_clauses.append(f"artifact_id IN {self._marks(artifacts)}")
-            datapro_params += artifacts
-        if project_id is not None:
-            datapro_clauses.append("project_id=?")
-            datapro_params += (project_id,)
-        if datapro_clauses:
+        datapro_owners = {
+            "root_frame_id": roots,
+            "artifact_id": artifacts,
+            "project_id": () if project_id is None else (project_id,),
+        }
+        if any(datapro_owners.values()):
             batch_ids = self._unique(
                 row["batch_id"]
-                for row in self._connection.execute(
-                    "SELECT batch_id FROM datapro_index_batches WHERE "
-                    + " OR ".join(datapro_clauses),
-                    datapro_params,
-                ).fetchall()
+                for row in self._select_any(
+                    "SELECT batch_id FROM datapro_index_batches", datapro_owners
+                )
             )
             if batch_ids:
-                self._delete_counted(
-                    deleted_rows,
-                    "datapro_index_entries",
-                    f"batch_id IN {self._marks(batch_ids)}",
-                    batch_ids,
-                )
-                self._delete_counted(
-                    deleted_rows,
-                    "datapro_index_batches",
-                    f"batch_id IN {self._marks(batch_ids)}",
-                    batch_ids,
-                )
+                for table in ("datapro_index_entries", "datapro_index_batches"):
+                    self._delete_any(deleted_rows, table, {"batch_id": batch_ids})
         if roots:
             root_where = f"root_frame_id IN {self._marks(roots)}"
             # Explicit rather than relying on foreign-key cascades: older
@@ -373,11 +355,10 @@ class SessionDeletionRepository:
                 ).fetchall()
             )
             if delivery_ids:
-                self._delete_counted(
+                self._delete_any(
                     deleted_rows,
                     "completion_delivery_artifacts",
-                    f"delivery_id IN {self._marks(delivery_ids)}",
-                    delivery_ids,
+                    {"delivery_id": delivery_ids},
                 )
             self._delete_counted(
                 deleted_rows,
@@ -402,11 +383,8 @@ class SessionDeletionRepository:
                     ).fetchall()
                 )
                 if request_ids and "delegation_attempts" in request_tables:
-                    self._delete_counted(
-                        deleted_rows,
-                        "delegation_attempts",
-                        f"request_id IN {self._marks(request_ids)}",
-                        request_ids,
+                    self._delete_any(
+                        deleted_rows, "delegation_attempts", {"request_id": request_ids}
                     )
                 self._delete_counted(
                     deleted_rows, "delegation_requests", root_where, roots
@@ -427,53 +405,31 @@ class SessionDeletionRepository:
                 "shares",
             ):
                 self._delete_counted(deleted_rows, table, root_where, roots)
+            # Storage of the checkpoints counted above, not records of its own.
+            self._connection.execute(
+                f"DELETE FROM session_recipe_parts WHERE {root_where}", roots
+            )
 
         if version_ids or frames or cell_ids:
-            lineage_clauses: list[str] = []
-            lineage_params: tuple[Any, ...] = ()
-            if version_ids:
-                lineage_clauses.extend(
-                    (
-                        f"input_version_id IN {self._marks(version_ids)}",
-                        f"output_version_id IN {self._marks(version_ids)}",
-                    )
-                )
-                lineage_params += version_ids + version_ids
-            if frames:
-                lineage_clauses.append(f"frame_id IN {self._marks(frames)}")
-                lineage_params += frames
-            if cell_ids:
-                lineage_clauses.append(f"producing_cell_id IN {self._marks(cell_ids)}")
-                lineage_params += cell_ids
-            self._delete_counted(
+            self._delete_any(
                 deleted_rows,
                 "lineage_edges",
-                " OR ".join(lineage_clauses),
-                lineage_params,
+                {
+                    "input_version_id": version_ids,
+                    "output_version_id": version_ids,
+                    "frame_id": frames,
+                    "producing_cell_id": cell_ids,
+                },
             )
         if artifacts:
-            artifact_where = f"artifact_id IN {self._marks(artifacts)}"
-            self._delete_counted(
-                deleted_rows,
-                "artifact_capture_observations",
-                artifact_where,
-                artifacts,
-            )
-            self._delete_counted(
-                deleted_rows, "artifact_versions", artifact_where, artifacts
-            )
+            for table in ("artifact_capture_observations", "artifact_versions"):
+                self._delete_any(deleted_rows, table, {"artifact_id": artifacts})
 
         if roots or artifacts:
-            clauses: list[str] = []
-            params: tuple[Any, ...] = ()
-            if roots:
-                clauses.append(f"root_frame_id IN {self._marks(roots)}")
-                params += roots
-            if artifacts:
-                clauses.append(f"artifact_id IN {self._marks(artifacts)}")
-                params += artifacts
-            self._delete_counted(
-                deleted_rows, "annotations", " OR ".join(clauses), params
+            self._delete_any(
+                deleted_rows,
+                "annotations",
+                {"root_frame_id": roots, "artifact_id": artifacts},
             )
         if roots or frames:
             # The admission ledger goes with the pins it correlates. It was
@@ -489,58 +445,31 @@ class SessionDeletionRepository:
             # would otherwise survive a cascade that only ever looked at roots.
             # Never artifact-scoped: an admission belongs to the session that
             # admitted it.
-            admission_clauses: list[str] = []
-            admission_params: tuple[Any, ...] = ()
-            if roots:
-                admission_clauses.append(f"root_frame_id IN {self._marks(roots)}")
-                admission_params += roots
-            if frames:
-                admission_clauses.append(f"root_frame_id IN {self._marks(frames)}")
-                admission_params += frames
-            self._delete_counted(
+            self._delete_any(
                 deleted_rows,
                 "annotation_admissions",
-                " OR ".join(admission_clauses),
-                admission_params,
+                {"root_frame_id": self._unique((*roots, *frames))},
             )
         if artifacts:
-            self._delete_counted(
-                deleted_rows,
-                "artifacts",
-                f"artifact_id IN {self._marks(artifacts)}",
-                artifacts,
-            )
+            self._delete_any(deleted_rows, "artifacts", {"artifact_id": artifacts})
         if env_snapshot_ids:
-            self._delete_counted(
+            self._delete_any(
                 deleted_rows,
                 "env_snapshots",
-                f"snapshot_id IN {self._marks(env_snapshot_ids)} AND NOT EXISTS "
+                {"snapshot_id": env_snapshot_ids},
+                " AND NOT EXISTS "
                 "(SELECT 1 FROM artifact_versions WHERE "
                 "artifact_versions.env_snapshot_id=env_snapshots.snapshot_id) "
                 "AND NOT EXISTS (SELECT 1 FROM artifact_capture_observations WHERE "
                 "artifact_capture_observations.env_snapshot_id="
                 "env_snapshots.snapshot_id)",
-                env_snapshot_ids,
             )
 
         if frames or roots:
-            if roots and frames:
-                execution_where = (
-                    f"root_frame_id IN {self._marks(roots)} OR "
-                    f"frame_id IN {self._marks(frames)}"
-                )
-                execution_params = roots + frames
-            elif roots:
-                execution_where = f"root_frame_id IN {self._marks(roots)}"
-                execution_params = roots
-            else:
-                execution_where = f"frame_id IN {self._marks(frames)}"
-                execution_params = frames
-            self._delete_counted(
+            self._delete_any(
                 deleted_rows,
                 "execution_log",
-                execution_where,
-                execution_params,
+                {"root_frame_id": roots, "frame_id": frames},
             )
         if roots:
             self._delete_counted(
@@ -550,42 +479,26 @@ class SessionDeletionRepository:
                 roots,
             )
         if frames:
-            frame_where = f"frame_id IN {self._marks(frames)}"
             for table in (
                 "host_call_log",
                 "frame_steps",
                 "plans",
                 "background_exec_receipts",
-            ):
-                self._delete_counted(deleted_rows, table, frame_where, frames)
-            self._delete_counted(
-                deleted_rows,
                 "compaction_archives",
-                frame_where,
-                frames,
-            )
+            ):
+                self._delete_any(deleted_rows, table, {"frame_id": frames})
 
         if roots or frames:
-            clauses = []
-            params = ()
-            if roots:
-                clauses.append(f"root_frame_id IN {self._marks(roots)}")
-                params += roots
-            if frames:
-                clauses.append(f"frame_id IN {self._marks(frames)}")
-                params += frames
-            self._delete_counted(
+            self._delete_any(
                 deleted_rows,
                 "permission_requests",
-                " OR ".join(clauses),
-                params,
+                {"root_frame_id": roots, "frame_id": frames},
             )
-            scope_ids = self._unique((*roots, *frames))
-            self._delete_counted(
+            self._delete_any(
                 deleted_rows,
                 "permission_rules",
-                f"scope='conversation' AND scope_id IN {self._marks(scope_ids)}",
-                scope_ids,
+                {"scope_id": self._unique((*roots, *frames))},
+                " AND scope='conversation'",
             )
         if roots:
             for table in ("capability_states", "capability_events"):
@@ -651,23 +564,8 @@ class SessionDeletionRepository:
                 (project_id,),
             )
         if frames:
-            self._delete_counted(
-                deleted_rows,
-                "frames",
-                f"frame_id IN {self._marks(frames)}",
-                frames,
-            )
+            self._delete_any(deleted_rows, "frames", {"frame_id": frames})
 
-        stale_paths = tuple(
-            path
-            for path in path_candidates
-            if self._connection.execute(
-                "SELECT 1 FROM artifact_versions WHERE path=? OR snapshot_path=? "
-                "LIMIT 1",
-                (path, path),
-            ).fetchone()
-            is None
-        )
         retained_tree_ids = self._unique(
             row["workspace_tree_id"]
             for row in self._connection.execute(
@@ -682,6 +580,12 @@ class SessionDeletionRepository:
             ).fetchall()
             for path in (row["path"], row["snapshot_path"])
             if path
+        )
+        # Neither path column is indexed, so asking the table about each
+        # candidate would scan every remaining version once per deleted file.
+        still_referenced = frozenset(retained_paths)
+        stale_paths = tuple(
+            path for path in path_candidates if path not in still_referenced
         )
         return {
             "root_frame_ids": list(roots),
@@ -726,6 +630,42 @@ class SessionDeletionRepository:
     ) -> None:
         cursor = self._connection.execute(f"DELETE FROM {table} WHERE {where}", params)
         totals[table] = totals.get(table, 0) + max(0, int(cursor.rowcount))
+
+    def _delete_any(
+        self,
+        totals: dict[str, int],
+        table: str,
+        owners: dict[str, tuple[str, ...]],
+        also: str = "",
+    ) -> None:
+        for where, params in self._any_of(owners):
+            self._delete_counted(totals, table, f"({where}){also}", params)
+
+    def _select_any(
+        self, select: str, owners: dict[str, tuple[str, ...]]
+    ) -> list[sqlite3.Row]:
+        """Rows owned by any of ``owners``; a row may come back twice."""
+        return [
+            row
+            for where, params in self._any_of(owners)
+            for row in self._connection.execute(f"{select} WHERE {where}", params)
+        ]
+
+    @classmethod
+    def _any_of(
+        cls, owners: dict[str, tuple[str, ...]]
+    ) -> list[tuple[str, tuple[str, ...]]]:
+        """``column IN (...)`` for any column, in as few statements as fit."""
+        batches = [
+            (f"{column} IN {cls._marks(batch)}", batch)
+            for column, values in owners.items()
+            for start in range(0, len(values), _MAX_VARIABLES)
+            for batch in (values[start : start + _MAX_VARIABLES],)
+        ]
+        if sum(len(values) for values in owners.values()) > _MAX_VARIABLES:
+            return batches
+        clauses, params = zip(*batches)
+        return [(" OR ".join(clauses), sum(params, ()))]
 
     @staticmethod
     def _marks(values: tuple[Any, ...]) -> str:

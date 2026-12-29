@@ -7,11 +7,34 @@ They do not provide a shell or a replacement scientific runtime.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from openai4s.tools.base import Tool
 from openai4s.tools.contexts import ControlToolContext
 from openai4s.tools.taxonomy import resource_key
+
+
+def _render_job(result: Any, limit: int) -> str | None:
+    """A job's status, then the newest output that fits.
+
+    The shared renderer shows only ``stdout`` once there is any, so a model
+    could not see that the job had ended, and it cuts the end of a long output,
+    which is the part a later look is for.
+    """
+
+    if not isinstance(result, dict) or "status" not in result:
+        return None
+    state = {key: value for key, value in result.items() if key != "stdout"}
+    text = json.dumps(state, ensure_ascii=False, default=str)
+    stdout = str(result.get("stdout") or "")
+    if not stdout:
+        return text
+    room = max(limit - len(text) - 200, 0)  # 200: tool name and the note below
+    if len(stdout) > room:
+        omitted = len(stdout) - room
+        stdout = f"... ({omitted} earlier characters omitted)\n{stdout[omitted:]}"
+    return f"{text}\n[stdout]\n{stdout}"
 
 
 class SubmitBackgroundExecTool(Tool):
@@ -135,6 +158,9 @@ class PeekBackgroundExecTool(Tool):
         exec_id = arguments if isinstance(arguments, str) else arguments["exec_id"]
         return runtime.invoke(self.host_method, exec_id)
 
+    def render_observation(self, result: Any) -> str | None:
+        return _render_job(result, self.output_limit)
+
 
 class InterruptBackgroundExecTool(Tool):
     """Stop one exact job through BackgroundExecutor's idempotent interrupt."""
@@ -173,6 +199,9 @@ class InterruptBackgroundExecTool(Tool):
     ) -> dict:
         exec_id = arguments if isinstance(arguments, str) else arguments["exec_id"]
         return runtime.invoke(self.host_method, exec_id)
+
+    def render_observation(self, result: Any) -> str | None:
+        return _render_job(result, self.output_limit)
 
 
 __all__ = [

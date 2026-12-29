@@ -117,6 +117,12 @@ const MDC0 = String.fromCharCode(0xe000);
 const MDC1 = String.fromCharCode(0xe001);
 const mdCodeRestore = new RegExp(MDC0 + "(\\d+)" + MDC1, "g");
 
+/**
+ * A link or image. Its address may hold balanced parentheses, as publisher
+ * DOIs do: 10.1016/S0140-6736(20)30183-5.
+ */
+const LINK_LIKE = /(!?\[[^[\]]*\]\((?:[^()]|\([^()]*\))*\))/g;
+
 /** Rendering options. Defaults keep every other markdown surface unchanged. */
 export type MdRenderOptions = {
   /**
@@ -134,11 +140,16 @@ export function mdInline(t: string | null | undefined, options: MdRenderOptions 
   t = String(t == null ? "" : t).replace(/[\uE000\uE001]/g, "\uFFFD");
   const tokens: string[] = [];
   const protect = (html: string) => MDC0 + (tokens.push(html) - 1) + MDC1;
+  // A generated tag is set aside like a code span: emphasis must not match an
+  // underscore of its URL, nor the one in target="_blank". A token already in
+  // it belongs to an attribute, so it goes back in as text.
+  const tag = (html: string) => protect(html.replace(mdCodeRestore, (_m, k: string) =>
+    (tokens[+k] ?? "").replace(/^<code>|<\/code>$/g, "")));
   t = t.replace(/`([^`]+)`/g, (_m, c: string) => {
     return protect("<code>" + esc(c) + "</code>");
   });
   // Keep Markdown destinations and image alt attributes out of TeX tokenization.
-  t = t.split(/(!?\[[^[\]]*\]\([^)]*\))/g)
+  t = t.split(LINK_LIKE)
     .map((part, index) => index % 2 ? part : inlineMath(part, protect)).join("");
   t = esc(t);
   // esc() now also escapes quotes (F-08). Capture groups interpolated into a
@@ -152,7 +163,7 @@ export function mdInline(t: string | null | undefined, options: MdRenderOptions 
     // URL in parentheses. Nothing here can become an element or an attribute.
     t = t.replace(/!\[([^[\]]*)\]\([^)]*\)/g, (_m, alt: string) => alt);
     t = t.replace(
-      /\[([^[\]]+)\]\(([^)]*)\)/g,
+      /\[([^[\]]+)\]\(((?:[^()]|\([^()]*\))*)\)/g,
       (_m, text: string, href: string) => (href ? text + " (" + href + ")" : text),
     );
     t = t.replace(/\{\{artifact:([A-Za-z0-9._:-]+)\}\}/g, (_m, refId: string) =>
@@ -162,26 +173,26 @@ export function mdInline(t: string | null | undefined, options: MdRenderOptions 
     t = t.replace(
       /!\[([^[\]]*)\]\((data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+)\)/g,
       (_m, alt: string, src: string) =>
-        '<img alt="' + escQuote(alt) + '" src="' + src + '">',
+        tag('<img alt="' + escQuote(alt) + '" src="' + src + '">'),
     );
     t = t.replace(
-      /!\[([^[\]]*)\]\((https?:\/\/[^\s)]+)\)/g,
+      /!\[([^[\]]*)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)\)/g,
       (_m, alt: string, src: string) =>
-        '<img alt="' + escQuote(alt) + '" src="' + escQuote(src) + '">',
+        tag('<img alt="' + escQuote(alt) + '" src="' + escQuote(src) + '">'),
     );
     t = t.replace(
-      /\[([^[\]]+)\]\(((?:https?:|mailto:|\/|#)[^\s)]+)\)/g,
+      /\[([^[\]]+)\]\(((?:https?:|mailto:|\/|#)(?:[^\s()]|\([^\s()]*\))+)\)/g,
       (_m, text: string, href: string) =>
-        '<a href="' + escQuote(mdHref(href)) + '" target="_blank" rel="noopener">' + text + "</a>",
+        tag('<a href="' + escQuote(mdHref(href)) + '" target="_blank" rel="noopener">') + text + "</a>",
     );
     t = t.replace(
       /\{\{artifact:([A-Za-z0-9._:-]+)\}\}/g,
       (_m, refId: string) =>
-        '<button type="button" class="osd-art-ref" data-artifact-ref="' +
+        tag('<button type="button" class="osd-art-ref" data-artifact-ref="' +
         escQuote(refId) +
         '">' +
         esc(artifactDisplayName(refId)) +
-        "</button>",
+        "</button>"),
     );
   }
   t = t.replace(/\*\*\*([^*]+?)\*\*\*/g, "<strong><em>$1</em></strong>");
@@ -190,15 +201,10 @@ export function mdInline(t: string | null | undefined, options: MdRenderOptions 
   t = t.replace(/(^|[^*])\*([^*\n]+?)\*/g, "$1<em>$2</em>");
   t = t.replace(/(^|[^\w_])_([^_\n]+?)_(?!\w)/g, "$1<em>$2</em>");
   t = t.replace(/~~([^~]+?)~~/g, "<del>$1</del>");
-  // Tokens inside generated attributes remain text. No rendered HTML crosses
-  // into href, src or alt even if an inline code span occurs there.
-  t = t.replace(/<[^>]+>|\uE000\d+\uE001/g, (part) => part.startsWith("<")
-    ? part.replace(mdCodeRestore, (_m, k: string) => (tokens[+k] ?? "").replace(/^<code>|<\/code>$/g, ""))
-    : tokens[Number(part.slice(1, -1))] ?? "");
-  return t;
+  return t.replace(mdCodeRestore, (_m, k: string) => tokens[+k] ?? "");
 }
 
-type MdListItem = { indent: number; ordered: boolean; text: string };
+type MdListItem = { indent: number; ordered: boolean; number: number; text: string };
 type MdListCursor = { v: number };
 
 /**
@@ -219,7 +225,8 @@ function mdBuildList(
   const ordered = start.ordered;
   const indent = start.indent;
   const nests = depth < MAX_NESTING;
-  let html = "<" + (ordered ? "ol" : "ul") + ">";
+  // Steps split by a code block are separate lists: the second goes on counting.
+  let html = !ordered ? "<ul>" : start.number === 1 ? "<ol>" : '<ol start="' + start.number + '">';
   while (cur.v < items.length) {
     const item = items[cur.v];
     if (!item || item.indent < indent) break;
@@ -250,6 +257,7 @@ function mdList(
       items.push({
         indent: (m[1] || "").replace(/\t/g, "  ").length,
         ordered: /\d/.test(m[2] || ""),
+        number: Math.min(parseInt(m[2] || "", 10) || 0, 999_999_999),
         text: m[3] || "",
       });
       i++;
@@ -401,9 +409,11 @@ function renderLines(
       const cells = (r: string): string[] =>
         r
           .trim()
+          // "\|" is a bar inside a cell, as in \|log2FC\| > 1.
+          .replace(/\\\|/g, "\uE002")
           .replace(/^\||\|$/g, "")
           .split("|")
-          .map((x) => x.trim());
+          .map((x) => x.trim().replace(/\uE002/g, "|"));
       const head = cells(lines[i] || "");
       i += 2;
       let t =

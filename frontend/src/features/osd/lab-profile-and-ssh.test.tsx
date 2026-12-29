@@ -10,6 +10,8 @@ import {
 } from "./LabProfileCard";
 import {
   SshBootstrapWizard,
+  type EnvCatalog,
+  type EnvMirror,
   type EnvPreset,
   type RemoteEnvProbe,
   type SshBootstrapWizardProps,
@@ -100,6 +102,42 @@ const sampleImportResult: LabProfileImportResult = {
 };
 
 describe("LabProfileCard", () => {
+  it("shows the system prompt in use and removes it", async () => {
+    let fail = true;
+    const onRemovePrompt = vi.fn(async () => {
+      if (fail) throw new Error("");
+    });
+    const show = (installedPrompt?: string) =>
+      act(() =>
+        render(
+          <LabProfileCard
+            lang="en"
+            onExport={async () => sampleBundle}
+            onImport={async () => sampleImportResult}
+            onApplyWritingPreset={async () => undefined}
+            installedPrompt={installedPrompt}
+            onRemovePrompt={onRemovePrompt}
+          />,
+          root,
+        ),
+      );
+    await show("");
+    expect(root.textContent).not.toContain("System prompt in use");
+
+    await show("Always answer in rhyme.");
+    expect(root.textContent).toContain("Always answer in rhyme.");
+    await act(async () => buttonByText(root, "Remove system prompt").click());
+    expect(root.querySelector('[role="alert"]')?.textContent).toContain("Could not remove");
+    expect(root.textContent).toContain("Always answer in rhyme.");
+
+    fail = false;
+    await act(async () => buttonByText(root, "Remove system prompt").click());
+    await show("");
+    expect(onRemovePrompt).toHaveBeenCalledTimes(2);
+    expect(root.textContent).toContain("System prompt removed.");
+    expect(root.textContent).not.toContain("rhyme");
+  });
+
   it("exports a .osd-profile bundle, shows stripped paths, and triggers a download", async () => {
     const onExport = vi.fn(async () => ({
       ...sampleBundle,
@@ -244,6 +282,57 @@ describe("LabProfileCard", () => {
     expect(onImport.mock.calls[0]![0]).toMatchObject({ name: "File Profile" });
   });
 
+  it("shows what an import put into effect and what the user still has to do", async () => {
+    const result: LabProfileImportResult = {
+      ...sampleImportResult,
+      profile: {
+        ...sampleBundle,
+        enabled_skills: ["cn-academic-writing", "survival-analysis"],
+        mcp_presets: [{ id: "pubmed", command: "uvx" }],
+        model_guidance: "Use a long-context model.",
+        custom_system_prompt: "Answer in SI units.",
+      },
+      sections: [
+        { id: "writing_profile", status: "not_applied" },
+        { id: "custom_system_prompt", status: "applied" },
+        { id: "enabled_skills", status: "reference" },
+        { id: "mcp_presets", status: "reference" },
+        { id: "model_guidance", status: "reference" },
+        { id: "domain_pack_id", status: "not_included" },
+      ],
+    };
+    await act(() =>
+      render(
+        <LabProfileCard
+          lang="en"
+          onExport={async () => sampleBundle}
+          onImport={async () => result}
+          onApplyWritingPreset={async () => undefined}
+        />,
+        root,
+      ),
+    );
+    await act(async () => buttonByText(root, "Paste JSON").click());
+    await act(async () => setField(root.querySelector("textarea")!, "{}"));
+    await act(async () => buttonByText(root, "Import pasted JSON").click());
+    await flush();
+
+    const section = (id: string) =>
+      root.querySelector(`[data-section="${id}"]`)?.textContent ?? "";
+    expect(section("custom_system_prompt")).toBe("AppliedAnswer in SI units.");
+    expect(section("writing_profile")).toBe("Included, not applied");
+    expect(section("enabled_skills")).toContain("Included, not applied");
+    expect(section("enabled_skills")).toContain("Settings → Domain & Skills");
+    expect(section("enabled_skills")).toContain("survival-analysis");
+    expect(section("mcp_presets")).toContain("Included, not applied");
+    expect(section("mcp_presets")).toContain("Settings → Data & Search");
+    expect(section("mcp_presets")).toContain('"pubmed"');
+    expect(section("model_guidance")).toContain("Settings → Models");
+    expect(section("model_guidance")).toContain("Use a long-context model.");
+    expect(section("domain_pack_id")).toBe("Not included");
+    expect(root.querySelectorAll('[data-status="reference"] [data-tone="verified"]')).toHaveLength(0);
+  });
+
   it("applies and resets the bundled academic writing preset", async () => {
     const onExport = vi.fn(async () => sampleBundle);
     const onImport = vi.fn(
@@ -333,6 +422,35 @@ function sampleProbe(alias: string): RemoteEnvProbe {
   };
 }
 
+const mirrorFixture = (id: string): EnvMirror => ({
+  id,
+  title_zh: `${id}-zh`,
+  title_en: `${id}-en`,
+  pypi_index_url: `https://${id}.example/simple`,
+  cran_url: `https://${id}.example/CRAN/`,
+});
+
+const presetFixture = (id: string, title_zh: string): EnvPreset => ({
+  id,
+  title_zh,
+  title_en: id,
+  description_zh: "",
+  description_en: "",
+  estimated_disk_gb: 1,
+  python_packages: ["numpy"],
+  r_packages: ["ggplot2"],
+  python_version: "3.11",
+});
+
+const catalogFixture: EnvCatalog = {
+  mirrors: ["tsinghua", "ustc", "official"].map(mirrorFixture),
+  presets: [
+    presetFixture("clinical_stats", "临床统计与论文绘图"),
+    presetFixture("single_cell_omics", "单细胞与多组学分析"),
+    presetFixture("writing_lit_review", "学术写作与文献综述"),
+  ],
+};
+
 async function mountWizard(overrides: Partial<SshBootstrapWizardProps> = {}) {
   const onDeploy = vi.fn(
     async (input: SshDeployInput): Promise<SshDeployResult> => ({
@@ -352,6 +470,7 @@ async function mountWizard(overrides: Partial<SshBootstrapWizardProps> = {}) {
     onDeploy,
     onProbe,
     onInstallPreset,
+    loadCatalog: async () => catalogFixture,
     lang: "zh",
     ...overrides,
   };
@@ -533,6 +652,7 @@ describe("SshBootstrapWizard", () => {
     await act(async () => {
       buttonByText(root, "本机 Python / R 环境").click();
     });
+    await flush();
     expect(root.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe(
       "本机 Python / R 环境",
     );
@@ -576,7 +696,61 @@ describe("SshBootstrapWizard", () => {
     await flush();
     expect(onInstallPreset).toHaveBeenCalledTimes(1);
     expect(onInstallPreset).toHaveBeenCalledWith("single_cell_omics", "ustc", true);
-    expect(root.textContent).toContain("已开始安装所选环境预设");
+    expect(root.textContent).toContain("安装命令已生成，尚未安装任何内容");
+  });
+
+  const samplePlan = {
+    backend: "venv",
+    steps: [
+      {
+        title_zh: "",
+        title_en: "Install Python packages",
+        argv: ["/data dir/bin/python", "-m", "pip", "install", "scanpy>=1.9"],
+        env: { PIP_INDEX_URL: "https://pypi.example/simple" },
+      },
+      { title_zh: "", title_en: "Self-test", argv: ["python", "-c", "print('ok')"], env: {} },
+    ],
+  };
+
+  it("shows the commands and says that nothing was installed", async () => {
+    await mountWizard({ lang: "en", onInstallPreset: async () => samplePlan });
+    await act(async () => buttonByText(root, "Local Python / R Environment").click());
+    await flush();
+    await act(async () => {
+      root.querySelector<HTMLButtonElement>('[data-action="install-preset"]')!.click();
+    });
+    await flush();
+    expect(root.textContent).toContain("Nothing has been installed yet");
+    expect(root.textContent).not.toContain("Installation started");
+    expect([...root.querySelectorAll("ol code")].map((node) => node.textContent)).toEqual([
+      "PIP_INDEX_URL=https://pypi.example/simple '/data dir/bin/python' -m pip install 'scanpy>=1.9'",
+      `python -c 'print('"'"'ok'"'"')'`,
+    ]);
+
+    // The commands are for one preset; another choice needs its own.
+    await act(async () => {
+      root.querySelector<HTMLButtonElement>('[data-preset-id="writing_lit_review"]')!.click();
+    });
+    expect(root.querySelector("ol code")).toBeNull();
+  });
+
+  it("drops a plan that arrives after the choice changed", async () => {
+    let deliver: (value: unknown) => void = () => undefined;
+    await mountWizard({
+      lang: "en",
+      onInstallPreset: () => new Promise((resolve) => { deliver = resolve; }),
+    });
+    await act(async () => buttonByText(root, "Local Python / R Environment").click());
+    await flush();
+    await act(async () => {
+      root.querySelector<HTMLButtonElement>('[data-action="install-preset"]')!.click();
+    });
+    await act(async () => {
+      root.querySelector<HTMLButtonElement>('[data-mirror="ustc"]')!.click();
+    });
+    await act(async () => deliver(samplePlan));
+    await flush();
+    expect(root.querySelector("ol code")).toBeNull();
   });
 
   it("renders supplied presets and clean English copy without upstream jargon", async () => {
@@ -591,7 +765,10 @@ describe("SshBootstrapWizard", () => {
       r_packages: ["ggplot2"],
       python_version: "3.12",
     };
-    await mountWizard({ presets: [custom], lang: "en" });
+    await mountWizard({
+      loadCatalog: async () => ({ ...catalogFixture, presets: [custom] }),
+      lang: "en",
+    });
     expect(root.textContent).toContain("Remote Server SSH");
     expect(root.textContent).toContain("never written to disk");
     expect(root.textContent).not.toMatch(/\b(?:frame|envelope|checkpoint|quarantine)\b/i);
@@ -599,11 +776,83 @@ describe("SshBootstrapWizard", () => {
     await act(async () => {
       buttonByText(root, "Local Python / R Environment").click();
     });
+    await flush();
     const cards = root.querySelectorAll<HTMLButtonElement>("[data-preset-id]");
     expect(cards).toHaveLength(1);
     expect(cards[0]?.dataset.presetId).toBe("custom_env");
     expect(root.textContent).toContain("Custom Lab Environment");
     expect(root.textContent).toContain("About 2.5 GB");
     expect(root.textContent).not.toContain("Clinical Statistics");
+  });
+
+  it("offers the presets and mirrors of the server and plans with the shown mirror", async () => {
+    const loadCatalog = vi.fn(async (): Promise<EnvCatalog> => ({
+      presets: [presetFixture("new_on_server", "n")],
+      mirrors: [mirrorFixture("campus"), mirrorFixture("official")],
+    }));
+    const { onInstallPreset } = await mountWizard({ loadCatalog, lang: "en" });
+    expect(loadCatalog).not.toHaveBeenCalled(); // The SSH tab does not need it.
+    await act(async () => buttonByText(root, "Local Python / R Environment").click());
+    await flush();
+    const ids = (name: string) =>
+      [...root.querySelectorAll(`[data-${name}]`)].map((node) => node.getAttribute(`data-${name}`));
+    expect(ids("mirror")).toEqual(["campus", "official"]);
+    expect(ids("preset-id")).toEqual(["new_on_server"]);
+    expect(root.textContent).toContain("https://campus.example/simple");
+    await act(async () => {
+      root.querySelector<HTMLButtonElement>('[data-action="install-preset"]')!.click();
+    });
+    await flush();
+    expect(onInstallPreset).toHaveBeenCalledWith("new_on_server", "campus", false);
+
+    await act(async () => buttonByText(root, "Remote Server SSH").click());
+    await act(async () => buttonByText(root, "Local Python / R Environment").click());
+    await flush();
+    expect(loadCatalog).toHaveBeenCalledTimes(1);
+  });
+
+  it("says when the lists cannot be read and reads them again on request", async () => {
+    let online = false;
+    const loadCatalog = vi.fn(async () => {
+      if (!online) throw new Error("offline");
+      return catalogFixture;
+    });
+    await mountWizard({ loadCatalog, lang: "en" });
+    await act(async () => buttonByText(root, "Local Python / R Environment").click());
+    await flush();
+    expect(root.querySelector('[role="alert"]')?.textContent).toContain("offline");
+    expect(
+      root.querySelector<HTMLButtonElement>('[data-action="install-preset"]')!.disabled,
+    ).toBe(true);
+    online = true;
+    await act(async () => buttonByText(root, "Retry").click());
+    await flush();
+    expect(root.querySelector('[role="alert"]')).toBeNull();
+    expect(root.querySelectorAll("[data-preset-id]")).toHaveLength(3);
+  });
+
+  it("moves between the tabs with the arrow keys, Home and End", async () => {
+    await mountWizard({ lang: "en" });
+    const tabs = [...root.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+    const state = () => tabs.map((tab) => [tab.getAttribute("aria-selected"), tab.tabIndex]);
+    const press = async (key: string) => {
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+      await act(async () => { document.activeElement!.dispatchEvent(event); });
+      await flush();
+      return event.defaultPrevented;
+    };
+    tabs[0]!.focus();
+    for (const [key, active] of [
+      ["ArrowRight", 1], ["ArrowRight", 0], ["ArrowLeft", 1], ["ArrowLeft", 0],
+      ["End", 1], ["End", 1], ["Home", 0],
+    ] as const) {
+      expect(await press(key)).toBe(true);
+      expect(document.activeElement).toBe(tabs[active]);
+      expect(state()).toEqual([0, 1].map((i) => [String(i === active), i === active ? 0 : -1]));
+      const panel = tabs[active]!.getAttribute("aria-controls")!;
+      expect(document.getElementById(panel)?.getAttribute("role")).toBe("tabpanel");
+      expect(tabs[1 - active]!.hasAttribute("aria-controls")).toBe(false);
+    }
+    expect(await press("a")).toBe(false);
   });
 });

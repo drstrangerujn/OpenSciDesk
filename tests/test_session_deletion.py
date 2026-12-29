@@ -796,7 +796,7 @@ def test_session_deletion_still_purges_legacy_trajectory_rows(tmp_path):
         )
         store._conn.execute("INSERT INTO rl_observations VALUES ('child', 'example')")
 
-    assert store.deletion.delete_session(removed)["ok"]
+    assert store.delete_frame(removed)["deleted"]
     assert [tuple(row) for row in store._conn.execute("SELECT * FROM rl_episodes")] == [
         ("keep", kept, None)
     ]

@@ -17,6 +17,7 @@ import re
 import shutil
 import struct
 import tempfile
+import unicodedata
 import zipfile
 from pathlib import Path
 from typing import Any, Iterable
@@ -27,9 +28,12 @@ _FIGURE_EXTS = frozenset({".pdf", ".svg", ".png"})
 _TABLE_EXTS = frozenset({".xlsx", ".csv", ".tsv", ".docx"})
 _RECOGNIZED_EXTS = _FIGURE_EXTS | _TABLE_EXTS
 _MAX_TABLE_ROWS = 200
+_MAX_WORD_COLUMNS = 63
+_MAX_BUNDLE_BYTES = 1024 * 1024 * 1024
+_PRIVACY_CHECK_ROWS = 2000
 _ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
 _TOO_MANY_ROWS_NOTE = "First 200 data rows shown; see the source table for the full dataset."
-_XML_ILLEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_XML_ILLEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 _SAFE_PY_MODULE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*\Z")
 _SAFE_R_PACKAGE = re.compile(r"[A-Za-z][A-Za-z0-9._]{0,63}\Z")
 _EXPLICIT_PLACEHOLDER = (
@@ -144,11 +148,15 @@ def _deterministic_zip_info(name: str) -> zipfile.ZipInfo:
 
 
 def _write_zip_atomic(
-    target: Path, entries: Iterable[tuple[str, bytes | str]], *, sort_entries: bool = True
+    target: Path,
+    entries: Iterable[tuple[str, bytes | str | Path]],
+    *,
+    sort_entries: bool = True,
 ) -> Path:
-    items: list[tuple[str, bytes]] = []
+    """Write entries to ``target``; a ``Path`` entry is read when its turn comes."""
+    items: list[tuple[str, bytes | Path]] = []
     for name, data in entries:
-        payload = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+        payload = data.encode("utf-8") if isinstance(data, str) else data
         items.append((str(name), payload))
     if sort_entries:
         items.sort(key=lambda item: item[0])
@@ -162,6 +170,8 @@ def _write_zip_atomic(
     try:
         with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as archive:
             for name, payload in items:
+                if isinstance(payload, Path):
+                    payload = payload.read_bytes()
                 archive.writestr(_deterministic_zip_info(name), payload)
         os.replace(tmp_path, target)
     finally:
@@ -228,7 +238,7 @@ def _styles_xml() -> str:
         '<w:style w:type="paragraph" w:styleId="Title">'
         '<w:name w:val="Title"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/>'
         "<w:qFormat/>"
-        '<w:pPr><w:jc w:val="center"/><w:spacing w:after="160"/></w:pPr>'
+        '<w:pPr><w:spacing w:after="160"/><w:jc w:val="center"/></w:pPr>'
         '<w:rPr><w:b/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr>'
         "</w:style>"
         "</w:styles>"
@@ -283,11 +293,11 @@ def _document_xml(
             '<w:vAlign w:val="center"/>'
         )
         paragraph_props = (
-            '<w:pPr><w:jc w:val="center"/>'
-            '<w:spacing w:before="40" w:after="40"/></w:pPr>'
+            '<w:pPr><w:spacing w:before="40" w:after="40"/>'
+            '<w:jc w:val="center"/></w:pPr>'
             if header
-            else '<w:pPr><w:jc w:val="left"/>'
-            '<w:spacing w:before="30" w:after="30"/></w:pPr>'
+            else '<w:pPr><w:spacing w:before="30" w:after="30"/>'
+            '<w:jc w:val="left"/></w:pPr>'
         )
         run = _run_xml(_xml_text(value), bold=header, size=20)
         return (
@@ -507,12 +517,61 @@ def _detect_language(code: str, declared: Any) -> str | None:
     return None
 
 
+#: A quoted name that is still a use of the method: ``library("limma")``,
+#: ``method = "t.test"``, ``test.use="DESeq2"``.
+_NAMING_CALL = re.compile(
+    r"(?:\b(?:library|require|requireNamespace|loadNamespace|import_module|__import__)"
+    r"\s*\(\s*|\b(?:method|test)[\w.]*\s*=\s*)\Z"
+)
+_COMMENT_OR_STRING = {
+    "Python": re.compile(
+        r"""#[^\n]*"""
+        r"""|\"\"\"(?:\\.|[^\\])*?(?:\"\"\"|\Z)|\'\'\'(?:\\.|[^\\])*?(?:\'\'\'|\Z)"""
+        r"""|"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?""",
+        re.DOTALL,
+    ),
+    "R": re.compile(
+        r"""#[^\n]*"""
+        r"""|\b[rR](["'])(-*)(?:\(.*?\)|\[.*?\]|\{.*?\})\2\1"""
+        r"""|"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?""",
+        re.DOTALL,
+    ),
+}
+_INSTALL_LINE = re.compile(r"(?m)^[ \t]*[!%][ \t]*(?:pip|conda|mamba|uv|apt)\b[^\n]*")
+
+
+def _executed_code(code: str, language: str | None) -> str:
+    """``code`` without comments and prose strings, so neither counts as a method.
+
+    Other languages use these characters differently and stay as they are.
+    """
+    pattern = _COMMENT_OR_STRING.get(language or "Python")
+    if pattern is None:
+        return code
+
+    def replace(match: re.Match[str]) -> str:
+        if match.group().startswith("#"):
+            return ""
+        name = match.group()[1:-1]
+        if re.fullmatch(r"[\w.]+", name) and (
+            name == "fdr_bh"
+            or _NAMING_CALL.search(code[max(0, match.start() - 80) : match.start()])
+        ):
+            return f'"{name}"'
+        return '""'
+
+    if language != "R":
+        code = _INSTALL_LINE.sub("", code)
+    return pattern.sub(replace, code)
+
+
 def extract_statistical_methods_draft(
     cells: list[dict] | None, *, title: str = "Research Deliverables"
 ) -> dict:
     """Scan Python/R code cells and draft a methods skeleton from detections.
 
-    Only packages/tests that literally appear in the supplied code are listed.
+    Only packages/tests that literally appear in the supplied code are listed;
+    comments and prose strings do not count.
     No sample sizes, p-values, effect sizes, or citations are fabricated.
     """
     packages: list[str] = []
@@ -533,7 +592,7 @@ def extract_statistical_methods_draft(
             languages.append(language)
         code_blocks.append((language, raw_code))
 
-    scan_text = "\n".join(code for _, code in code_blocks)
+    scan_text = "\n".join(_executed_code(code, lang) for lang, code in code_blocks)
     for canonical, pattern in _PACKAGE_SPECS:
         if re.search(pattern, scan_text):
             if canonical not in packages:
@@ -672,13 +731,8 @@ def _resolve_workspace_file(workspace: Path, raw: Any) -> Path:
     return resolved
 
 
-def _discover_files(
-    workspace: Path, out_dir: Path, zip_path: Path | None, excluded_dirs: tuple[Path, ...]
-) -> list[Path]:
-    out_inside = out_dir.is_relative_to(workspace)
-    zip_inside = zip_path is not None and zip_path.is_relative_to(workspace)
-    found: list[Path] = []
-    skip_dirs = {
+_SKIP_DIRS = frozenset(
+    {
         ".git",
         "__pycache__",
         ".venv",
@@ -687,53 +741,101 @@ def _discover_files(
         ".pytest_cache",
         ".ruff_cache",
     }
-    for root, dirs, files in os.walk(workspace):
-        root_path = Path(root)
-        kept_dirs = []
-        for name in sorted(dirs):
-            if name in skip_dirs:
-                continue
-            candidate_dir = (root_path / name).resolve(strict=False)
-            if out_inside and (candidate_dir == out_dir or candidate_dir.is_relative_to(out_dir)):
-                continue
-            if any(candidate_dir == item or candidate_dir.is_relative_to(item) for item in excluded_dirs):
-                continue
-            kept_dirs.append(name)
-        dirs[:] = kept_dirs
-        for name in sorted(files):
-            candidate = root_path / name
+)
+_RECOGNIZED_ENDINGS = tuple(sorted(_RECOGNIZED_EXTS))
+
+
+def _is_within(path: str, parent: str) -> bool:
+    return path == parent or path.startswith(parent.rstrip(os.sep) + os.sep)
+
+
+def _discover_files(
+    workspace: Path, out_dir: Path, zip_path: Path | None, excluded_dirs: tuple[Path, ...]
+) -> list[Path]:
+    """Recognized files under ``workspace``, which must already be resolved.
+
+    Directory symlinks are never followed, so an entry that is not itself a
+    symlink is already at its resolved path. Only file symlinks need resolving;
+    the workspace's other files cost one directory entry each.
+    """
+    pruned = [str(item) for item in excluded_dirs]
+    if out_dir.is_relative_to(workspace):
+        pruned.append(str(out_dir))
+    zip_text = str(zip_path) if zip_path is not None else None
+    found: list[Path] = []
+    pending = [str(workspace)]
+    while pending:
+        root = pending.pop()
+        try:
+            with os.scandir(root) as scan:
+                entries = sorted(scan, key=lambda entry: entry.name)
+        except OSError:
+            continue
+        subdirs: list[str] = []
+        for entry in entries:
+            path = os.path.join(root, entry.name)
             try:
-                resolved = candidate.resolve(strict=True)
+                if entry.is_symlink():
+                    resolved = Path(path).resolve(strict=True)
+                    if (
+                        resolved.suffix.lower() not in _RECOGNIZED_EXTS
+                        or not resolved.is_relative_to(workspace)
+                        or not resolved.is_file()
+                    ):
+                        continue
+                elif entry.is_dir(follow_symlinks=False):
+                    if entry.name not in _SKIP_DIRS and not any(
+                        _is_within(path, item) for item in pruned
+                    ):
+                        subdirs.append(path)
+                    continue
+                elif not entry.name.lower().endswith(
+                    _RECOGNIZED_ENDINGS
+                ) or not entry.is_file(follow_symlinks=False):
+                    continue
+                else:
+                    resolved = Path(path)
+                    if resolved.suffix.lower() not in _RECOGNIZED_EXTS:
+                        continue
             except (OSError, RuntimeError):
                 continue
-            if not resolved.is_file() or not resolved.is_relative_to(workspace):
-                continue
-            if resolved.suffix.lower() not in _RECOGNIZED_EXTS:
-                continue
-            if out_inside and (resolved == out_dir or resolved.is_relative_to(out_dir)):
-                continue
-            if zip_inside and resolved == zip_path:
-                continue
-            if any(resolved == item or resolved.is_relative_to(item) for item in excluded_dirs):
+            text = str(resolved)
+            if text == zip_text or any(_is_within(text, item) for item in pruned):
                 continue
             found.append(resolved)
+        pending.extend(reversed(subdirs))
     return found
 
 
-def _unique_name(name: str, used: set[str]) -> str:
-    if name not in used:
-        used.add(name)
+def _name_key(name: str) -> str:
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def _unique_name(
+    name: str, used: set[str], next_counters: dict[str, int] | None = None
+) -> str:
+    """Reserve ``name``, or its first free numbered variant, in ``used``.
+
+    ``next_counters`` remembers where the last search for the same name ended.
+    Names are never released, so the numbers below that are still taken.
+    ``used`` holds folded names: on macOS and Windows ``Table.csv`` and
+    ``table.csv`` are one file, and the second copy would replace the first.
+    """
+    if _name_key(name) not in used:
+        used.add(_name_key(name))
         return name
     path = Path(name)
     stem = path.stem
     suffix = "".join(path.suffixes) or path.suffix
     if not suffix and path.suffix:
         suffix = path.suffix
-    counter = 2
+    counter = 2 if next_counters is None else next_counters.get(name, 2)
     while True:
         candidate = f"{stem}_{counter}{suffix}"
-        if candidate not in used:
-            used.add(candidate)
+        if _name_key(candidate) not in used:
+            used.add(_name_key(candidate))
+            if next_counters is not None:
+                next_counters[name] = counter + 1
             return candidate
         counter += 1
 
@@ -747,35 +849,69 @@ def _sha256_file(path: Path) -> str:
 
 
 def _text_file_entry(path: Path, rel_path: str, category: str) -> dict:
-    data = path.read_bytes()
     return {
         "rel_path": rel_path,
-        "size_bytes": len(data),
-        "sha256": hashlib.sha256(data).hexdigest(),
+        "size_bytes": path.stat().st_size,
+        "sha256": _sha256_file(path),
         "category": category,
     }
 
 
-def _has_vector_sibling(png_path: Path) -> bool:
-    parent = png_path.parent
+def _vector_stems(directory: Path) -> frozenset[str]:
+    """Stems of the ``.pdf`` and ``.svg`` files directly inside ``directory``."""
+    stems: set[str] = set()
     try:
-        for sibling in parent.iterdir():
-            try:
-                if (
-                    sibling.is_file()
-                    and sibling.stem == png_path.stem
-                    and sibling.suffix.lower() in {".pdf", ".svg"}
-                ):
-                    return True
-            except OSError:
-                continue
+        with os.scandir(directory) as scan:
+            for entry in scan:
+                if not entry.name.lower().endswith((".pdf", ".svg")):
+                    continue
+                name = Path(entry.name)
+                try:
+                    if name.suffix.lower() in {".pdf", ".svg"} and entry.is_file():
+                        stems.add(name.stem)
+                except OSError:
+                    continue
     except OSError:
-        return False
-    return False
+        pass
+    return frozenset(stems)
+
+
+def _has_vector_sibling(
+    png_path: Path, stems_by_dir: dict[Path, frozenset[str]] | None = None
+) -> bool:
+    """Whether a same-named vector file exists; lists each directory once."""
+    parent = png_path.parent
+    if stems_by_dir is None:
+        stems_by_dir = {}
+    if parent not in stems_by_dir:
+        stems_by_dir[parent] = _vector_stems(parent)
+    return png_path.stem in stems_by_dir[parent]
+
+
+def _table_encodings(path: Path) -> tuple[str, ...]:
+    with open(path, "rb") as handle:
+        bom = handle.read(2)
+    if bom in (b"\xff\xfe", b"\xfe\xff"):
+        return ("utf-16",)  # Excel "Unicode Text"
+    return ("utf-8-sig", "gb18030")
 
 
 def _read_delimited_table(path: Path, *, delimiter: str) -> tuple[list[str], list[list[str]], bool]:
-    with open(path, "r", encoding="utf-8-sig", errors="replace", newline="") as handle:
+    """Read a table strictly; undecodable text raises instead of becoming U+FFFD."""
+    encodings = _table_encodings(path)
+    for encoding in encodings:
+        try:
+            return _read_table_as(path, delimiter, encoding)
+        except UnicodeDecodeError:
+            if encoding == encodings[-1]:
+                raise
+    raise AssertionError("unreachable")
+
+
+def _read_table_as(
+    path: Path, delimiter: str, encoding: str
+) -> tuple[list[str], list[list[str]], bool]:
+    with open(path, "r", encoding=encoding, newline="") as handle:
         reader = csv.reader(handle, delimiter=delimiter)
         header = next(reader, None)
         if header is None:
@@ -790,6 +926,65 @@ def _read_delimited_table(path: Path, *, delimiter: str) -> tuple[list[str], lis
                 break
             rows.append(row)
         return header, rows, truncated
+
+
+def _table_delimiter(path: Path) -> str:
+    """The delimiter that splits the first rows into equal, multi-column rows.
+
+    Excel writes ``;`` in locales with a decimal comma. Anything unclear, and
+    text :func:`_read_delimited_table` cannot decode, stays with the suffix.
+    """
+    default = "\t" if path.suffix.lower() == ".tsv" else ","
+    best, best_width = default, 1
+    for delimiter in (default, *(item for item in ",;\t" if item != default)):
+        try:
+            header, rows, _more = _read_delimited_table(path, delimiter=delimiter)
+        except (OSError, UnicodeDecodeError, csv.Error):
+            return default
+        widths = {len(row) for row in [header, *rows]}
+        if len(widths) == 1 and max(widths) > best_width:
+            best, best_width = delimiter, max(widths)
+        elif delimiter == default and len(header) > 1:
+            return default  # uneven rows, but clearly this delimiter
+    return best
+
+
+def _check_bundle_size(sources: list[Path], workspace: Path) -> None:
+    """Refuse an oversized bundle before the previous one is cleared."""
+    sizes = sorted(((path.stat().st_size, path) for path in sources), reverse=True)
+    total = sum(size for size, _path in sizes)
+    if total <= _MAX_BUNDLE_BYTES:
+        return
+    mib = 1024 * 1024
+    largest = ", ".join(
+        f"{path.relative_to(workspace).as_posix()} ({size / mib:.0f} MiB)"
+        for size, path in sizes[:3]
+    )
+    raise ValueError(
+        f"The selected files total {total / mib:.0f} MiB; a bundle may hold "
+        f"{_MAX_BUNDLE_BYTES / mib:.0f} MiB. Deselect the largest: {largest}"
+    )
+
+
+def _privacy_warning(source: Path, rel: str) -> str | None:
+    """A warning when a table about to be shared still looks personal."""
+    from openscidesk.preview.data_health import scan_file_pii
+
+    try:
+        report = scan_file_pii(source, max_rows=_PRIVACY_CHECK_ROWS)
+    except Exception:  # noqa: BLE001 — an unreadable table must not stop the export
+        return f"Privacy check could not read this table, review it before sharing: {rel}"
+    columns = [
+        f"{finding['column']} ({', '.join(finding['categories'])})"
+        for finding in report["findings"]
+        if set(finding["categories"]) != {"date"}
+    ]
+    if not columns:
+        return None
+    return (
+        "Table may contain personal data, anonymize it before sharing: "
+        f"{rel} [{'; '.join(columns)}]"
+    )
 
 
 def _clean_output_target(out_dir: Path) -> None:
@@ -815,8 +1010,18 @@ def export_deliverable_bundle(
     cells: list[dict] | None = None,
     table_csv_paths: list[str] | None = None,
     make_zip: bool = True,
+    include_figures: bool = True,
+    include_tables: bool = True,
+    include_methods: bool = True,
+    word_tables: bool = False,
 ) -> dict:
-    """Assemble figures, tables, methods draft, manifest, and deterministic ZIP."""
+    """Assemble figures, tables, methods draft, manifest, and deterministic ZIP.
+
+    ``word_tables`` renders every bundled CSV/TSV as a three-line Word table
+    when ``table_csv_paths`` does not name particular ones.
+    """
+    if not (include_figures or include_tables or include_methods):
+        raise ValueError("select at least one of figures, tables and methods")
     workspace = _ensure_workspace(workspace_dir)
     try:
         out = Path(out_dir).expanduser().resolve(strict=False)
@@ -824,6 +1029,13 @@ def export_deliverable_bundle(
         raise ValueError("invalid out_dir") from exc
     if out == workspace:
         raise ValueError("out_dir must be different from workspace_dir")
+    # The output folder is emptied first, so a link planted in the workspace
+    # must not redirect that to somewhere else.
+    lexical = Path(os.path.abspath(Path(out_dir).expanduser()))
+    if lexical.is_symlink() or (
+        lexical.is_relative_to(workspace) and not out.is_relative_to(workspace)
+    ):
+        raise ValueError("out_dir must not pass through a symbolic link")
     zip_path_target = out.parent / f"{out.name}.zip"
     out_inside = out.is_relative_to(workspace)
 
@@ -839,10 +1051,29 @@ def export_deliverable_bundle(
                 explicit_sources.append(resolved)
         explicit_sources.sort(key=lambda p: p.relative_to(workspace).as_posix())
     else:
-        explicit_sources = _discover_files(workspace, out, zip_path_target, ())
+        # A link and its target are one file.
+        explicit_sources = list(
+            dict.fromkeys(_discover_files(workspace, out, zip_path_target, ()))
+        )
+
+    kept_exts = (_FIGURE_EXTS if include_figures else frozenset()) | (
+        _TABLE_EXTS if include_tables else frozenset()
+    )
+    explicit_sources = [
+        source
+        for source in explicit_sources
+        if source.suffix.lower() in kept_exts
+        or source.suffix.lower() not in _FIGURE_EXTS | _TABLE_EXTS
+    ]
 
     csv_sources: list[Path] = []
-    if table_csv_paths is not None:
+    if include_tables and table_csv_paths is None and word_tables:
+        csv_sources = [
+            source
+            for source in explicit_sources
+            if source.suffix.lower() in {".csv", ".tsv"}
+        ]
+    elif include_tables and table_csv_paths is not None:
         if not isinstance(table_csv_paths, (list, tuple)):
             raise ValueError("table_csv_paths must be a list of workspace file paths")
         seen_csv: set[Path] = set()
@@ -868,6 +1099,14 @@ def export_deliverable_bundle(
         if out_inside and (source == out or source.is_relative_to(out)):
             raise ValueError("workspace input path must not be inside out_dir")
 
+    _check_bundle_size(
+        [
+            source
+            for source in explicit_sources
+            if source.suffix.lower() in _RECOGNIZED_EXTS
+        ],
+        workspace,
+    )
     _clean_output_target(out)
 
     warnings: list[str] = []
@@ -877,6 +1116,8 @@ def export_deliverable_bundle(
         "02_tables": set(),
         "03_methods": set(),
     }
+    next_counters: dict[str, dict[str, int]] = {name: {} for name in used_names}
+    vector_stems_by_dir: dict[Path, frozenset[str]] = {}
     for source in explicit_sources:
         rel = source.relative_to(workspace).as_posix()
         suffix = source.suffix.lower()
@@ -890,11 +1131,18 @@ def export_deliverable_bundle(
             warnings.append(f"Unsupported file type skipped: {rel}")
             continue
 
-        dest_name = _unique_name(source.name, used_names[category_dir])
+        dest_name = _unique_name(
+            source.name, used_names[category_dir], next_counters[category_dir]
+        )
         dest = out / category_dir / dest_name
         shutil.copyfile(source, dest)
         bundle_rel = f"{category_dir}/{dest_name}"
         file_entries.append(_text_file_entry(dest, bundle_rel, category))
+
+        if suffix in {".csv", ".tsv", ".xlsx"}:
+            privacy = _privacy_warning(source, rel)
+            if privacy:
+                warnings.append(privacy)
 
         if category_dir == "01_figures" and suffix == ".png":
             info = inspect_png_dpi(source)
@@ -903,25 +1151,36 @@ def export_deliverable_bundle(
                 warnings.append(f"PNG DPI unknown (<300 DPI): {rel}")
             elif dpi < 300:
                 warnings.append(f"Low PNG DPI (<300 DPI): {rel} ({dpi} DPI)")
-            if not _has_vector_sibling(source):
+            if not _has_vector_sibling(source, vector_stems_by_dir):
                 warnings.append(f"PNG has no vector sibling (.pdf/.svg): {rel}")
 
     # Generate three-line DOCX tables for the requested CSV/TSV files.
     for source in csv_sources:
         rel = source.relative_to(workspace).as_posix()
-        suffix = source.suffix.lower()
-        delimiter = "\t" if suffix == ".tsv" else ","
         try:
-            headers, rows, truncated = _read_delimited_table(source, delimiter=delimiter)
-        except (OSError, csv.Error) as exc:
+            headers, rows, truncated = _read_delimited_table(
+                source, delimiter=_table_delimiter(source)
+            )
+        except (OSError, UnicodeDecodeError, csv.Error) as exc:
             warnings.append(f"Could not parse table {rel}: {type(exc).__name__}")
             continue
         if not headers:
             warnings.append(f"Empty table skipped: {rel}")
             continue
+        width = max(len(headers), *(len(row) for row in rows), 0)
+        if width > _MAX_WORD_COLUMNS:
+            warnings.append(
+                f"Table has {width} columns, Word allows {_MAX_WORD_COLUMNS}; "
+                f"no Word table made: {rel}"
+            )
+            continue
         if truncated:
             warnings.append(f"Table truncated to first 200 rows: {rel}")
-        docx_name = _unique_name(f"{source.stem}_three_line.docx", used_names["02_tables"])
+        docx_name = _unique_name(
+            f"{source.stem}_three_line.docx",
+            used_names["02_tables"],
+            next_counters["02_tables"],
+        )
         dest_docx = out / "02_tables" / docx_name
         footnote = f"Source: {rel}"
         if truncated:
@@ -932,18 +1191,25 @@ def export_deliverable_bundle(
         bundle_rel = f"02_tables/{docx_name}"
         file_entries.append(_text_file_entry(dest_docx, bundle_rel, "table"))
 
-    methods_detected = extract_statistical_methods_draft(cells, title=title)
-    methods_path = out / "03_methods" / "STATISTICAL_METHODS_DRAFT.md"
-    methods_payload = methods_detected["markdown"].encode("utf-8")
-    methods_path.write_bytes(methods_payload)
-    file_entries.append(
-        {
-            "rel_path": "03_methods/STATISTICAL_METHODS_DRAFT.md",
-            "size_bytes": len(methods_payload),
-            "sha256": hashlib.sha256(methods_payload).hexdigest(),
-            "category": "methods",
-        }
-    )
+    methods_detected: dict = {
+        "packages": [],
+        "tests": [],
+        "languages": [],
+        "markdown": "",
+    }
+    if include_methods:
+        methods_detected = extract_statistical_methods_draft(cells, title=title)
+        methods_path = out / "03_methods" / "STATISTICAL_METHODS_DRAFT.md"
+        methods_payload = methods_detected["markdown"].encode("utf-8")
+        methods_path.write_bytes(methods_payload)
+        file_entries.append(
+            {
+                "rel_path": "03_methods/STATISTICAL_METHODS_DRAFT.md",
+                "size_bytes": len(methods_payload),
+                "sha256": hashlib.sha256(methods_payload).hexdigest(),
+                "category": "methods",
+            }
+        )
 
     file_entries.sort(key=lambda entry: entry["rel_path"])
     warnings = sorted(set(warnings))
@@ -961,13 +1227,11 @@ def export_deliverable_bundle(
 
     final_zip_path: Path | None = None
     if make_zip:
-        entries: list[tuple[str, bytes]] = [
+        entries: list[tuple[str, bytes | str | Path]] = [
             ("MANIFEST.json", manifest_bytes),
         ]
         for entry in file_entries:
-            rel_path = entry["rel_path"]
-            data = (out / rel_path).read_bytes()
-            entries.append((rel_path, data))
+            entries.append((entry["rel_path"], out / entry["rel_path"]))
         final_zip_path = _write_zip_atomic(zip_path_target, entries, sort_entries=True)
 
     return {

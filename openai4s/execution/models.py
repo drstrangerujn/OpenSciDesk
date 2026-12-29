@@ -30,6 +30,8 @@ class CaptureResult:
     files_written: list[str] = field(default_factory=list)
     artifacts: list[dict] = field(default_factory=list)
     files_read: list[str] = field(default_factory=list)
+    # Changed files of which no version could be saved.
+    not_saved: list[str] = field(default_factory=list)
 
 
 @dataclass

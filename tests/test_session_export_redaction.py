@@ -18,8 +18,8 @@ def _every_pattern(text: str) -> str:
     redacted = package._REDACTED
     text = package._PRIVATE_KEY_BLOCK.sub(redacted, text)
     text = package._BEARER_SECRET.sub(f"Bearer {redacted}", text)
-    text = package._TOKEN_SECRET.sub(redacted, text)
-    text = package._ENV_SECRET.sub(lambda m: f"{m.group(1)}={redacted}", text)
+    text = package._TOKEN_SECRET.sub(package._redact_token, text)
+    text = package._ENV_SECRET.sub(package._redact_assignment, text)
     return package._JSON_SECRET.sub(lambda m: f'{m.group(1)}"{redacted}"', text)
 
 

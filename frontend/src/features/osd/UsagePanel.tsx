@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { LANG } from "../../i18n/runtime";
+import { isAdminOnly } from "./ui";
 
 /** The backend's four aggregation windows. */
 export type UsageWindow = "day" | "week" | "month" | "all";
@@ -159,6 +160,8 @@ export interface UsagePillProps {
   sessionId: string;
   data?: SessionUsagePayload | null;
   loadSession?: (sessionId: string) => Promise<SessionUsagePayload>;
+  /** Change it to read the session usage again; a new `loadSession` alone does not. */
+  refreshKey?: number;
   lang?: "zh" | "en";
   onOpenPanel?: () => void;
 }
@@ -167,15 +170,25 @@ export interface UsagePillProps {
  * Compact composer/session usage pill. Clicking opens the full Usage & Cost
  * panel; cost is shown only when the backend produced a metered estimate.
  */
-export function UsagePill({ sessionId, data, loadSession, lang, onOpenPanel }: UsagePillProps) {
+export function UsagePill({
+  sessionId,
+  data,
+  loadSession,
+  refreshKey = 0,
+  lang,
+  onOpenPanel,
+}: UsagePillProps) {
   const activeLang = resolveLang(lang);
   const [loaded, setLoaded] = useState<{ sessionId: string; payload: SessionUsagePayload } | null>(null);
+  const loadRef = useRef(loadSession);
+  loadRef.current = loadSession;
+  const shouldLoad = Boolean(sessionId && !data && loadSession);
 
   useEffect(() => {
-    if (!sessionId || data || !loadSession) return;
+    if (!shouldLoad) return;
     let active = true;
     void Promise.resolve()
-      .then(() => loadSession(sessionId))
+      .then(() => loadRef.current?.(sessionId))
       .then(
         (payload) => {
           if (active && payload) setLoaded({ sessionId, payload });
@@ -187,7 +200,7 @@ export function UsagePill({ sessionId, data, loadSession, lang, onOpenPanel }: U
     return () => {
       active = false;
     };
-  }, [sessionId, data, loadSession]);
+  }, [sessionId, shouldLoad, refreshKey]);
 
   const payload = data ?? (loaded && loaded.sessionId === sessionId ? loaded.payload : null);
   const text = payload
@@ -250,9 +263,10 @@ export function UsagePanel({
   const uid = idRef.current;
 
   const [window, setWindow] = useState<UsageWindow>(summary?.window ?? "month");
-  const [fetched, setFetched] = useState<UsageSummaryPayload | null>(null);
+  const [fetched, setFetched] = useState<{ window: UsageWindow; payload: UsageSummaryPayload } | null>(null);
   const [busy, setBusy] = useState(false);
   const [summaryError, setSummaryError] = useState("");
+  const [adminOnly, setAdminOnly] = useState(false);
   const requestRef = useRef(0);
   const aliveRef = useRef(true);
 
@@ -288,10 +302,11 @@ export function UsagePanel({
     setSummaryError("");
     try {
       const payload = await loadSummary(next);
-      if (aliveRef.current && seq === requestRef.current && payload) setFetched(payload);
-    } catch {
+      if (aliveRef.current && seq === requestRef.current && payload) setFetched({ window: next, payload });
+    } catch (cause) {
       if (aliveRef.current && seq === requestRef.current) {
-        setSummaryError(
+        if (isAdminOnly(cause)) setAdminOnly(true);
+        else setSummaryError(
           pick(
             activeLang,
             "无法更新用量汇总，请稍后重试。",
@@ -311,11 +326,14 @@ export function UsagePanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const loadPricingRef = useRef(loadPricing);
+  loadPricingRef.current = loadPricing;
+  const canLoadPricing = Boolean(loadPricing);
   useEffect(() => {
-    if (!loadPricing) return;
+    if (!canLoadPricing) return;
     let active = true;
     void Promise.resolve()
-      .then(() => loadPricing())
+      .then(() => loadPricingRef.current?.())
       .then(
         (payload) => {
           if (!active) return;
@@ -335,9 +353,16 @@ export function UsagePanel({
     return () => {
       active = false;
     };
-  }, [loadPricing]);
+  }, [canLoadPricing]);
 
-  const data = fetched ?? summary ?? null;
+  // Never show the numbers of one range under the name of another: while a new
+  // range loads, or when it could not be loaded, there is nothing to show yet.
+  const data =
+    fetched?.window === window
+      ? fetched.payload
+      : summary && (!loadSummary || summary.window === window)
+        ? summary
+        : null;
 
   const errors: Record<PricingField, string | null> = {
     model: modelError(modelInput, activeLang),
@@ -371,8 +396,35 @@ export function UsagePanel({
     if (!savePricing) return;
 
     const modelKey = modelInput.trim().toLowerCase();
+    setSaving(true);
+    // Saving replaces the whole price list, so it must start from what the
+    // server holds now: a list that is still loading, failed to load or was
+    // edited in another window would delete the prices missing from it.
+    let saved = pricing;
+    if (loadPricing) {
+      try {
+        saved = (await loadPricing()) || null;
+      } catch {
+        saved = null;
+      }
+      if (!aliveRef.current) return;
+      if (!saved) {
+        setSaving(false);
+        setSaveNotice({
+          kind: "error",
+          message: pick(
+            activeLang,
+            "保存失败，请稍后重试。",
+            "Could not save custom pricing. Please try again.",
+          ),
+        });
+        return;
+      }
+      setPricing(saved);
+      setPricingLoadError("");
+    }
     const nextMap: PricingMap = {
-      ...(pricing?.custom_pricing ?? {}),
+      ...(saved?.custom_pricing ?? {}),
       [modelKey]: {
         input: Number(inputRate),
         cached_input: Number(cachedRate),
@@ -380,7 +432,6 @@ export function UsagePanel({
       },
     };
 
-    setSaving(true);
     try {
       const result = await savePricing(nextMap);
       if (!aliveRef.current) return;
@@ -464,16 +515,37 @@ export function UsagePanel({
     ),
   };
 
+  const header = (
+    <header class="osd-usage-head">
+      <h2 id={titleId}>{pick(activeLang, "用量与费用", "Usage & Cost")}</h2>
+      {close && (
+        <button type="button" class="osd-usage-close" onClick={close}>
+          {pick(activeLang, "关闭", "Close")}
+        </button>
+      )}
+    </header>
+  );
+
+  // Totals over every member and the price list belong to the administrator,
+  // so there is nothing here a member could switch, retry or save.
+  if (adminOnly) {
+    return (
+      <section class="osd osd-usage-panel" aria-labelledby={titleId}>
+        {header}
+        <p class="osd-muted" role="status">
+          {pick(
+            activeLang,
+            "团队总用量与费用仅管理员可查看；如需查看当前会话的用量，请点击输入框上方的用量标签。",
+            "Team totals and prices are available to the administrator only. The usage button above the message box shows the tokens of the open session.",
+          )}
+        </p>
+      </section>
+    );
+  }
+
   return (
     <section class="osd osd-usage-panel" aria-labelledby={titleId}>
-      <header class="osd-usage-head">
-        <h2 id={titleId}>{pick(activeLang, "用量与费用", "Usage & Cost")}</h2>
-        {close && (
-          <button type="button" class="osd-usage-close" onClick={close}>
-            {pick(activeLang, "关闭", "Close")}
-          </button>
-        )}
-      </header>
+      {header}
 
       <div class="osd-segments" role="group" aria-label={pick(activeLang, "统计时间范围", "Usage time range")}>
         {WINDOWS.map((candidate) => (
@@ -488,7 +560,7 @@ export function UsagePanel({
         ))}
       </div>
 
-      {busy && (
+      {busy && data && (
         <p class="osd-muted" role="status">
           {pick(activeLang, "正在更新用量…", "Refreshing usage…")}
         </p>
@@ -636,11 +708,13 @@ export function UsagePanel({
             </div>
           </section>
         </>
-      ) : (
+      ) : busy ? (
         <p class="osd-muted" role="status">
-          {busy
-            ? pick(activeLang, "正在读取用量…", "Loading usage…")
-            : pick(activeLang, "暂无用量数据。", "No usage data yet.")}
+          {pick(activeLang, "正在读取用量…", "Loading usage…")}
+        </p>
+      ) : summaryError ? null : (
+        <p class="osd-muted" role="status">
+          {pick(activeLang, "暂无用量数据。", "No usage data yet.")}
         </p>
       )}
 

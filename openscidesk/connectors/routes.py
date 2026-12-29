@@ -6,7 +6,9 @@ comparison below is against a leading-slash suffix such as ``/catalog``.
 
 from __future__ import annotations
 
+import hashlib
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -35,6 +37,8 @@ _FALLBACK_STORE = SimpleNamespace(
 )
 _DEFAULT_REVIEW_SOURCES = ("pubmed", "crossref", "semanticscholar", "openalex", "biorxiv")
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]{1,64}")
+#: A review reads a ledger, adds to it and writes it back.
+_LEDGER_LOCK = threading.Lock()
 
 
 def _json(handler: Any, payload: Any, status: int = 200) -> None:
@@ -72,10 +76,24 @@ def _int(value: Any, default: int, *, name: str, minimum: int = 1, maximum: int 
 def _scope_path(store: Any, scope: str) -> Path | None:
     if not scope:
         return None
-    safe = _SAFE_NAME.sub("_", str(scope))[:64] or "ledger"
+    safe = _SAFE_NAME.sub("_", scope)[:64]
+    if safe != scope:
+        # Two scopes must not share a file because their names were cut alike.
+        digest = hashlib.sha256(scope.encode("utf-8", "surrogatepass")).hexdigest()
+        safe = f"{safe[:47]}-{digest[:16]}"
     db_path = getattr(store, "db_path", None) if store is not None else None
     base = Path(db_path).parent if db_path is not None else Path.cwd() / ".openscidesk"
     return base / _LEDGER_DIR / f"{safe}.jsonl"
+
+
+def _may_use_ledger(handler: Any, store: Any, project: str, session: str) -> bool:
+    """A review shows the whole ledger of its scope, and adds to it."""
+    from openai4s.server.team_policy import may_control_session, may_read_project
+
+    identity = getattr(handler, "_team_identity", None)
+    if project:
+        return may_read_project(store, identity, project)
+    return not session or may_control_session(store, identity, session)
 
 
 def _catalog(store: Any) -> dict[str, Any]:
@@ -216,15 +234,12 @@ def handle(
             _error(handler, str(error), 400, "invalid_request")
             return True
 
-        scope = str(
-            body.get("project")
-            or body.get("project_id")
-            or body.get("session")
-            or body.get("session_id")
-            or ""
-        )
-        path = _scope_path(store, scope)
-        ledger = LiteratureLedger(path) if path is not None else LiteratureLedger()
+        project = str(body.get("project") or body.get("project_id") or "")
+        session = str(body.get("session") or body.get("session_id") or "")
+        if not _may_use_ledger(handler, store, project, session):
+            _error(handler, "project or session not found", 404, "not_found")
+            return True
+        path = _scope_path(store, project or session)
         connector = UnifiedScienceConnector(store=store, enforce_preferences=True)
         names = [
             name
@@ -250,15 +265,17 @@ def handle(
             idx, name, result, err = _query_one(0, names[0])
             fetched[idx] = (name, result, err)
 
-        for idx in range(len(names)):
-            name, result, err = fetched[idx]
-            if err is not None or result is None:
-                by_source[name] = {"count": 0, "error": err or "search failed"}
-                continue
-            ledger.add_result(result, source=name)
-            by_source[name] = {"count": len(result.get("results") or [])}
-        if path is not None:
-            ledger.save(path)
+        with _LEDGER_LOCK:
+            ledger = LiteratureLedger(path)
+            for idx in range(len(names)):
+                name, result, err = fetched[idx]
+                if err is not None or result is None:
+                    by_source[name] = {"count": 0, "error": err or "search failed"}
+                    continue
+                ledger.add_result(result, source=name)
+                by_source[name] = {"count": len(result.get("results") or [])}
+            if path is not None:
+                ledger.save(path)
         _json(
             handler,
             {
@@ -268,7 +285,7 @@ def handle(
                 "records": ledger.to_dicts(),
                 "bibtex": ledger.export_bibtex(),
                 "ris": ledger.export_ris(),
-                "ledger_path": str(path) if path is not None else None,
+                "ledger_path": f"{_LEDGER_DIR}/{path.name}" if path is not None else None,
             },
         )
         return True

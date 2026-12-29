@@ -8,7 +8,7 @@ import threading
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-from .crossref_retraction import bibtex_from_record, normalize_doi
+from .crossref_retraction import bibtex_from_record, bibtex_key, normalize_doi
 
 __all__ = ["LiteratureLedger", "first_author", "normalized_title"]
 
@@ -75,6 +75,22 @@ class LiteratureLedger:
         if not title:
             return ""
         return f"t:{title}|{author}|{year}"
+
+    @staticmethod
+    def _different_works(
+        key: str, existing: Mapping[str, Any], incoming: Mapping[str, Any]
+    ) -> bool:
+        """Two works that only share a title such as "Correction".
+
+        With an author the same title is the same work, for example a preprint
+        and its journal version. Without one, different identifiers decide.
+        """
+        if not key.startswith("t:") or first_author(incoming):
+            return False
+        return any(
+            existing.get(name) and incoming.get(name) and existing[name] != incoming[name]
+            for name in ("doi", "pmid")
+        )
 
     @staticmethod
     def _keys(record: Mapping[str, Any]) -> list[str]:
@@ -173,7 +189,9 @@ class LiteratureLedger:
         with self._lock:
             found: int | None = None
             for key in self._keys(normalized):
-                if key in self._index:
+                if key in self._index and not self._different_works(
+                    key, self._entries[self._index[key]], normalized
+                ):
                     found = self._index[key]
                     break
             if found is None:
@@ -233,7 +251,16 @@ class LiteratureLedger:
     # --- exports ---------------------------------------------------------
     def export_bibtex(self) -> str:
         with self._lock:
-            entries = [bibtex_from_record(entry) for entry in self._entries]
+            entries = []
+            used: set[str] = set()
+            for entry in self._entries:
+                key = wanted = bibtex_key(entry)
+                number = 1
+                while key in used:  # BibTeX drops an entry whose key it knows
+                    number += 1
+                    key = f"{wanted}-{number}"
+                used.add(key)
+                entries.append(bibtex_from_record(entry, key=key))
         return "\n".join(entry.rstrip("\n") for entry in entries if entry) + ("\n" if entries else "")
 
     def export_ris(self) -> str:

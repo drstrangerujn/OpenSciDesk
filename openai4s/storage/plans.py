@@ -245,17 +245,19 @@ class PlanRepository:
         note: str | None = None,
     ) -> dict | None:
         """Preserve the existing read/merge/write status update semantics."""
-        plan = self.get(plan_id)
-        if not plan:
-            return None
-        step_status = dict(plan.get("step_status") or {})
-        step_status[step_id] = {
-            "status": status,
-            "note": note,
-            "updated_at": self._clock_ms(),
-        }
-        self.update(plan_id, step_status=step_status)
-        return self.get(plan_id)
+        # One step's status must not undo another's that was set meanwhile.
+        with self._lock:
+            plan = self.get(plan_id)
+            if not plan:
+                return None
+            step_status = dict(plan.get("step_status") or {})
+            step_status[step_id] = {
+                "status": status,
+                "note": note,
+                "updated_at": self._clock_ms(),
+            }
+            self.update(plan_id, step_status=step_status)
+            return self.get(plan_id)
 
     def delete_for_frame(self, frame_id: str) -> None:
         self._execute("DELETE FROM plans WHERE frame_id=?", (frame_id,))

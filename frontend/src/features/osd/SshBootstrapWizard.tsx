@@ -1,8 +1,9 @@
-import { useId, useState } from "preact/hooks";
+import { useEffect, useId, useRef, useState } from "preact/hooks";
 import { LANG, languageRevision } from "../../i18n/runtime";
 import type { Lang } from "../../i18n/runtime";
 
-export type MirrorId = "tsinghua" | "ustc" | "official";
+/** An id from the server's mirror list. */
+export type MirrorId = string;
 
 export interface SshDeployInput {
   alias: string;
@@ -70,8 +71,8 @@ export interface EnvPreset {
   r_packages: string[];
   python_version: string;
   self_test_python?: string;
-  mirror?: MirrorId | string;
-  mirror_id?: MirrorId | string;
+  mirror?: MirrorId;
+  mirror_id?: MirrorId;
   pypi_index_url?: string;
   pypi_url?: string;
   pypi?: string;
@@ -83,16 +84,57 @@ export interface EnvPreset {
   [key: string]: unknown;
 }
 
+export interface EnvMirror {
+  id: MirrorId;
+  title_zh: string;
+  title_en: string;
+  pypi_index_url: string;
+  cran_url: string;
+}
+
+/** What the server can plan: ``openscidesk/compute/mirror_presets.py`` owns both lists. */
+export interface EnvCatalog {
+  presets: EnvPreset[];
+  mirrors: EnvMirror[];
+}
+
 export interface SshBootstrapWizardProps {
   onDeploy: (input: SshDeployInput) => SshDeployResult | Promise<SshDeployResult>;
   onProbe: (alias: string) => RemoteEnvProbe | Promise<RemoteEnvProbe>;
-  presets?: EnvPreset[];
+  loadCatalog: () => Promise<EnvCatalog>;
   onInstallPreset: (
     presetId: string,
     mirror: MirrorId,
     includeR: boolean,
   ) => unknown | Promise<unknown>;
   lang?: Lang;
+}
+
+interface PlanStep {
+  title_zh: string;
+  title_en: string;
+  command: string;
+}
+
+function shellWord(word: string): string {
+  return /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replace(/'/g, `'"'"'`)}'`;
+}
+
+/** The steps of ``build_preset_install_plan`` as commands for a POSIX shell. */
+export function planSteps(result: unknown): PlanStep[] {
+  const steps = (result as { steps?: unknown } | null | undefined)?.steps;
+  if (!Array.isArray(steps)) return [];
+  return steps.flatMap((step) => {
+    if (!step || !Array.isArray(step.argv) || step.argv.length === 0) return [];
+    const env = Object.entries(step.env ?? {}).map(
+      ([key, value]) => `${key}=${shellWord(String(value))}`,
+    );
+    return [{
+      title_zh: String(step.title_zh ?? ""),
+      title_en: String(step.title_en ?? ""),
+      command: [...env, ...step.argv.map((word: unknown) => shellWord(String(word)))].join(" "),
+    }];
+  });
 }
 
 type SshFieldName = "alias" | "hostname" | "port" | "user" | "proxy_jump" | "password";
@@ -131,106 +173,6 @@ const ALIAS_PATTERN = "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$";
 const HOST_PATTERN = "^[A-Za-z0-9][A-Za-z0-9._:-]{0,253}$";
 const USER_PATTERN = "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$";
 const JUMP_PATTERN = "^[A-Za-z0-9_][A-Za-z0-9_.@:-]{0,127}$";
-
-const MIRRORS: Array<{
-  id: MirrorId;
-  zh: string;
-  en: string;
-  pypi: string;
-  cran: string;
-}> = [
-  {
-    id: "tsinghua",
-    zh: "清华大学镜像（Tsinghua）",
-    en: "Tsinghua Mirror",
-    pypi: "https://pypi.tuna.tsinghua.edu.cn/simple",
-    cran: "https://mirrors.tuna.tsinghua.edu.cn/CRAN/",
-  },
-  {
-    id: "ustc",
-    zh: "中科大镜像（USTC）",
-    en: "USTC Mirror",
-    pypi: "https://mirrors.ustc.edu.cn/pypi/simple",
-    cran: "https://mirrors.ustc.edu.cn/CRAN/",
-  },
-  {
-    id: "official",
-    zh: "官方源（Official）",
-    en: "Official Upstream",
-    pypi: "https://pypi.org/simple",
-    cran: "https://cloud.r-project.org/",
-  },
-];
-
-const DEFAULT_PRESETS: EnvPreset[] = [
-  {
-    id: "clinical_stats",
-    title_zh: "临床统计与论文绘图",
-    title_en: "Clinical Statistics & Publication Plotting",
-    description_zh:
-      "临床研究常用的统计分析、生存分析、Excel/Word 处理与出版级绘图环境。",
-    description_en:
-      "Statistical analysis, survival modeling, Excel/Word handling, and publication-quality plotting for clinical research.",
-    estimated_disk_gb: 3.0,
-    python_packages: [
-      "numpy",
-      "pandas",
-      "scipy",
-      "statsmodels",
-      "lifelines",
-      "matplotlib",
-      "seaborn",
-      "openpyxl",
-      "python-docx",
-    ],
-    r_packages: ["survival", "ggplot2", "tableone", "dplyr"],
-    python_version: "3.11",
-  },
-  {
-    id: "single_cell_omics",
-    title_zh: "单细胞与多组学分析",
-    title_en: "Single-Cell & Multi-Omics Analysis",
-    description_zh:
-      "单细胞转录组、AnnData、聚类降维与 Seurat/DESeq2 等组学分析环境。",
-    description_en:
-      "Single-cell transcriptomics, AnnData, clustering/embedding, and Seurat/DESeq2 multi-omics analysis.",
-    estimated_disk_gb: 6.0,
-    python_packages: [
-      "numpy",
-      "pandas",
-      "scipy",
-      "scanpy",
-      "anndata",
-      "matplotlib",
-      "seaborn",
-      "leidenalg",
-      "umap-learn",
-    ],
-    r_packages: ["Seurat", "DESeq2", "ggplot2", "dplyr"],
-    python_version: "3.11",
-  },
-  {
-    id: "writing_lit_review",
-    title_zh: "学术写作与文献综述",
-    title_en: "Academic Writing & Literature Review",
-    description_zh:
-      "Word/PDF 文档处理、表格、网页请求与解析、文献整理与基础绘图环境。",
-    description_en:
-      "Word/PDF processing, spreadsheets, web requests/parsing, and basic plotting for academic writing and literature review.",
-    estimated_disk_gb: 1.5,
-    python_packages: [
-      "python-docx",
-      "pypdf",
-      "openpyxl",
-      "requests",
-      "beautifulsoup4",
-      "lxml",
-      "matplotlib",
-    ],
-    r_packages: ["ggplot2"],
-    python_version: "3.11",
-  },
-];
 
 const ZH = {
   wizardLabel: "远程与本地环境向导",
@@ -295,7 +237,7 @@ const ZH = {
   probeEnvs: "Conda / 虚拟环境",
   probePythonExe: "Python 路径",
   localIntro:
-    "一键选择常用的 Python / R 科研环境预设，自动通过所选镜像源创建环境并安装依赖。",
+    "选择常用的 Python / R 科研环境预设，生成从所选镜像创建环境并安装软件包的命令。",
   mirrorLabel: "镜像源",
   mirrorHint: "当前镜像源：",
   presetsLabel: "环境预设",
@@ -303,10 +245,14 @@ const ZH = {
   pythonLabel: "Python",
   rLabel: "R 包",
   includeRLabel: "同时安装 R 依赖包",
-  installButton: "安装所选环境预设",
-  installing: "正在安装…",
-  installDone: "已开始安装所选环境预设。",
-  installFailed: "安装环境预设失败，请检查后重试。",
+  planButton: "生成所选环境预设的安装命令",
+  planning: "正在生成安装命令…",
+  planReady: "安装命令已生成，尚未安装任何内容。请在终端中按顺序运行以下命令。",
+  planFailed: "无法生成安装命令。请查看详细信息后重试。",
+  catalogLoading: "正在加载环境预设与镜像列表…",
+  catalogFailed: "加载环境预设与镜像列表失败，请稍后重试。",
+  catalogRetry: "重试",
+  planTitle: "安装命令",
   none: "未检测到",
   redacted: "[已隐藏]",
 };
@@ -379,7 +325,7 @@ const EN: Copy = {
   probeEnvs: "Conda / virtual environments",
   probePythonExe: "Python path",
   localIntro:
-    "Pick a common Python / R research environment preset to create the environment and install its packages from the selected mirror.",
+    "Pick a common Python / R research environment preset to get the commands that create the environment and install its packages from the selected mirror.",
   mirrorLabel: "Mirror",
   mirrorHint: "Active mirror:",
   presetsLabel: "Environment presets",
@@ -387,10 +333,15 @@ const EN: Copy = {
   pythonLabel: "Python",
   rLabel: "R packages",
   includeRLabel: "Also install R packages",
-  installButton: "Install selected environment preset",
-  installing: "Installing…",
-  installDone: "Installation started for the selected environment preset.",
-  installFailed: "Could not install the environment preset. Check the details and try again.",
+  planButton: "Show install commands for the selected preset",
+  planning: "Preparing install commands…",
+  planReady:
+    "The install commands are ready. Nothing has been installed yet: run them in a terminal, in this order.",
+  planFailed: "Could not prepare the install commands. Check the details and try again.",
+  catalogLoading: "Loading environments and mirrors…",
+  catalogFailed: "Could not load the environments. Please try again.",
+  catalogRetry: "Retry",
+  planTitle: "Install commands",
   none: "Not detected",
   redacted: "[hidden]",
 };
@@ -593,7 +544,7 @@ function ProbeResult({ probe, copy }: { probe: RemoteEnvProbe; copy: Copy }) {
 export function SshBootstrapWizard({
   onDeploy,
   onProbe,
-  presets,
+  loadCatalog,
   onInstallPreset,
   lang,
 }: SshBootstrapWizardProps) {
@@ -616,19 +567,62 @@ export function SshBootstrapWizard({
   const [probeResult, setProbeResult] = useState<RemoteEnvProbe | null>(null);
   const [probeError, setProbeError] = useState("");
 
-  const [mirror, setMirror] = useState<MirrorId>("tsinghua");
+  const [mirror, setMirror] = useState<MirrorId>("");
+  const [catalog, setCatalog] = useState<EnvCatalog | null>(null);
+  const [catalogError, setCatalogError] = useState("");
+  const [catalogAttempt, setCatalogAttempt] = useState(0);
+  const loadCatalogRef = useRef(loadCatalog);
+  loadCatalogRef.current = loadCatalog;
   const [selectedPresetId, setSelectedPresetId] = useState("");
   const [includeR, setIncludeR] = useState(false);
   const [installing, setInstalling] = useState(false);
-  const [installDone, setInstallDone] = useState("");
+  const planRequest = useRef(0);
+  const [plan, setPlan] = useState<PlanStep[] | null>(null);
   const [installError, setInstallError] = useState("");
 
   const errors = validateDraft(draft, copy);
-  const availablePresets = presets && presets.length > 0 ? presets : DEFAULT_PRESETS;
+  const availablePresets = catalog?.presets ?? [];
   const selectedPreset =
     availablePresets.find((preset) => preset.id === selectedPresetId) ??
     availablePresets[0];
-  const mirrorMeta = MIRRORS.find((item) => item.id === mirror) ?? MIRRORS[0]!;
+  const mirrors = catalog?.mirrors ?? [];
+  const mirrorMeta = mirrors.find((item) => item.id === mirror) ?? mirrors[0];
+
+  const needsCatalog = tab === "local" && catalog === null;
+  useEffect(() => {
+    if (!needsCatalog) return;
+    let active = true;
+    setCatalogError("");
+    void Promise.resolve()
+      .then(() => loadCatalogRef.current())
+      .then(
+        (next) => {
+          if (!active) return;
+          if (next?.presets?.length && next?.mirrors?.length) setCatalog(next);
+          else setCatalogError(copy.catalogFailed);
+        },
+        (error: unknown) => {
+          if (active) setCatalogError(errorText(error, copy.catalogFailed));
+        },
+      );
+    return () => {
+      active = false;
+    };
+  }, [needsCatalog, catalogAttempt]);
+
+  /** Arrow keys, Home and End move between the two tabs, as in any tab list. */
+  function handleTabKey(event: KeyboardEvent) {
+    const next = {
+      ArrowRight: tab === "ssh" ? "local" : "ssh",
+      ArrowLeft: tab === "ssh" ? "local" : "ssh",
+      Home: "ssh",
+      End: "local",
+    }[event.key] as "ssh" | "local" | undefined;
+    if (!next) return;
+    event.preventDefault();
+    setTab(next);
+    document.getElementById(next === "ssh" ? tabSshId : tabLocalId)?.focus();
+  }
 
   function updateField(name: SshFieldName, value: string) {
     setDraft((previous) => ({ ...previous, [name]: value }));
@@ -704,13 +698,23 @@ export function SshBootstrapWizard({
     }
   }
 
+  /** A plan is only valid for the preset, mirror and R choice it was made for. */
+  function discardPlan() {
+    planRequest.current += 1;
+    setPlan(null);
+    setInstallError("");
+    setInstalling(false);
+  }
+
   async function handleInstall() {
-    if (installing || !selectedPreset) return;
+    if (installing || !selectedPreset || !mirrorMeta) return;
+    const request = ++planRequest.current;
     setInstalling(true);
     setInstallError("");
-    setInstallDone("");
+    setPlan(null);
     try {
-      const result = await onInstallPreset(selectedPreset.id, mirror, includeR);
+      const result = await onInstallPreset(selectedPreset.id, mirrorMeta.id, includeR);
+      if (request !== planRequest.current) return;
       if (
         result &&
         typeof result === "object" &&
@@ -719,15 +723,16 @@ export function SshBootstrapWizard({
       ) {
         const detail = (result as { error?: unknown }).error;
         setInstallError(
-          typeof detail === "string" && detail.trim() ? detail.trim() : copy.installFailed,
+          typeof detail === "string" && detail.trim() ? detail.trim() : copy.planFailed,
         );
       } else {
-        setInstallDone(copy.installDone);
+        setPlan(planSteps(result));
       }
     } catch (error) {
-      setInstallError(errorText(error, copy.installFailed));
+      if (request !== planRequest.current) return;
+      setInstallError(errorText(error, copy.planFailed));
     } finally {
-      setInstalling(false);
+      if (request === planRequest.current) setInstalling(false);
     }
   }
 
@@ -746,13 +751,14 @@ export function SshBootstrapWizard({
 
   return (
     <section class="osd osd-section osd-ssh-bootstrap" aria-label={copy.wizardLabel}>
-      <div class="osd-host-tabs" role="tablist" aria-label={copy.tabsLabel}>
+      <div class="osd-host-tabs" role="tablist" aria-label={copy.tabsLabel} onKeyDown={handleTabKey}>
         <button
           type="button"
           role="tab"
           id={tabSshId}
           aria-selected={tab === "ssh"}
-          aria-controls={panelSshId}
+          aria-controls={tab === "ssh" ? panelSshId : undefined}
+          tabIndex={tab === "ssh" ? 0 : -1}
           onClick={() => setTab("ssh")}
         >
           {copy.tabSsh}
@@ -762,7 +768,8 @@ export function SshBootstrapWizard({
           role="tab"
           id={tabLocalId}
           aria-selected={tab === "local"}
-          aria-controls={panelLocalId}
+          aria-controls={tab === "local" ? panelLocalId : undefined}
+          tabIndex={tab === "local" ? 0 : -1}
           onClick={() => setTab("local")}
         >
           {copy.tabLocal}
@@ -896,31 +903,49 @@ export function SshBootstrapWizard({
           <p class="osd-info-note" role="note">
             {copy.localIntro}
           </p>
+          {!catalog && (
+            <p
+              class={catalogError ? "osd-warning" : "osd-muted"}
+              role={catalogError ? "alert" : "status"}
+            >
+              {catalogError || copy.catalogLoading}{" "}
+              {catalogError && (
+                <button type="button" onClick={() => setCatalogAttempt((value) => value + 1)}>
+                  {copy.catalogRetry}
+                </button>
+              )}
+            </p>
+          )}
           <div class="osd-field">
             <span id={`osd-mirror-label-${uid}`} class="osd-field-hint">
               {copy.mirrorLabel}
             </span>
             <div
               class="osd-segments"
-              role="radiogroup"
+              role="group"
               aria-labelledby={`osd-mirror-label-${uid}`}
             >
-              {MIRRORS.map((item) => (
+              {mirrors.map((item) => (
                 <button
                   key={item.id}
                   type="button"
                   data-mirror={item.id}
-                  aria-pressed={mirror === item.id}
-                  onClick={() => setMirror(item.id)}
+                  aria-pressed={mirrorMeta?.id === item.id}
+                  onClick={() => {
+                    setMirror(item.id);
+                    discardPlan();
+                  }}
                 >
-                  {resolvedLang === "en" ? item.en : item.zh}
+                  {resolvedLang === "en" ? item.title_en : item.title_zh}
                 </button>
               ))}
             </div>
-            <span class="osd-muted">
-              {copy.mirrorHint} PyPI <code>{mirrorMeta.pypi}</code> · CRAN{" "}
-              <code>{mirrorMeta.cran}</code>
-            </span>
+            {mirrorMeta && (
+              <span class="osd-muted">
+                {copy.mirrorHint} PyPI <code>{mirrorMeta.pypi_index_url}</code> · CRAN{" "}
+                <code>{mirrorMeta.cran_url}</code>
+              </span>
+            )}
           </div>
 
           <div class="osd-field">
@@ -944,7 +969,10 @@ export function SshBootstrapWizard({
                     class="osd-host-card"
                     data-preset-id={preset.id}
                     aria-pressed={selected}
-                    onClick={() => setSelectedPresetId(preset.id)}
+                    onClick={() => {
+                      setSelectedPresetId(preset.id);
+                      discardPlan();
+                    }}
                   >
                     <strong>{title}</strong>
                     <span class="osd-muted">{description}</span>
@@ -967,9 +995,10 @@ export function SshBootstrapWizard({
               type="checkbox"
               checked={includeR}
               aria-invalid="false"
-              onChange={(event) =>
-                setIncludeR((event.currentTarget as HTMLInputElement).checked)
-              }
+              onChange={(event) => {
+                setIncludeR((event.currentTarget as HTMLInputElement).checked);
+                discardPlan();
+              }}
             />
             <span>{copy.includeRLabel}</span>
           </label>
@@ -981,14 +1010,24 @@ export function SshBootstrapWizard({
               onClick={() => void handleInstall()}
               disabled={installing || !selectedPreset}
             >
-              {installing ? copy.installing : copy.installButton}
+              {installing ? copy.planning : copy.planButton}
             </button>
           </div>
 
-          {installDone && (
-            <p class="osd-muted" role="status">
-              {installDone}
-            </p>
+          {plan && (
+            <div class="osd-card">
+              <p role="status">{copy.planReady}</p>
+              <ol aria-label={copy.planTitle}>
+                {plan.map((step, index) => (
+                  <li key={index}>
+                    {resolvedLang === "en" ? step.title_en : step.title_zh}
+                    <pre class="osd-data">
+                      <code>{step.command}</code>
+                    </pre>
+                  </li>
+                ))}
+              </ol>
+            </div>
           )}
           {installError && (
             <p class="osd-warning" role="alert">

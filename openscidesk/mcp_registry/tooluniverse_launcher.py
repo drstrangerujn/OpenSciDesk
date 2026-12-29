@@ -5,7 +5,7 @@ desktop bundles:
   1. Isolated managed venv under ``<data_dir>/mcp-runtimes/tooluniverse``.
   2. Existing ``tooluniverse-smcp-stdio`` or ``tooluniverse`` on ``PATH``
      (extended with common user bin directories).
-  3. ``uvx --from tooluniverse tooluniverse-smcp-stdio --compact-mode``.
+  3. ``uvx --from tooluniverse==<pinned> tooluniverse-smcp-stdio --compact-mode``.
 
 Stdout is reserved strictly for JSON-RPC frames; all diagnostics go to stderr.
 """
@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Mapping
 
 __all__ = [
+    "TOOLUNIVERSE_REQUIREMENT",
     "extended_path",
     "managed_runtime_dir",
     "managed_venv_python",
@@ -34,6 +35,11 @@ _MANAGED_REL = Path("mcp-runtimes") / "tooluniverse"
 _WORKSPACE_REL = Path("tooluniverse")
 _STDIO_BIN = "tooluniverse-smcp-stdio"
 _DEFAULT_BIN = "tooluniverse"
+
+#: The release OpenSciDesk downloads. Without a version every start could fetch
+#: and run whatever was uploaded last. To move it, install the new release and
+#: check that ``tooluniverse-smcp-stdio --compact-mode`` lists its tools.
+TOOLUNIVERSE_REQUIREMENT = "tooluniverse==1.6.4"
 
 
 def _is_windows() -> bool:
@@ -152,7 +158,7 @@ def resolve_tooluniverse_command(
     uvx = _which("uvx", search_path)
     if uvx:
         return (
-            [uvx, "--from", "tooluniverse", _STDIO_BIN, "--compact-mode"],
+            [uvx, "--from", TOOLUNIVERSE_REQUIREMENT, _STDIO_BIN, "--compact-mode"],
             "uvx",
             extra_env,
             cwd,
@@ -183,7 +189,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(
             "ToolUniverse runtime is not installed.\n"
             "Install it from OpenSciDesk Settings -> Connectors -> ToolUniverse, "
-            "or run: uv pip install tooluniverse (or install uv for uvx).\n"
+            f"or run: uv pip install {TOOLUNIVERSE_REQUIREMENT} (or install uv for uvx).\n"
         )
         return 2
 

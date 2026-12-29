@@ -6,14 +6,17 @@ import csv
 import gzip
 import io
 import math
+import os
 import re
 import statistics
 from collections import defaultdict
+from datetime import datetime, timedelta
 from pathlib import Path
 from xml.parsers import expat
 from zipfile import _ECD_ENTRIES_TOTAL, _ECD_SIZE, ZipFile, _EndRecData
 
 from openai4s.server import artifact_workbench as wb
+from openai4s.server.preview_engine import file_identity
 
 from .budget import bounded_payload
 
@@ -44,10 +47,11 @@ def _stat_source_key(path) -> tuple[str, int, int] | None:
     """
 
     try:
-        st = Path(path).stat()
+        with open(path, "rb") as handle:
+            device = os.fstat(handle.fileno()).st_dev
+            return file_identity("pstat:%x" % device, handle)
     except OSError:
         return None
-    return ("pstat:%x:%x" % (st.st_dev, st.st_ino), int(st.st_mtime_ns), int(st.st_size))
 
 
 def _entry_size(entry) -> int:
@@ -118,6 +122,34 @@ def checked_zip(stream, max_entries):
     return ZipFile(stream)
 
 
+def _xls_value(xlrd, cell, datemode):
+    """The cell as the XLSX reader gives it.
+
+    XLS keeps dates, booleans and errors as plain numbers next to a cell type.
+    Without the type, a date reads 45356.0 and #N/A reads 42.
+    """
+    value = cell.value
+    if cell.ctype == xlrd.XL_CELL_ERROR:
+        return xlrd.error_text_from_code.get(value, "#ERROR!")
+    if cell.ctype == xlrd.XL_CELL_BOOLEAN:
+        return bool(value)
+    # Excel's last day, 9999-12-31, is number 2958465.
+    if cell.ctype == xlrd.XL_CELL_DATE and 0 <= value < 2_958_466:
+        elapsed = timedelta(milliseconds=round(value * 86_400_000))
+        if elapsed < timedelta(days=1):
+            return (datetime.min + elapsed).time()
+        # The first days of the calendar are durations such as 36:00, not
+        # dates in January 1900.
+        if elapsed < timedelta(days=60):
+            return elapsed
+        start = datetime(1904, 1, 1) if datemode else datetime(1899, 12, 30)
+        # The 1904 calendar can pass the last year that datetime knows.
+        return start + elapsed if elapsed <= datetime.max - start else value
+    if isinstance(value, float) and value.is_integer() and abs(value) < 1e15:
+        return int(value)
+    return value
+
+
 def _workbook(path, name, selection):
     raw = wb._bounded_snapshot_bytes(path)
     if name.endswith(".xls"):
@@ -134,7 +166,10 @@ def _workbook(path, name, selection):
             sheet = book.sheet_by_index(index)
             if sheet.ncols > wb.MAX_WORKBENCH_TABLE_COLUMNS:
                 raise _bad("worksheet is too wide", 413)
-            rows, full = _sample(sheet.row_values(i) for i in range(sheet.nrows))
+            rows, full = _sample(
+                [_xls_value(xlrd, cell, book.datemode) for cell in sheet.row(i)]
+                for i in range(sheet.nrows)
+            )
             return names, index, rows, full, max(0, sheet.nrows - 1)
         finally:
             book.release_resources()

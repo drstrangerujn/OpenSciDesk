@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { LANG } from "../../i18n/runtime";
+import { isAdminOnly } from "./ui";
 
 export type DoctorStatus = "green" | "yellow" | "red";
 
@@ -120,6 +121,7 @@ export function EnvDoctorBar({ report, loadReport, onAction, lang }: EnvDoctorBa
   const [localReport, setLocalReport] = useState<DoctorReport | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [adminOnly, setAdminOnly] = useState(false);
   const [openId, setOpenId] = useState<string | null>(null);
   const aliveRef = useRef(true);
   const requestRef = useRef(0);
@@ -139,9 +141,10 @@ export function EnvDoctorBar({ report, loadReport, onAction, lang }: EnvDoctorBa
     try {
       const next = await loadReport();
       if (aliveRef.current && seq === requestRef.current && next) setLocalReport(next);
-    } catch {
+    } catch (cause) {
       if (aliveRef.current && seq === requestRef.current) {
-        setError(
+        if (isAdminOnly(cause)) setAdminOnly(true);
+        else setError(
           pick(
             activeLang,
             "无法读取环境状态，请稍后重试。",
@@ -193,14 +196,16 @@ export function EnvDoctorBar({ report, loadReport, onAction, lang }: EnvDoctorBa
             {pick(activeLang, overallMeta.zh, overallMeta.en)}
           </span>
         )}
-        <button
-          type="button"
-          class="osd-doctor-refresh"
-          disabled={busy}
-          onClick={() => void refresh()}
-        >
-          {busy ? pick(activeLang, "检查中…", "Checking…") : pick(activeLang, "刷新", "Refresh")}
-        </button>
+        {!adminOnly && (
+          <button
+            type="button"
+            class="osd-doctor-refresh"
+            disabled={busy}
+            onClick={() => void refresh()}
+          >
+            {busy ? pick(activeLang, "检查中…", "Checking…") : pick(activeLang, "刷新", "Refresh")}
+          </button>
+        )}
       </div>
 
       {busy && !data && (
@@ -213,7 +218,16 @@ export function EnvDoctorBar({ report, loadReport, onAction, lang }: EnvDoctorBa
           {error}
         </p>
       )}
-      {!data && !busy && !error && (
+      {adminOnly && (
+        <p class="osd-muted" role="status">
+          {pick(
+            activeLang,
+            "诊断仅对管理员开放。",
+            "The environment check is available to the administrator only.",
+          )}
+        </p>
+      )}
+      {!data && !busy && !error && !adminOnly && (
         <p class="osd-muted">{pick(activeLang, "暂无环境检查结果。", "No environment check result yet.")}</p>
       )}
 
@@ -237,8 +251,7 @@ export function EnvDoctorBar({ report, loadReport, onAction, lang }: EnvDoctorBa
                   data-light={light.id}
                   data-status={light.status}
                   aria-expanded={isOpen}
-                  aria-pressed={isOpen}
-                  aria-controls={detailId}
+                  aria-controls={isOpen ? detailId : undefined}
                   onClick={() => setOpenId(isOpen ? null : light.id)}
                 >
                   <span class="osd-doctor-icon" aria-hidden="true">

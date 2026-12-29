@@ -689,7 +689,7 @@ describe("revert preview", () => {
 
   it("survives a workbench refresh while the branch head has not moved", async () => {
     previewed();
-    stubApi((path) => (path === "/frames/frame-r/branches" ? branches("cp-head") : undefined));
+    stubApi((path) => (path === "/frames/frame-r/branches?view=summary" ? branches("cp-head") : undefined));
     await loadWorkbenchState("frame-r", true);
     expect(S.branchState.revert_preview).toEqual(preview);
     expect(revertButton()).not.toBeNull();
@@ -704,7 +704,7 @@ describe("revert preview", () => {
 
   it("is dropped once the head moved, because its diff no longer describes the branch", async () => {
     previewed();
-    stubApi((path) => (path === "/frames/frame-r/branches" ? branches("cp-next") : undefined));
+    stubApi((path) => (path === "/frames/frame-r/branches?view=summary" ? branches("cp-next") : undefined));
     await loadWorkbenchState("frame-r", true);
     expect(S.branchState.revert_preview).toBeNull();
     expect(revertButton()).toBeNull();
@@ -721,7 +721,7 @@ describe("notebook-driven workbench refresh", () => {
     // notebook_cell_finished / kernel_status call the notebook's scheduler.
     notebookScheduleWorkbenchRefresh(0);
     await vi.advanceTimersByTimeAsync(5);
-    expect(calls.map((call) => call.path)).toContain("/frames/frame-w/branches");
+    expect(calls.map((call) => call.path)).toContain("/frames/frame-w/branches?view=summary");
   });
 });
 
@@ -969,7 +969,7 @@ describe("workbench refresh", () => {
     const base = "/frames/" + frameId;
     const payloads: Record<string, unknown> = {
       [base + "/action-timeline?limit=500"]: { root_frame_id: frameId, branch_id: "main", groups },
-      [base + "/branches"]: { branch_id: "main", branches: [{ branch_id: "main", checkpoints: [] }] },
+      [base + "/branches?view=summary"]: { branch_id: "main", branches: [{ branch_id: "main", checkpoints: [] }] },
       [base + "/context"]: { token_count: 12, layers: [{ name: "system", token_count: 12 }] },
       [base + "/security"]: { sandbox: { state: "active", enforced: true } },
       [base + "/delegations"]: { children: [] },
@@ -1166,7 +1166,7 @@ describe("scheduled workbench refresh", () => {
     const reads = recordReads();
     onEvent({ type: "checkpoint_created", frame_id: "frame-q", checkpoint_id: "cp-9" });
     await vi.advanceTimersByTimeAsync(100);
-    expect(reads.paths.sort()).toEqual(["/frames/frame-q/branches", "/frames/frame-q/recovery/actions"]);
+    expect(reads.paths.sort()).toEqual(["/frames/frame-q/branches?view=summary", "/frames/frame-q/recovery/actions"]);
   });
 
   it("does not start a read while one is in flight, and reads what was asked for after it", async () => {

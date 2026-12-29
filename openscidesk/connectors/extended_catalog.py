@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import html
 import io
 import json
 import re
@@ -92,7 +93,7 @@ SOURCES = {
         "positionMatches.*.matches", "position", "posName|hgFindMatches", "https://genome.ucsc.edu/cgi-bin/hgTracks?db=hg38&position={id}"),
     "ncbi_gene": Source("NCBI Gene", "gene", "Gene symbol, accession or name",
         "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi",
-        {"db": "gene", "term": "{query}", "retmax": "{limit}", "retmode": "json"},
+        {"db": "gene", "term": "{query}", "retmax": "{limit}", "retmode": "json", "sort": "relevance"},
         "esearchresult.idlist", "", "", "https://www.ncbi.nlm.nih.gov/gene/{id}"),
     "ncbi_datasets": Source("NCBI Datasets", "genome_assembly", "Taxon name or taxonomy ID",
         "https://api.ncbi.nlm.nih.gov/datasets/v2/genome/taxon/{query}/dataset_report",
@@ -140,7 +141,7 @@ SOURCES = {
         "https://docs.icgc-argo.org/dictionary"),
     "hpa": Source("Human Protein Atlas", "gene", "Gene symbol or protein name",
         "https://www.proteinatlas.org/api/search_download.php",
-        {"search": "{query}", "format": "json", "columns": "g,eg,gd"},
+        {"search": "{query}", "format": "json", "columns": "g,eg,gd", "compress": "no"},
         "", "Ensembl", "Gene", "https://www.proteinatlas.org/{id}"),
     "interpro": Source("InterPro", "protein_family", "Protein family or domain keywords",
         "https://www.ebi.ac.uk/interpro/api/entry/interpro/", {"search": "{query}", "page_size": "{limit}"},
@@ -186,8 +187,8 @@ SOURCES = {
     "chebi": Source("ChEBI", "chemical_entity", "Chemical name or ChEBI identifier",
         "https://www.ebi.ac.uk/ols4/api/search", {"q": "{query}", "ontology": "chebi", "rows": "{limit}"},
         "response.docs", "obo_id", "label", "https://www.ebi.ac.uk/chebi/searchId.do?chebiId={id}"),
-    "figshare": Source("Figshare", "dataset", "Exact article ID or public repository metadata",
-        "https://api.figshare.com/v2/articles", {"page_size": "{limit}"},
+    "figshare": Source("Figshare", "dataset", "Article ID or dataset keywords",
+        "https://api.figshare.com/v2/articles", {},
         "", "id", "title", "https://figshare.com/articles/{id}", "url_public_html"),
     "dryad": Source("Dryad", "dataset", "Dataset keywords",
         "https://datadryad.org/api/v2/search", {"q": "{query}", "per_page": "{limit}"},
@@ -213,7 +214,6 @@ _LOCAL_FILTER = {
     "cellxgene",
     "cbioportal",
     "icgc_argo",
-    "figshare",
     "patentsview",
     "worldbank",
 }
@@ -319,8 +319,16 @@ def _search(
         if not isinstance(result, Mapping) or result.get("errors"):
             raise ConnectorError(f"{source.label} rejected the GraphQL query")
         return result
-    if ident == "figshare" and query.isdigit():
-        return request_json(f"{endpoint}/{quote(query, safe='')}", **options)
+    if ident == "figshare":
+        if query.isdigit():
+            return request_json(f"{endpoint}/{quote(query, safe='')}", **options)
+        options["headers"]["Content-Type"] = "application/json"
+        return request_json(
+            f"{endpoint}/search",
+            method="POST",
+            body=json.dumps({"search_for": query, "page_size": limit}),
+            **options,
+        )
     if ident == "worldbank" and re.fullmatch(
         r"[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)+", query
     ):
@@ -354,14 +362,37 @@ def _search(
             f"https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?{summary_params}",
             **options,
         )
+        if ident == "ncbi_gene":
+            query_norm = query.strip().casefold()
+            ranked: list[tuple[tuple[int, int, int], dict[str, Any]]] = []
+            for index, uid in enumerate(ids):
+                entry = _field(summary, f"result.{uid}")
+                symbol = _value(entry, "name")
+                species = _value(
+                    entry, "organism.scientificname|organism.commonname|organism"
+                )
+                taxid = _value(entry, "organism.taxid")
+                title = _value(entry, "description|title|name")
+                is_exact_symbol = bool(query_norm and symbol.casefold() == query_norm)
+                is_human = taxid == "9606" or species.casefold() == "homo sapiens"
+                ranked.append(
+                    (
+                        (0 if is_exact_symbol else 1, 0 if is_human else 1, index),
+                        {
+                            "id": uid,
+                            "title": title,
+                            "symbol": symbol,
+                            "species": species,
+                            "accession": _value(entry, "accession"),
+                        },
+                    )
+                )
+            ranked.sort(key=lambda item: item[0])
+            return [row for _rank, row in ranked]
         return [
             {
                 "id": uid,
-                "title": (
-                    _value(_field(summary, f"result.{uid}"), "description|title|name")
-                    if ident == "ncbi_gene"
-                    else _value(_field(summary, f"result.{uid}"), "title")
-                ),
+                "title": _value(_field(summary, f"result.{uid}"), "title"),
                 "accession": _value(_field(summary, f"result.{uid}"), "accession"),
             }
             for uid in ids
@@ -405,9 +436,15 @@ def search_extended(
         if not identifier or identifier in seen:
             continue
         title = _value(row, "title" if special else source.title_field) or identifier
+        if ident == "ucsc":
+            title = html.unescape(title)
+        if ident == "ncbi_gene":
+            species = _value(row, "species")
+            if species and species.casefold() not in title.casefold():
+                title = f"{title} ({species})"
         if ident == "patentsview" and "patentsview" not in title.casefold():
             continue
-        if ident in _LOCAL_FILTER and not (ident == "figshare" and query.isdigit()):
+        if ident in _LOCAL_FILTER:
             searchable = " ".join(
                 (identifier, title, _value(row, "description|sourceNote"))
             ).casefold()
@@ -437,15 +474,25 @@ def search_extended(
         supplied_url = _value(row, source.url_field) if source.url_field else ""
         if supplied_url and urlsplit(supplied_url).scheme in {"http", "https"}:
             record_url = supplied_url
-        records.append(
-            dict(
-                id=identifier,
-                title=title,
-                url=record_url,
-                type=source.kind,
-                source=ident,
-            )
+        record = dict(
+            id=identifier,
+            title=title,
+            url=record_url,
+            type=source.kind,
+            source=ident,
         )
+        if ident == "ucsc":
+            description = _value(row, "description")
+            if description:
+                record["description"] = html.unescape(description)
+        if ident == "ncbi_gene":
+            species = _value(row, "species")
+            if species:
+                record["species"] = species
+            symbol = _value(row, "symbol")
+            if symbol:
+                record["symbol"] = symbol
+        records.append(record)
         seen.add(identifier)
         if len(records) == limit:
             break

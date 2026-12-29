@@ -78,6 +78,14 @@ CREATE INDEX IF NOT EXISTS ix_delegation_attempts_child
 """
 
 
+# Child ids ("child-1-1") start over in every session, and attempts name their
+# session only through their request.
+_IN_SESSION = (
+    "request_id IN (SELECT request_id FROM delegation_requests "
+    "WHERE root_frame_id=?)"
+)
+
+
 class DelegationRequestConflict(RuntimeError):
     """Same durable key, different request digest — HTTP 409."""
 
@@ -325,11 +333,13 @@ class DelegationAttemptRepository:
         ).fetchone()
         return self._attempt_from(row) if row is not None else None
 
-    def attempt_for_child_locked(self, child_id: str) -> dict[str, Any] | None:
+    def attempt_for_child_locked(
+        self, *, root_frame_id: str, child_id: str
+    ) -> dict[str, Any] | None:
         row = self._connection.execute(
-            "SELECT * FROM delegation_attempts WHERE child_id=? "
+            f"SELECT * FROM delegation_attempts WHERE child_id=? AND {_IN_SESSION} "
             "ORDER BY attempt_no DESC LIMIT 1",
-            (child_id,),
+            (child_id, root_frame_id),
         ).fetchone()
         return self._attempt_from(row) if row is not None else None
 
@@ -338,6 +348,7 @@ class DelegationAttemptRepository:
         child_id: str,
         state: str,
         *,
+        root_frame_id: str,
         artifact_refs: Sequence[Mapping[str, Any]] | None = None,
     ) -> None:
         if state not in _ATTEMPT_STATES:
@@ -346,33 +357,38 @@ class DelegationAttemptRepository:
         if refs is not None:
             self._connection.execute(
                 "UPDATE delegation_attempts SET state=?,updated_at=?,"
-                "artifact_refs_json=? WHERE child_id=? AND state IN "
-                "('pending','running')",
-                (state, self._clock_ms(), refs, child_id),
+                f"artifact_refs_json=? WHERE child_id=? AND {_IN_SESSION} "
+                "AND state IN ('pending','running')",
+                (state, self._clock_ms(), refs, child_id, root_frame_id),
             )
             # Terminal reuse / late persist of refs on an already-terminal row.
             if state in {"done", "failed", "stopped"}:
                 self._connection.execute(
                     "UPDATE delegation_attempts SET artifact_refs_json=?,"
-                    "updated_at=? WHERE child_id=? AND artifact_refs_json IS NULL",
-                    (refs, self._clock_ms(), child_id),
+                    f"updated_at=? WHERE child_id=? AND {_IN_SESSION} "
+                    "AND artifact_refs_json IS NULL",
+                    (refs, self._clock_ms(), child_id, root_frame_id),
                 )
             return
         self._connection.execute(
             "UPDATE delegation_attempts SET state=?,updated_at=? "
-            "WHERE child_id=? AND state IN ('pending','running')",
-            (state, self._clock_ms(), child_id),
+            f"WHERE child_id=? AND {_IN_SESSION} "
+            "AND state IN ('pending','running')",
+            (state, self._clock_ms(), child_id, root_frame_id),
         )
 
-    def stop_live_attempts_locked(self, child_ids: Sequence[str]) -> None:
+    def stop_live_attempts_locked(
+        self, child_ids: Sequence[str], *, root_frame_id: str
+    ) -> None:
         ids = [str(item) for item in child_ids if item]
         if not ids:
             return
         marks = ",".join("?" for _ in ids)
         self._connection.execute(
             f"UPDATE delegation_attempts SET state='stopped',updated_at=? "
-            f"WHERE child_id IN ({marks}) AND state IN ('pending','running')",
-            (self._clock_ms(), *ids),
+            f"WHERE child_id IN ({marks}) AND {_IN_SESSION} "
+            "AND state IN ('pending','running')",
+            (self._clock_ms(), *ids, root_frame_id),
         )
 
     def project_for_child_locked(
@@ -381,7 +397,9 @@ class DelegationAttemptRepository:
         request = self.request_for_child_locked(
             root_frame_id=root_frame_id, child_id=child_id
         )
-        attempt = self.attempt_for_child_locked(child_id)
+        attempt = self.attempt_for_child_locked(
+            root_frame_id=root_frame_id, child_id=child_id
+        )
         return {
             "request_id": request["request_id"] if request else None,
             "attempt_id": attempt["attempt_id"] if attempt else None,

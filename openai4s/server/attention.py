@@ -30,6 +30,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -128,6 +129,7 @@ class AttentionService:
         execution_snapshot: ExecutionSnapshot,
         workspace_key: WorkspaceKey,
         candidates: Candidates | None = None,
+        at_work: Callable[[], "set[str]"] | None = None,
     ) -> None:
         self.store = store
         self.workbench = workbench
@@ -136,6 +138,7 @@ class AttentionService:
         self._execution_snapshot = execution_snapshot
         self._workspace_key = workspace_key
         self._candidates = candidates
+        self._at_work = at_work
 
     def list(
         self,
@@ -179,6 +182,9 @@ class AttentionService:
     def _visible_sessions(self, visible_to_user_id: str | None) -> list[dict]:
         """Newest-first roots the caller may see, capped by the scan budget.
 
+        Older sessions that wait for an approval, still work, or failed follow:
+        they need somebody however long ago they were created.
+
         Visibility is the browse query itself — INV-13 for a cross-session
         read. A handler-level frame guard cannot see this fan-out.
         """
@@ -200,7 +206,23 @@ class AttentionService:
             before = (int(last.get("created_at") or 0), str(last["frame_id"]))
             if len(batch) < want:
                 break
-        return out[:MAX_SCAN_SESSIONS]
+        if len(out) >= MAX_SCAN_SESSIONS:
+            known = {frame["frame_id"] for frame in out}
+            waiting = {
+                row["root_frame_id"]
+                for row in self.store.list_permission_requests(state="pending")
+            }
+            for roots in (waiting, self._at_work() if self._at_work else set()):
+                older = sorted(root for root in roots - known if root)
+                known.update(older)
+                out += self.store.browse_frames(
+                    project_id="all",
+                    roots_only=True,
+                    limit=MAX_SCAN_SESSIONS,
+                    visible_to_user_id=visible_to_user_id,
+                    frame_ids=older[:MAX_SCAN_SESSIONS],
+                )
+        return out
 
     def _candidates_for(self, sessions: list[dict]) -> Mapping[str, set[str]]:
         """Sessions worth reading, by source. Most have nothing waiting."""
@@ -651,6 +673,27 @@ def candidates_for(
     }
 
 
+def sessions_at_work(runner: Any) -> set[str]:
+    """Sessions that run, wait their turn, or stopped on a failure."""
+
+    found = runner.store.sessions_at_work(MAX_SCAN_SESSIONS // 4)
+    roots = set(found["sessions"])
+    roots |= {
+        root
+        for root, state in runner.executions.snapshots().items()
+        if state.get("owner") or state.get("queue")
+    }
+    ws_root = getattr(runner, "_ws_root", None)
+    if ws_root is not None:
+        # Only the main branch: another branch's folder is named by a hash.
+        roots |= {
+            os.path.basename(key)
+            for key in found["workspaces"]
+            if os.path.dirname(key) == str(ws_root)
+        }
+    return roots
+
+
 def service_for(runner: Any) -> AttentionService:
     domain = getattr(runner, "session_domain", None)
 
@@ -670,6 +713,7 @@ def service_for(runner: Any) -> AttentionService:
         execution_snapshot=runner.executions.snapshot,
         workspace_key=lambda frame_id: workspace_key_for(runner, frame_id),
         candidates=lambda frame_ids: candidates_for(runner, frame_ids),
+        at_work=lambda: sessions_at_work(runner),
     )
 
 

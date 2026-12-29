@@ -59,10 +59,11 @@ def test_extract_anthropic_usage_adds_cache_reads_to_total_input() -> None:
         "cache_creation_input_tokens": 400,
     }
     assert extract_token_counts(usage) == {
-        "input_tokens": 2000,
+        # 500 uncached + 1500 read + 400 written: the whole prompt.
+        "input_tokens": 2400,
         "cached_tokens": 1500,
         "output_tokens": 100,
-        "total_tokens": 2100,
+        "total_tokens": 2500,
     }
 
 
@@ -833,3 +834,183 @@ def test_route_unmatched_method_or_path_returns_false(tmp_path: Path) -> None:
         handler = _FakeHandler()
         assert handle(handler, method, rest, {}, cfg, None, None) is False
         assert handler.responses == []
+
+
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        # Gemini reports thinking outside candidatesTokenCount: 800+50+700=1550.
+        (
+            {
+                "promptTokenCount": 800,
+                "candidatesTokenCount": 50,
+                "thoughtsTokenCount": 700,
+                "totalTokenCount": 1550,
+            },
+            (800, 0, 750),
+        ),
+        # An OpenAI prompt_tokens already contains the relayed cache counters.
+        (
+            {
+                "prompt_tokens": 2000,
+                "completion_tokens": 50,
+                "cache_read_input_tokens": 1500,
+                "cache_creation_input_tokens": 300,
+            },
+            (2000, 1500, 50),
+        ),
+        # The shape openai4s.llm.normalize_usage hands to every meter.
+        (
+            {
+                "input_tokens": 2400,
+                "prompt_tokens": 2400,
+                "output_tokens": 100,
+                "completion_tokens": 100,
+                "cache_read": 1500,
+                "cache_write": 400,
+            },
+            (2400, 1500, 100),
+        ),
+    ],
+)
+def test_extract_counts_every_billed_token_once(usage, expected) -> None:
+    counts = extract_token_counts(usage)
+    assert (
+        counts["input_tokens"],
+        counts["cached_tokens"],
+        counts["output_tokens"],
+    ) == expected
+
+
+@pytest.mark.parametrize(
+    ("model", "input_rate", "output_rate"),
+    [
+        ("gpt-5-mini-2025-08-07", 0.25, 2.0),
+        ("gpt-5-nano", 0.05, 0.40),
+        ("gemini-2.5-flash-lite", 0.10, 0.40),
+        ("claude-opus-4-20250514", 15.0, 75.0),
+        ("claude-3-opus-20240229", 15.0, 75.0),
+        ("claude-opus-4-5-20251101", 5.0, 25.0),
+        ("anthropic/claude-opus-4.8", 5.0, 25.0),
+        ("claude-opus-5-6", 4.0, 20.0),
+        ("claude-sonnet-5-6", 2.0, 10.0),
+        ("claude-haiku-5-5", 0.10, 0.50),
+    ],
+)
+def test_each_model_uses_its_own_list_price(model, input_rate, output_rate) -> None:
+    assert estimate_cost_usd(model, 1_000_000, 0, 0) == pytest.approx(input_rate)
+    assert estimate_cost_usd(model, 0, 0, 1_000_000) == pytest.approx(output_rate)
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["gpt-5-pro", "gpt-5.2", "gpt-5.2-pro", "gemini-3-flash-preview", "claude-opus-7"],
+)
+def test_sibling_without_a_row_is_unpriced_until_the_user_prices_it(model) -> None:
+    assert estimate_cost_usd(model, 1_000_000, 0, 0) is None
+    custom = {model: {"input": 7.0, "cached_input": 1.0, "output": 9.0}}
+    assert estimate_cost_usd(
+        model, 1_000_000, 0, 0, custom_pricing=custom
+    ) == pytest.approx(7.0)
+
+
+def test_custom_family_row_still_overrides_the_versions_of_that_family() -> None:
+    custom = {
+        "claude-opus": {"input": 9.0, "cached_input": 1.0, "output": 9.0},
+        "gpt-4o": {"input": 8.0, "cached_input": 1.0, "output": 9.0},
+    }
+    assert estimate_cost_usd(
+        "claude-opus-5-6", 1_000_000, 0, 0, custom_pricing=custom
+    ) == pytest.approx(9.0)
+    assert estimate_cost_usd(
+        "gpt-4o-mini", 1_000_000, 0, 0, custom_pricing=custom
+    ) == pytest.approx(0.15)
+
+
+def test_out_of_range_numbers_do_not_break_the_ledger(tmp_path: Path) -> None:
+    with UsageTracker(tmp_path) as tracker:
+        event = tracker.record(session_id="s", input_tokens=2**70, output_tokens=2**70)
+        assert event["recorded"] is True
+        with pytest.raises(ValueError):
+            tracker.record(session_id="s", input_tokens=1, ts_ms=10**18)
+        with pytest.raises(ValueError):
+            tracker.aggregate_summary(now_ms=10**30)
+        assert tracker.session_summary("s")["event_count"] == 1
+
+
+class _SessionStore:
+    def __init__(self, data_dir: Path) -> None:
+        self.db_path = str(data_dir / "openai4s.db")
+
+    def resolve_frame_scope(self, frame_id: str) -> dict[str, str]:
+        return {"root_frame_id": frame_id, "project_id": "default"}
+
+
+@pytest.mark.parametrize("through_turn_ledger", [False, True])
+def test_a_real_reply_is_metered_with_its_model_cache_and_cost(
+    tmp_path: Path, through_turn_ledger: bool
+) -> None:
+    from openai4s.agent.ledger import RuntimeActionLedger
+    from openai4s.agent.models import ModelReply
+    from openai4s.config import LLMConfig
+    from openai4s.llm.client import chat
+    from openai4s.storage.governance import record_session_llm_usage
+
+    def post_json(*_args, **_kwargs):
+        return {
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {
+                "input_tokens": 100_000,
+                "output_tokens": 100_000,
+                "cache_read_input_tokens": 800_000,
+                "cache_creation_input_tokens": 100_000,
+            },
+        }
+
+    reply = chat(
+        [{"role": "user", "content": "hi"}],
+        LLMConfig(provider="claude", model="claude-opus-4-8", api_key="test"),
+        post_json=post_json,
+        post_sse=None,
+    )
+    usage = reply["usage"]
+    if through_turn_ledger:
+        usage = RuntimeActionLedger._canonical_usage(ModelReply.from_mapping(reply).usage)
+    record_session_llm_usage(_SessionStore(tmp_path), "session-1", usage)
+
+    with UsageTracker(tmp_path) as tracker:
+        summary = tracker.session_summary("session-1")
+    assert list(summary["by_model"]) == ["claude-opus-4-8"]
+    assert summary["cached_tokens"] == 800_000
+    # 200k * $5 + 800k * $0.50 + 100k * $25, per million.
+    assert summary["estimated_cost_usd"] == pytest.approx(1.0 + 0.4 + 2.5)
+    assert summary["unpriced_tokens"] == 0
+
+
+def test_a_local_model_is_not_billed_at_a_cloud_price(tmp_path: Path) -> None:
+    from openai4s.config import LLMConfig
+    from openai4s.llm.client import chat
+    from openai4s.storage.governance import record_session_llm_usage
+
+    def post_json(*_args, **_kwargs):
+        return {
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 10},
+        }
+
+    reply = chat(
+        [{"role": "user", "content": "hi"}],
+        LLMConfig(
+            provider="ollama",
+            model="deepseek-r1:8b",
+            base_url="http://localhost:11434/v1",
+        ),
+        post_json=post_json,
+        post_sse=None,
+    )
+    record_session_llm_usage(_SessionStore(tmp_path), "s", reply["usage"])
+    with UsageTracker(tmp_path) as tracker:
+        summary = tracker.session_summary("s")
+    assert list(summary["by_billing_mode"]) == ["local"]
+    assert summary["estimated_cost_usd"] is None

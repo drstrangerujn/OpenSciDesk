@@ -21,6 +21,7 @@ installed.
 
 from __future__ import annotations
 
+import _imp
 import ast
 import hashlib
 import json
@@ -83,6 +84,14 @@ _RUNTIME_SENTINELS = {
 
 #: Below this, the bundle was not precompiled — see :func:`check_bytecode`.
 MIN_PYC = 500
+
+#: Our own packages. Every module in them needs bytecode of its present source.
+PROJECT_PACKAGES = (
+    "openai4s",
+    "openai4s_compute_provider",
+    "openai4s_worker_runtime",
+    "openscidesk",
+)
 
 #: A scan that silently enumerated nothing reports the same "clean" as one that
 #: actually looked, so the sample size is part of the assertion.
@@ -321,6 +330,36 @@ def check_sources(src: Path) -> int:
     return len(skills)
 
 
+def _shown(path: Path, roots: list[Path]) -> str:
+    root = next((root for root in roots if path.is_relative_to(root)), None)
+    return path.relative_to(root).as_posix() if root else path.name
+
+
+def _check_module_bytecode(
+    module: Path, headers: dict[Path, bytes], roots: list[Path]
+) -> None:
+    """Python never compares unchecked bytecode with its source: it just runs it.
+
+    So a module without bytecode is compiled on the user's machine, and one with
+    bytecode of an earlier source runs that earlier source.
+    """
+    shown = _shown(module, roots)
+    found = [
+        header
+        for path in module.parent.glob(f"__pycache__/{module.stem}.*.pyc")
+        if (header := headers.get(path))
+    ]
+    if not found:
+        raise BundleCheckError(f"{shown} was not precompiled")
+    source = module.read_bytes()
+    for header in found:
+        # The hash is keyed with the magic number of the Python that compiled it,
+        # which need not be the one running this check.
+        magic = int.from_bytes(header[:4], "little")
+        if _imp.source_hash(magic, source) != header[8:16]:
+            raise BundleCheckError(f"{shown} ships bytecode of another source version")
+
+
 def check_bytecode(roots: list[Path]) -> int:
     """Every .py in the image must ship never-revalidated hash-based bytecode.
 
@@ -341,17 +380,46 @@ def check_bytecode(roots: list[Path]) -> int:
             f"bundle ships only {len(compiled)} .pyc files — it was not precompiled, "
             "so it will write bytecode into its own bundle on first run"
         )
-    for path in compiled[:40]:
-        flags = int.from_bytes(path.read_bytes()[4:8], "little")
+    headers: dict[Path, bytes] = {}
+    for path in compiled:
+        # The header is enough, so this stays fast over the whole science stack.
+        with path.open("rb") as source:
+            header = headers[path] = source.read(16)
+        flags = int.from_bytes(header[4:8], "little")
         # bit0 = hash-based, bit1 = check_source. We require hash-based with
         # revalidation OFF, i.e. exactly 0b01.
-        if flags & 0b11 != 0b01:
+        if len(header) < 16 or flags & 0b11 != 0b01:
             kind = "timestamp" if not flags & 0b01 else "checked-hash"
             raise BundleCheckError(
-                f"{path.name} carries {kind} bytecode; the build must use "
+                f"{_shown(path, roots)} carries {kind} bytecode; the build must use "
                 "--invalidation-mode unchecked-hash or the app will rewrite it in place"
             )
+    for root in roots:
+        for package in PROJECT_PACKAGES:
+            for module in sorted((root / package).rglob("*.py")):
+                _check_module_bytecode(module, headers, roots)
     return len(compiled)
+
+
+def _check_no_dotenv(root: Path) -> None:
+    dotenvs = [
+        path.relative_to(root).as_posix()
+        for path in root.rglob(".env*")
+        if path.is_file() and path.name.casefold() not in ENV_TEMPLATES
+    ]
+    if dotenvs:
+        raise BundleCheckError("bundle ships dotenv files: " + ", ".join(dotenvs[:5]))
+
+
+def check_package_secrets(root: Path) -> None:
+    """No credentials in the loose files a package wraps around its bundle."""
+    from source_secret_scan import scan as secret_scan
+
+    _check_no_dotenv(root)
+    findings = secret_scan(root)
+    if findings:
+        located = ", ".join(f"{f.path}:{f.line}:{f.detector}" for f in findings[:5])
+        raise BundleCheckError(f"credential-shaped material in the package: {located}")
 
 
 def check_no_secrets(root: Path, src: Path, launchers: list[Path]) -> None:
@@ -373,13 +441,7 @@ def check_no_secrets(root: Path, src: Path, launchers: list[Path]) -> None:
         raise BundleCheckError("source tree ships: " + ", ".join(shipped))
     # A dotenv anywhere in the image is the one way a maintainer's provider key
     # can actually reach a user, so this walk covers the whole bundle.
-    dotenvs = [
-        path.relative_to(root).as_posix()
-        for path in root.rglob(".env*")
-        if path.is_file() and path.name.casefold() not in ENV_TEMPLATES
-    ]
-    if dotenvs:
-        raise BundleCheckError("bundle ships dotenv files: " + ", ".join(dotenvs[:5]))
+    _check_no_dotenv(root)
     scanned = len(secret_scan_candidates(src))
     if scanned < MIN_SCANNED_FILES:
         raise BundleCheckError(
@@ -412,10 +474,12 @@ __all__ = [
     "MIN_SCANNED_FILES",
     "MIN_COLLECTION_SKILLS",
     "MIN_SKILLS",
+    "PROJECT_PACKAGES",
     "REQUIRED_SOURCES",
     "bundled_imports",
     "check_bytecode",
     "check_no_secrets",
+    "check_package_secrets",
     "check_sources",
     "declared_version",
     "manifest_packages",

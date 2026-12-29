@@ -246,7 +246,19 @@ INSTANCE_CONFIG_PREFIXES = ("/model-profiles/",)
 #:   user's own machine; in team mode it is arbitrary command execution as
 #:   the daemon for every member. This is the finding that put this table
 #:   here.
-DAEMON_OPERATION_PATHS = frozenset({"/compute/jobs"})
+#: - `/osd/doctor`: the daemon's data directory, disk, proxy and model-slot
+#:   posture -- the same class of read as `/diagnostics/`. The router accepts
+#:   both spellings. `/osd/doctor/translate-error` is a pure function of its
+#:   request body and stays open to members.
+#: - `/osd/usage/summary`: token and cost totals over every member's sessions.
+DAEMON_OPERATION_PATHS = frozenset(
+    {
+        "/compute/jobs",
+        "/osd/doctor",
+        "/osd/doctor/doctor",
+        "/osd/usage/summary",
+    }
+)
 DAEMON_OPERATION_PREFIXES = (
     "/compute/jobs/",
     # Diagnostics: daemon-local posture and a redacted support zip. Admin-only
@@ -291,6 +303,13 @@ INSTANCE_MUTATION_PATHS = frozenset(
         # as `/skills`, and it was missing for the same reason: the policy
         # enumerated the surfaces somebody remembered.
         "/specialists",
+        # The lab profile holds the shared system prompt, writing profile and
+        # domain pack; the price table is what every member's cost is read
+        # from. All are single instance-wide settings with no per-user variant.
+        "/osd/lab-profile/import",
+        "/osd/lab-profile/system-prompt/remove",
+        "/osd/lab-profile/writing-preset/apply",
+        "/osd/usage/pricing",
     }
 )
 #: `/skills/` and `/agents/` are prefixes, not bare paths, because the

@@ -14,6 +14,9 @@ from typing import Any
 _SAFE_EXECUTABLE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _R_PACKAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
+# Published on Bioconductor, not CRAN; install.packages() cannot find these.
+_BIOCONDUCTOR_PACKAGES = frozenset({"DESeq2"})
+
 MIRROR_PROFILES: dict[str, dict[str, Any]] = {
     "tsinghua": {
         "id": "tsinghua",
@@ -255,6 +258,18 @@ def list_presets(mirror: str = "tsinghua") -> list[dict[str, Any]]:
     ]
 
 
+def list_mirrors() -> list[dict[str, Any]]:
+    """Return the mirrors a plan accepts, with the package indexes they use."""
+
+    return [
+        {
+            key: profile[key]
+            for key in ("id", "title_zh", "title_en", "pypi_index_url", "cran_url")
+        }
+        for profile in MIRROR_PROFILES.values()
+    ]
+
+
 def _r_install_expression(packages: list[str], cran_url: str) -> str:
     clean_packages: list[str] = []
     for package in packages:
@@ -266,7 +281,22 @@ def _r_install_expression(packages: list[str], cran_url: str) -> str:
     if '"' in url or "\\" in url or _SAFE_EXECUTABLE_CONTROL_RE.search(url):
         raise ValueError("Invalid CRAN repository URL.")
     quoted = ", ".join(f'"{name}"' for name in clean_packages)
-    return f'install.packages(c({quoted}), repos="{url}")'
+    if _BIOCONDUCTOR_PACKAGES.isdisjoint(clean_packages):
+        install = "install.packages(pkgs)"
+    else:
+        # BiocManager resolves CRAN and Bioconductor packages together.
+        install = (
+            'if (!requireNamespace("BiocManager", quietly=TRUE)) '
+            'install.packages("BiocManager"); '
+            "BiocManager::install(pkgs, ask=FALSE, update=FALSE)"
+        )
+    # A failed R install is only a warning, so check the result: otherwise
+    # Rscript exits 0 and the plan carries on.
+    return (
+        f'options(repos=c(CRAN="{url}")); pkgs <- c({quoted}); {install}; '
+        "failed <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly=TRUE)]; "
+        'if (length(failed)) stop("Not installed: ", toString(failed))'
+    )
 
 
 def _step(
@@ -324,6 +354,10 @@ def build_preset_install_plan(
             str(env_dir),
             f"python={python_version}",
         ]
+        if mirror_id != "official":
+            # Otherwise conda also contacts "defaults" and the channels in
+            # .condarc, which the mirror was chosen to avoid.
+            create_argv.append("--override-channels")
         for channel in conda_channels:
             create_argv.extend(["-c", channel])
         steps.append(

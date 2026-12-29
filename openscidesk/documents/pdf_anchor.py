@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import shutil
 import subprocess
+import threading
 import zlib
+from collections import OrderedDict
 from pathlib import Path
 
 _OBJECT = re.compile(rb"(?m)^\s*(\d+)\s+(\d+)\s+obj\b(.*?)\bendobj\b", re.DOTALL)
@@ -16,6 +19,13 @@ _CONTENTS = re.compile(rb"/Contents\s*(\[[^\]]*\]|\d+\s+\d+\s+R)")
 _TOKEN = re.compile(rb"\s+|%[^\r\n]*|<([\da-fA-F\s]*)>|[^\s()\[\]<>%]+|.", re.DOTALL)
 _MAX_FALLBACK_BYTES = 64 * 1024 * 1024
 _MAX_TEXT_STREAM = 16 * 1024 * 1024
+
+#: Page text of the PDFs read last. A reader checks one quote after another
+#: against the same paper, and extracting its pages takes seconds each time.
+_TEXTS: OrderedDict[tuple, tuple[str, ...]] = OrderedDict()
+_TEXTS_LOCK = threading.Lock()
+_MAX_TEXTS = 16
+_MAX_TEXTS_CHARS = 8 * 1024 * 1024
 
 
 def _literal(data: bytes, start: int) -> tuple[bytes, int]:
@@ -187,7 +197,47 @@ def _stream_pages(path: Path) -> list[str]:
     return pages
 
 
+def _text_key(path: Path) -> tuple:
+    """The bytes of the PDF, and everything that decides how they are read."""
+
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        PdfReader = None
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        while block := source.read(1 << 20):
+            digest.update(block)
+    return (
+        digest.digest(),
+        PdfReader,
+        shutil.which("pdftotext"),
+        subprocess.run,
+        _stream_pages,
+    )
+
+
 def _page_text(path: Path) -> list[str]:
+    key = _text_key(path)
+    with _TEXTS_LOCK:
+        known = _TEXTS.get(key)
+        if known is not None:
+            _TEXTS.move_to_end(key)
+            return list(known)
+    pages = _read_page_text(path)
+    # Only if the file did not change while its pages were being read.
+    if sum(map(len, pages)) <= _MAX_TEXTS_CHARS and _text_key(path) == key:
+        with _TEXTS_LOCK:
+            _TEXTS[key] = tuple(pages)
+            _TEXTS.move_to_end(key)
+            size = sum(len(page) for text in _TEXTS.values() for page in text)
+            while len(_TEXTS) > _MAX_TEXTS or size > _MAX_TEXTS_CHARS:
+                _, dropped = _TEXTS.popitem(last=False)
+                size -= sum(map(len, dropped))
+    return pages
+
+
+def _read_page_text(path: Path) -> list[str]:
     try:
         from pypdf import PdfReader
         from pypdf.errors import PdfReadError

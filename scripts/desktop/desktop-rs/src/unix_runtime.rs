@@ -4,6 +4,7 @@
 use crate::config::{self, Config};
 use crate::health::{self, HealthIdentity, HealthProbeResult};
 use crate::logging::{self, Logger};
+use crate::ownership;
 use crate::process_util::{run_with_timeout, spawn_managed, CmdOutput, ManagedChild};
 use crate::url_policy;
 use std::path::{Path, PathBuf};
@@ -16,6 +17,19 @@ const CLI_TIMEOUT: Duration = Duration::from_secs(20);
 pub enum ReuseOutcome {
     Reused(String),
     NotRunning,
+}
+
+/// Port of the live server that owns `data_dir`, or `None` when there is none.
+/// A process of another user cannot be signalled, so a stale pid that was
+/// reused does not pass either.
+fn own_server_port(data_dir: &Path, preferred: u16) -> Option<u16> {
+    let read = |name: &str| std::fs::read_to_string(data_dir.join(name)).ok();
+    ownership::recorded_port(
+        read("openai4s.pid").as_deref(),
+        read("daemon.json").as_deref(),
+        preferred,
+        |pid| unsafe { libc::kill(pid, 0) } == 0,
+    )
 }
 
 /// Bundled Python runtime rooted at `python` and `src`.
@@ -106,15 +120,22 @@ impl PythonRuntime {
     pub fn try_reuse_or_stop_stale(&self, version: &str, logger: &Logger) -> ReuseOutcome {
         let preferred = self.config.preferred_port;
         let reuse_expected = HealthIdentity::expected(version.to_string(), None);
-        match health::classify_identity(&self.config.client_host, preferred, &reuse_expected) {
-            HealthProbeResult::Healthy(_) => {
-                config::save_last_port(&self.config.data_dir, preferred);
-                let url = self.resolve_url(preferred);
+        let own_port = own_server_port(&self.config.data_dir, preferred);
+        if let Some(port) = own_port {
+            if health::probe_identity(&self.config.client_host, port, &reuse_expected) {
+                config::save_last_port(&self.config.data_dir, port);
+                let url = self.resolve_url(port);
                 logger.log(&format!(
                     "reusing running server at {}",
                     logging::redact_url(&url)
                 ));
-                ReuseOutcome::Reused(url)
+                return ReuseOutcome::Reused(url);
+            }
+        }
+        match health::classify_identity(&self.config.client_host, preferred, &reuse_expected) {
+            HealthProbeResult::Healthy(_) => {
+                logger.log("the preferred port belongs to another OpenSciDesk; starting our own");
+                ReuseOutcome::NotRunning
             }
             HealthProbeResult::VersionMismatch(_) => {
                 logger.log("stopping stale server with mismatched version");
@@ -148,5 +169,90 @@ impl PythonRuntime {
         let child =
             spawn_managed(&mut cmd).map_err(|e| format!("cannot start the server: {e}"))?;
         Ok((child, app_out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::test_support::TempDir;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    /// A server of the same version that answers `/health` on a free port.
+    fn healthy_server() -> u16 {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request);
+                let body = r#"{"status":"ok","app":"openscidesk","version":"9.9.9"}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        port
+    }
+
+    fn try_reuse(dir: &Path, port: u16) -> ReuseOutcome {
+        std::fs::write(dir.join("access-token"), "my-own-token").unwrap();
+        let runtime = PythonRuntime {
+            python: dir.join("python3"),
+            src: dir.join("src"),
+            config: Config {
+                app_dir: dir.to_path_buf(),
+                data_dir: dir.to_path_buf(),
+                bind_host: "127.0.0.1".into(),
+                client_host: "127.0.0.1".into(),
+                preferred_port: port,
+            },
+            enforce_sandbox: false,
+        };
+        runtime.try_reuse_or_stop_stale("9.9.9", &Logger::new(&dir.join("logs"), "t.log"))
+    }
+
+    fn record(dir: &Path, pid: u32, port: u16) {
+        std::fs::write(dir.join("openai4s.pid"), format!("{pid}\n")).unwrap();
+        let state = serde_json::json!({"pid": pid, "port": port});
+        std::fs::write(dir.join("daemon.json"), state.to_string()).unwrap();
+    }
+
+    #[test]
+    fn reuses_the_server_of_this_data_dir() {
+        let tmp = TempDir::new("reuse-own");
+        let port = healthy_server();
+        record(tmp.path(), std::process::id(), port);
+        let ReuseOutcome::Reused(url) = try_reuse(tmp.path(), port) else {
+            panic!("our own server must be reused");
+        };
+        assert_eq!(url, format!("http://127.0.0.1:{port}/?token=my-own-token"));
+        std::fs::remove_file(tmp.path().join("daemon.json")).unwrap();
+        assert!(matches!(try_reuse(tmp.path(), port), ReuseOutcome::Reused(_)));
+    }
+
+    #[test]
+    fn never_opens_the_server_of_another_user() {
+        let port = healthy_server();
+        // First launch of this user: nothing recorded yet.
+        let tmp = TempDir::new("reuse-foreign");
+        assert!(matches!(try_reuse(tmp.path(), port), ReuseOutcome::NotRunning));
+        assert_eq!(config::read_last_port(tmp.path()), None);
+        // Our own server runs on another port: that one is opened.
+        let own = healthy_server();
+        record(tmp.path(), std::process::id(), own);
+        let ReuseOutcome::Reused(url) = try_reuse(tmp.path(), port) else {
+            panic!("our own server must be found on its recorded port");
+        };
+        assert_eq!(url, format!("http://127.0.0.1:{own}/?token=my-own-token"));
+        // Our record is from a server that is gone.
+        let mut gone = Command::new("true").spawn().unwrap();
+        let pid = gone.id();
+        gone.wait().unwrap();
+        record(tmp.path(), pid, port);
+        assert!(matches!(try_reuse(tmp.path(), port), ReuseOutcome::NotRunning));
     }
 }

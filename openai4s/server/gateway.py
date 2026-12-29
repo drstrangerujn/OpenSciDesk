@@ -39,6 +39,7 @@ import uuid
 import zipfile
 from collections import OrderedDict
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -65,6 +66,7 @@ from openai4s.agent.progress_circuit import NO_PROGRESS_STOP_REASON
 from openai4s.agent.recovery import recovery_message
 from openai4s.agent.runtime import ChatModel, CompactionPolicy, CompletionSignal
 from openai4s.agent.task_modes import TaskMode, resolve_task_mode, task_mode_prompt
+from openai4s.artifact_paths import snapshot_name
 from openai4s.config import (
     DATA_ROOT_USERS_DIR,
     Config,
@@ -432,6 +434,12 @@ def _wants_html(headers) -> bool:
 
 
 _LOCAL_LOGIN_PATH = "/auth/local-login"
+
+#: What an unfinished internal repair request becomes in the model's history.
+_CLOSED_REPAIR_PROMPT = (
+    "[An internal review asked for changes here. That round did not finish, and "
+    "the earlier answer was kept. Nothing is left to do for it.]"
+)
 _PROXY_FORWARDING_HEADERS = (
     "X-Forwarded-For",
     "X-Forwarded-Host",
@@ -889,6 +897,8 @@ def _build_image_thumbnail(
 ) -> tuple[bytes, str] | None:
     try:
         from PIL import Image, ImageOps, features
+
+        from openscidesk.preview.figures import eight_bit
     except ImportError:
         return None
     try:
@@ -898,7 +908,7 @@ def _build_image_thumbnail(
             else Image.open(path)  # type: ignore[arg-type]
         )
         with opened as raw_img:
-            transposed = ImageOps.exif_transpose(raw_img)
+            transposed = eight_bit(ImageOps.exif_transpose(raw_img), raw_img.format)
             has_alpha = (
                 transposed.mode in ("RGBA", "LA")
                 or (transposed.mode == "P" and "transparency" in transposed.info)
@@ -1549,9 +1559,17 @@ class WSHub:
         return buf
 
     def drop_frame(self, rid: str) -> None:
-        """Forget a frame's resume buffer (called when a frame/project is deleted)."""
+        """Forget a deleted frame (called when a frame/project is deleted).
+
+        Its counter goes too: the counter must only never restart for a frame a
+        client can still follow, and otherwise every session ever deleted would
+        keep an entry until the daemon stops. A client that does come back with
+        an old cursor is ahead of the counter, which `_cursor_is_stale_locked`
+        already answers with a gap.
+        """
         with self._lock:
             self._live.pop(rid, None)
+            self._seq.pop(rid, None)
 
     @staticmethod
     def _event_wire_size(obj: dict) -> int:
@@ -4028,11 +4046,7 @@ class SessionRunner:
                                     else f"a-{uuid.uuid4().hex[:12]}"
                                 )
                                 live_target = workspace / name
-                                safe = re.sub(
-                                    r"[^A-Za-z0-9._-]+",
-                                    "_",
-                                    live_target.name or "artifact",
-                                )
+                                safe = snapshot_name(live_target.name)
                                 checksum = hashlib.sha256(data).hexdigest()
                                 staged_part = live_target.with_name(
                                     f".{live_target.name}.{uuid.uuid4().hex[:8]}.part"
@@ -4684,7 +4698,7 @@ class SessionRunner:
             # a capture here would attribute unrelated workspace writes to it.
             if recorded_row is None:
                 try:
-                    self.artifacts.capture(
+                    captured = self.artifacts.capture(
                         st,
                         st.cell_index,
                         None,
@@ -4696,6 +4710,12 @@ class SessionRunner:
                         # below, never from a later post-event row update.
                         drain_remote_provenance=self._remote_provenance_drain(st),
                         artifact_receipts=artifact_receipt_map(artifact_receipts),
+                        # A Cell may be running: whatever it writes meanwhile
+                        # is its own, not this job's.
+                        only_under=Path(st.workspace) / "hpc" / str(job_id),
+                    )
+                    self.artifacts.claim_beside_running_cell(
+                        captured.artifacts, workspace=st.workspace
                     )
                 except Exception as error:  # noqa: BLE001
                     # Capture must not convert a successful harvest into an error;
@@ -4777,10 +4797,26 @@ class SessionRunner:
             ) from error
 
         from openai4s.compute.manager import CANCEL_INDETERMINATE_REASONS, ComputeError
-        from openai4s.compute.states import REASON_CANCEL_UNCONFIRMED
+        from openai4s.compute.states import REASON_CANCEL_UNCONFIRMED, is_terminal
+
+        def _cancel() -> dict[str, Any]:
+            try:
+                return manager.cancel({"job_id": job_id})
+            except ComputeError as error:
+                if str(getattr(error, "error_kind", "") or "") != "not_found":
+                    raise
+                # Not in this manager's map, which holds the rows it loaded
+                # when it was built. As in `refresh_compute_task`, the store
+                # still knows this session's job, which may be billing.
+                owned = self.store.compute_job_for_owner(str(workspace), job_id)
+                if isinstance(owned, dict) and is_terminal(owned.get("status")):
+                    return {"conflict": {"actual": owned["status"]}}
+                if not (isinstance(owned, dict) and manager.adopt_record(owned)):
+                    raise
+                return manager.cancel({"job_id": job_id})
 
         try:
-            outcome = manager.cancel({"job_id": job_id})
+            outcome = _cancel()
         except Exception as error:  # noqa: BLE001
             kind = str(getattr(error, "error_kind", "") or "")
             if isinstance(error, ComputeError) and kind == "not_found":
@@ -9387,6 +9423,12 @@ class SessionRunner:
                 self.store.update_frame(root_frame_id, runtime_env=str(res["name"]))
             except Exception:  # noqa: BLE001
                 pass
+            # A session already in memory reads its own pin before the stored
+            # one. Without this the restart below respawns the environment the
+            # packages were NOT installed into, and writes that name back.
+            self._state(root_frame_id, project_id or "default").desired_env = str(
+                res["name"]
+            )
         res["restarted"] = False
         if res.get("ok"):
             # The freeze cache is keyed by kernel generation on the premise that
@@ -10437,6 +10479,7 @@ class SessionRunner:
             run_system_cell=run_system_cell,
             drain_remote_provenance=self._remote_provenance_drain(st),
             artifact_receipts=artifact_receipt_map(artifact_receipts or []),
+            skip_unavailable=True,
         )
 
     def _invoke_control_with_artifacts(self, st, call, emit, invoke):
@@ -11177,7 +11220,12 @@ class SessionRunner:
         construction, never the exception's text.
         """
         from openai4s.llm.chatgpt_plan import PlanAccessError
-        from openai4s.llm.models import LLMError, TransportError, llm_retry_outcome
+        from openai4s.llm.models import (
+            LLMError,
+            ReplyBlockedError,
+            TransportError,
+            llm_retry_outcome,
+        )
 
         if isinstance(exc, PlanAccessError):
             return str(exc)
@@ -11387,6 +11435,10 @@ class SessionRunner:
                 "interrupted.** Check the network and `OPENAI4S_LLM_BASE_URL`; "
                 "Customize → Network shows whether network access is enabled."
             )
+        if isinstance(exc, ReplyBlockedError):
+            return ("**LLM 调用失败。** " if zh else "**The LLM call failed.** ") + (
+                str(exc)
+            )
         if isinstance(exc, LLMError):
             return (
                 "**LLM 调用失败。** 请在 Customize → Models 确认模型与 API Key "
@@ -11551,6 +11603,23 @@ class SessionRunner:
                     "_osd_internal_review": True,
                 }
             )
+
+            def close_prompt() -> None:
+                # The earlier answer stands. Left as it was, the instruction to
+                # repair would still be open when the user writes next.
+                for index in range(len(st.messages) - 1, -1, -1):
+                    message = st.messages[index]
+                    if message.get("content") != repair_prompt:
+                        continue
+                    if index == len(st.messages) - 1:
+                        st.messages.pop()
+                    else:
+                        st.messages[index] = {
+                            **message,
+                            "content": _CLOSED_REPAIR_PROMPT,
+                        }
+                    return
+
             emit({"type": "text_reset", "frame_id": root_frame_id})
             st.dispatcher.last_output = None
             st.last_engine_completion = None
@@ -11567,7 +11636,10 @@ class SessionRunner:
                 st.last_model_prose = saved_last_prose
                 st.resolved_completion = saved_resolved
                 assistant_visible[:] = saved_visible
+                close_prompt()
                 return {"ok": False, "stop_reason": "repair_error"}
+            if round_reason != "submitted" or st.cancel.is_set():
+                close_prompt()
             if st.guardian_blocked_reason:
                 return {"ok": False, "blocked": True, "stop_reason": "blocked_by_guardian"}
             if st.cancel.is_set():
@@ -16216,21 +16288,9 @@ _REMOTE_COMPUTE_CACHE: dict = {}
 def _ssh_config_aliases() -> list[str]:
     """Concrete Host aliases from ~/.ssh/config (skips wildcard patterns) — the
     candidates a user can pick as a remote GPU."""
-    out: list[str] = []
-    p = Path.home() / ".ssh" / "config"
-    try:
-        for line in p.read_text("utf-8", "replace").splitlines():
-            s = line.strip()
-            if not s or s.startswith("#"):
-                continue
-            k, _, v = s.partition(" ")
-            if k.lower() == "host":
-                for tok in v.split():
-                    if tok and "*" not in tok and "?" not in tok and tok not in out:
-                        out.append(tok)
-    except OSError:
-        pass
-    return out
+    from openai4s.compute.registry import ssh_config_aliases
+
+    return ssh_config_aliases()
 
 
 def _probe_remote_gpu(alias: str) -> dict:
@@ -16283,15 +16343,20 @@ def _remote_compute_info(data_dir: Path) -> dict:
 
     hosts_reg = _reg.list_hosts(Path(data_dir))
     now = time.time()
+    stale = [
+        alias
+        for alias in hosts_reg
+        if now - (_REMOTE_COMPUTE_CACHE.get(alias) or {}).get("_ts", 0) >= 60
+    ]
+    if stale:
+        # A host that is switched off takes the full 12 s to say so. Side by
+        # side, any number of them costs that once instead of once each.
+        with ThreadPoolExecutor(max_workers=min(16, len(stale))) as pool:
+            for alias, probe in zip(stale, pool.map(_probe_remote_gpu, stale)):
+                _REMOTE_COMPUTE_CACHE[alias] = {**probe, "_ts": now}
     hosts = []
     for alias, h in hosts_reg.items():
-        cached = _REMOTE_COMPUTE_CACHE.get(alias)
-        if cached and (now - cached.get("_ts", 0) < 60):
-            probe = cached
-        else:
-            probe = _probe_remote_gpu(alias)
-            probe["_ts"] = now
-            _REMOTE_COMPUTE_CACHE[alias] = probe
+        probe = _REMOTE_COMPUTE_CACHE.get(alias) or {}
         caps = h.get("capabilities") or {}
         reachable = probe.get("reachable", False)
         hosts.append(
@@ -17323,7 +17388,8 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
             # one: enriching only here is what let the frozen artifacts record
             # a body the server does not send.
             obj = _public_failure(obj, code, getattr(self, "_correlation_id", ""))
-            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            # "replace": a folder listing may hold a name that is not UTF-8.
+            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8", "replace")
             ctype = "application/json; charset=utf-8"
             if len(raw) >= _GZIP_MIN_BYTES:
                 extra: dict[str, str] = {"Vary": "Accept-Encoding"}
@@ -17452,6 +17518,21 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                 )
             return parsed
 
+        def _text_body(self, *names: str) -> dict:
+            """The JSON body, with every field in ``names`` a string or absent.
+
+            A list or an object in one of them used to fail deep inside the
+            handler or in SQLite, as a 500.
+            """
+            body = self._body()
+            for name in names:
+                value = body.get(name)
+                if isinstance(value, (dict, list)):
+                    raise GatewayError(400, f"{name} must be a string")
+                if value is not None and not isinstance(value, str):
+                    body[name] = str(value)
+            return body
+
         def _body_bytes(self, *, limit: int) -> bytes:
             return self._read_request_body(
                 limit=limit,
@@ -17565,7 +17646,14 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                 _allowed_port == 0 and port == self.server.server_port
             )
 
+        def end_headers(self) -> None:
+            # From here on the status line is committed: `_route` must not
+            # answer a later failure with a second response.
+            self._response_started = True
+            super().end_headers()
+
         def _route(self, method: str) -> None:
+            self._response_started = False
             self._request_body_tracking_active = True
             self._request_body_ready = False
             self._request_body_payload = b""
@@ -17933,7 +18021,10 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                 self._json({"error": "not found"}, 404)
             except GatewayError as ge:
                 try:
-                    self._json(gateway_error_payload(ge), ge.code)
+                    if self._response_started:
+                        self.close_connection = True
+                    else:
+                        self._json(gateway_error_payload(ge), ge.code)
                 except (BrokenPipeError, ConnectionResetError):
                     self.close_connection = True
             except (BrokenPipeError, ConnectionResetError):
@@ -17953,7 +18044,14 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                         surface=f"http:{method}",
                         request_id=getattr(self, "_correlation_id", ""),
                     )
-                    self._json(body, status)
+                    if self._response_started:
+                        # Part of an answer is already on the wire (a client
+                        # that stopped reading until the socket timed out).
+                        # A JSON error here would be read as the rest of the
+                        # file; closing is what tells the client it is short.
+                        self.close_connection = True
+                    else:
+                        self._json(body, status)
                 except (BrokenPipeError, ConnectionResetError):
                     self.close_connection = True
             finally:
@@ -18286,26 +18384,40 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                 # unsupported filesystems, TLS handoff).
                 connection = getattr(self, "connection", None)
                 sendfile = getattr(connection, "sendfile", None)
+                sent = 0
                 if callable(sendfile):
                     try:
                         self.wfile.flush()
-                        sendfile(source, offset, count)
-                        return
+                        result = sendfile(source, offset, count)
+                        sent = result if isinstance(result, int) else count
                     except (OSError, ValueError, AttributeError, TypeError):
                         # Headers are already committed; the fallback below
-                        # still delivers a complete, correct body.
-                        pass
-                try:
-                    source.seek(offset)
-                except (OSError, ValueError):
+                        # still delivers a complete, correct body. A client
+                        # that pauses for longer than the socket timeout lands
+                        # here midway, so the fallback continues after the last
+                        # byte sent (`socket.sendfile` leaves the file position
+                        # there, also when it raises). Starting over would
+                        # repeat bytes the client already has inside a body
+                        # whose length still looks right.
+                        sent = min(count, max(0, source.tell() - offset))
+                remaining = count - sent
+                if remaining <= 0:
                     return
-                remaining = count
-                while remaining > 0:
-                    chunk = source.read(min(256 * 1024, remaining))
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    remaining -= len(chunk)
+                try:
+                    source.seek(offset + sent)
+                    while remaining > 0:
+                        chunk = source.read(min(256 * 1024, remaining))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+                finally:
+                    if remaining > 0:
+                        # Fewer bytes than Content-Length promised (the file
+                        # shrank, or the write failed). On a kept-alive
+                        # connection the client would wait for the rest and
+                        # then read the next response as file content.
+                        self.close_connection = True
 
         # ---- artifact bytes --------------------------------------------
         def _serve_sandbox_grant(self, path: str) -> None:
@@ -18718,8 +18830,14 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
             tmp.close()
             used: set[str] = set()
             try:
+                # Files unpacked from reproducible archives, or copied without
+                # their dates, carry a 1970 timestamp. The ZIP format starts at
+                # 1980; clamp such a date instead of failing the download.
                 with zipfile.ZipFile(
-                    tmp_path, "w", compression=zipfile.ZIP_DEFLATED
+                    tmp_path,
+                    "w",
+                    compression=zipfile.ZIP_DEFLATED,
+                    strict_timestamps=False,
                 ) as zf:
                     for artifact in artifacts:
                         path = artifact.get("path") or store.resolve_artifact_path(
@@ -19525,7 +19643,7 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                 self._json(envelope)
                 return
             if sub == "/projects" and method == "POST":
-                b = self._body()
+                b = self._text_body("name", "description", "context")
                 folder_path = None
                 if "folder_path" in b:
                     folder_path = _requested_folder_path(self, cfg, b["folder_path"])
@@ -19571,7 +19689,7 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                     # missing and not-yours must not read differently.
                     if store.get_project(pid) is None:
                         raise GatewayError(404, "project not found")
-                    body = self._body()
+                    body = self._text_body("name", "description", "context")
                     if "folder_path" in body:
                         body["folder_path"] = _requested_folder_path(
                             self, cfg, body["folder_path"]
@@ -19606,7 +19724,8 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                     return
                 if method == "POST":
                     n = store.add_note(
-                        project_id=pid, content=self._body().get("content") or ""
+                        project_id=pid,
+                        content=self._text_body("content").get("content") or "",
                     )
                     self._json(_note_json(n))
                     return
@@ -19627,7 +19746,7 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                     self._json(
                         store.create_folder(
                             project_id=pid,
-                            name=self._body().get("name") or "New folder",
+                            name=self._text_body("name").get("name") or "New folder",
                         )
                     )
                     return
@@ -19699,9 +19818,17 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                     return
             m = re.fullmatch(r"/frames/([^/]+)/folder", sub)
             if m and method in ("POST", "PUT", "PATCH"):
-                store.set_frame_folder(
-                    m.group(1), self._body().get("folder_id") or None
-                )
+                folder_id = self._body().get("folder_id") or None
+                if folder_id is not None and not isinstance(folder_id, str):
+                    raise GatewayError(400, "folder_id must be a string")
+                if folder_id is not None:
+                    # The sidebar lists a project's sessions under that
+                    # project's folders, so any other id hides the session.
+                    frame = store.get_frame(m.group(1)) or {}
+                    owner = store.project_of_folder(folder_id)
+                    if owner is None or owner != frame.get("project_id"):
+                        raise GatewayError(404, "folder not found")
+                store.set_frame_folder(m.group(1), folder_id)
                 self._json({"ok": True})
                 return
 
@@ -19781,7 +19908,7 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                     )
                     return
                 if method == "POST":
-                    b = self._body()
+                    b = self._text_body("model")
                     # Required, not defaulted. The old fallback named a
                     # `default` project nothing ever creates, so a client that
                     # omitted the field was told "project not found" about a
@@ -19817,14 +19944,15 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                     # not-yours must not read differently.
                     if store.get_frame(fid) is None:
                         raise GatewayError(404, "session not found")
-                    store.update_frame(
-                        fid,
-                        **{
-                            k: v
-                            for k, v in self._body().items()
-                            if k in ("name", "task_summary")
-                        },
-                    )
+                    changes = {
+                        k: v
+                        for k, v in self._body().items()
+                        if k in ("name", "task_summary")
+                    }
+                    for k, v in changes.items():
+                        if v is not None and not isinstance(v, str):
+                            raise GatewayError(400, f"{k} must be a string")
+                    store.update_frame(fid, **changes)
                     frame = store.get_frame(fid)
                     if frame is None:  # deleted between the check and this read
                         raise GatewayError(404, "session not found")
@@ -20117,10 +20245,19 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
             if m and method == "POST":
                 fid = m.group(1)
                 b = self._body()
-                req = (
-                    (b.get("input_data") or {}).get("request") or b.get("request") or ""
-                )
-                f = store.get_frame(fid) or {}
+                input_data = b.get("input_data") or {}
+                if not isinstance(input_data, dict):
+                    raise GatewayError(400, "input_data must be an object")
+                req = input_data.get("request") or b.get("request") or ""
+                if not isinstance(req, str):
+                    raise GatewayError(400, "request must be a string")
+                f = store.get_frame(fid)
+                if f is None:
+                    # A tab left open on a deleted session still posts here.
+                    # Accepting it ran a full (paid) model turn for a session
+                    # that is in no list, and recreated the workspace that
+                    # deleting it had removed. Team mode already answers 404.
+                    raise GatewayError(404, "session not found")
                 pid = f.get("project_id") or "default"
                 # Fold pinned image annotations into the message so the remote
                 # agent receives the exact figure + pin location + comment and
@@ -20566,7 +20703,9 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                 )
                 return
             if sub == "/permissions" and method == "POST":
-                b = self._body()
+                b = self._text_body(
+                    "scope", "scope_id", "frame_id", "tool", "pattern", "decision"
+                )
                 scope = b.get("scope") or "global"
                 scope_id = b.get("scope_id")
                 if scope_id is None and b.get("frame_id"):
@@ -20689,7 +20828,9 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
             m = re.fullmatch(r"/frames/([^/]+)/feedback", sub)
             if m and method == "POST":
                 fid = m.group(1)
-                b = self._body()
+                b = self._text_body("rating")
+                if store.get_frame(fid) is None:
+                    raise GatewayError(404, "session not found")
                 store.set_feedback(fid, str(b.get("key") or "0"), b.get("rating"))
                 self._json({"ok": True})
                 return
@@ -20708,7 +20849,9 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
             if m and method == "POST":
                 fid, action = m.group(1), m.group(2)
                 b = self._body()
-                f = store.get_frame(fid) or {}
+                f = store.get_frame(fid)
+                if f is None:
+                    raise GatewayError(404, "session not found")
                 pid = f.get("project_id") or "default"
                 model = b.get("model")
                 if action in {"approve", "resume"}:
@@ -20836,7 +20979,7 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                 return
             if m and method == "POST":
                 fid = m.group(1)
-                b = self._body()
+                b = self._text_body("body", "text", "artifact_id")
                 body_text = (b.get("body") or b.get("text") or "").strip()
                 art_id = b.get("artifact_id")
                 if not body_text or not art_id:
@@ -20955,7 +21098,7 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                         str(current_annotation["root_frame_id"]),
                         "editing Session annotations",
                     )
-                b = self._body()
+                b = self._text_body("body", "status")
                 # No `annotation_is_reserved()` first. The check and the write
                 # have to be one statement: `Store`'s lock is per instance and
                 # the daemon has more than one instance on one file, so a read
@@ -21202,7 +21345,13 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                 return
             m = re.fullmatch(r"/frames/([^/]+)/branches", sub)
             if m and method == "GET":
-                self._json(runner.session_domain.branches(m.group(1)))
+                # The app lists checkpoints and asks for the summary. Without
+                # the parameter the response is what it always was, captured
+                # state included.
+                if (q.get("view") or [""])[0] == "summary":
+                    self._json(runner.session_domain.branch_summary(m.group(1)))
+                else:
+                    self._json(runner.session_domain.branches(m.group(1)))
                 return
             m = re.fullmatch(r"/frames/([^/]+)/branches/([^/]+)/activate", sub)
             if m and method == "POST":
@@ -21333,19 +21482,24 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                     raise GatewayError(404, "session not found")
                 body = self._body()
                 revert_checkpoint = body.get("revert_checkpoint_id")
-                if not revert_checkpoint:
+                if not isinstance(revert_checkpoint, str) or not revert_checkpoint:
                     raise GatewayError(400, "revert_checkpoint_id is required")
-                result = runner.mutate_session_domain(
-                    fid,
-                    frame.get("project_id") or "default",
-                    operation="undo_revert",
-                    mutate=lambda: runner.session_domain.revert_undo(
+                try:
+                    result = runner.mutate_session_domain(
                         fid,
-                        revert_checkpoint_id=revert_checkpoint,
-                        branch_id=body.get("branch_id"),
-                    ),
-                    invalidate_kernel=True,
-                )
+                        frame.get("project_id") or "default",
+                        operation="undo_revert",
+                        mutate=lambda: runner.session_domain.revert_undo(
+                            fid,
+                            revert_checkpoint_id=revert_checkpoint,
+                            branch_id=body.get("branch_id"),
+                        ),
+                        invalidate_kernel=True,
+                    )
+                except KeyError as error:
+                    raise GatewayError(
+                        404, "checkpoint not found", "not_found"
+                    ) from error
                 self._json(result, 200 if result.get("ok") else 409)
                 return
             m = re.fullmatch(r"/frames/([^/]+)/revert/operations", sub)
@@ -21571,9 +21725,14 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                         str(artifact["root_frame_id"]),
                         "changing Artifact priority",
                     )
-                rec = store.set_priority(
-                    m.group(1), int(self._body().get("priority", 0))
-                )
+                priority = self._body().get("priority", 0)
+                try:
+                    priority = int(priority)
+                    if not -(2**63) <= priority < 2**63:
+                        raise ValueError
+                except (TypeError, ValueError, OverflowError):
+                    raise GatewayError(400, "priority must be an integer") from None
+                rec = store.set_priority(m.group(1), priority)
                 self._json(
                     {"ok": True, "artifact": _artifact_json(rec) if rec else None}
                 )
@@ -21691,6 +21850,8 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
             m = re.fullmatch(r"/artifacts/([^/]+)/edit", sub)
             if m and method in ("POST", "PUT", "PATCH"):
                 body = self._body()
+                if not isinstance(body.get("content", ""), str):
+                    raise GatewayError(400, "content must be a string")
                 expected = body.get("expected_version_id")
                 if "expected_version_id" in body and (
                     not isinstance(expected, str) or not expected.strip()
@@ -21772,7 +21933,7 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                 return
             # ---- skill authoring (create / edit / import / delete) ----
             if sub == "/skills" and method == "POST":
-                b = self._body()
+                b = self._text_body("name", "description", "body", "content")
                 created = self._personal_skill_customization().create_or_update(
                     b.get("name") or "",
                     b.get("description") or "",
@@ -21781,7 +21942,7 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                 self._json(created, _skill_result_status(created))
                 return
             if sub == "/skills/import" and method == "POST":
-                b = self._body()
+                b = self._text_body("name", "description", "body", "content")
                 imported = self._personal_skill_customization().import_document(
                     content=b.get("content") or "",
                     name=b.get("name") or "",
@@ -21851,7 +22012,7 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                     self._json(fetched, _skill_result_status(fetched))
                     return
                 if method in ("PUT", "PATCH"):
-                    b = self._body()
+                    b = self._text_body("description", "body", "content")
                     updated = self._personal_skill_customization().create_or_update(
                         name,
                         b.get("description") or "",
@@ -21922,7 +22083,7 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                 )
                 return
             if sub == "/specialists" and method == "POST":
-                b = self._body()
+                b = self._text_body("name", "description", "system_prompt")
                 nm = (b.get("name") or "").strip()
                 if not nm:
                     self._json({"error": "name required"}, 400)
@@ -22846,6 +23007,11 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                 raise GatewayError(error.code, error.message) from error
 
         def _upload(self, b: dict) -> dict:
+            # `workspace_frame_id` belongs to the store's own restore and
+            # recovery paths: it picks the directory the live file is written
+            # to, separately from the session the row belongs to. Taken from a
+            # request it named a session none of the checks below look at.
+            b = {key: value for key, value in b.items() if key != "workspace_frame_id"}
             try:
                 frame_id = b.get("frame_id")
                 if frame_id:
@@ -22874,6 +23040,17 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                         root,
                         "uploading a Session Artifact",
                     )
+                else:
+                    # Same gap, other key: without a session the *project* is
+                    # named in the body. A same-named upload there becomes a
+                    # new version of the existing Artifact, so an outsider
+                    # could replace a file they may not even list. Writing
+                    # needs what starting a session in that project needs.
+                    identity = getattr(self, "_team_identity", None)
+                    if not team_policy.may_create_session_in(
+                        store, identity, str(b.get("project_id") or "default")
+                    ):
+                        raise GatewayError(404, "project not found")
                 return runner.upload_artifact(
                     b,
                     broadcast=lambda root_frame_id, event: hub.broadcast(
@@ -23721,8 +23898,10 @@ def _figure_with_pins(raw: bytes, pins: list) -> tuple[str | None, str]:
     try:
         from PIL import Image, ImageDraw
 
+        from openscidesk.preview.figures import eight_bit
+
         with Image.open(io.BytesIO(raw)) as _src:
-            im = _src.convert("RGB")
+            im = eight_bit(_src, _src.format).convert("RGB")
     except Exception:  # noqa: BLE001 — missing PIL / undecodable → reported
         return None, ""
     draw = ImageDraw.Draw(im)

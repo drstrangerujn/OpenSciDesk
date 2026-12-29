@@ -5,7 +5,13 @@ in this package uses only the Python standard library.
 """
 from __future__ import annotations
 
-from .cache import PreviewCache, PreviewKey, PreviewResult, if_none_match
+from .cache import (
+    PreviewCache,
+    PreviewKey,
+    PreviewResult,
+    file_identity,
+    if_none_match,
+)
 from .diff import BoundedDiff
 from .executor import PreviewExecutor, Saturated
 from .matrix_codec import SampleIndexCache, encode_columnar_points
@@ -17,6 +23,7 @@ __all__ = [
     "PreviewCache",
     "PreviewExecutor",
     "Saturated",
+    "file_identity",
     "if_none_match",
     "BoundedDiff",
     "TableMaterializationCache",

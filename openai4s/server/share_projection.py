@@ -43,6 +43,7 @@ from openai4s.server.session_package import (
     PACKAGE_SCHEMA_VERSION,
     SessionPackageError,
     SessionPackageService,
+    _artifact_exclusion_reason,
     _assert_secret_free,
     _canonical_json,
     _export_auto_mode_for_publication,
@@ -51,6 +52,7 @@ from openai4s.server.session_package import (
     _sanitize,
     _sha256,
     _zip_bytes,
+    read_artifact_bytes,
 )
 from openai4s.storage.branch_projection import project_branch_records
 from openai4s.storage.snapshots import WorkspaceCAS, revert_recovery_setting_key
@@ -124,14 +126,22 @@ class ShareProjectionBuilder:
                 out.add(value.encode("utf-8"))
         return tuple(out)
 
-    def _contains_secret(self, data: bytes) -> bool:
+    def _secret_values(self) -> tuple[bytes, ...]:
+        """Every configured secret; each one is a read from the secret store."""
+
+        return (*self._pkg._known_secret_bytes(), *self._extra_secret_bytes())
+
+    def _contains_secret(
+        self, data: bytes, known: tuple[bytes, ...] | None = None
+    ) -> bool:
         # Text/ASCII signature + configured-secret exact bytes (session_package),
         # plus any programmatically injected extra secrets (e.g. a share token
         # supplied via Config rather than os.environ).  Binary artifacts get only
         # the best-effort ASCII/known-byte scan — never a content-level guarantee.
-        if self._pkg._contains_secret_bytes(data):
-            return True
-        return any(secret in data for secret in self._extra_secret_bytes())
+        # ``known`` is ``_secret_values()`` when many files are checked at once.
+        if known is None:
+            known = self._secret_values()
+        return self._pkg._contains_secret_bytes(data, known)
 
     # ------------------------------------------------------------------- build
     def build(
@@ -528,6 +538,7 @@ class ShareProjectionBuilder:
                 worklist.append(inp)
 
         # ---- serialize retained artifacts + capture bytes ----
+        known_secrets = self._secret_values()
         files: dict[str, bytes] = {}
         artifacts: list[dict[str, Any]] = []
         env_by_id: dict[str, dict[str, Any]] = {}
@@ -540,7 +551,8 @@ class ShareProjectionBuilder:
             try:
                 filename = _safe_artifact_filename(str(source.get("filename") or ""))
             except SessionPackageError:
-                excluded.append({"artifact_id": aid, "reason": "secret_filename"})
+                reason = _artifact_exclusion_reason(str(source.get("filename") or ""))
+                excluded.append({"artifact_id": aid, "reason": reason})
                 continue
             filename = self._dedupe_name(filename, used_names)
 
@@ -580,16 +592,11 @@ class ShareProjectionBuilder:
                 # unknown references).
                 record["env_snapshot_id"] = None
                 candidate = meta.get("snapshot_path") or meta.get("path")
-                data: bytes | None = None
-                if candidate:
-                    try:
-                        data = Path(str(candidate)).read_bytes()
-                    except OSError:
-                        data = None
+                data = read_artifact_bytes(candidate)
                 if (
                     data is None
                     or len(data) > MAX_ENTRY_BYTES
-                    or self._contains_secret(data)
+                    or self._contains_secret(data, known_secrets)
                     or (meta.get("checksum") and _sha256(data) != meta.get("checksum"))
                 ):
                     record.update({"available": False, "snapshot_sha256": None})
@@ -618,7 +625,12 @@ class ShareProjectionBuilder:
                 continue
             latest_version_id = source.get("latest_version_id")
             if not any(r.get("version_id") == latest_version_id for r in available):
+                # Shared all the same, as an older version. Say so: the newest one
+                # was withheld (too large, unreadable, or holding a secret).
                 latest_version_id = available[-1].get("version_id")
+                excluded.append(
+                    {"artifact_id": aid, "reason": "latest_version_withheld"}
+                )
             artifacts.append(
                 {
                     "artifact_id": aid,
@@ -829,8 +841,9 @@ class ShareProjectionBuilder:
             "capabilities.json",
         ):
             _assert_secret_free(_json.loads(files[name]), path=name)
+        known_secrets = self._secret_values()
         for name, payload in files.items():
-            if self._contains_secret(payload):
+            if self._contains_secret(payload, known_secrets):
                 raise SessionPackageError(
                     f"share snapshot still contains secret material: {name}"
                 )
@@ -975,7 +988,7 @@ class ShareProjectionBuilder:
         stem, suffix = path.stem, path.suffix
         counter = 2
         while True:
-            candidate = f"{stem}-{counter}{suffix}"
+            candidate = str(path.with_name(f"{stem}-{counter}{suffix}"))
             if candidate.casefold() not in used:
                 used.add(candidate.casefold())
                 return candidate

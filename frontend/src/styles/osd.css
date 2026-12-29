@@ -1959,3 +1959,118 @@ dialog.osd-dialog[open] {
   background: var(--osd-amber-wash);
   color: var(--osd-ink);
 }
+
+/* --- Motion polish: GPU-composited transitions (transform / opacity only). --- */
+
+/* Native dialog + backdrop: open/close with @starting-style + allow-discrete. */
+dialog.osd-dialog {
+  opacity: 0;
+  transform: translateY(8px) scale(0.985);
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 200ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  transition-behavior: allow-discrete;
+}
+dialog.osd-dialog[open] {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+@starting-style {
+  dialog.osd-dialog[open] {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+}
+dialog.osd-dialog::backdrop {
+  background-color: rgb(22 30 43 / 0);
+  transition-property: background-color, display, overlay;
+  transition-duration: 200ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  transition-behavior: allow-discrete;
+}
+dialog.osd-dialog[open]::backdrop {
+  background-color: rgb(22 30 43 / .44);
+}
+@starting-style {
+  dialog.osd-dialog[open]::backdrop {
+    background-color: rgb(22 30 43 / 0);
+  }
+}
+
+/* Home starter cards: subtle lift on hover / focus. */
+button.osd-home-card {
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+button.osd-home-card:hover,
+button.osd-home-card:focus-visible {
+  transform: translateY(-2px);
+}
+
+/* Composer pills: tactile press. */
+.osd-pill {
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.osd-pill:not(:disabled):hover {
+  transform: translateY(-1px);
+}
+.osd .osd-pill:not(:disabled):active {
+  transform: scale(0.98);
+}
+
+/* Doctor tray / detail reveal. */
+.osd-doctor-tray,
+.osd-doctor-detail {
+  opacity: 1;
+  transform: translateY(0);
+  transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+@starting-style {
+  .osd-doctor-tray,
+  .osd-doctor-detail {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+
+/* Usage bars: subtle opacity / transform transition. */
+.osd-usage-bar {
+  transform-origin: center bottom;
+  opacity: 1;
+  transform: scaleY(1);
+  transition: opacity 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.osd-usage-bar-col:hover .osd-usage-bar {
+  opacity: 0.88;
+  transform: scaleY(1.02);
+}
+@starting-style {
+  .osd-usage-bar {
+    opacity: 0;
+    transform: scaleY(0.85);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  dialog.osd-dialog,
+  dialog.osd-dialog::backdrop,
+  button.osd-home-card,
+  .osd-pill,
+  .osd-doctor-tray,
+  .osd-doctor-detail,
+  .osd-usage-bar {
+    transition: none;
+  }
+  button.osd-home-card:hover,
+  button.osd-home-card:focus-visible,
+  .osd-pill:not(:disabled):hover,
+  .osd .osd-pill:not(:disabled):active,
+  .osd-usage-bar-col:hover .osd-usage-bar {
+    transform: none;
+  }
+}
+
+/* --- End motion polish --- */

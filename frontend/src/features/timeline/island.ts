@@ -519,7 +519,9 @@ export async function loadWorkbenchState(
     ] = await Promise.all([
       read("timeline", [base + `/action-timeline?limit=${ACTION_TIMELINE_PAGE_SIZE}`]),
       read("execution", [base + "/execution-queue", base + "/execution"]),
-      read("branches", [base + "/branches"]),
+      // The summary leaves out each checkpoint's captured state (the source of
+      // every earlier Cell), which `sanitizeBranches` would drop anyway.
+      read("branches", [base + "/branches?view=summary"]),
       read("context", [base + "/context"]),
       read("security", [base + "/security"]),
       read("delegations", [base + "/delegations"]),

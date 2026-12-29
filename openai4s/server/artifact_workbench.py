@@ -71,7 +71,10 @@ _LOCATOR_FIELDS = {
     ),
 }
 ANNOTATION_KINDS = frozenset({"image", "pdf", "html", *_LOCATOR_FIELDS})
-_SMILES_ATOM = re.compile(r"Br|Cl|[A-Z][a-z]?")
+# A bracket atom ("[13CH3-]"), or one of the elements written without brackets.
+_SMILES_ATOM = re.compile(
+    r"\[[0-9]*([A-Z][a-z]?|[a-z]{1,2})[^\]]*\]|(Br|Cl|[BCNOPSFI]|[bcnops])"
+)
 _MAX_MOL_ATOMS = 2_000
 # V2000's fixed-width field tops out at 999.  The permissive whitespace
 # fallback supports larger historical files, but still needs a hard work bound
@@ -821,7 +824,23 @@ def parse_molfile(text: str) -> dict[str, Any] | None:
 
 
 def smiles_carbon_count(text: str) -> int:
-    return sum(1 for token in _SMILES_ATOM.findall(text) if token == "C")
+    # Lower case is an aromatic atom: benzene is "c1ccccc1".
+    return sum(1 for match in _SMILES_ATOM.findall(text) if "".join(match) in "Cc")
+
+
+def _library_summary(count: int, first: dict[str, Any]) -> dict[str, Any]:
+    """Atoms and bonds describe the file only when it holds one molecule."""
+
+    if count <= 1:
+        return first
+    return {
+        "format": first["format"],
+        "molecule_count": count,
+        "carbon_count": None,
+        "bond_count": None,
+        "atoms": [],
+        "first_molecule": first,
+    }
 
 
 def structure_summary(content: str, filename: str = "") -> dict[str, Any]:
@@ -829,28 +848,36 @@ def structure_summary(content: str, filename: str = "") -> dict[str, Any]:
     if name.endswith((".smi", ".smiles")) or (
         "\n" not in content and re.search(r"[cC]\d*", content)
     ):
-        line = content.strip().splitlines()[0] if content.strip() else ""
-        smiles = line.split()[0] if line else ""
+        lines = (line.strip() for line in content.splitlines())
+        records = [line for line in lines if line and not line.startswith("#")]
+        smiles = records[0].split()[0] if records else ""
         carbons = smiles_carbon_count(smiles)
-        return {
-            "format": "smiles",
-            "smiles": smiles,
-            "carbon_count": carbons,
-            "bond_count": None,
-            "atoms": [],
-        }
+        return _library_summary(
+            len(records),
+            {
+                "format": "smiles",
+                "smiles": smiles,
+                "carbon_count": carbons,
+                "bond_count": None,
+                "atoms": [],
+            },
+        )
     parsed = parse_molfile(content)
     if parsed is None:
         raise WorkbenchError(400, "unrecognized structure file", "invalid_structure")
     carbons = sum(1 for atom in parsed["atoms"] if atom["element"].upper() == "C")
-    return {
-        "format": "mol",
-        "carbon_count": carbons,
-        "bond_count": len(parsed["bonds"]),
-        "atoms": parsed["atoms"],
-        "bonds": parsed["bonds"],
-        "title": parsed.get("title") or "",
-    }
+    records = [part for part in re.split(r"(?m)^\$\$\$\$.*$", content) if part.strip()]
+    return _library_summary(
+        len(records),
+        {
+            "format": "mol",
+            "carbon_count": carbons,
+            "bond_count": len(parsed["bonds"]),
+            "atoms": parsed["atoms"],
+            "bonds": parsed["bonds"],
+            "title": parsed.get("title") or "",
+        },
+    )
 
 
 def is_benzene(summary: Mapping[str, Any]) -> bool:
@@ -876,6 +903,13 @@ def is_benzene(summary: Mapping[str, Any]) -> bool:
     )
 
 
+#: The characters a scan has to stop at. A compressed PDF is mostly stream
+#: bytes, so nearly everything between them can be passed over in one step.
+_PDF_LITERAL_STOP = re.compile(r"[\\()]")
+_PDF_ARRAY_STOP = re.compile(r"[\](]")
+_PDF_TEXT_START = re.compile(r"[(\[]")
+
+
 def _pdf_literal(text: str, start: int) -> tuple[str, int] | None:
     """Read one balanced PDF literal string in linear time.
 
@@ -884,47 +918,57 @@ def _pdf_literal(text: str, start: int) -> tuple[str, int] | None:
     expression to backtrack over an attacker-controlled Artifact.
     """
 
-    if start >= len(text) or text[start] != "(":
+    size = len(text)
+    if start >= size or text[start] != "(":
         return None
     out: list[str] = []
+    room = _MAX_PDF_TEXT_CHARS
     depth = 1
     index = start + 1
     escapes = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f"}
-    while index < len(text):
+    while index < size:
         char = text[index]
-        if char == "\\":
-            index += 1
-            if index >= len(text):
-                break
-            escaped = text[index]
-            if escaped == "\r":
-                index += 1
-                if index < len(text) and text[index] == "\n":
-                    index += 1
-                continue
-            if escaped == "\n":
-                index += 1
-                continue
-            if escaped in "01234567":
-                end = index + 1
-                while end < min(index + 3, len(text)) and text[end] in "01234567":
-                    end += 1
-                if len(out) < _MAX_PDF_TEXT_CHARS:
-                    out.append(chr(int(text[index:end], 8) & 0xFF))
-                index = end
-                continue
-            if len(out) < _MAX_PDF_TEXT_CHARS:
-                out.append(escapes.get(escaped, escaped))
-            index += 1
-            continue
-        if char == "(":
-            depth += 1
-        elif char == ")":
+        if char == ")":
             depth -= 1
             if depth == 0:
                 return "".join(out), index + 1
-        if len(out) < _MAX_PDF_TEXT_CHARS:
+        elif char == "(":
+            depth += 1
+        elif char == "\\":
+            index += 1
+            if index >= size:
+                break
+            char = text[index]
+            if char == "\r":
+                index += 1
+                if index < size and text[index] == "\n":
+                    index += 1
+                continue
+            if char == "\n":
+                index += 1
+                continue
+            if char in "01234567":
+                end = index + 1
+                while end < min(index + 3, size) and text[end] in "01234567":
+                    end += 1
+                char = chr(int(text[index:end], 8) & 0xFF)
+                index = end - 1
+            else:
+                char = escapes.get(char, char)
+        else:
+            # Ordinary text, up to the next character that means something.
+            found = _PDF_LITERAL_STOP.search(text, index)
+            if found is None:
+                break
+            end = found.start()
+            if room > 0:
+                out.append(text[index : min(end, index + room)])
+                room -= end - index
+            index = end
+            continue
+        if room > 0:
             out.append(char)
+            room -= 1
         index += 1
     return None
 
@@ -980,26 +1024,24 @@ def extract_pdf_text(data: bytes) -> list[dict[str, Any]]:
             parts: list[str] = []
             parts_chars = 0
             closed = False
-            while cursor < len(decoded):
-                cursor = _pdf_space_end(decoded, cursor)
-                if cursor >= len(decoded):
+            while True:
+                # Numeric kerning values and other non-string array tokens do
+                # not contribute text, but they are legal between strings.
+                token = _PDF_ARRAY_STOP.search(decoded, cursor)
+                if token is None:
                     break
+                cursor = token.start()
                 if decoded[cursor] == "]":
                     closed = True
                     break
-                if decoded[cursor] == "(":
-                    literal = _pdf_literal(decoded, cursor)
-                    if literal is None:
-                        break
-                    value, cursor = literal
-                    if parts_chars < _MAX_PDF_TEXT_CHARS:
-                        value = value[: _MAX_PDF_TEXT_CHARS - parts_chars]
-                        parts.append(value)
-                        parts_chars += len(value)
-                    continue
-                # Numeric kerning values and other non-string array tokens do
-                # not contribute text, but they are legal between strings.
-                cursor += 1
+                literal = _pdf_literal(decoded, cursor)
+                if literal is None:
+                    break
+                value, cursor = literal
+                if parts_chars < _MAX_PDF_TEXT_CHARS:
+                    value = value[: _MAX_PDF_TEXT_CHARS - parts_chars]
+                    parts.append(value)
+                    parts_chars += len(value)
             if not closed:
                 break
             operator = _pdf_space_end(decoded, cursor + 1)
@@ -1009,7 +1051,10 @@ def extract_pdf_text(data: bytes) -> list[dict[str, Any]]:
             else:
                 index = cursor + 1
             continue
-        index += 1
+        found = _PDF_TEXT_START.search(decoded, index)
+        if found is None:
+            break
+        index = found.start()
     return [{"page": 1, "index": 0, "text": " ".join(chunks)}]
 
 
