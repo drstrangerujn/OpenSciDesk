@@ -122,6 +122,7 @@ export function palActions(): PaletteItem[] {
       label: t("palette.action.newSession"),
       icon: "plus",
       run: () => {
+        closePalette();
         invokeHost(hostFn("newSession"));
       },
     },
@@ -130,6 +131,7 @@ export function palActions(): PaletteItem[] {
       label: t("palette.action.newProject"),
       icon: "plus",
       run: () => {
+        closePalette();
         invokeHost(hostFn("openProjectModal"));
       },
     },
@@ -138,6 +140,7 @@ export function palActions(): PaletteItem[] {
       label: t("palette.action.openNotebook"),
       icon: "notebook",
       run: () => {
+        closePalette();
         invokeHost(hostFn("setActiveTab"), "notebook");
       },
     },
@@ -146,6 +149,7 @@ export function palActions(): PaletteItem[] {
       label: t("palette.action.customize"),
       icon: "sliders",
       run: () => {
+        closePalette();
         invokeHost(hostFn("openCust"));
       },
     },
@@ -153,13 +157,17 @@ export function palActions(): PaletteItem[] {
       group: t("palette.group.commands"),
       label: t("theme.toggle"),
       icon: themeIsDark() ? "sun" : "moon",
-      run: () => cycleTheme(),
+      run: () => {
+        closePalette();
+        cycleTheme();
+      },
     },
     {
       group: t("palette.group.commands"),
       label: t("palette.action.backHome"),
       icon: "arrow-left",
       run: () => {
+        closePalette();
         invokeHost(hostFn("showDashboard"));
       },
     },

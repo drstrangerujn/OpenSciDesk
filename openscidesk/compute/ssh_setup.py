@@ -215,8 +215,10 @@ def _install_command(pub_line: str) -> str:
     quoted = shlex.quote(pub_line)
     return (
         "mkdir -p ~/.ssh && chmod 700 ~/.ssh && "
+        "touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && "
         f"grep -qxF {quoted} ~/.ssh/authorized_keys 2>/dev/null || "
-        f"printf '%s\\n' {quoted} >> ~/.ssh/authorized_keys && "
+        "{ [ -z \"$(tail -c 1 ~/.ssh/authorized_keys)\" ] || printf '\\n' >> ~/.ssh/authorized_keys; "
+        f"printf '%s\\n' {quoted} >> ~/.ssh/authorized_keys; }} && "
         "chmod 600 ~/.ssh/authorized_keys"
     )
 

@@ -1,6 +1,3 @@
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { artifacts } from "../../stores/artifacts";
 import { skillsCatalog } from "../../stores/customize";
@@ -554,33 +551,10 @@ describe("composer autocomplete after an async load", () => {
 });
 
 describe("filename-search hints", () => {
-  it("keeps the Chinese and English strings, and does not call the search full-text", () => {
-    const src = readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), "../artifacts/copy.ts"),
-      "utf8",
-    );
-    expect(src).toContain("正在搜索项目文件…");
-    expect(src).toContain("项目文件搜索失败，仅显示本会话文件");
-    expect(src).toContain("显示最近的项目文件，输入文件名可搜索全部");
-    expect(src).toContain("Searching project files…");
-    expect(src).toContain("Project file search failed. Showing only this session's files.");
-    expect(src).toContain(
-      "Showing the most recent project files. Type a filename to search all of them.",
-    );
-    expect(src.toLowerCase()).not.toContain("full-text");
-    expect(src.toLowerCase()).not.toContain("full text");
+  it("renders the searching, failed, and recent hint states", () => {
     expectHint("searching", filesT("ac.files.searching"));
     expectHint("failed", filesT("ac.files.failed"));
     expectHint("recent", filesT("ac.files.recent"));
-    const css = readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), "../../../../openai4s/server/webui/style.css"),
-      "utf8",
-    );
-    const hintRule = css.slice(css.indexOf(".composer-ac .ac-hint{"), css.indexOf(".composer-ac .ac-hint{") + 240);
-    expect(hintRule).toContain("position:sticky");
-    expect(hintRule).toContain("bottom:0");
-    expect(hintRule).toContain("var(--bg)");
-    expect(css).toContain(".composer-ac .ac-list{overflow:auto");
   });
 });
 

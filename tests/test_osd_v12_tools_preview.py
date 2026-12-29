@@ -589,9 +589,11 @@ def test_native_tool_policy_and_scoped_nim_poll(session, monkeypatch):
     assert "manage_packages" in {tool.name for tool in registry}
     assert {tool.name for tool in registry if tool.requires_approval} == {
         "citation_verify",
+        "compute_runbook_update",
         "docx_edit",
         "bionemo_infer",
         "handoff_export",
+        "update_writing_profile",
     }
     for tool in registry:
         assert not tool.needs_network or tool.screen_untrusted_output

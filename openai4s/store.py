@@ -1819,6 +1819,10 @@ class Store:
                     44: ("frame_service_tier", self._apply_frame_service_tier),
                     45: ("session_scope_indexes", self._apply_session_scope_indexes),
                     46: ("memories_session_scope", self._apply_memories_session_scope),
+                    47: (
+                        "hot_path_composite_indexes",
+                        self._apply_hot_path_composite_indexes,
+                    ),
                 },
             )
             if report["migrated"]:
@@ -2466,6 +2470,28 @@ class Store:
             "CREATE INDEX IF NOT EXISTS ix_memories_project_frame "
             "ON memories(project_id, root_frame_id)"
         )
+
+    def _apply_hot_path_composite_indexes(self, conn: sqlite3.Connection) -> None:
+        """Version 47: composite and partial indexes for polled/tail queries.
+
+        Eliminates full-table scans on ``compute_jobs`` and temp B-tree sorts
+        on ``frames`` roots, ``artifacts`` listings, and ``execution_log``
+        chronological/tail reads. Additive ``CREATE INDEX IF NOT EXISTS``;
+        leaves all rows untouched.
+
+        Runs inside the transaction owned by ``run_migrations``.
+        """
+        for ddl in (
+            "CREATE INDEX IF NOT EXISTS ix_compute_jobs_owner_created "
+            "ON compute_jobs(owner_key, created_at DESC, job_id DESC)",
+            "CREATE INDEX IF NOT EXISTS ix_exec_root_order "
+            "ON execution_log(root_frame_id, COALESCE(state_revision, cell_index), created_at, producing_cell_id)",
+            "CREATE INDEX IF NOT EXISTS ix_frames_parent_created "
+            "ON frames(parent_id, created_at DESC, frame_id DESC)",
+            "CREATE INDEX IF NOT EXISTS ix_artifacts_root_created "
+            "ON artifacts(root_frame_id, created_at DESC)",
+        ):
+            conn.execute(ddl)
 
     def _apply_frame_model_binding(self, conn: sqlite3.Connection) -> None:
         """Version 10: record which model configuration a session actually used.
@@ -3702,6 +3728,21 @@ class Store:
         self, root_frame_id: str, *, branch_id: str | None = None
     ) -> list[dict]:
         return self._frames.list_cells(root_frame_id, branch_id=branch_id)
+
+    def list_cells_tail(
+        self,
+        root_frame_id: str,
+        *,
+        after_count: int = 0,
+        limit: int = 12,
+        branch_id: str | None = None,
+    ) -> list[dict]:
+        return self._frames.list_cells_tail(
+            root_frame_id,
+            after_count=after_count,
+            limit=limit,
+            branch_id=branch_id,
+        )
 
     def list_cell_outputs(self, root_frame_id: str) -> list[dict]:
         return self._frames.list_cell_outputs(root_frame_id)

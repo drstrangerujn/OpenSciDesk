@@ -8,7 +8,6 @@ import { LANG, onLanguageChange } from "../../i18n";
 import { custTab, openCust } from "./actions";
 import { loadModels, watchSessionModelPin } from "./models";
 import { customizeOpen, customizeTab } from "./state";
-import { telemetryRow } from "./telemetry";
 import { hint } from "./host";
 
 export { api, ApiError, apiErrorText, API } from "./api";
@@ -27,7 +26,6 @@ export type { TimerLease } from "./timers";
 export { customizeOpen, customizeTab, customizeGeneration, nestedEditor } from "./state";
 export type { NestedEditor } from "./state";
 export { openCust, custTab, closeCust } from "./actions";
-export { telemetryRow } from "./telemetry";
 
 export type WindowBag = Record<string, unknown>;
 
@@ -38,7 +36,6 @@ export function installCustomize(target: WindowBag = globalThis as unknown as Wi
   target.custTab = (tab: string): void => {
     void ensureCustomizeMounted().then(() => custTab(tab), settingsLoadFailed);
   };
-  target.telemetryRow = telemetryRow;
 }
 
 let mounting: Promise<void> | null = null;

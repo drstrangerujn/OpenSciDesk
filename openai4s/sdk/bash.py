@@ -417,6 +417,8 @@ class BashExecutor:
         exit_code = -1
         stdout = ""
         stderr = ""
+        out_sink = _BoundedTail(_STDOUT_BUDGET_CHARS)
+        err_sink = _BoundedTail(_STDERR_BUDGET_CHARS)
         timeout_error: RuntimeError | None = None
         launch_error: RuntimeError | None = None
         try:
@@ -428,6 +430,8 @@ class BashExecutor:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 # Its own group, so the deadline can reach what the shell
                 # started. `subprocess.run(timeout=)` kills the shell alone:
                 # `bash -c "python train.py"` lost the shell and kept the
@@ -437,6 +441,7 @@ class BashExecutor:
         except (OSError, ValueError) as exc:
             status = "launch_failed"
             stderr = str(exc)
+            err_sink.feed(stderr)
             launch_error = RuntimeError(f"bash: failed to launch command: {exc}")
         else:
             try:
@@ -447,8 +452,6 @@ class BashExecutor:
             # of both streams in worker memory before the slices below ever
             # ran, so the cap described what the caller saw and not what was
             # allocated.
-            out_sink = _BoundedTail(_STDOUT_BUDGET_CHARS)
-            err_sink = _BoundedTail(_STDERR_BUDGET_CHARS)
             drains = [
                 threading.Thread(
                     target=_drain, args=(proc.stdout, out_sink), daemon=True

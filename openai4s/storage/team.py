@@ -399,6 +399,10 @@ class TeamRepository:
         now = self._clock_ms()
         with self._lock:
             self._connection.execute(
+                "DELETE FROM auth_sessions WHERE expires_at<=?",
+                (now,),
+            )
+            self._connection.execute(
                 "INSERT INTO auth_sessions(token_hash, user_id, created_at,"
                 " expires_at, last_seen_at) VALUES(?,?,?,?,?)",
                 (token_digest(token), user_id, now, now + ttl_s * 1000, now),

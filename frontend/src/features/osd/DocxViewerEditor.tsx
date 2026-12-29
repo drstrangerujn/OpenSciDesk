@@ -293,7 +293,9 @@ function ProseForm({ paragraph, source, onSaved }: {
         return;
       }
       invalidateDocxInspectCache(source);
-      const nextPath = result?.output_path ?? result?.path ?? (mode === "copy" ? destination.trim() : source.path);
+      const nextPath = mode === "copy"
+        ? (result?.output_path ?? result?.path ?? destination.trim())
+        : source.path;
       invalidateDocxInspectCache({ ...source, path: nextPath });
       onSaved(nextPath, result?.version_id);
     } catch (cause: unknown) {

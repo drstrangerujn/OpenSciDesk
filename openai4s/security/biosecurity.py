@@ -156,8 +156,10 @@ def _screen_trajectory(
                         "content": (
                             "USER MESSAGES:\n"
                             + user_text[:8000]
-                            + "\n\nAGENT ACTIONS SO FAR:\n"
-                            + agent_actions[:12000]
+                            + "\n\nPRIOR AGENT ACTIONS:\n"
+                            + agent_actions[:6000]
+                            + "\n\nCURRENT CODE TO EXECUTE:\n"
+                            + current_code[:6000]
                         ),
                     },
                 ],
@@ -219,5 +221,4 @@ def gather_trajectory(messages: list[dict], current_code: str) -> tuple[str, str
             user_parts.append(content)
         elif role == "assistant":
             action_parts.append(content)
-    action_parts.append(current_code)
     return ("\n\n".join(user_parts[-6:]), "\n\n".join(action_parts[-8:]))

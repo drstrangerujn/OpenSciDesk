@@ -267,15 +267,19 @@ describe("F-20 command palette", () => {
     };
 
     // The empty query lists "New session" first. Typing a command and
-    // pressing Enter before /search answers must run that command.
+    // pressing Enter before /search answers must run that command and close.
     type(t("palette.action.customize").toLowerCase());
     enter();
     expect(openCust).toHaveBeenCalledTimes(1);
     expect(newSession).not.toHaveBeenCalled();
+    expect(PAL.open).toBe(false);
 
-    // No local match: Enter waits for this query's own results.
-    type("zzz");
-    enter();
+    // Reopen palette; no local match: Enter waits for this query's own results.
+    openPalette();
+    const input2 = inputs[inputs.length - 1]!;
+    input2.value = "zzz";
+    input2.listeners.input!({});
+    input2.listeners.keydown!({ key: "Enter", isComposing: false, keyCode: 13, preventDefault: vi.fn() });
     await Promise.resolve();
     expect(openConversation).not.toHaveBeenCalled();
     answer({ sessions: [{ id: "frame_z", name: "zzz notes" }], artifacts: [] });

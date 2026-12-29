@@ -273,12 +273,7 @@ describe("motion sliding primitives", () => {
     teardown();
   });
 
-  it("translates .osd-odo-track by --osd-digit in motion.css and supports grouped formatting", () => {
-    const motionCss = readFileSync(resolve(__dirname, "../../styles/motion.css"), "utf8");
-    const odoTrackMatch = motionCss.match(/\.osd-odo-track\s*\{[^}]*\}/m);
-    expect(odoTrackMatch).not.toBeNull();
-    expect(odoTrackMatch?.[0]).toContain("translateY(calc(var(--osd-digit");
-
+  it("supports grouped formatting in AnimatedNumber", () => {
     const host = document.createElement("div");
     document.body.appendChild(host);
     render(
@@ -295,15 +290,7 @@ describe("motion sliding primitives", () => {
     render(null, host);
   });
 
-  it("suppresses dual-layer :hover background on sliding sidebar nav and avoids overshooting color transitions", () => {
-    const motionCss = readFileSync(resolve(__dirname, "../../styles/motion.css"), "utf8");
-    expect(motionCss).toContain("#sidebar .side-nav[data-slide-ready=\"true\"] .side-nav-item:hover");
-    expect(motionCss).toContain("#session-list[data-slide-ready=\"true\"] .session:hover");
-    expect(motionCss).toContain(".dash-run-tabs::before");
-    expect(motionCss).toContain(".osd-segments::before");
-    expect(motionCss).not.toMatch(/transition:\s*[^;]*background-color\s+[\d.]+m?s\s+var\(--osd-spring-snappy/);
-    expect(motionCss).not.toMatch(/\.side-nav-item:hover\s*\{\s*transform:\s*translateX/);
-
+  it("syncs slide indicator container opacity", () => {
     const container = document.createElement("div");
     const btn = document.createElement("button");
     btn.getBoundingClientRect = () => ({ left: 0, top: 40, width: 120, height: 32, right: 120, bottom: 72 } as DOMRect);

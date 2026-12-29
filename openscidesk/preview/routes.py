@@ -30,7 +30,7 @@ from openai4s.server.preview_engine import (
 
 from .budget import bounded_payload
 from .chemistry import inspect_chemistry
-from .data_health import anonymize_tabular_file, inspect_data_health
+from .data_health import anonymize_tabular_file, deanonymize_table, inspect_data_health
 from .figures import inspect_figure
 from .matrix import inspect_matrix
 from .references import inspect_references
@@ -168,7 +168,7 @@ def _target(params, cfg, store, runner, identity):
                     version.get("size_bytes")
                     or os.fstat(opened.handle.fileno()).st_size
                 )
-                is_immutable = True
+                is_immutable = bool(version_id)
             else:
                 # Mutable workspace file: an edit yields a new key and a
                 # fresh render.
@@ -273,9 +273,174 @@ def _handle_anonymize(handler, cfg, store, runner) -> bool:
     return True
 
 
+def _free_restored_name(src: Path) -> str:
+    stem = src.stem
+    if stem.endswith("_anonymized") and len(stem) > len("_anonymized"):
+        stem = stem[: -len("_anonymized")]
+    name = f"{stem}_restored{src.suffix}"
+    number = 1
+    while (src.parent / name).exists():
+        number += 1
+        name = f"{stem}_restored_{number}{src.suffix}"
+    return name
+
+
+def _pii_mapping_dir(cfg, session_id: str) -> Path:
+    return (Path(cfg.data_dir) / "pii-mappings" / session_id).resolve()
+
+
+def _authorized_session_id(handler, store, raw_session_id: Any) -> str:
+    import re as _re
+
+    if not isinstance(raw_session_id, str) or not _re.fullmatch(
+        r"[A-Za-z0-9_-]+", raw_session_id
+    ):
+        raise GatewayError(400, "session_id is required")
+    identity = getattr(handler, "_team_identity", None)
+    frame = store.get_frame(raw_session_id)
+    if (
+        not frame
+        or frame.get("root_frame_id") not in (None, raw_session_id)
+        or not team_policy.may_use_session(store, identity, raw_session_id)
+        or not team_policy.may_control_session(store, identity, raw_session_id)
+    ):
+        raise FileNotFoundError()
+    return raw_session_id
+
+
+def _handle_list_pii_mappings(handler, cfg, store, query) -> bool:
+    try:
+        raw_sid = query.get("session_id")
+        if isinstance(raw_sid, list):
+            raw_sid = raw_sid[0] if raw_sid else None
+        session_id = _authorized_session_id(handler, store, raw_sid)
+        mapping_dir = _pii_mapping_dir(cfg, session_id)
+        mappings: list[dict[str, Any]] = []
+        if mapping_dir.is_dir() and not mapping_dir.is_symlink():
+            import hashlib as _hashlib
+
+            for entry in sorted(mapping_dir.iterdir(), key=lambda p: p.name):
+                if (
+                    entry.is_symlink()
+                    or not entry.is_file()
+                    or not entry.name.endswith(".mapping.json")
+                ):
+                    continue
+                if not entry.resolve().is_relative_to(mapping_dir):
+                    continue
+                try:
+                    raw = entry.read_bytes()
+                    payload = json.loads(raw.decode("utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if (
+                    not isinstance(payload, dict)
+                    or payload.get("mapping_kind") != "openscidesk_anonymization"
+                ):
+                    continue
+                cols = [
+                    str(item.get("column"))
+                    for item in payload.get("columns", [])
+                    if isinstance(item, dict) and item.get("column")
+                ]
+                mappings.append(
+                    {
+                        "mapping_filename": entry.name,
+                        "source_name": str(payload.get("source_name") or ""),
+                        "columns": cols,
+                        "mapping_sha256": _hashlib.sha256(raw).hexdigest(),
+                    }
+                )
+        handler._json({"ok": True, "mappings": mappings}, 200)
+    except GatewayError as error:
+        handler._json({"error": error.message}, error.code)
+    except FileNotFoundError:
+        handler._json({"error": "source file or session not found"}, 404)
+    except (ValueError, OSError) as error:
+        handler._json({"error": str(error) or "failed to list mappings"}, 400)
+    return True
+
+
+def _handle_deanonymize(handler, cfg, store, runner) -> bool:
+    try:
+        body = handler._body()
+        if not isinstance(body, dict):
+            raise ValueError("request body must be a JSON object")
+        session_id = _authorized_session_id(handler, store, body.get("session_id"))
+        raw_path = body.get("path")
+        if not isinstance(raw_path, str) or not raw_path or "\x00" in raw_path:
+            raise ValueError("path is required")
+        root = Path(runner.active_workspace_for(session_id)).resolve()
+        src = (
+            Path(raw_path) if Path(raw_path).is_absolute() else root / raw_path
+        ).resolve()
+        if src == root or not src.is_relative_to(root) or not src.is_file():
+            raise FileNotFoundError()
+        mapping_filename = body.get("mapping_filename") or f"{src.name}.mapping.json"
+        if (
+            not isinstance(mapping_filename, str)
+            or "/" in mapping_filename
+            or "\\" in mapping_filename
+            or ".." in mapping_filename
+            or "\x00" in mapping_filename
+            or not mapping_filename.endswith(".mapping.json")
+        ):
+            raise ValueError("invalid mapping_filename")
+        mapping_dir = _pii_mapping_dir(cfg, session_id)
+        mapping_path_raw = mapping_dir / mapping_filename
+        if mapping_path_raw.is_symlink():
+            raise ValueError("invalid mapping_filename")
+        mapping_path = mapping_path_raw.resolve()
+        if not mapping_path.is_relative_to(mapping_dir) or not mapping_path.is_file():
+            raise FileNotFoundError()
+        overwrite = body.get("overwrite", False)
+        if not isinstance(overwrite, bool):
+            raise ValueError("overwrite must be a boolean")
+        out_name = body.get("out_filename") or _free_restored_name(src)
+        if (
+            not isinstance(out_name, str)
+            or "/" in out_name
+            or "\\" in out_name
+            or ".." in out_name
+            or "\x00" in out_name
+        ):
+            raise ValueError("invalid out_filename")
+        out_path = (src.parent / out_name).resolve()
+        if not out_path.is_relative_to(root):
+            raise ValueError("output path escapes workspace")
+        if out_path == src:
+            raise ValueError("out_path must not overwrite the source file")
+        if out_path.exists() and not overwrite:
+            raise GatewayError(
+                409, f"{out_name} already exists; choose another name or set overwrite"
+            )
+        result = deanonymize_table(src, mapping_path, out_path)
+        handler._json(
+            {
+                "ok": True,
+                "out_path": str(out_path.relative_to(root)),
+                "row_count": result["row_count"],
+                "restored_values": result["restored_values"],
+                "restored_columns": result["restored_columns"],
+            },
+            200,
+        )
+    except GatewayError as error:
+        handler._json({"error": error.message}, error.code)
+    except FileNotFoundError:
+        handler._json({"error": "source file or session not found"}, 404)
+    except (ValueError, OSError) as error:
+        handler._json({"error": str(error) or "deanonymization failed"}, 400)
+    return True
+
+
 def handle(handler, method, rest, query, cfg, store, runner) -> bool:
     if method == "POST" and rest == "/anonymize":
         return _handle_anonymize(handler, cfg, store, runner)
+    if method == "GET" and rest == "/pii-mappings":
+        return _handle_list_pii_mappings(handler, cfg, store, query)
+    if method == "POST" and rest == "/deanonymize":
+        return _handle_deanonymize(handler, cfg, store, runner)
     if method != "GET" or rest not in _ROUTES:
         return False
     inspect, accepted = _ROUTES[rest]

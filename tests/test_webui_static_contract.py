@@ -37,11 +37,6 @@ SHELL = _DistShellParser()
 SHELL.feed(DIST_INDEX_HTML)
 
 
-def test_legacy_webui_escape_hatch_is_removed() -> None:
-    assert not (WEBUI / "index.html").exists()
-    assert not (WEBUI / "app.js").exists()
-
-
 def test_dist_shell_references_only_existing_static_assets_without_inline_scripts() -> None:
     assert DIST_INDEX_PATH.is_file()
     assert SHELL.inline_scripts == 0

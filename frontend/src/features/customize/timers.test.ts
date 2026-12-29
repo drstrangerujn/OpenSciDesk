@@ -87,17 +87,15 @@ describe("F-19 local discovery", () => {
 });
 
 describe("F-19 window exports", () => {
-  it("installCustomize assigns real openCust / custTab / telemetryRow", () => {
+  it("installCustomize assigns real openCust / custTab", () => {
     const target: Record<string, unknown> = {
       openCust: contractStub("openCust"),
       custTab: contractStub("custTab"),
-      telemetryRow: contractStub("telemetryRow"),
     };
     expect(isReady(target.openCust)).toBe(false);
     installCustomize(target);
     expect(isReady(target.openCust)).toBe(true);
     expect(isReady(target.custTab)).toBe(true);
-    expect(isReady(target.telemetryRow)).toBe(true);
   });
 
   it("window.openCust mounts the Settings UI once, then opens the tab", async () => {

@@ -672,11 +672,22 @@ class AsyncReviewCoordinator:
             if (name := _artifact_name(artifact)) and not is_internal_plumbing_artifact(name)
         ))
         details = review_details if review_details is not None else {}
+        from .bridge import _resolve_active_pack
+
+        data_dir = getattr(self.cfg, "data_dir", None)
+        active_pack = _resolve_active_pack(
+            {"session_id": root_frame_id, "frame_id": root_frame_id},
+            store=self.store,
+            data_dir=data_dir,
+        )
+        active_pack_id = str((active_pack or {}).get("id") or "general_science")
+        domain_checklist = (active_pack or {}).get("review_checklist", ())
+        domain_rules = (active_pack or {}).get("system_rules", ())
         gate = run_deterministic_gates(
             candidate_answer,
             workspace,
             artifact_names,
-            domain_pack="general_science",
+            domain_pack=active_pack_id,
         )
         findings = [dict(f) for f in gate.get("findings") or ()]
         details.update(
@@ -764,6 +775,8 @@ class AsyncReviewCoordinator:
             review_mode="review_only",
             reviewer_token_ratio_cap=slots.reviewer_token_ratio_cap,
             short_turn_min_tokens=slots.short_turn_min_tokens,
+            domain_checklist=domain_checklist,
+            domain_rules=domain_rules,
             rigor_profile=prompt_cfg.get("rigor_profile", "brutal_peer_review"),
             custom_reviewer_prompt=prompt_cfg.get("custom_reviewer_prompt", ""),
             evidence_bundle=evidence_bundle or None,

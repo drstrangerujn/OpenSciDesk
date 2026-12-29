@@ -93,7 +93,11 @@ export function ModelSettings({ expert = true }: { expert?: boolean } = {}) {
   })();
 
   useEffect(() => {
-    if (!loginAttempt || loginStatus?.state !== "pending" || loginAttempt.mode !== "loopback") {
+    if (
+      !loginAttempt ||
+      (loginStatus?.state !== "pending" && loginStatus?.state !== "completing") ||
+      loginAttempt.mode !== "loopback"
+    ) {
       return;
     }
     const controller = new AbortController();

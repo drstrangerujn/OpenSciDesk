@@ -279,8 +279,7 @@ function previewTile(row: ArtifactRow, pid: string): HTMLElement {
   tile.appendChild(folderGlyph(row));
   tile.appendChild(el("div", "folder-art-name", row.filename || dashT("dash.folder.file")));
   const openArtifact = () => {
-    openViewer(row);
-    void openProject(pid).catch(reportFailure);
+    void openProject(pid).then(() => openViewer(row)).catch(reportFailure);
   };
   tile.onclick = (event) => {
     event.stopPropagation();

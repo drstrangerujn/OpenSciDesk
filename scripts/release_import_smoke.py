@@ -76,7 +76,6 @@ def main() -> int:
         "openai4s.server.gateway",
         "openai4s.storage.actions",
         "openai4s.tools.registry",
-        "openai4s.adapters.jupyter",
         "openai4s_compute_provider",
         "openai4s_worker_runtime",
     )

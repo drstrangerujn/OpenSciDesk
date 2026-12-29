@@ -120,13 +120,19 @@ class SessionDeletionRepository:
                     "scope='project' AND scope_id=?",
                     (project_id,),
                 )
-                for table in ("folders", "notes", "memories"):
+                for table in ("folders", "notes", "memories", "project_members", "invites"):
                     self._delete_counted(
                         result["deleted_rows"],
                         table,
                         "project_id=?",
                         (project_id,),
                     )
+                self._delete_counted(
+                    result["deleted_rows"],
+                    "quotas",
+                    "scope='project' AND scope_id=?",
+                    (project_id,),
+                )
                 self._delete_counted(
                     result["deleted_rows"],
                     "projects",

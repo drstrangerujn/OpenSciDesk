@@ -137,3 +137,109 @@ def test_checks_files_modules_and_release_documents(repo: Path) -> None:
         "credential-file", "mit-license", "opaque-binary", "removed-module",
         "required-attribution", "required-document",
     }
+
+
+def test_history_blob_dedup_preserves_multi_path_exemptions_and_empty_secret(repo: Path) -> None:
+    secret_body = "sk" + "-ant-" + "B" * 27 + "\n"
+    (repo / "tests").mkdir()
+    (repo / "src").mkdir()
+    (repo / "tests" / "a.py").write_text(secret_body, encoding="utf-8")
+    (repo / "src" / "a.py").write_text(secret_body, encoding="utf-8")
+    (repo / "skills" / "demo").mkdir(parents=True)
+    prop = "license: " + "Proprietary\n"
+    (repo / "README.md").write_text(prop, encoding="utf-8")
+    (repo / "skills" / "demo" / "SKILL.md").write_text(prop, encoding="utf-8")
+    (repo / ".env").write_text("", encoding="utf-8")
+    (repo / "empty.p12").write_text("", encoding="utf-8")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "Add multi-path and zero-byte fixtures")
+    git(repo, "rm", "-f", "tests/a.py", "src/a.py", "skills/demo/SKILL.md", ".env", "empty.p12")
+    (repo / "README.md").write_text("Clean README\n", encoding="utf-8")
+    git(repo, "add", "README.md")
+    git(repo, "commit", "-qm", "Clean history fixtures")
+
+    result = run_audit(repo, "--json")
+    assert result.returncode == 1, result.stdout + result.stderr
+    findings = {(f["path"], f["rule"]) for f in json.loads(result.stdout)["findings"]}
+    assert ("src/a.py", "provider-key") in findings
+    assert ("tests/a.py", "provider-key") not in findings
+    assert ("skills/demo/SKILL.md", "proprietary-skill") in findings
+    assert ("README.md", "proprietary-skill") not in findings
+    assert (".env", "credential-file") in findings
+    assert ("empty.p12", "credential-file") in findings
+
+
+def test_history_owner_blocklist_still_fires_inside_mhs_lab(repo: Path, tmp_path: Path, monkeypatch) -> None:
+    blocklist = tmp_path / "owner.txt"
+    blocklist.write_text("INTERNAL_OWNER_TOKEN\n", encoding="utf-8")
+    (repo / "openai4s" / "mhs_lab").mkdir(parents=True)
+    (repo / "openai4s" / "mhs_lab" / "legacy.py").write_text(
+        "x = 'INTERNAL_OWNER_TOKEN'\n", encoding="utf-8"
+    )
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "Add legacy file")
+    git(repo, "rm", "-r", "openai4s")
+    git(repo, "commit", "-qm", "Remove legacy file")
+
+    monkeypatch.setenv("OSD_AUDIT_BLOCKLIST_FILE", str(blocklist))
+    result = run_audit(repo, "--json")
+    assert result.returncode == 1, result.stdout + result.stderr
+    findings = json.loads(result.stdout)["findings"]
+    assert any(
+        f["path"] == "openai4s/mhs_lab/legacy.py"
+        and f["rule"] == "owner-blocklist-1"
+        and f["revision"]
+        for f in findings
+    )
+
+
+def test_list_cells_tail_matches_list_cells_slice(tmp_path: Path) -> None:
+    from openai4s.store import Store
+
+    s = Store(tmp_path / "cells.db")
+    try:
+        fid = s.new_frame(project_id="p1")
+        for i in range(25):
+            s.log_cell(
+                frame_id=fid,
+                code=f"print({i})",
+                result={"stdout": str(i), "stderr": "", "error": None},
+                root_frame_id=fid,
+                cell_index=i + 1,
+            )
+        full = s.list_cells(fid)
+        for after in (0, 5, 13, 24, 25, 99):
+            assert s.list_cells_tail(fid, after_count=after, limit=12) == full[after:][-12:]
+    finally:
+        s.close()
+
+
+def test_docker_internal_allowed_but_other_internal_rejected(repo: Path) -> None:
+    (repo / "docker_host.py").write_text('url = "http://host.docker.internal:8080"\n', encoding="utf-8")
+    git(repo, "add", "docker_host.py")
+    git(repo, "commit", "-qm", "Allow docker desktop loopback alias")
+    ok_res = run_audit(repo, "--json")
+    assert ok_res.returncode == 0, ok_res.stdout + ok_res.stderr
+
+    (repo / "bad_host.py").write_text('url = "http://evil.host.docker.internal:8080"\n', encoding="utf-8")
+    git(repo, "add", "bad_host.py")
+    bad_res = run_audit(repo, "--json")
+    assert bad_res.returncode == 1, bad_res.stdout + bad_res.stderr
+    assert any(
+        f["path"] == "bad_host.py" and f["rule"] == "private-domain"
+        for f in json.loads(bad_res.stdout)["findings"]
+    )
+
+
+def test_ephemeral_t3_checkpoints_excluded_from_history_audit(repo: Path) -> None:
+    secret_file = repo / "scratch_secret.py"
+    secret_file.write_text("sk" + "-ant-" + "C" * 27 + "\n", encoding="utf-8")
+    git(repo, "add", "scratch_secret.py")
+    git(repo, "commit", "-qm", "Temporary checkpoint commit")
+    ckpt_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    git(repo, "update-ref", "refs/t3/orchestration-v2/checkpoints/test/ordinal/0", ckpt_sha)
+    git(repo, "reset", "--hard", "HEAD~1")
+
+    res = run_audit(repo, "--json")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert json.loads(res.stdout) == {"ok": True, "findings": []}

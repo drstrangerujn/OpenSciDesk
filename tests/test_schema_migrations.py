@@ -181,6 +181,7 @@ def test_a_new_store_is_stamped_and_recorded(tmp_path):
         "frame_service_tier",
         "session_scope_indexes",
         "memories_session_scope",
+        "hot_path_composite_indexes",
     ]
     assert state["applied"][0]["checksum"]
     assert state["applied"][0]["applied_at"] > 0

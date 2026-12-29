@@ -259,3 +259,20 @@ describe("{{artifact:id}} resolves the real filename", () => {
     expect(mdInline("{{artifact:a-p}}", { resources: "none" })).not.toContain("{{artifact:");
   });
 });
+
+describe("mdInline nested token attribute breakout neutralization (P1)", () => {
+  it("escapes quotes and angle brackets when restoring nested tokens inside attributes", () => {
+    const nestedImg = '[![`a" onerror="alert(1)`](https://example.com/x.png)](https://example.com)';
+    const html = mdInline(nestedImg);
+    expect(html).not.toContain('onerror="alert(1)"');
+    expect(html).toContain('alt="a&quot; onerror=&quot;alert(1)"');
+
+    const nestedMathHref = '[x](https://example.com/$a"style="position:fixed$b)';
+    const mathHtml = mdInline(nestedMathHref);
+    expect(mathHtml).not.toContain('style="position:fixed');
+
+    const nestedBacktickAttr = '[![a](https://example.com/a.png)](https://example.com/?q=`"onclick="x`)';
+    const btHtml = mdInline(nestedBacktickAttr);
+    expect(btHtml).not.toContain('onclick="x');
+  });
+});

@@ -234,17 +234,19 @@ function swapControllerFor(content: HTMLElement): DoubleBufferController<SwapHan
         // source of truth for "previously committed" — the controller may
         // have been created after that frame already existed.
         const old = livePreviewFrame(content);
-        const host = content as unknown as { insertBefore?: unknown; appendChild?: unknown };
-        let placed = false;
-        if (typeof host.insertBefore === "function") {
-          try {
-            content.insertBefore(next.frame, old && old !== next.frame ? old : null);
-            placed = true;
-          } catch {
-            /* fall through to appendChild */
+        if (next.frame.parentNode !== content) {
+          const host = content as unknown as { insertBefore?: unknown; appendChild?: unknown };
+          let placed = false;
+          if (typeof host.insertBefore === "function") {
+            try {
+              content.insertBefore(next.frame, old && old !== next.frame ? old : null);
+              placed = true;
+            } catch {
+              /* fall through to appendChild */
+            }
           }
+          if (!placed && typeof host.appendChild === "function") content.appendChild(next.frame);
         }
-        if (!placed && typeof host.appendChild === "function") content.appendChild(next.frame);
         revealStaged(next.frame);
         if (old && old !== next.frame) old.remove?.();
       },
@@ -310,8 +312,14 @@ async function renderHtmlPreviewSwap(
       }
       frame.src = src;
       if (granted) frame.setAttribute("sandbox", INTERACTIVE_ARTIFACT_SANDBOX);
+      // Attach the off-screen staged iframe before awaiting load so browsers
+      // actually begin navigating it instead of waiting until the swap timeout.
+      if (!frame.parentNode) content.appendChild(frame);
       await frameLoadSettled(frame);
-      if (!attached()) throw new Error("preview host detached");
+      if (signal.aborted || !attached()) {
+        frame.remove();
+        throw new Error(signal.aborted ? "superseded" : "preview host detached");
+      }
       return { frame, note };
     });
     if (result.status === "committed") {

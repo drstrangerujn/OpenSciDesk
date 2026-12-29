@@ -40,6 +40,7 @@ import linecache
 _RAW_OPEN = open
 import math
 import os
+import queue
 import resource
 import signal
 import sys
@@ -550,11 +551,81 @@ def _attach_cell_context(method: str, args: list) -> list:
     return [enriched, *args[1:]]
 
 
+_MAIN_CONTROL_QUEUE: queue.Queue[str | None] = queue.Queue()
+_PENDING_HOST_CALLS: dict[str, queue.Queue[dict | None]] = {}
+_PENDING_LOCK = threading.Lock()
+_READER_STARTED = False
+
+
+def _protocol_demux_reader() -> None:
+    """Single reader for protocol stdin: routes host replies by id, else control queue."""
+    try:
+        while True:
+            raw_line = _readline_protocol()
+            if not raw_line:
+                break
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                _MAIN_CONTROL_QUEUE.put(raw_line)
+                continue
+            if isinstance(obj, dict):
+                cid = obj.get("id")
+                rtype = obj.get("type")
+                with _PENDING_LOCK:
+                    waiter = _PENDING_HOST_CALLS.get(str(cid)) if cid is not None else None
+                    active_waiters = (
+                        list(_PENDING_HOST_CALLS.values())
+                        if waiter is None and rtype in ("host_response", "host_ack")
+                        else []
+                    )
+                if waiter is not None:
+                    waiter.put(obj)
+                    continue
+                if active_waiters:
+                    # Route out-of-order/stale host replies to the in-flight RPC
+                    # so bounded-discard desync detection stays intact.
+                    for active in active_waiters:
+                        active.put(obj)
+                    continue
+                if rtype in ("host_response", "host_ack"):
+                    # Late/stale reply with no host_call in flight; drop safely.
+                    continue
+            _MAIN_CONTROL_QUEUE.put(raw_line)
+    except Exception:  # noqa: BLE001 - EOF/fatal read error wakes all waiters
+        pass
+    finally:
+        with _PENDING_LOCK:
+            waiters = list(_PENDING_HOST_CALLS.values())
+            _PENDING_HOST_CALLS.clear()
+        for waiter in waiters:
+            waiter.put(None)
+        _MAIN_CONTROL_QUEUE.put(None)
+
+
+def _start_protocol_demux_reader() -> None:
+    global _READER_STARTED
+    if _READER_STARTED:
+        return
+    _READER_STARTED = True
+    thread = threading.Thread(
+        target=_protocol_demux_reader,
+        daemon=True,
+        name="openai4s-proto-demux",
+    )
+    thread.start()
+
+
 def host_call(method: str, args: list) -> object:
     """Synchronous RPC to the host, usable mid-execution.
 
     Holds _HOST_CALL_LOCK for the whole transaction (only one RPC in flight),
-    _PROTOCOL_WRITE_LOCK only while writing. Bounded-discard on id-mismatch.
+    _PROTOCOL_WRITE_LOCK only while writing. When the single-reader demux thread
+    is active, responses are routed by call id so background threads never steal
+    control frames (execute / inspect_variables / shutdown) from main().
     """
     global _HOST_CALL_SEQ
     _HOST_CALL_SEQ += 1
@@ -570,6 +641,44 @@ def host_call(method: str, args: list) -> object:
             f"host call '{method}' payload is {nbytes} bytes, exceeding the "
             f"15MB wire cap (the host rejects oversized frames)"
         )
+
+    if _READER_STARTED:
+        waiter: queue.Queue[dict | None] = queue.Queue()
+        with _host_call_lock():
+            with _PENDING_LOCK:
+                _PENDING_HOST_CALLS[call_id] = waiter
+            try:
+                active_out = _ACTIVE_STDOUT[0]
+                if active_out is not None:
+                    try:
+                        active_out.flush()
+                    except Exception:  # noqa: BLE001
+                        pass
+                with _write_lock():
+                    out = _proto_out()
+                    out.write(payload + "\n")
+                    out.flush()
+                discarded = 0
+                while True:
+                    resp = waiter.get()
+                    if resp is None:
+                        raise RuntimeError("host channel closed during host_call")
+                    if resp.get("id") != call_id:
+                        discarded += 1
+                        if discarded > _DISCARD_BUDGET:
+                            raise RuntimeError(
+                                f"host.{method}: protocol desync, too many "
+                                f"out-of-order frames"
+                            )
+                        continue
+                    if resp.get("type") == "host_ack":
+                        continue
+                    if "error" in resp and resp["error"] is not None:
+                        raise RuntimeError(f"host.{method} error: {resp['error']}")
+                    return resp.get("data")
+            finally:
+                with _PENDING_LOCK:
+                    _PENDING_HOST_CALLS.pop(call_id, None)
 
     with _host_call_lock():
         active_out = _ACTIVE_STDOUT[0]
@@ -1871,9 +1980,10 @@ def main() -> None:
     # details beyond this namespace-isolation contract.
     kernel_mode = os.environ.get("OPENAI4S_KERNEL_MODE", "repl")
     run_cell = partial(_run_cell, kernel_mode=kernel_mode)
+    _start_protocol_demux_reader()
     while True:
-        raw_line = _readline_protocol()
-        if not raw_line:
+        raw_line = _MAIN_CONTROL_QUEUE.get()
+        if raw_line is None:
             break
         line = raw_line.strip()
         if not line:

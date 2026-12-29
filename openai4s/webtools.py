@@ -48,11 +48,14 @@ _HARDLINK_UNSUPPORTED = frozenset(
     }
 )
 _FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 
 
 def network_allowed() -> bool:
-    return os.environ.get("OPENAI4S_ALLOW_NETWORK", "1") not in ("0", "false", "no")
+    raw = os.environ.get("OPENAI4S_ALLOW_NETWORK", "1").strip().lower()
+    return raw not in _FALSE_VALUES
 
 
 class NetworkDisabled(RuntimeError):
@@ -126,6 +129,7 @@ def _host_is_private(host: str) -> bool:
             or addr.is_reserved
             or addr.is_multicast
             or addr.is_unspecified
+            or (addr.version == 4 and addr in _CGNAT_NETWORK)
         ):
             if addr.version == 4 and addr in _FAKE_IP_NETWORK:
                 if fake_ip_host is None:
@@ -372,55 +376,60 @@ def _open_http_response(
 
     cur = url
     from openai4s import egress
+    from openai4s.http_deadline import HTTPExchangeDeadline
 
-    for _hop in range(_max_redirects + 1):
-        egress.check_url(cur)
-        _guard_url(cur)
-        if requests is not None:
-            response = requests.request(
-                method,
-                cur,
-                headers=hdrs,
-                timeout=timeout,
-                allow_redirects=False,
-                stream=True,
-            )
+    with HTTPExchangeDeadline(timeout) as exchange:
+        for _hop in range(_max_redirects + 1):
+            egress.check_url(cur)
+            _guard_url(cur)
+            hop_timeout = max(0.01, exchange.remaining())
+            if requests is not None:
+                response = requests.request(
+                    method,
+                    cur,
+                    headers=hdrs,
+                    timeout=hop_timeout,
+                    allow_redirects=False,
+                    stream=True,
+                )
+                exchange.register_response(response.raw)
+                try:
+                    if response.is_redirect and response.headers.get("Location"):
+                        cur = urllib.parse.urljoin(cur, response.headers["Location"])
+                        continue
+                    status_code = int(response.status_code)
+                    if not 200 <= status_code < 300:
+                        response.raise_for_status()
+                        raise RuntimeError(f"HTTP request failed with status {status_code}")
+                    yield (
+                        response.raw,
+                        response.url,
+                        response.headers.get("Content-Type", ""),
+                    )
+                    return
+                finally:
+                    response.close()
+            req = urllib.request.Request(cur, headers=hdrs, method=method)
             try:
-                if response.is_redirect and response.headers.get("Location"):
-                    cur = urllib.parse.urljoin(cur, response.headers["Location"])
+                # NOT `urlopen`. The stdlib opener follows redirects internally, so
+                # every hop would not pass through the guards above.
+                response = exchange.build_opener(_NoRedirect).open(req, timeout=hop_timeout)  # noqa: S310
+            except urllib.error.HTTPError as error:
+                location = (error.headers or {}).get("Location") if error.headers else None
+                if error.code in _REDIRECT_CODES and location:
+                    error.close()
+                    cur = urllib.parse.urljoin(cur, location)
                     continue
-                status_code = int(response.status_code)
-                if not 200 <= status_code < 300:
-                    response.raise_for_status()
-                    raise RuntimeError(f"HTTP request failed with status {status_code}")
+                raise
+            with response:
+                exchange.register_response(response)
                 yield (
-                    response.raw,
-                    response.url,
+                    response,
+                    response.geturl(),
                     response.headers.get("Content-Type", ""),
                 )
                 return
-            finally:
-                response.close()
-        req = urllib.request.Request(cur, headers=hdrs, method=method)
-        try:
-            # NOT `urlopen`. The stdlib opener follows redirects internally, so
-            # every hop would not pass through the guards above.
-            response = _no_redirect_opener().open(req, timeout=timeout)  # noqa: S310
-        except urllib.error.HTTPError as error:
-            location = (error.headers or {}).get("Location") if error.headers else None
-            if error.code in _REDIRECT_CODES and location:
-                error.close()
-                cur = urllib.parse.urljoin(cur, location)
-                continue
-            raise
-        with response:
-            yield (
-                response,
-                response.geturl(),
-                response.headers.get("Content-Type", ""),
-            )
-            return
-    raise RuntimeError("too many redirects")
+        raise RuntimeError("too many redirects")
 
 
 def _http_get(

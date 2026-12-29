@@ -203,7 +203,7 @@ export async function sessionOptionsMenu(anchor: Element): Promise<void> {
       icon: "terminal",
       onClick: async () => {
         try {
-          const res = (await api(`/environments?session_id=${encodeURIComponent(frameId)}`)) as {
+          const res = (await api(`/frames/${encodeURIComponent(frameId)}/environments`)) as {
             current?: string;
             environments?: Array<{ name: string; runnable?: boolean }>;
           };
@@ -222,9 +222,9 @@ export async function sessionOptionsMenu(anchor: Element): Promise<void> {
               icon: "terminal",
               onClick: async () => {
                 try {
-                  await api("/kernel/switch", {
+                  await api(`/frames/${encodeURIComponent(frameId)}/kernel/env`, {
                     method: "POST",
-                    body: JSON.stringify({ session_id: frameId, name: env.name }),
+                    body: JSON.stringify({ env: env.name }),
                   });
                   hint(`${t("composer.option.compute")} · ${env.name}`);
                 } catch (e) {

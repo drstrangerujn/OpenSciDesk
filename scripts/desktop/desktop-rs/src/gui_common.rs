@@ -125,10 +125,9 @@ pub fn with_policy_handlers<'a>(
             }
         })
         .with_new_window_req_handler(move |url| {
-            if popup_policy.is_external(&url) {
+            let _ = &popup_proxy;
+            if popup_policy.is_external(&url) || url_policy::split_http_url(&url).is_some() {
                 let _ = url_policy::open_external(&url);
-            } else if url_policy::split_http_url(&url).is_some() {
-                let _ = popup_proxy.send_event(UserEvent::Navigate(url));
             }
             false
         })

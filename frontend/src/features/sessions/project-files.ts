@@ -2,8 +2,7 @@
 import { t } from "../../i18n";
 import { _modalMode } from "../../stores/ui";
 import { localProjectFolders } from "../../stores/capabilities";
-import { ApiError } from "../artifacts/api";
-import { api, apiErrorText } from "./api";
+import { ApiError, api, apiErrorText } from "./api";
 import { projectFilesCopy as copy } from "./copy";
 import { $, el } from "./dom";
 

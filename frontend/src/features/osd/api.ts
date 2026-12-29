@@ -724,6 +724,10 @@ export const osd = {
       get<{ ok: boolean } & import("./DataHealthModal").DataHealthReport>("/preview/data-health", signal, query),
     anonymize: (body: { session_id: string; path: string; out_filename?: string; columns?: string[] }) =>
       send<{ ok: boolean; out_path: string; mapping_sha256: string; anonymized_columns: string[]; row_count: number; unique_values_mapped: number }>("/preview/anonymize", body),
+    listPiiMappings: (session_id: string, signal?: AbortSignal) =>
+      get<{ ok: boolean; mappings: Array<{ mapping_filename: string; source_name: string; columns: string[]; mapping_sha256: string }> }>("/preview/pii-mappings", signal, { session_id }),
+    deanonymize: (body: { session_id: string; path: string; mapping_filename?: string; out_filename?: string; overwrite?: boolean }) =>
+      send<{ ok: boolean; out_path: string; row_count: number; restored_values: number; restored_columns: string[] }>("/preview/deanonymize", body),
   },
   computeExtra: {
     sshBootstrap: (body: import("./SshBootstrapWizard").SshDeployInput) =>

@@ -364,7 +364,10 @@ function sameSnapshot(
     if (
       a?.seq !== b?.seq ||
       a?.message_id !== b?.message_id ||
-      String(a?.content || "").length !== String(b?.content || "").length
+      a?.review_status !== b?.review_status ||
+      (typeof a?.content === "string" && typeof b?.content === "string"
+        ? a.content.length !== b.content.length
+        : JSON.stringify(a?.content ?? null) !== JSON.stringify(b?.content ?? null))
     ) {
       return false;
     }

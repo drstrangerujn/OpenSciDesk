@@ -1389,12 +1389,17 @@ class PermissionBroker:
                     "project": proj or "default",
                     "global": "",
                 }.get(pend.scope, "")
+                from openai4s.storage.permissions import literal_permission_pattern
+
+                saved_pattern = pend.pattern or (
+                    literal_permission_pattern(target) if (method == "bash" and target) else (target or "*")
+                )
                 try:
                     store.set_permission_rule(
                         scope=pend.scope,
                         scope_id=scope_id,
                         tool=method,
-                        pattern=(pend.pattern or target or "*"),
+                        pattern=saved_pattern,
                         decision=("allow" if effective_allow else "deny"),
                     )
                 except Exception:  # noqa: BLE001

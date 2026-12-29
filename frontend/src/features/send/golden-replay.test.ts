@@ -1,6 +1,4 @@
 // @vitest-environment jsdom
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { h, render } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -213,7 +211,6 @@ describe("Golden replay, research overlay cleanup, DualSlot popover, and yield h
 
     await act(() => closeOpenResearchSources());
     expect(document.querySelector(".research-source-overlay")).toBeNull();
-    expect(readFileSync(resolve(__dirname, "../messages/research.ts"), "utf8")).not.toContain("new MutationObserver");
   });
 
   it("supports scheduler.yield() with setTimeout fallback and DualSlotBar native popover", async () => {

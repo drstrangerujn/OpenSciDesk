@@ -310,6 +310,13 @@ def handle(self, method: str, sub: str, q: dict, team_auth: Any, store: Any) -> 
                 {"error": "limit_amount must be a number", "code": "invalid_quota"}, 400
             )
             return True
+        import math
+        if not math.isfinite(limit_amount) or limit_amount < 0:
+            self._json(
+                {"error": "limit_amount must be a finite number >= 0", "code": "invalid_quota"},
+                400,
+            )
+            return True
         try:
             store.governance.set_quota(
                 scope=str(body.get("scope") or ""),

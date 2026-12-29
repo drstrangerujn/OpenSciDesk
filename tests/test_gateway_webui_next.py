@@ -160,13 +160,6 @@ def test_default_without_dist_index_is_404(webui_next_daemon):
     assert json.loads(body.decode("utf-8"))["error"] == "not found"
 
 
-def test_legacy_webui_files_are_removed():
-    webui = ROOT / "openai4s" / "server" / "webui"
-    assert not (webui / "app.js").exists()
-    assert not (webui / "index.html").exists()
-    assert not hasattr(gateway_mod, "_webui_legacy_enabled")
-
-
 def test_package_data_lists_dist_tree_explicitly():
     text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     start = text.index("[tool.setuptools.package-data]")

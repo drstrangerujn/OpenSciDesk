@@ -366,7 +366,16 @@ class PermissionRuleRepository:
             rule_pattern = rule["pattern"] or "*"
             if not perm_match(tool, rule_tool):
                 continue
-            if not perm_match(pattern_input or "", rule_pattern):
+            target_text = pattern_input or ""
+            if (
+                tool == "bash"
+                and rule["decision"] == "allow"
+                and rule_pattern not in ("*", "")
+                and target_text != rule_pattern
+                and re.search(r"[;&|`]|\$\(|>|<|\r|\n", target_text)
+            ):
+                continue
+            if not perm_match(target_text, rule_pattern):
                 continue
             if rule["decision"] == "deny":
                 return "deny"

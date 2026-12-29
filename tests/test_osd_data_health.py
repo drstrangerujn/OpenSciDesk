@@ -957,3 +957,72 @@ def test_long_sequence_cells_are_scanned_in_linear_time() -> None:
     assert dh._cell_categories("ACGT" * 250_000) == set()
     assert dh._cell_categories("A" * 100_000 + " a.b@c.org") == {"email"}
     assert time.perf_counter() - started < 5
+
+
+def test_pii_mappings_and_deanonymize_routes_round_trip(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from openai4s.store import Store
+    from openscidesk.preview import routes as preview_routes
+
+    data_dir = tmp_path / "data"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    src = ws / "patients.csv"
+    _write_csv(src, _clinical_rows())
+
+    store = Store(data_dir / "openai4s.db")
+    try:
+        pid = store.create_project(name="Clinical")["project_id"]
+        sid = store.new_frame(kind="turn", name="S1", project_id=pid)
+        cfg = SimpleNamespace(data_dir=data_dir)
+        runner = SimpleNamespace(active_workspace_for=lambda _sid: ws)
+
+        class _Handler:
+            def __init__(self, body=None, identity=None):
+                self._req = body
+                self._team_identity = identity
+                self.status = None
+                self.payload = None
+
+            def _body(self):
+                return self._req
+
+            def _json(self, payload, status):
+                self.payload = payload
+                self.status = status
+
+        # 1. Anonymize
+        h1 = _Handler({"session_id": sid, "path": "patients.csv"})
+        assert preview_routes.handle(h1, "POST", "/anonymize", {}, cfg, store, runner)
+        assert h1.status == 200
+        anon_name = h1.payload["out_path"]
+        assert RAW_NAME_1 not in (ws / anon_name).read_text(encoding="utf-8")
+
+        # 2. List mappings (metadata only, raw PII values must never leak)
+        h2 = _Handler()
+        assert preview_routes.handle(h2, "GET", "/pii-mappings", {"session_id": [sid]}, cfg, store, runner)
+        assert h2.status == 200
+        blob = json.dumps(h2.payload, ensure_ascii=False)
+        assert RAW_NAME_1 not in blob and RAW_PHONE_1 not in blob
+        assert len(h2.payload["mappings"]) == 1
+        mapping_name = h2.payload["mappings"][0]["mapping_filename"]
+        assert "values" not in h2.payload["mappings"][0]
+
+        # 3. Deanonymize round-trip
+        h3 = _Handler({"session_id": sid, "path": anon_name, "mapping_filename": mapping_name})
+        assert preview_routes.handle(h3, "POST", "/deanonymize", {}, cfg, store, runner)
+        assert h3.status == 200
+        assert h3.payload["restored_values"] > 0
+        restored_path = ws / h3.payload["out_path"]
+        assert _read_csv(restored_path) == _clinical_rows()
+
+        # 4. Path traversal & mapping escape refused
+        h4 = _Handler({"session_id": sid, "path": "../outside.csv", "mapping_filename": mapping_name})
+        assert preview_routes.handle(h4, "POST", "/deanonymize", {}, cfg, store, runner)
+        assert h4.status == 404
+
+        h5 = _Handler({"session_id": sid, "path": anon_name, "mapping_filename": "../evil.mapping.json"})
+        assert preview_routes.handle(h5, "POST", "/deanonymize", {}, cfg, store, runner)
+        assert h5.status == 400
+    finally:
+        store.close()

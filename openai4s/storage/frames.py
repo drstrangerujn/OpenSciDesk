@@ -1689,6 +1689,94 @@ class FrameRepository:
             cells.append(cell)
         return cells
 
+    def list_cells_tail(
+        self,
+        root_frame_id: str,
+        *,
+        after_count: int = 0,
+        limit: int = 12,
+        branch_id: str | None = None,
+    ) -> list[dict]:
+        """Return ``list_cells(...)[max(0, after_count):][-limit:]`` without loading history."""
+        if limit <= 0:
+            return []
+        branch_filter = ""
+        params: list[Any] = [root_frame_id]
+        if branch_id is not None:
+            branch_filter = (
+                " AND (EXISTS (SELECT 1 FROM execution_attempts AS ba "
+                "JOIN action_groups AS bg ON bg.group_id=ba.group_id "
+                "WHERE ba.producing_cell_id=e.producing_cell_id "
+                "AND bg.root_frame_id=? AND bg.branch_id=?)"
+            )
+            params.extend((root_frame_id, branch_id))
+            if branch_id == root_frame_id:
+                branch_filter += (
+                    " OR NOT EXISTS (SELECT 1 FROM execution_attempts AS legacy "
+                    "WHERE legacy.producing_cell_id=e.producing_cell_id)"
+                )
+            branch_filter += ")"
+        with self._lock:
+            total = int(
+                self._connection.execute(
+                    "SELECT COUNT(*) FROM execution_log AS e WHERE e.root_frame_id=? "
+                    + branch_filter,
+                    tuple(params),
+                ).fetchone()[0]
+            )
+            take = min(max(0, int(limit)), max(0, total - max(0, int(after_count))))
+            if take == 0:
+                return []
+            rows = self._connection.execute(
+                "SELECT e.producing_cell_id,e.cell_index,e.state_revision,"
+                "e.kernel_id,e.language,e.status,e.origin,e.code,e.stdout,"
+                "e.code_hash,e.visibility,e.pin,e.replay_policy,"
+                "e.variable_reads,e.variable_writes,e.variable_deletes,"
+                "e.mutation_uncertain,e.stderr,e.error,e.figures,e.files_read,e.files_written,"
+                "e.interrupted,"
+                "e.cpu_s,e.peak_rss_kb,e.created_at,COALESCE((SELECT a.generation_id "
+                "FROM execution_attempts AS a WHERE a.producing_cell_id="
+                "e.producing_cell_id AND a.generation_id IS NOT NULL "
+                "ORDER BY a.attempt_ordinal DESC LIMIT 1),e.generation_id) "
+                "AS generation_id "
+                "FROM execution_log AS e WHERE e.root_frame_id=? " + branch_filter + " "
+                "ORDER BY COALESCE(e.state_revision,e.cell_index) DESC,"
+                "e.created_at DESC,e.producing_cell_id DESC LIMIT ?",
+                (*params, take),
+            ).fetchall()
+        cells = []
+        for row in reversed(rows):
+            cell = dict(row)
+            for key in (
+                "figures",
+                "files_read",
+                "files_written",
+                "variable_reads",
+                "variable_writes",
+                "variable_deletes",
+            ):
+                raw = cell.get(key)
+                if not raw or raw == "[]":
+                    cell[key] = []
+                    continue
+                try:
+                    cell[key] = json.loads(raw)
+                except (TypeError, ValueError):
+                    cell[key] = []
+            for key in (
+                "variable_reads",
+                "variable_writes",
+                "variable_deletes",
+            ):
+                cell[key] = list(normalize_string_list(cell.get(key)))
+            cell["pin"] = bool(cell.get("pin"))
+            cell["mutation_uncertain"] = bool(cell.get("mutation_uncertain"))
+            cell["interrupted"] = bool(cell.get("interrupted"))
+            if cell.get("state_revision") is None:
+                cell["state_revision"] = cell.get("cell_index")
+            cells.append(cell)
+        return cells
+
     def list_cell_outputs(self, root_frame_id: str) -> list[dict]:
         """Per-cell ``files_written``/``figures`` for one session, decoded.
 

@@ -196,6 +196,13 @@ class TunnelClient:
             )
             heartbeat = float(welcome.get("heartbeat_s") or p.DEFAULT_HEARTBEAT_S)
             ws.settimeout(max(5.0, 2.5 * heartbeat))
+            hb_stop = threading.Event()
+            hb_thread = threading.Thread(
+                target=self._heartbeat_loop,
+                args=(heartbeat, hb_stop, stop),
+                daemon=True,
+                name="openai4s-share-heartbeat",
+            )
             with self._lifecycle_lock:
                 if stop.is_set():
                     return
@@ -203,6 +210,7 @@ class TunnelClient:
                 # remove_share send their own message, so a change made during
                 # the registration below is not lost.
                 self._connected.set()
+            hb_thread.start()
             with self._desired_lock:
                 desired = dict(self._desired)
             self._register_all(desired)
@@ -212,7 +220,11 @@ class TunnelClient:
                 self._safe_send_control(
                     {"type": p.SHARE_UNREGISTER, "share_id": share_id}
                 )
-            self._read_loop(ws, stop)
+            try:
+                self._read_loop(ws, stop)
+            finally:
+                hb_stop.set()
+                hb_thread.join(timeout=1.0)
         finally:
             ws.close()
             with self._lifecycle_lock:
@@ -239,15 +251,27 @@ class TunnelClient:
                 return  # untrusted relay sent garbage -> drop the session
             self._dispatch(msg)
 
+    def _heartbeat_loop(
+        self, interval: float, hb_stop: threading.Event, stop: threading.Event
+    ) -> None:
+        wait_s = max(0.5, float(interval))
+        while not hb_stop.wait(wait_s) and not stop.is_set():
+            self._safe_send_control({"type": p.PING, "ts": time.time()})
+
     def _dispatch(self, msg: dict[str, Any]) -> None:
         kind = msg.get("type")
         if kind == p.HTTP_REQUEST:
             pool = self._pool
             if pool is not None:
+                req_id = int(msg.get("id") or 0)
+                req = _Req(self._init_credit)
+                with self._pending_lock:
+                    self._pending[req_id] = req
                 try:
-                    pool.submit(self._serve, msg)
+                    pool.submit(self._serve, msg, req)
                 except RuntimeError:  # closed by another thread meanwhile
-                    pass
+                    with self._pending_lock:
+                        self._pending.pop(req_id, None)
         elif kind == p.HTTP_CANCEL:
             self._cancel(int(msg.get("id") or -1))
         elif kind == p.CREDIT:
@@ -256,11 +280,12 @@ class TunnelClient:
             self._safe_send_control({"type": p.PONG, "ts": msg.get("ts")})
 
     # ------------------------------------------------------------------ serve
-    def _serve(self, msg: dict[str, Any]) -> None:
+    def _serve(self, msg: dict[str, Any], req: _Req | None = None) -> None:
         req_id = int(msg.get("id") or 0)
-        req = _Req(self._init_credit)
-        with self._pending_lock:
-            self._pending[req_id] = req
+        if req is None:
+            req = _Req(self._init_credit)
+            with self._pending_lock:
+                self._pending[req_id] = req
         method = str(msg.get("method") or "GET").upper()
         try:
             request = {

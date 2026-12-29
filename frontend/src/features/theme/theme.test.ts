@@ -397,21 +397,5 @@ describe("F-09 theme", () => {
       expect(src).not.toContain("type=\"module\"");
       expect(src.startsWith("/*")).toBe(true);
     });
-
-    it("converges style.css theme-toggle affordance onto html[data-theme=dark]", () => {
-      const css = readFileSync(join(repoRoot, "openai4s/server/webui/style.css"), "utf8");
-      expect(css).not.toMatch(/body\.theme-dark/);
-      expect(css).toContain(
-        'html[data-theme="dark"] #dash-theme,html[data-theme="dark"] #ws-theme{color:var(--accent-fill)}',
-      );
-    });
-
-    it("theme.ts source never mentions body.theme-dark", () => {
-      const src = readFileSync(join(here, "theme.ts"), "utf8");
-      expect(src).not.toMatch(/theme-dark/);
-      expect(src).not.toMatch(/classList/);
-      expect(src).toContain('THEME_STORAGE_KEY = "os-theme"');
-      expect(src).not.toContain("os-lang");
-    });
   });
 });

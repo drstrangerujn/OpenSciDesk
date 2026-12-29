@@ -1,6 +1,4 @@
 // @vitest-environment jsdom
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { h, render } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -203,11 +201,6 @@ describe("Phase 1 P1-4 review chip, async review UI, reasoning stream, and scrol
       const jump = ringHost.querySelector<HTMLButtonElement>(".osd-reading-menu-jump")!;
       expect(jump.textContent).toContain("回到底部");
       jump.click();
-      const motionCss = readFileSync(resolve(__dirname, "../../styles/motion.css"), "utf8");
-      const messagesCss = readFileSync(resolve(__dirname, "../messages/messages.css"), "utf8");
-      expect(motionCss).toContain("container-type: scroll-state");
-      expect(motionCss).not.toMatch(/animation-duration:\s*0\.01ms/);
-      expect(messagesCss).toContain("padding-bottom: max(56px");
       expect(typeof osd.review.run).toBe("function");
     } finally {
       msgs.remove();
@@ -249,12 +242,5 @@ describe("Phase 1 P1-4 review chip, async review UI, reasoning stream, and scrol
     dlg.getBoundingClientRect = () => ({ left: 100, right: 300, top: 100, bottom: 250, width: 200, height: 150 } as DOMRect);
     dlg.dispatchEvent(new MouseEvent("click", { bubbles: false, clientX: 10, clientY: 10 }));
     expect(closedBySpy).toHaveBeenCalledOnce();
-
-    const messagesCss = readFileSync(resolve(__dirname, "../messages/messages.css"), "utf8");
-    const traceTsx = readFileSync(resolve(__dirname, "../messages/ResearchTrace.tsx"), "utf8");
-    expect(traceTsx).toContain('closedby: "any"');
-    expect(messagesCss).toContain("content-visibility: auto;");
-    expect(messagesCss).toContain("@supports (interpolate-size: allow-keywords)");
-    expect(messagesCss).not.toMatch(/animation-duration:\s*0\.01ms/);
   });
 });

@@ -611,6 +611,11 @@ class Kernel:
                         raise RuntimeError(f"kernel worker exited unexpectedly: {err}")
                     ftype = frame.get("type")
                     if ftype == "response":
+                        resp_id = frame.get("id")
+                        if resp_id is not None and str(resp_id) != cell_id:
+                            raise RuntimeError(
+                                f"kernel protocol mismatch: expected response for cell {cell_id!r}, got {resp_id!r}"
+                            )
                         if capture is not None and frame.get("sink_capture"):
                             # The worker declares it sank to the host's fifos,
                             # so the host — not the worker — is what has the

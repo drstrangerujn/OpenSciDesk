@@ -173,6 +173,14 @@ def test_macos_and_linux_builders_package_skills_sources() -> None:
         assert not re.search(r"--exclude\s+['\"]?skills", text), script
 
 
+def test_slim_desktop_builds_exclude_ketcher_and_full_builds_keep_it() -> None:
+    for script in ("build_macos_app.sh", "build_linux_bundle.sh"):
+        text = (DESKTOP_DIR / script).read_text(encoding="utf-8")
+        assert 'if [ "${BUNDLE_PROFILE:-slim}" != "full" ]; then' in text, script
+        assert "--exclude '/openai4s/server/webui/vendor/ketcher'" in text, script
+        assert '"${EXTRA_RSYNC_EXCLUDES[@]}"' in text, script
+
+
 def test_windows_scripts_wrap_the_linux_payload() -> None:
     app = (DESKTOP_DIR / "build_windows_app.sh").read_text(encoding="utf-8")
     assert "build_linux_bundle.sh" in app

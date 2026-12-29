@@ -144,7 +144,7 @@ class WebFetchTool(Tool):
             )
 
         header = len(f"[Tool: {self.name}]\n")
-        body = _render_result_body(result)
+        body = _render_result_body({**result, "truncated": False})
         if header + len(body) <= self.output_limit and not result.get("truncated"):
             return None
         size = result.get("raw_bytes")
@@ -160,7 +160,9 @@ class WebFetchTool(Tool):
         if overflow > 0:
             content = result["content"]
             keep = max(0, len(content) - overflow)
-            body = _render_result_body({**result, "content": content[:keep]})
+            body = _render_result_body(
+                {**result, "content": content[:keep], "truncated": False}
+            )
         return body + note
 
     def execute(self, runtime: Any, arguments: dict) -> dict:

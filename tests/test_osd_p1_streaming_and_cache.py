@@ -372,3 +372,114 @@ def test_plan_summary_refusal_removes_empty_reasoning(monkeypatch, body):
     assert first["reasoning"] == {"summary": "auto"}
     assert second == {key: value for key, value in first.items() if key != "reasoning"}
     assert second["prompt_cache_key"] == "frame-key"
+
+
+def test_anthropic_prompt_cache_breakpoints_and_fallback(monkeypatch):
+    monkeypatch.delenv("OPENAI4S_ANTHROPIC_PROMPT_CACHE", raising=False)
+    cfg = LLMConfig(provider="claude", api_key="k", model="claude-sonnet-4-5")
+    big_sys = "S" * 2400
+    tools = [
+        {"name": "t1", "description": "one", "input_schema": {"type": "object", "properties": {}}, "strict": False},
+        {"name": "t2", "description": "two", "input_schema": {"type": "object", "properties": {}}, "strict": False},
+    ]
+    thinking_block = {"type": "thinking", "thinking": "hmm"}
+    text_block = {"type": "text", "text": "answer"}
+    orig_blocks = [text_block, thinking_block]
+    msgs = [
+        {"role": "system", "content": big_sys},
+        {"role": "user", "content": "q1"},
+        {"role": "assistant", "content": "", "wire_state": {"anthropic_content": orig_blocks}},
+        {"role": "user", "content": "q2"},
+    ]
+    captured = []
+
+    def post_json(url, payload, headers, timeout):
+        captured.append(json.loads(json.dumps(payload)))
+        return {"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn", "usage": {}}
+
+    _chat_anthropic(
+        msgs, cfg, "https://api.anthropic.com", cfg.model, 100, None, None,
+        tools=tools, post_json=post_json, post_sse=lambda *a, **k: None,
+    )
+    sent = captured[0]
+    assert sent["tools"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert "cache_control" not in sent["tools"][0]
+    assert sent["system"] == [{"type": "text", "text": big_sys, "cache_control": {"type": "ephemeral"}}]
+    assert sent["messages"][-1]["content"] == [{"type": "text", "text": "q2", "cache_control": {"type": "ephemeral"}}]
+    assert "cache_control" not in text_block and "cache_control" not in thinking_block
+
+    # Conversation trailing assistant block skips thinking and never mutates wire_state
+    msgs_think = [
+        {"role": "system", "content": big_sys},
+        {"role": "user", "content": "q1"},
+        {"role": "user", "content": "q1b"},
+        {"role": "assistant", "content": "", "wire_state": {"anthropic_content": orig_blocks}},
+    ]
+    captured.clear()
+    _chat_anthropic(
+        msgs_think, cfg, "https://api.anthropic.com", cfg.model, 100, None, None,
+        tools=tools, post_json=post_json, post_sse=lambda *a, **k: None,
+    )
+    assert captured[0]["messages"][-1]["content"][0]["cache_control"] == {"type": "ephemeral"}
+    assert "cache_control" not in captured[0]["messages"][-1]["content"][1]
+    assert "cache_control" not in text_block
+
+    # Env opt-out disables breakpoints cleanly
+    monkeypatch.setenv("OPENAI4S_ANTHROPIC_PROMPT_CACHE", "0")
+    captured.clear()
+    _chat_anthropic(
+        msgs, cfg, "https://api.anthropic.com", cfg.model, 100, None, None,
+        tools=tools, post_json=post_json, post_sse=lambda *a, **k: None,
+    )
+    assert captured[0]["system"] == big_sys
+    assert "cache_control" not in captured[0]["tools"][-1]
+
+    # HTTP 400 cache_control refusal strips markers and retries once (blocking + streaming)
+    monkeypatch.setenv("OPENAI4S_ANTHROPIC_PROMPT_CACHE", "1")
+    attempts = []
+
+    def refuse_once(url, payload, headers, timeout, *, max_attempts=None):
+        attempts.append(json.loads(json.dumps(payload)))
+        if len(attempts) == 1:
+            raise TransportError(
+                "bad request",
+                status=400,
+                body='{"error":{"message":"Extra inputs are not permitted: cache_control"}}',
+            )
+        assert max_attempts == 1
+        return {"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn", "usage": {}}
+
+    res = _chat_anthropic(
+        msgs, cfg, "https://api.anthropic.com", cfg.model, 100, None, None,
+        tools=tools, post_json=refuse_once, post_sse=lambda *a, **k: None,
+    )
+    assert res["content"] == "ok"
+    assert len(attempts) == 2
+    assert isinstance(attempts[0]["system"], list)
+    assert attempts[1]["system"] == big_sys
+    assert "cache_control" not in attempts[1]["tools"][-1]
+    assert attempts[1]["messages"][-1]["content"] == "q2"
+
+    sse_attempts = []
+
+    def refuse_sse_once(url, payload, headers, timeout, on_event, *, max_attempts=None):
+        sse_attempts.append(json.loads(json.dumps(payload)))
+        if len(sse_attempts) == 1:
+            raise TransportError(
+                "bad request",
+                status=400,
+                body='{"error":{"message":"unsupported cache_control"}}',
+            )
+        assert max_attempts == 1
+        on_event({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "ok"}})
+        on_event({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}})
+        on_event({"type": "message_stop"})
+
+    res_s = _chat_anthropic(
+        msgs, cfg, "https://api.anthropic.com", cfg.model, 100, None, None,
+        tools=tools, on_delta=lambda _x: None, post_json=post_json, post_sse=refuse_sse_once,
+    )
+    assert res_s["content"] == "ok"
+    assert len(sse_attempts) == 2
+    assert sse_attempts[1]["system"] == big_sys
+    assert "cache_control" not in sse_attempts[1]["tools"][-1]

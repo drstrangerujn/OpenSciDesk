@@ -34,6 +34,10 @@ export function ReviewStyleTab({ expert = true }: { expert?: boolean } = {}) {
   const [shortMinDraft, setShortMinDraft] = useState<number>();
   const [promptDraft, setPromptDraft] = useState<Partial<ReviewPromptConfig>>({});
   const [promptSaved, setPromptSaved] = useState<ReviewPromptPayload>();
+  useEffect(() => {
+    setPromptSaved(undefined);
+    setPromptDraft({});
+  }, [packId]);
   const [writingDraft, setWritingDraft] = useState<Partial<WritingProfile> & { dont_use_text?: string; preferred_text?: string }>({});
   const [writingSaved, setWritingSaved] = useState<WritingProfilePayload>();
   const [text, setText] = useState("");

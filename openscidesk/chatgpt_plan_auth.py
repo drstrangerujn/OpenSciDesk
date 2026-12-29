@@ -121,7 +121,7 @@ def _check_dir(directory: Path, *, private: bool) -> None:
 
 
 def _private_fd(path: Path, flags: int) -> int:
-    for _ in range(5):
+    for _ in range(32):
         fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         info = os.fstat(fd)
         if info.st_nlink:

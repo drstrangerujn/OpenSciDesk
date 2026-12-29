@@ -22,26 +22,29 @@ def own_data_dir(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "_CONFIG", None)
 
 
-def test_telemetry_cannot_transmit(monkeypatch):
-    from openai4s.config import Config
-    from openai4s.store import get_store
-    from openai4s.telemetry import consent, sender, wire
+def test_telemetry_package_removed():
+    import subprocess
+    import sys
+    from pathlib import Path
 
-    def unexpected_network(*args, **kwargs):
-        pytest.fail("telemetry attempted transport")
-
-    monkeypatch.setenv(sender.ENDPOINT_VAR, "https://telemetry.example/events")
-    monkeypatch.setattr(socket, "getaddrinfo", unexpected_network)
-    monkeypatch.setattr(socket, "socket", unexpected_network)
-    store = get_store(Config().db_path)
-    grant = consent.grant(store)
-    assert grant is not None
-    payload = wire.seal(grant.install_id, [{"event": "daemon_start", "surface": "web"}])
-    assert sender.DEFAULT_ENDPOINT == ""
-    assert sender.endpoint() is None
-    assert payload is not None
-    assert sender.send(store, payload) is False
-    assert sender.send(store, payload, transport=unexpected_network) is False
+    repo_root = Path(__file__).resolve().parents[1]
+    assert not (repo_root / "openai4s" / "telemetry").exists()
+    # Use -I -S so an editable install's site-packages .pth / meta_path finder
+    # for a sibling checkout cannot mask the removed package.
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            "-c",
+            f"import sys; sys.path.insert(0, {str(repo_root)!r}); import openai4s.telemetry",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "ModuleNotFoundError" in proc.stderr
 
 
 def test_cli_version(capsys):

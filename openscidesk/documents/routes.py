@@ -571,7 +571,11 @@ def _handle_pdf_page_image(handler, query, cfg, store, runner) -> bool:
             cache_source = f"ver:{version_meta['version_id']}"
             stamp = 0
             size = int(version_meta.get("size_bytes") or size)
-            cache_control = "private, max-age=31536000, immutable"
+            cache_control = (
+                "private, max-age=31536000, immutable"
+                if version_id
+                else "private, no-cache"
+            )
         else:
             with source.open("rb") as opened:
                 cache_source, stamp, size = file_identity(

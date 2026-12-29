@@ -69,7 +69,12 @@ function AsideThreadView({ anchor, visible, close }: {
     setSending(true);
     setError("");
     setBroughtBack(false);
-    const requestId = retry.current?.text === content ? retry.current.id : crypto.randomUUID();
+    const requestId =
+      retry.current?.text === content
+        ? retry.current.id
+        : typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
     retry.current = { text: content, id: requestId };
     try {
       const thread = current ?? await osd.aside.createThread(anchor, signal);

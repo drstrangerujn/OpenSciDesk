@@ -554,17 +554,29 @@ def _link_or_copy_blob(
     declared_checksum: object,
     declared_size: object,
 ) -> tuple[str | None, int, int, str | None]:
-    """Hardlink (or copy across filesystems) one blob into trusted snapshot storage."""
+    """Copy one blob into trusted snapshot storage (no hardlinks to source archives)."""
     if not storage_path:
         return None, 1 if source_blobs_dir is not None else 0, 0, None
     raw_str = str(storage_path)
     expanded = Path(raw_str).expanduser()
     candidate: Path | None = None
     if expanded.is_absolute():
-        if expanded.is_file():
-            candidate = expanded
+        resolved = expanded.resolve(strict=False)
+        if source_blobs_dir is not None:
+            blobs_root = source_blobs_dir.expanduser().resolve(strict=False)
+            try:
+                resolved.relative_to(blobs_root)
+            except ValueError:
+                return None, 1, int(declared_size or 0), _normalize_checksum(declared_checksum)
+        if resolved.is_file():
+            candidate = resolved
     elif source_blobs_dir is not None:
-        rel_candidate = source_blobs_dir / expanded
+        blobs_root = source_blobs_dir.expanduser().resolve(strict=False)
+        rel_candidate = (blobs_root / expanded).resolve(strict=False)
+        try:
+            rel_candidate.relative_to(blobs_root)
+        except ValueError:
+            return None, 1, int(declared_size or 0), _normalize_checksum(declared_checksum)
         if rel_candidate.is_file():
             candidate = rel_candidate
     if candidate is None:
@@ -575,10 +587,7 @@ def _link_or_copy_blob(
     safe_ver = _SAFE_FILENAME.sub("_", version_key)[:80] or "v"
     dest = blob_dest / f"{safe_ver}_{_safe_name(candidate.name)}"
     if not dest.exists():
-        try:
-            os.link(candidate, dest)
-        except OSError:
-            shutil.copy2(candidate, dest)
+        shutil.copy2(candidate, dest)
     stat = dest.stat()
     size_bytes = int(stat.st_size)
     checksum = _normalize_checksum(declared_checksum)
@@ -1355,10 +1364,7 @@ def _bridge_artifacts_to_store(
             if snap_path and vid == latest_vid:
                 ws_dir.mkdir(parents=True, exist_ok=True)
                 if not ws_file.exists():
-                    try:
-                        os.link(snap_path, ws_file)
-                    except OSError:
-                        shutil.copy2(snap_path, ws_file)
+                    shutil.copy2(snap_path, ws_file)
             live_path = str(ws_file) if (snap_path and vid == latest_vid) else (snap_path or str(ws_file))
             vfid = str(v["frame_id"]) if v.get("frame_id") not in (None, "") else root_id
             pcell = str(v["producing_cell_id"]) if v.get("producing_cell_id") not in (None, "") else None

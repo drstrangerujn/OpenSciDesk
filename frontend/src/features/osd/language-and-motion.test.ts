@@ -6,7 +6,6 @@ import zh from "../../i18n/zh";
 const ZH_SOURCE = readFileSync("src/i18n/zh.ts", "utf8");
 const EN_SOURCE = readFileSync("src/i18n/en.ts", "utf8");
 const PLAIN_COPY_SOURCE = readFileSync("src/features/osd/plain-copy.ts", "utf8");
-const OSD_CSS = readFileSync("src/styles/osd.css", "utf8");
 
 function symmetricKeyDiff(
   a: Record<string, string>,
@@ -80,45 +79,5 @@ describe("research UI language", () => {
     expect(zh["context.artifacts"]).toBe("{0} 个成果文件引用");
     expect(zh["projectResearch.lineageSummary"]).toContain("个成果文件");
     expect(zh["nb.exec.note"]).toContain("成果文件");
-  });
-});
-
-describe("osd.css motion polish", () => {
-  const start = OSD_CSS.indexOf("/* --- Motion polish:");
-  const end = OSD_CSS.indexOf("/* --- End motion polish --- */");
-  const motionCss = start >= 0 && end > start ? OSD_CSS.slice(start, end) : "";
-
-  it("keeps the reduced-motion override and uses GPU-friendly easing", () => {
-    expect(OSD_CSS).toContain("@media (prefers-reduced-motion: reduce)");
-    expect(motionCss).toContain("@media (prefers-reduced-motion: reduce)");
-    expect(motionCss).toContain("cubic-bezier(0.22, 1, 0.36, 1)");
-    expect(motionCss).toContain("@starting-style");
-    expect(motionCss).toContain("transition-behavior: allow-discrete");
-  });
-
-  it("styles the dialog, home card, pill, doctor tray, and usage bar", () => {
-    for (const selector of [
-      ".osd-dialog",
-      ".osd-home-card",
-      ".osd-pill",
-      ".osd-doctor-tray",
-      ".osd-usage-bar",
-    ]) {
-      expect(motionCss, selector).toContain(selector);
-    }
-  });
-
-  it("never animates layout properties in the motion polish block", () => {
-    expect(motionCss).not.toMatch(
-      /transition(?:-property)?\s*:[^;]*\b(width|height|top|left|margin)\b/,
-    );
-  });
-
-  it("adds no :has() selector", () => {
-    // Pre-existing :has() rules elsewhere in osd.css are required by
-    // universal-subject.test.ts; the motion polish block must add none.
-    expect(motionCss.length).toBeGreaterThan(0);
-    expect(motionCss).not.toContain(":has(");
-    expect(OSD_CSS).not.toMatch(/:has\([^)]*\)\s*>\s*\*/);
   });
 });

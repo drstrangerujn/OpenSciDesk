@@ -75,7 +75,8 @@ export async function openShareDialog(fid: string, frame: SessionLike = {}): Pro
       enableBtn = mkBtn(
         t("share.enable"),
         async () => {
-          await shareCall("PUT", `${API}/share/settings`, { enabled: true });
+          const res = await shareCall("PUT", `${API}/share/settings`, { enabled: true });
+          if (!res) return;
           close();
           void openShareDialog(fid, frame);
         },
@@ -136,7 +137,8 @@ export async function openShareDialog(fid: string, frame: SessionLike = {}): Pro
         t("share.update"),
         shareCopy("updateDesc"),
         mkBtn(t("share.update"), async () => {
-          await shareCall("PUT", `${API}/shares/${encodeURIComponent(String(active.share_id))}`);
+          const res = await shareCall("PUT", `${API}/shares/${encodeURIComponent(String(active.share_id))}`);
+          if (!res) return;
           hint(t("share.updated"));
           close();
         }),
@@ -150,7 +152,8 @@ export async function openShareDialog(fid: string, frame: SessionLike = {}): Pro
           t("share.revoke"),
           async () => {
             if (!confirm(t("share.revokeConfirm"))) return;
-            await shareCall("DELETE", `${API}/shares/${encodeURIComponent(String(active.share_id))}`);
+            const res = await shareCall("DELETE", `${API}/shares/${encodeURIComponent(String(active.share_id))}`);
+            if (!res) return;
             hint(t("share.revoked"));
             close();
           },

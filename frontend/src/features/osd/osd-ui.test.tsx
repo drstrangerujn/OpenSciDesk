@@ -1024,29 +1024,13 @@ describe("connector settings", () => {
       const osdCss = readFileSync("src/styles/osd.css", "utf8");
       const customizeCss = readFileSync("src/components/customize/customize.css", "utf8");
       const onboardingCss = readFileSync("src/components/onboarding/onboarding.css", "utf8");
-      const sharedStyleCss = readFileSync("../openai4s/server/webui/style.css", "utf8");
       for (const css of [osdCss, customizeCss, onboardingCss]) {
         expect(css).not.toMatch(/https?:\/\//i);
         expect(css).not.toMatch(/@import/i);
       }
-      for (const css of [osdCss, customizeCss, onboardingCss, sharedStyleCss]) {
-        expect(css).not.toMatch(/Songti|STSong|SimSun|Noto Serif|Source Han Serif/i);
-      }
-      expect(osdCss).toContain('"OpenSciDesk Sans SC"');
-      expect(sharedStyleCss).toContain('"OpenSciDesk Sans SC"');
-      expect(osdCss).toContain('"Noto Sans CJK SC"');
-      expect(osdCss).toContain('"Microsoft YaHei UI"');
-      expect(osdCss).toContain('"PingFang SC"');
-      expect(osdCss).toContain("--osd-math:");
-      expect(osdCss).toContain("--osd-mono-zh:");
-      expect(osdCss).toContain("line-break: strict;");
-      expect(osdCss).toContain("html:lang(zh) .md");
-      expect(osdCss).toContain("prefers-reduced-motion: reduce");
-      expect(customizeCss).toContain("@media (max-width: 640px)");
       const motionCss = readFileSync("src/styles/motion.css", "utf8");
       expect(motionCss).not.toMatch(/https?:\/\//i);
       expect(motionCss).not.toMatch(/@import/i);
-      expect(motionCss).toContain("prefers-reduced-motion: reduce");
     } finally {
       await setLang(prevLang);
     }

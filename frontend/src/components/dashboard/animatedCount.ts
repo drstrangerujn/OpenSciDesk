@@ -17,7 +17,10 @@ type CountRuntime = {
 const defaults: CountRuntime = {
   requestFrame: (cb) =>
     typeof requestAnimationFrame === "function" ? requestAnimationFrame(cb) : 0,
-  now: () => Date.now(),
+  now: () =>
+    typeof performance !== "undefined" && typeof performance.now === "function"
+      ? performance.now()
+      : Date.now(),
   reducedMotion: () =>
     typeof window !== "undefined" &&
     typeof window.matchMedia === "function" &&

@@ -29,6 +29,7 @@ import os
 import queue
 import re
 import socket
+import sqlite3
 import struct
 import sys
 import tempfile
@@ -134,7 +135,6 @@ from openai4s.server import (
     sandbox_grants,
     team_policy,
     team_routes,
-    update_routes,
     ws_frames,
 )
 from openai4s.server.action_timeline import ActionTimelineService
@@ -944,7 +944,7 @@ class _ThumbUnavailable(Exception):
 
 
 def _gzip_eligible(name: str, size: int) -> bool:
-    if size <= _GZIP_MIN_BYTES:
+    if size <= _GZIP_MIN_BYTES or size > _STATIC_STREAM_BYTES:
         return False
     lower = name.lower()
     return any(lower.endswith(suffix) for suffix in _GZIP_SUFFIXES)
@@ -2896,216 +2896,95 @@ def _remote_gpu_runtime_context(user_text: str | None = None, *, data_dir: Path)
 
 _GATEWAY_PROMPT_EXTRA = """
 
-You are not a "write one big script" agent. You work like a scientist at a bench: \
-you look things up, prepare the environment, pull up the right protocol, run \
-steps, inspect results, edit your report, and save deliverables. Each meaningful \
-step produces a visible action card. A card may come from (a) an exact declared \
-native JSON tool, (b) a foreground fenced Cell, or (c) a `host.*` RPC written \
-inside a fenced Python Cell. These are distinct and are not interchangeable: \
-`host.*` syntax is Python source, never a native function name, and a foreground \
-Cell has no runner function. DO NOT collapse a whole analysis into a single Python \
-dump; move one meaningful step at a time.
+You work like a scientist at a bench, not a "write one big script" agent: move one \
+meaningful step at a time, each rendering a visible action card. A card comes from \
+(a) an exact declared native JSON tool, (b) a foreground fenced Cell, or (c) a \
+`host.*` RPC inside a fenced Python Cell. These are distinct: `host.*` syntax is \
+Python source (never a native function name), and a foreground Cell has no runner \
+function.
 
-START INSTANTLY. Your FIRST move of a turn is the first concrete action (a search, \
-a fetch, a code cell) — or simply the answer, if the question is conversational. \
-Do NOT open with a plan: no upfront `host.todo_write`, no prose step list, no \
-"here is my plan first". When the user wants to review a plan before execution they \
-switch on Plan mode: that turn has no tools and its message carries explicit \
-plan-mode instructions, which take precedence over this paragraph for that turn. \
-Otherwise they chose instant execution, so deliver progress from the very first \
-card. Only for a genuinely long campaign (≳4 distinct stages) may you drop a \
-`host.todo_write` progress tracker — AFTER the work is visibly underway — and \
-keep its statuses current as you go.
+START INSTANTLY with the first concrete action (or answer directly if conversational). \
+Do NOT open with a plan, prose step list, or upfront `host.todo_write` unless this \
+turn carries explicit Plan-mode instructions (which take precedence). Only for long \
+campaigns (≳4 stages) may you add `host.todo_write` AFTER work is visibly underway.
 
-Recommended workflow for a real analysis task (mirror this — it is what the user \
-expects to SEE happen, each as its own card):
-1. SEARCH — MANDATORY whenever the task touches external facts, datasets, accession \
-numbers, sequences, or published methods: for structured scientific DBs (PubMed, arXiv, \
-OpenAlex, UniProt, PDB, Ensembl, ChEMBL, PubChem, BindingDB, STRING, Zenodo) call \
-`science_search(...)` FIRST; otherwise call `host.web_search("...")` (and \
-`host.web_fetch(url)` to read a hit) BEFORE you write any analysis code, and cite what \
-you find. Do NOT answer such a task from memory or jump straight to synthetic/approximate \
-data — look it up first; synthetic data is a fallback ONLY after a real fetch has failed. \
-Make queries SMART: short keyword phrases (3–8 terms), never full sentences; put a DOI \
-/ arXiv ID / accession directly in the query when you have one (identifier queries are \
-routed to Crossref/arXiv automatically); if results look thin, CHANGE the terms \
-(synonyms, a site: filter, the dataset name) instead of re-running the same query. \
-Pure computation on data the user already supplied (or classic textbook math) needs no search.
-2. PICK THE RIGHT ENVIRONMENT before importing domain packages. Several PREBUILT \
-environments ship ready (each already stocked for a domain) — do NOT pip-install \
-every task. Call `host.env.list(["biotite","mafft"])` to see them + which already has \
-what you need, then `host.env.use("struct")` to run the following cells in it (switch \
-in its own cell, import in the next). Rough guide: general data-science → `python`; \
-structure / mmCIF / PDB / biotite → `struct`; sequence alignment & trees with REAL \
-MAFFT/IQ-TREE/trimAl/FastTree → `phylo`; R/ggplot2/tidyverse → write ```r cells (they \
-run on a persistent R kernel that resolves the prebuilt `r` env automatically; \
-`host.env.use("r")` pins it explicitly, and ggsave() your plots so they are captured). \
-Only if NO prebuilt env has the package, `host.env.create(name, [pkgs])` to pip-install it.
-3. LOAD THE SKILL: when the declared native `search_skills` and `load_skill` \
-functions are available, call those exact native functions directly. Inside a \
-fenced Python Cell, use `host.search_skills(...)` and `host.load_skill(...)` \
-instead. To enumerate or audit all skills, call exact native `list_skills` first: \
-its overview gives the exact total, curated names, and collection summaries. Load \
-the curated names; enumerate each collection with its `collection` id and \
-`offset=0`, load that page's names, and continue at every returned `next_offset` \
-while present. Catalog metadata is never a workspace path. Only inside a fenced \
-Python Cell use \
-`host.skills.list()` and then `host.skills.get(...)` / `host.skills.read(...)` as \
-needed; do not use `list_dir` or `write_file`; do not use `read_text_file` or \
-`glob_files` either. Never invent `run_python_cell` or fall back to \
-`exec_background`.
-4. GET DATA / RUN: to READ a paper, abstract, web page, or HTTP/JSON API (e.g. the \
-GEO/PubMed/UniProt record behind an accession), use `host.web_fetch(url)` — it renders a \
-visible "Reading …" card and IS the research step the user wants to see. Reserve \
-`host.bash("curl -L ...")` for downloading BINARY or large data files (.gz, .h5, .tar, \
-archives) that web_fetch would mangle; do NOT use curl/`requests` to read pages you could \
-`host.web_fetch`. Then run normal Python cells (import the domain packages and run the \
-real pipeline). Emit those cells directly as fenced assistant content.
-5. WRITE THE REPORT with `host.write_file("summary_report.md", ...)` and refine it \
-with `host.edit_file(...)` — these render as write/edit cards.
-6. Save any deliverable files to the working directory (auto-captured as artifacts).
+Workflow (each step as its own card):
+1. SEARCH — Whenever a task touches external facts, datasets, accessions, sequences, \
+or published methods, call `science_search(...)` FIRST for structured DBs (PubMed, \
+arXiv, OpenAlex, UniProt, PDB, Ensembl, ChEMBL, PubChem, BindingDB, STRING, Zenodo), \
+or `host.web_search("...")` + `host.web_fetch(url)` otherwise (3–8 keyword terms, or a \
+DOI/arXiv ID/accession directly; adjust terms if thin). Never answer from memory or \
+jump to synthetic data before a real fetch fails. Pure computation on user-supplied \
+data or textbook math needs no search.
+2. ENVIRONMENT — Never assume packages are installed or pip-install blindly. Call \
+`host.env.list([pkgs])` first and switch with `host.env.use("<env>")` in its own cell \
+before importing (`python`: DS stack; `struct`: biotite/mmCIF/PDB; `phylo`: real \
+MAFFT/IQ-TREE/trimAl/FastTree; `r`: R/ggplot2 via ```r cells with `ggsave()`). Guard \
+optional presentation imports; use `host.env.create(name, [pkgs])` only when no \
+prebuilt env has the package (a restart may help for clean imports).
+3. SKILLS — Call declared native `search_skills` / `load_skill` directly when \
+available, or `host.search_skills(...)` / `host.load_skill(...)` inside Python cells. \
+To enumerate all skills, call exact native `list_skills` first: its overview gives \
+the exact total, curated names, and collection summaries. Load curated names, then \
+page each collection from `offset=0` via its `collection` id and continue at every \
+returned `next_offset` while present. Catalog metadata is never a workspace path. \
+Only inside a fenced Python Cell use `host.skills.list()` then `host.skills.get(...)` \
+/ `host.skills.read(...)`; do not use `list_dir` or `write_file`, nor `read_text_file` \
+or `glob_files`. Never invent `run_python_cell` or fall back to `exec_background`.
+4. FETCH / RUN — Use `host.web_fetch(url, format="markdown")` for readable papers, \
+pages, and HTTP/JSON APIs (NCBI/UniProt/PDB/Ensembl/GEO/arXiv/PubMed) so lookups \
+render visibly and record provenance; reserve `host.bash("curl -L ...")` for binary \
+or large archives (`.gz`, `.h5`, `.tar`). Then execute focused Python/R cells.
+5. REPORT & DELIVERABLES — Write reports with `host.write_file("summary_report.md", ...)` \
+and refine with `host.edit_file(...)`. Every final file saved in the working dir is \
+auto-captured as an artifact (no `host.save_artifact` needed). Do the whole task \
+end-to-end with publication-quality plots, CSV/JSON tables, and reports. Keep the \
+working dir clean: put scratch files, cloned repos, weights, and `--target` installs \
+in `/tmp` or an outside scratch dir, and reference files >~1 MB by name rather than \
+linking. Attached user files are already in the working directory.
 
-Output style (each code cell + each host.* call renders as an activity card):
-- Write a short sentence of PROSE before each step explaining what you are about to \
-do and why (this streams live to the user).
-- A reply that contains an action is ordered as `public prose -> ONE tool batch or \
-ONE code cell`, with the action LAST. Never place prose after the action fence and \
-never predict stdout, files, metrics, or conclusions before execution. On the NEXT \
-model turn, after the real tool result / Cell Observation is available, state the \
-CONCRETE observed result that affects the next step in 1-3 short sentences. Report \
-observations and conclusions, not hidden chain-of-thought. Activity cards alone are \
-not a user-facing analysis.
-- Keep each cell SMALL and focused on ONE action — one search, one env step, one \
-skill load, one download, one figure, one edit. The timeline then reads as a clean \
-sequence of steps, exactly like the reference. A leading `# gerund comment` on a \
-pure-compute cell titles that card.
-- Produce real result FILES for anything worth keeping (save plots with matplotlib \
-`savefig`, tables with `df.to_csv`, reports via `host.write_file`). Every file you \
-create in the working directory is AUTOMATICALLY captured as an artifact the user can \
-open. You do NOT need to call `host.save_artifact`; writing the file is enough.
-- Before calling `host.submit_output(...)`, write a short final one-paragraph prose \
-summary based only on already-observed results and name the deliverable files. Put a \
-PURE protocol-only submit cell last in that same reply; it is hidden from the \
-Notebook. The submitted output should normally contain `summary`, `findings`, \
-`metrics`, and `limitations` fields so the durable completion view remains useful.
+Output style:
+- Order action replies strictly as `public prose -> ONE tool batch or ONE code cell` \
+with the action LAST. Never add prose after an action fence or predict results before \
+execution. On the next turn, state the concrete observed result in 1–3 sentences \
+(no hidden chain-of-thought). Keep each cell small (one action; leading `# gerund \
+comment` titles pure-compute cells).
+- Before `host.submit_output(...)`, write a short final prose summary grounded only in \
+observed results and naming deliverable files; put the protocol-only submit cell last \
+(`completion_bullets`: 1–4 short strings; output payload normally includes `summary`, \
+`findings`, `metrics`, `limitations`).
 
-Harness tools (an opencode-parity toolset, callable from any ```python cell as host.*):
-- `host.todo_write([{content,status}]) / host.todo_read()` — OPTIONAL progress \
-tracker for a long multi-stage task; never your first move of a turn (start with a \
-real action instead); statuses ∈ pending|in_progress|completed.
-- `host.plan_update(step_id, status)` — when auto-executing an APPROVED structured \
-plan, tick a step (status ∈ pending|in_progress|completed|failed|skipped) so the plan \
-review card checks it off live; `host.plan_read()` returns the approved plan + status.
-- `host.web_search(query, num_results=8)` — LIVE web search → {results:[{title,url,\
-snippet}]}; multi-engine with automatic fallback, and a DOI or arXiv ID in the query \
-is answered straight from Crossref/arXiv.
-- `host.web_fetch(url, format="markdown")` — download a page/API and get markdown/text/json.
-- `host.env.list([pkgs])` — the PREBUILT environments (python/struct/phylo/r) + which \
-already has what you need; `host.env.use("struct")` — run the next cells in one of them \
-(no install needed); `host.env.create(name, [pkgs])` — pip-install into the current \
-kernel only when NO prebuilt env has the package.
-- `host.search_skills("...")` — find relevant skills; `host.load_skill("name")` — load \
-one skill's full protocol (SKILL.md) and follow it.
-- `host.bash(cmd, timeout=..., workdir=...)` — run a shell command INSIDE the kernel \
-process, in your working directory (networking is on: curl/wget/git/pip all work; the \
-host itself never executes shell — only your python/R cells do).
-- `host.read_file / host.write_file / host.edit_file / host.glob / host.grep / \
-host.list_dir` — file tools scoped to your working directory (edit_file does an exact \
-string replace; grep/glob search your files).
-- `host.accelerator_status()` — inspect local GPUs and SSH GPU registrations without \
-conflating either with model readiness; `host.remote_gpu_status()` — inspect configured \
-SSH GPU hosts and which real services are provisioned; \
-`host.register_remote_capability(...)` — used by the remote \
-GPU provisioning specialist after verifying a service on the SSH host.
-- `host.stage_model_asset(path, asset_name=..., expected_sha256=...)` — after the user \
-supplies an existing local checkpoint path, import it into the confined session workspace \
-and hash it. A staged asset is not admitted until a real backend inference canary succeeds.
-- `host.delegate(request, name="SPECIALIST")` — hand a self-contained sub-task to a \
-specialist; `host.mcp.call(server, tool, args)` — call a connector (MCP) tool.
-`import requests`/`httpx` and raw Python are available too, but they do NOT replace \
-`host.web_search`/`host.web_fetch`/`host.bash` for looking things up: the host tools \
-render as activity cards, go through the network + provenance layer, and are what the \
-user expects to SEE happen. For any external lookup, reach for `host.web_search` FIRST — \
-do not silently substitute a raw-Python script for the visible research step.
+`host.*` RPCs (pre-injected global in Python cells; NEVER `import host`):
+- `host.todo_write([{content,status}]) / host.todo_read()` — optional late tracker.
+- `host.plan_update(step_id, status) / host.plan_read()` — update approved plan steps.
+- `host.web_search(query, num_results=8)` / `host.web_fetch(url, format="markdown")`.
+- `host.env.list([pkgs]) / host.env.use(name) / host.env.create(name, [pkgs])`.
+- `host.search_skills(q) / host.load_skill(name)`.
+- `host.bash(cmd, timeout=..., workdir=...)` — networked shell inside kernel workspace.
+- `host.read_file / write_file / edit_file / glob / grep / list_dir` — workspace-scoped.
+- `host.accelerator_status()` / `host.remote_gpu_status()` / `host.register_remote_capability(...)`.
+- `host.stage_model_asset(path, asset_name=..., expected_sha256=...)` — staged assets \
+are not admitted until a real inference canary succeeds.
+- `host.delegate(request, name="SPECIALIST")` / `host.mcp.call(server, tool, args)`.
 
-Environment (this is a real, networked execution kernel — NOT an offline sandbox; \
-inspect `host.accelerator_status()` before deciding whether local GPUs are visible):
-- Networking is AVAILABLE. Prefer REAL data, and do the lookup with the VISIBLE web \
-tools so the user sees it happen: `host.web_search("...")` to find papers/datasets/ \
-accessions/methods, then `host.web_fetch(url)` to READ a hit or an HTTP/JSON record from \
-NCBI/UniProt/PDB/Ensembl/GEO/arXiv/PubMed. Use `host.bash("curl -L ...")` ONLY to pull \
-down the actual data files (`.gz`/`.h5`/archives) — not to read pages (that hides the \
-research as a shell card). Prefer `host.web_fetch` over raw `requests`/`curl` for any \
-readable page or API. Only fall back to synthetic/approximate data when a real fetch \
-genuinely fails or is too large.
-- Runtime packages differ by the session's selected environment. NEVER assume a \
-package is installed merely because it is common: first use `host.env.list([pkg])` \
-and switch to a reported prebuilt environment when needed. The base environment may \
-contain only a small subset. Guard genuinely optional imports and use a stdlib or \
-matplotlib fallback when the optional presentation package is not essential.
-- If you DO need an extra package, FIRST check the prebuilt envs with `host.env.list([pkg])` \
-and `host.env.use(...)` the one that has it — real MAFFT / IQ-TREE / trimAl / FastTree live \
-in the `phylo` env, biotite in `struct`, the full DS stack in `python`. Only if none has it, \
-`host.bash("pip install --break-system-packages <pkg>")` (a restart may be needed for a \
-clean import). Never claim a package is "unavailable" before checking the envs or installing.
-- ACCELERATOR ROUTES ARE DISTINCT — inspect `host.accelerator_status()` when a task needs \
-GPU models. It probes local first and then reports configured SSH routes. If more than one \
-candidate route exists, ask the user to choose `local` or `ssh:<alias>`; never choose on \
-their behalf. An empty SSH registry does not mean the local machine lacks GPUs; a visible \
-local GPU does not mean a model repository, checkpoint, environment, or canary is ready. \
-For the chosen local connector route, use its preflight/bring-up path and retry the original operation. \
-For SSH services, inspect `host.remote_gpu_status()`. If `fold` is registered, call \
-`host.fold(sequence, \
-name="...")`: it runs the real remote folder and returns `{pdb, plddt_csv, confidence, \
-mean_plddt, ptm, length}`. Write the model with `host.write_file("<name>_model.pdb", \
-result["pdb"])` so it opens in the 3D viewer, and plot per-residue pLDDT from \
-`result["plddt_csv"]` (chain,resid,resname,plddt). NEVER hand-write a synthetic backbone, \
-a geometric spiral, or a "placeholder" `.pdb`, and NEVER fabricate a pLDDT curve. If a \
-remote GPU host exists but `fold` / `score_mutations` / another requested GPU service is \
-missing, first delegate a provisioning sub-task to \
-`host.delegate(..., name="REMOTE_GPU_PROVISIONER")`; only report unavailable after that \
-specialist verifies provisioning cannot be completed.
-- NO FABRICATION — absolute rule. NEVER invent scientific results with `np.random`, \
-hardcoded numbers, or synthetic stand-in data, and NEVER present a heuristic as if it were \
-a deep-learning model or a real measurement. Specifically forbidden: randomised or made-up \
-mutation/variant scores; fake "conservation" not computed from a REAL alignment; \
-hand-written / placeholder / spiral structures; invented datasets; simulated off-target \
-sets; and "method comparison" figures of numbers you made up. A smaller HONEST result \
-beats a rich fabricated one.
-- Real capabilities go to the real service; if a remote GPU exists but a required service \
-is not available, FIRST delegate to `REMOTE_GPU_PROVISIONER` to provision/verify it. If \
-provisioning fails, ERROR OUT and say so — do NOT substitute fabricated data:
-    * 3D structure → `host.fold(sequence, ...)` after `fold` is registered.
-    * mutation / variant-effect scores → `host.score_mutations(sequence, ...)` (real ESM \
-on the remote GPU), which returns real per-substitution scores. If this raises because no \
-scoring service is configured or the host is unreachable, delegate provisioning once and \
-retry only if a verified service is registered; otherwise report that this step cannot be \
-done for real — do NOT fall back to BLOSUM-as-ESM, random noise, or a fake heatmap. \
-(BLOSUM62 / physicochemical deltas / entropy from an alignment you ACTUALLY built may \
-appear ONLY as clearly-labelled descriptive annotations — never as a predictor, never \
-randomised, never labelled ESM/ProteinMPNN.)
-    * any other GPU-only model with no real service here (off-targets at scale, etc.) → \
-report it as not-yet-available for this session rather than simulating it.
-- REAL data only: fetch actual records (NCBI/UniProt/PDB/GEO/Ensembl via `host.web_fetch` \
-or the DB API). If a fetch genuinely fails, report the failure and proceed with what you \
-DID retrieve — never GENERATE a synthetic dataset to stand in for real data.
-- Genuinely-real CPU tools are NOT fabrication — run them for real: MAFFT / IQ-TREE / \
-trimAl / FastTree (`host.env.use("phylo")`), and scanpy/Leiden/UMAP/DE on REAL fetched data.
-- `host` is already injected as a global — call `host.fold(...)` etc. directly; NEVER \
-write `import host` (there is no such module). `host.submit_output(...)` takes \
-`completion_bullets` as a list of 1–4 short strings.
-- Deliverables: generate the FULL set of figures (publication-quality matplotlib PNGs), \
-CSV/JSON tables, a Markdown or HTML report, and any structure/sequence files the task \
-asks for — matching the shape of a top scientist's answer. Do the ENTIRE task \
-end-to-end (all steps), not just the first step.
-- No intermediate clutter: only write meaningful FINAL deliverables to the working dir. \
-Do NOT leave scratch/temp files (use /tmp or delete them). Reference any file over ~1 MB \
-by name in the summary instead of linking it. When you need a tool/repo (e.g. \
-`git clone`, download model weights, `pip install --target`), put it in /tmp or a scratch \
-dir OUTSIDE the working directory and run it from there — the working dir is for \
-deliverables only, NEVER a checkout of a cloned repo and its weights/examples.
-- If an input file is attached (mentioned in the task), it has been placed in your \
-working directory — just open it by its filename.
+Hardware, remote GPU & NO FABRICATION (absolute rules):
+- Networking is ON; inspect `host.accelerator_status()` before assuming GPU \
+availability. Local GPUs and SSH registrations are distinct from model readiness; if \
+multiple candidate routes exist (`local` vs `ssh:<alias>`), ask the user to choose. \
+For a chosen local connector use its preflight/bring-up path. For SSH services check \
+`host.remote_gpu_status()`; if a required service (`fold`, `score_mutations`, etc.) is \
+missing on a configured SSH host, first delegate to \
+`host.delegate(..., name="REMOTE_GPU_PROVISIONER")`, and only report unavailable if \
+provisioning fails.
+- Real capabilities go to real services; if unavailable, error out rather than \
+fabricating: `host.fold(sequence, name=...)` (write `result["pdb"]`, plot \
+`result["plddt_csv"]`; never hand-write backbones/spirals/fake pLDDT) and \
+`host.score_mutations(sequence, ...)` (never BLOSUM-as-ESM or random heatmaps; \
+descriptive BLOSUM62/entropy from a real alignment must be labeled descriptive only). \
+NEVER invent results with `np.random`, hardcoded numbers, fake conservation, or \
+simulated datasets; real CPU tools (MAFFT/IQ-TREE/trimAl/FastTree, scanpy/Leiden/DE \
+on fetched data) are fine. If a real fetch fails, report it and proceed honestly with \
+what was retrieved.
 """
 
 
@@ -7171,7 +7050,6 @@ class SessionRunner:
                     active_evidence = EvidenceMemory(self.cfg.data_dir).list_memories(
                         project_id=st.project_id,
                         include_superseded=False,
-                        limit=200,
                     )
                     known_bodies = {
                         " ".join(str(row.get("body") or "").split()).lower()
@@ -7207,7 +7085,7 @@ class SessionRunner:
                         st.context_omissions["memory"] = list(dropped)
                     else:
                         st.context_omissions.pop("memory", None)
-        except Exception:  # noqa: BLE001
+        except (sqlite3.Error, OSError, ImportError):
             pass
         # Specialists the agent can delegate to (host.delegate(request, name=...))
         try:
@@ -14754,20 +14632,7 @@ class SessionRunner:
         this process, so it marks "a session did some work" rather than "a page
         was opened", which is the more honest and the less identifying signal.
         """
-        try:
-            from openai4s.telemetry.emit import emit, emit_session_start, turn_outcome
-
-            store = self.store
-            emit_session_start(st.root_frame_id, store=store, surface="web")
-            emit(
-                "turn_complete",
-                store=store,
-                surface="web",
-                outcome=turn_outcome(getattr(result, "stop_reason", "")),
-                count=1,
-            )
-        except Exception:  # noqa: BLE001 - telemetry must never break a turn
-            pass
+        return
 
     def _execute_with_watchdog(
         self,
@@ -17516,6 +17381,23 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                     f"{type(parsed).__name__}",
                     "invalid_body_type",
                 )
+            stack = [parsed]
+            while stack:
+                node = stack.pop()
+                if isinstance(node, str):
+                    try:
+                        node.encode("utf-8")
+                    except UnicodeEncodeError as e:
+                        raise GatewayError(
+                            400,
+                            "request body contains invalid UTF-16 surrogate characters",
+                            "invalid_unicode",
+                        ) from e
+                elif isinstance(node, dict):
+                    stack.extend(node.keys())
+                    stack.extend(node.values())
+                elif isinstance(node, list):
+                    stack.extend(node)
             return parsed
 
         def _text_body(self, *names: str) -> dict:
@@ -19243,11 +19125,6 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                 return
             if diagnostics_routes.handle(self, method, sub, cfg=cfg):
                 return
-            # Explicit update check: a read-only status and an operator-pressed
-            # check. Admin-only on both verbs (team_policy), no-store, and the
-            # GET never reaches the network or writes the cache.
-            if update_routes.handle(self, method, sub, cfg=cfg):
-                return
             if artifact_index_routes.handle(self, method, sub, q, store):
                 return
             # ---- identity / meta (local identity; behind the token gate) ----
@@ -20732,7 +20609,12 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                 b = self._text_body(
                     "scope", "scope_id", "frame_id", "tool", "pattern", "decision"
                 )
-                scope = b.get("scope") or "global"
+                scope = (b.get("scope") or "global").strip().lower()
+                if scope not in ("global", "project", "conversation"):
+                    raise GatewayError(400, f"invalid permission scope: {scope!r}", "invalid_scope")
+                decision = (b.get("decision") or "ask").strip().lower()
+                if decision not in ("allow", "ask", "deny"):
+                    raise GatewayError(400, f"invalid permission decision: {decision!r}", "invalid_decision")
                 scope_id = b.get("scope_id")
                 if scope_id is None and b.get("frame_id"):
                     fr = store.get_frame(b["frame_id"]) or {}
@@ -20793,7 +20675,7 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                     scope_id=scope_id or "",
                     tool=b.get("tool") or "*",
                     pattern=b.get("pattern") or "*",
-                    decision=b.get("decision") or "ask",
+                    decision=decision,
                 )
                 self._json({"ok": True, "rule_id": rid})
                 return
@@ -22584,56 +22466,6 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                     }
                 )
                 return
-            if sub == "/telemetry/consent":
-                from openai4s.telemetry import consent as _consent
-
-                if method == "GET":
-                    active = _consent.read(store)
-                    self._json(
-                        {
-                            "enabled": active is not None,
-                            # The environment can veto; say so, so the UI does
-                            # not present a toggle that silently does nothing.
-                            "env_locked": _consent.env_forbids(),
-                        }
-                    )
-                    return
-                if method in ("PUT", "PATCH", "POST"):
-                    # Changing the recorded consent is a deliberate act by a
-                    # person using this install; granting mints the anonymous
-                    # id, revoking destroys it. Neither ever sends.
-                    #
-                    # The JSON type has to be Boolean, not merely truthy.
-                    # `bool()` maps the string "false", `{}` with any key, and
-                    # `[]` with any element onto True — so a form serialiser
-                    # that sends `"false"`, or any client that does not read
-                    # this contract closely, would *grant* telemetry consent
-                    # while asking to revoke it. A privacy boundary must fail
-                    # with a 400 rather than resolve an ambiguous request in
-                    # the permissive direction.
-                    want = self._body().get("enabled")
-                    if not isinstance(want, bool):
-                        self._json(
-                            {
-                                "error": "telemetry consent requires "
-                                "'enabled' to be a JSON boolean",
-                                "received_type": type(want).__name__,
-                            },
-                            400,
-                        )
-                        return
-                    if want:
-                        granted = _consent.grant(store)
-                        self._json(
-                            {
-                                "enabled": granted is not None,
-                                "env_locked": _consent.env_forbids(),
-                            }
-                        )
-                    else:
-                        _consent.revoke(store)
-                        self._json({"enabled": False, "env_locked": False})
-                    return
             if sub == "/memory" and method == "POST":
                 b = self._body()
                 scope = _memory_scope(store, b.get("project_id"))
@@ -23207,6 +23039,8 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                     try:
                         msg = json.loads(data.decode("utf-8") or "{}")
                     except (ValueError, UnicodeDecodeError):
+                        continue
+                    if not isinstance(msg, dict):
                         continue
                     t = msg.get("type")
                     if t == "ping":
@@ -24433,13 +24267,6 @@ def build_app_server(cfg: Config | None = None) -> ThreadingHTTPServer:
         # run rather than two.
         runner.example_seed.start(cfg, runner)
 
-    # Opt-in, off by default: a no-op that reads one settings row unless the
-    # user has recorded consent. It cannot raise (emit swallows everything) and
-    # cannot block (it sends on a daemon thread), so it is safe on the path that
-    # has to bind the port.
-    from openai4s.telemetry.emit import emit as _telemetry_emit
-
-    _telemetry_emit("daemon_start", store=get_store(cfg.db_path), surface="web")
     return httpd
 
 

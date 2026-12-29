@@ -63,8 +63,8 @@ def _ncbi_request(
             _pace_ncbi(url)
         try:
             if as_json:
-                return request_json(url, transport=transport, timeout=timeout)
-            return request(url, transport=transport, timeout=timeout)
+                return request_json(url, transport=transport, timeout=timeout, retries=0)
+            return request(url, transport=transport, timeout=timeout, retries=0)
         except Exception as exc:  # noqa: BLE001
             if _is_retryable_ncbi_error(exc) and attempt < len(delays):
                 _NCBI_SLEEP(delays[attempt])
@@ -336,7 +336,7 @@ def _resolve_pmcid(identifier: str, transport: Transport | None, timeout: float)
         root = ET.fromstring(response.text)
     except (ConnectorError, ET.ParseError):
         return value
-    pmcid = _text(root, ".//ArticleId[@IdType='pmc']")
+    pmcid = _text(root, "./PubmedArticle/PubmedData/ArticleIdList/ArticleId[@IdType='pmc']")
     return pmcid or value
 
 

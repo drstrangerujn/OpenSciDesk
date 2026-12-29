@@ -350,8 +350,14 @@ def build_turn_evidence_bundle(
 
     # 1. Executed cells (with bounded code + outputs, newest cells prioritized for code budget).
     try:
-        all_cells = store.list_cells(root_frame_id) or []
-        cur_cells = all_cells[max(0, int(cell_count_before)) :][-12:]
+        tail_fn = getattr(store, "list_cells_tail", None)
+        if callable(tail_fn):
+            cur_cells = tail_fn(
+                root_frame_id, after_count=max(0, int(cell_count_before)), limit=12
+            ) or []
+        else:
+            all_cells = store.list_cells(root_frame_id) or []
+            cur_cells = all_cells[max(0, int(cell_count_before)) :][-12:]
         if cur_cells:
             code_budget = 3200 if delta_only else 4800
             clipped_codes: list[str] = [""] * len(cur_cells)
@@ -1043,11 +1049,21 @@ def run_converging_turn_review(
             logger.debug("failed to emit review step start", exc_info=True)
 
         artifact_names = _artifact_names_from(produced_artifacts)
+        from .bridge import _resolve_active_pack
+
+        active_pack = _resolve_active_pack(
+            {"session_id": root_frame_id, "frame_id": root_frame_id},
+            store=store,
+            data_dir=data_dir,
+        )
+        active_pack_id = str((active_pack or {}).get("id") or "general_science")
+        domain_checklist = (active_pack or {}).get("review_checklist", ())
+        domain_rules = (active_pack or {}).get("system_rules", ())
         gate = run_deterministic_gates(
             candidate_text,
             workspace,
             artifact_names,
-            domain_pack="general_science",
+            domain_pack=active_pack_id,
         )
         l0_passed = bool(gate.get("passed", True))
         findings = [dict(f) for f in gate.get("findings") or ()]
@@ -1138,6 +1154,8 @@ def run_converging_turn_review(
                 artifacts=artifact_names or None,
                 review_mode="review_only",
                 reviewer_token_ratio_cap=slots.reviewer_token_ratio_cap,
+                domain_checklist=domain_checklist,
+                domain_rules=domain_rules,
                 rigor_profile=prompt_cfg.get("rigor_profile", "brutal_peer_review"),
                 custom_reviewer_prompt=prompt_cfg.get("custom_reviewer_prompt", ""),
                 short_turn_min_tokens=slots.short_turn_min_tokens,

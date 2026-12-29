@@ -34,12 +34,6 @@ import {
   type LabProfileImportResult,
 } from "./LabProfileCard";
 import {
-  PlanAutoToggle,
-  StaleCellsBanner,
-  VariableInspector,
-  type InspectedVariable,
-} from "./ResearchModeBar";
-import {
   ResearchToolkitModal,
   type ToolkitRequest,
   type ToolkitTab,
@@ -575,29 +569,6 @@ const deliverableResultFixture: DeliverableExportResult = {
   },
 };
 
-const variablesFixture: InspectedVariable[] = [
-  {
-    name: "age",
-    kind: "numeric",
-    shape: "120 × 1",
-    missing_pct: 1.5,
-    memory_mb: 0.012,
-    preview_columns: [
-      { name: "age", dtype: "float64", missing_pct: 1.5, sample: "58.0" },
-    ],
-  },
-  {
-    name: "cohort",
-    kind: "categorical",
-    shape: "120 × 1",
-    missing_pct: 0,
-    memory_mb: 0.02,
-    preview_columns: [
-      { name: "cohort", dtype: "category", missing_pct: 0, sample: "control" },
-    ],
-  },
-];
-
 const mcpTemplatesFixture: LabMcpTemplate[] = [
   {
     id: "pubverify",
@@ -968,49 +939,6 @@ for (const lang of ["zh", "en"] as const) {
           expect(root.querySelector(".osd-table-wrap table")).toBeTruthy(),
         );
         assertUniversalContracts(root, `ResearchToolkitModal:${activeLang}:repro-findings`);
-      },
-    },
-    {
-      name: "PlanAutoToggle",
-      lang,
-      mount: async (root, activeLang) => {
-        await mountNode(
-          <PlanAutoToggle mode="plan" onChange={vi.fn()} lang={activeLang} />,
-          root,
-        );
-      },
-    },
-    {
-      name: "StaleCellsBanner",
-      lang,
-      mount: async (root, activeLang) => {
-        await mountNode(
-          <StaleCellsBanner
-            staleCellIds={["cell-1", "cell-2"]}
-            onRerunAffected={vi.fn()}
-            lang={activeLang}
-          />,
-          root,
-        );
-      },
-    },
-    {
-      name: "VariableInspector",
-      lang,
-      mount: async (root, activeLang) => {
-        await mountNode(
-          <VariableInspector
-            variables={variablesFixture}
-            onInspect={vi.fn()}
-            lang={activeLang}
-          />,
-          root,
-        );
-        const toggle = root.querySelector<HTMLButtonElement>(".osd-variable-toggle");
-        expect(toggle, "VariableInspector should render a column toggle").not.toBeNull();
-        await act(() => {
-          toggle!.click();
-        });
       },
     },
     {

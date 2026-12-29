@@ -228,11 +228,11 @@ def test_endpoint_helpers_keep_fingerprint_and_http_readiness_contract(monkeypat
         def getcode(self):
             return self.status
 
-    def open_ok(url, timeout):
+    def open_ok(self, url, timeout=None):
         seen.append((url, timeout))
         return Response()
 
-    monkeypatch.setattr("urllib.request.urlopen", open_ok)
+    monkeypatch.setattr("urllib.request.OpenerDirector.open", open_ok)
     # `own_port` says this is the daemon's own managed endpoint. Without it the
     # SSRF guard refuses the probe before `urlopen` is ever reached — which is
     # the point of the guard, since the endpoint URL is agent-supplied, and it
@@ -243,16 +243,16 @@ def test_endpoint_helpers_keep_fingerprint_and_http_readiness_contract(monkeypat
     )
     assert seen == [("http://localhost:8000/ready", 0.25)]
 
-    def open_failed(_url, timeout):
+    def open_failed(self, _url, timeout=None):
         raise urllib.error.URLError(f"timeout={timeout}")
 
-    monkeypatch.setattr("urllib.request.urlopen", open_failed)
+    monkeypatch.setattr("urllib.request.OpenerDirector.open", open_failed)
     assert probe_ready("http://localhost:8000", "/ready", own_port=8000) is False
 
     # ...and a target that is NOT this endpoint's own is refused without any
     # request being made at all.
     seen.clear()
-    monkeypatch.setattr("urllib.request.urlopen", open_ok)
+    monkeypatch.setattr("urllib.request.OpenerDirector.open", open_ok)
     assert probe_ready("http://169.254.169.254", "/ready", own_port=8000) is False
     assert seen == [], "a guarded target still reached the network"
 

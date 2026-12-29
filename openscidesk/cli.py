@@ -140,7 +140,6 @@ def _doctor(argv: list[str]) -> int:
     from openai4s import doctor
     from openai4s.config import get_config
     from openai4s.server.local_auth import COOKIE_MAX_AGE_S
-    from openai4s.telemetry import sender
     from openscidesk.compute.bionemo_nim import catalog
     from openscidesk.conda_isolation import discover_conda_exe, managed_conda_envs_dir
     from openscidesk.connectors.unified_search import UnifiedScienceConnector
@@ -198,7 +197,7 @@ def _doctor(argv: list[str]) -> int:
     summary = {
         "product": PRODUCT_NAME,
         "version": __version__,
-        "telemetry_disabled": sender.endpoint() is None,
+        "telemetry_disabled": True,
         "cookie_max_age_days": COOKIE_MAX_AGE_S // 86400,
         "connectors_count": UnifiedScienceConnector().list_databases()["count"],
         "bionemo_models_count": len(catalog()),

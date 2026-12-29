@@ -201,27 +201,45 @@ def test_hot_package_install_preserves_kernel_pid_variables_and_rolls_back(tmp_p
         assert not first.get("error"), first
         pid0 = first["stdout"].strip()
 
-        # Hot-install wheel WITHOUT restarting kernel or hitting network
+        # Hot-install wheel WITHOUT restarting kernel or hitting network;
+        # mutating manage_packages(op="install") now requires approval while
+        # read-only op="list" proceeds with zero prompts.
         disp = runner._ensure_runtime(st)
-        res = disp(
-            "manage_packages",
-            [{"op": "install", "packages": [f"file://{whl_path}"], "mode": "hot", "language": "python"}],
-        )
-        assert res["ok"] is True, res
-        assert res["restarted"] is False
-        assert res["hot_reloaded"] is True
+        pkg_prompts: list[dict] = []
 
-        # Verify live kernel kept exact PID, variable, and can import new package
-        second = py_kernel.execute(
-            'import os, osd_hot_demo\n'
-            'print(f"{os.getpid()==int(PID0)}|{KEEP_ME}|{osd_hot_demo.VERSION}|{osd_hot_demo.greet(42)}")',
-            origin="agent",
-        )
-        assert not second.get("error"), second
-        assert second["stdout"].strip() == "True|sentinel-ok|0.2.0|hi:42"
+        def _approve_pkg(payload):
+            if payload.get("type") == "await_permission":
+                pkg_prompts.append(payload)
+                threading.Timer(
+                    0.01,
+                    lambda: broker().resolve(payload["decision_id"], allow=True, scope="once"),
+                ).start()
 
-        # Verify manage_packages(op="list") sees it & artifact capture ignores .osd_pylibs
-        listed = disp("manage_packages", [{"op": "list", "language": "python"}])
+        broker().register_channel(fid, _approve_pkg, store=runner.store)
+        try:
+            res = disp(
+                "manage_packages",
+                [{"op": "install", "packages": [f"file://{whl_path}"], "mode": "hot", "language": "python"}],
+            )
+            assert len(pkg_prompts) == 1
+            assert res["ok"] is True, res
+            assert res["restarted"] is False
+            assert res["hot_reloaded"] is True
+
+            # Verify live kernel kept exact PID, variable, and can import new package
+            second = py_kernel.execute(
+                'import os, osd_hot_demo\n'
+                'print(f"{os.getpid()==int(PID0)}|{KEEP_ME}|{osd_hot_demo.VERSION}|{osd_hot_demo.greet(42)}")',
+                origin="agent",
+            )
+            assert not second.get("error"), second
+            assert second["stdout"].strip() == "True|sentinel-ok|0.2.0|hi:42"
+
+            # Verify manage_packages(op="list") sees it without prompting & artifact capture ignores .osd_pylibs
+            listed = disp("manage_packages", [{"op": "list", "language": "python"}])
+            assert len(pkg_prompts) == 1
+        finally:
+            broker().unregister_channel(fid)
         assert listed["ok"] is True
         assert any("osd_hot_demo" in name for name in listed["packages"])
         assert ignored_artifact_path(Path(".osd_pylibs/osd_hot_demo/__init__.py"))

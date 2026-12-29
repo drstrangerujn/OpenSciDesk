@@ -96,8 +96,10 @@ describe("renderProjectFolders", () => {
     expect(tiles[1]!.querySelector(".folder-glyph")).toBeNull();
     expect(tiles[1]!.querySelector(".thumb")?.textContent).toBe("plot.png");
     tiles[0]!.click();
-    expect(openViewer).toHaveBeenCalledWith(expect.objectContaining({ id: "a1" }));
     expect(openProject).toHaveBeenCalledWith("p1");
+    await vi.waitFor(() =>
+      expect(openViewer).toHaveBeenCalledWith(expect.objectContaining({ id: "a1" })),
+    );
   });
 
   it("says when a project has no files instead of faking a preview", async () => {

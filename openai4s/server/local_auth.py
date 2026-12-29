@@ -250,7 +250,9 @@ def verify_local_password(data_dir: Path | str, supplied: str | None) -> bool:
     if not candidate:
         return False
     env_pw = _env_password()
-    if env_pw is not None and hmac.compare_digest(candidate, env_pw):
+    if env_pw is not None and hmac.compare_digest(
+        candidate.encode("utf-8"), env_pw.encode("utf-8")
+    ):
         return True
     path = password_path(data_dir)
     try:
@@ -316,7 +318,9 @@ def matches(supplied: str | None, expected: str | None) -> bool:
     """
     if not supplied or not expected:
         return False
-    return hmac.compare_digest(str(supplied), str(expected))
+    return hmac.compare_digest(
+        str(supplied).encode("utf-8"), str(expected).encode("utf-8")
+    )
 
 
 __all__ = [

@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("./api", () => ({ api: vi.fn(), apiErrorText: (error: unknown) => String(error) }));
+vi.mock("./api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./api")>();
+  return { ...actual, api: vi.fn(), apiErrorText: (error: unknown) => String(error) };
+});
 vi.mock("./dashboard", () => ({ showDashboard: vi.fn(), showWorkspace: vi.fn() }));
 vi.mock("./load", () => ({
   loadProjects: vi.fn(async () => undefined), loadSessions: vi.fn(),

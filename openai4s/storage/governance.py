@@ -458,15 +458,24 @@ class GovernanceRepository:
                 f"kind must be one of {sorted(ENFORCED_QUOTA_KINDS)}; a quota "
                 f"on {kind!r} would be recorded and never consulted"
             )
+        import math
+
+        parsed_limit = float(limit_amount)
+        if not math.isfinite(parsed_limit) or parsed_limit < 0:
+            raise ValueError("limit_amount must be a finite number >= 0")
         with self._lock:
-            self._connection.execute(
-                "INSERT INTO quotas(scope, scope_id, kind, limit_amount, window)"
-                " VALUES(?,?,?,?,?)"
-                " ON CONFLICT(scope, scope_id, kind, window)"
-                " DO UPDATE SET limit_amount=excluded.limit_amount",
-                (scope, scope_id, kind, float(limit_amount), window),
-            )
-            self._connection.commit()
+            try:
+                self._connection.execute(
+                    "INSERT INTO quotas(scope, scope_id, kind, limit_amount, window)"
+                    " VALUES(?,?,?,?,?)"
+                    " ON CONFLICT(scope, scope_id, kind, window)"
+                    " DO UPDATE SET limit_amount=excluded.limit_amount",
+                    (scope, scope_id, kind, parsed_limit, window),
+                )
+                self._connection.commit()
+            except Exception:
+                self._connection.rollback()
+                raise
 
     def clear_unknown_usage(
         self,

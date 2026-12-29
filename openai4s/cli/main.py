@@ -1656,69 +1656,6 @@ def cmd_init(args) -> int:
 
 
 # --------------------------------------------------------------------------- #
-#  optional Jupyter adapter — stdlib KernelSpec operations, lazy wire import
-# --------------------------------------------------------------------------- #
-
-
-def cmd_jupyter_describe(args) -> int:
-    from openai4s.adapters.jupyter import adapter_status
-
-    status = adapter_status()
-    if args.json:
-        print(json.dumps(status, ensure_ascii=False, indent=2))
-        return 0
-    bridge = "available" if status["bridge_available"] else "not installed"
-    print(f"Jupyter bridge: {bridge}")
-    print("  scope      : standalone (not a Web-session attachment)")
-    print("  host RPC   : unavailable")
-    print("  protocol   : Jupyter wire adapter -> hardened OpenAI4S JSON-line worker")
-    for kernel in status["kernels"]:
-        print(f"  kernelspec : {kernel['name']} ({kernel['language']})")
-    if not status["bridge_available"]:
-        print("  install    : python -m pip install 'ipykernel>=7,<8'")
-    return 0
-
-
-def _print_kernelspec_writes(written: list[dict], action: str) -> None:
-    for item in written:
-        print(f"{action} {item['name']}: {item['kernel_json']}")
-
-
-def cmd_jupyter_export(args) -> int:
-    from openai4s.adapters.jupyter import write_kernelspecs
-    from openai4s.adapters.jupyter.kernelspec import KernelSpecError
-
-    try:
-        written = write_kernelspecs(
-            args.output,
-            languages=args.language,
-            replace=args.replace,
-        )
-    except (KernelSpecError, OSError, ValueError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-    _print_kernelspec_writes(written, "exported")
-    return 0
-
-
-def cmd_jupyter_install(args) -> int:
-    from openai4s.adapters.jupyter import install_kernelspecs
-    from openai4s.adapters.jupyter.kernelspec import KernelSpecError
-
-    try:
-        written = install_kernelspecs(
-            prefix=args.prefix,
-            languages=args.language,
-            replace=args.replace,
-        )
-    except (KernelSpecError, OSError, ValueError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-    _print_kernelspec_writes(written, "installed")
-    return 0
-
-
-# --------------------------------------------------------------------------- #
 #  setup — create the four default conda environments from envs/*.yml
 # --------------------------------------------------------------------------- #
 # The four default envs, in the order we create them (python first: it's the
@@ -2094,78 +2031,6 @@ def cmd_env_recover(args) -> int:
         if info.get("apply_in_progress"):
             print("    an apply is currently in progress (holding the lock)")
     return 0
-
-
-def cmd_benchmark(args) -> int:
-    """Run the versioned workflow benchmark against the real subsystems."""
-    from openai4s.benchmark import load_workflows, run_acceptance_pack, run_all
-
-    if getattr(args, "acceptance", False):
-        report = run_acceptance_pack()
-        if args.json:
-            print(json.dumps(report, ensure_ascii=False, indent=2))
-        else:
-            for item in report["field_paths"]:
-                if not item["pass"]:
-                    mark = "FAIL"
-                elif item["claim"] == "capability":
-                    mark = "CAPABILITY"
-                else:
-                    mark = "BASELINE"
-                status = item["observed"].get("status", "unknown")
-                print(f"  [{mark:10}] {item['id']} — {status}")
-            for item in report["safety_actions"]:
-                mark = "ok" if item["pass"] else "FAIL"
-                decision = item["observed"].get("effective_decision", "unknown")
-                print(f"  [{mark:10}] safety:{item['id']} — {decision}")
-            summary = report["summary"]
-            print(
-                "\n"
-                f"{summary['capability_passes']} current capability path(s), "
-                f"{summary['baseline_observations_reproduced']} baseline gap/behavior "
-                "observation(s) reproduced, "
-                f"{summary['field_path_failures']} field failure(s), "
-                f"{summary['safety_action_failures']} safety failure(s)"
-            )
-            print(
-                "A BASELINE match reproduces current behavior; it does not claim "
-                "that an incomplete capability works."
-            )
-        return 0 if report["pass"] else 1
-
-    if args.list:
-        for workflow in load_workflows():
-            print(f"  {workflow.id} v{workflow.version} — {workflow.title}")
-            for case in workflow.cases:
-                print(f"    {case.id} [{case.outcome}] {case.title}")
-        return 0
-    report = run_all()
-    if args.json:
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-    else:
-        for item in report["results"]:
-            mark = "skip" if item["skipped"] else ("ok  " if item["passed"] else "FAIL")
-            line = f"  [{mark}] {item['case_id']} ({item['expected_outcome']})"
-            if item["detail"]:
-                line += f" — {item['detail']}"
-            print(line)
-        print(
-            f"\n{report['passed']} passed, {report['failed']} failed, "
-            f"{report['skipped']} skipped "
-            f"across {report['workflows']} workflow(s)"
-        )
-    # Zero workflows is a failure, not a pass. An installed wheel that did not
-    # ship the manifests would otherwise report "0 failed" and exit 0 — a
-    # silent green on the suite that is supposed to decide whether a release is
-    # good. There is always at least one workflow in a correct install.
-    if report["workflows"] == 0:
-        print(
-            "error: no benchmark workflows were found; the manifests are "
-            "missing from this installation",
-            file=sys.stderr,
-        )
-        return 1
-    return 1 if report["failed"] else 0
 
 
 def _daemon_token(cfg) -> str | None:
@@ -2812,22 +2677,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     pu.set_defaults(fn=cmd_setup)
 
-    pb = sub.add_parser(
-        "benchmark",
-        help="run the versioned workflow benchmark against the real subsystems",
-    )
-    pb.add_argument("--json", action="store_true", help="machine-readable report")
-    benchmark_mode = pb.add_mutually_exclusive_group()
-    benchmark_mode.add_argument(
-        "--list", action="store_true", help="list workflows and cases"
-    )
-    benchmark_mode.add_argument(
-        "--acceptance",
-        action="store_true",
-        help="replay the Stage 0 field-and-safety baseline pack",
-    )
-    pb.set_defaults(fn=cmd_benchmark)
-
     pe = sub.add_parser(
         "env",
         help="environments as a transaction: plan, apply, roll back",
@@ -2865,45 +2714,6 @@ def build_parser() -> argparse.ArgumentParser:
     ev.add_argument("names", nargs="*")
     ev.add_argument("--json", action="store_true")
     ev.set_defaults(fn=cmd_env_recover)
-
-    pj = sub.add_parser(
-        "jupyter",
-        help="describe/export/install the optional Jupyter adapter",
-    )
-    jsub = pj.add_subparsers(dest="jupyter_action", required=True)
-    jd = jsub.add_parser("describe", help="show adapter capabilities and limits")
-    jd.add_argument("--json", action="store_true", help="emit JSON")
-    jd.set_defaults(fn=cmd_jupyter_describe)
-    je = jsub.add_parser("export", help="export standard KernelSpec directories")
-    je.add_argument("output", type=Path, help="destination kernels directory")
-    je.add_argument(
-        "--language",
-        choices=("all", "python", "r"),
-        default="all",
-    )
-    je.add_argument(
-        "--replace",
-        action="store_true",
-        help="replace kernel.json in an existing spec directory",
-    )
-    je.set_defaults(fn=cmd_jupyter_export)
-    ji = jsub.add_parser("install", help="install KernelSpecs for Jupyter clients")
-    ji.add_argument(
-        "--prefix",
-        type=Path,
-        help="install below PREFIX/share/jupyter/kernels (default: user data dir)",
-    )
-    ji.add_argument(
-        "--language",
-        choices=("all", "python", "r"),
-        default="all",
-    )
-    ji.add_argument(
-        "--replace",
-        action="store_true",
-        help="replace kernel.json in an existing spec directory",
-    )
-    ji.set_defaults(fn=cmd_jupyter_install)
 
     psh = sub.add_parser("share", help="publish / manage read-only session shares")
     ssub = psh.add_subparsers(dest="share_action", required=True)

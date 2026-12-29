@@ -1005,7 +1005,8 @@ class ComputeRunbookUpdateTool(ComputeRunbookReadTool):
         "Update or append a runbook patch only if its current memory_rev "
         "equals expected_revision."
     )
-    requires_approval = read_only = False
+    read_only = False
+    requires_approval = True
     side_effect_class = RUNTIME_MUTATION
     parameters = _schema(
         {
@@ -1323,7 +1324,7 @@ class ManageSpecialistTool(_ScienceTool):
                 connectors=list(arguments["connectors"])
                 if "connectors" in arguments
                 else None,
-                unrestricted=bool(arguments.get("unrestricted", True)),
+                unrestricted=bool(arguments.get("unrestricted", False)),
             )
             activated = False
             if arguments.get("activate") and frame_id:
@@ -1407,7 +1408,7 @@ class UpdateWritingProfileTool(_ScienceTool):
         "preferred terminology, and forbidden phrases) after explicit confirmation."
     )
     read_only = False
-    requires_approval = False
+    requires_approval = True
     side_effect_class = RUNTIME_MUTATION
     parameters = _schema(
         {

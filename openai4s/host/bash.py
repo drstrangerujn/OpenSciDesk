@@ -40,7 +40,7 @@ _SECRET_ASSIGNMENT_RE = re.compile(
 )
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
 _CREDENTIAL_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:sk|ark|ghp|github_pat|hf|xox[baprs])-" r"[A-Za-z0-9_\-]{8,}"
+    r"(?<![A-Za-z0-9])(?:(?:sk|ark|xox[baprs])-|(?:ghp|github_pat|hf)_)" r"[A-Za-z0-9_\-]{8,}"
 )
 
 

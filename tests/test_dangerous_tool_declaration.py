@@ -201,17 +201,20 @@ def test_an_ordinary_tool_call_arrives_unmarked(session, tmp_path):
 
         threading.Timer(0.02, _answer).start()
 
+    dispatcher.store.set_permission_rule(
+        scope="global", scope_id="", tool="write_file", pattern="*", decision="ask"
+    )
     broker().register_channel(frame, channel, store=dispatcher.store)
     try:
-        dispatcher("read_file", [{"path": "note.txt"}])
-    except Exception:  # noqa: BLE001
+        dispatcher("write_file", [{"path": "ordinary.txt", "content": "hello\n"}])
+    except Exception:  # noqa: BLE001 — denied call may raise; assert captured below
         pass
     finally:
         answered.wait(5)
         broker().unregister_channel(frame)
 
-    if captured:
-        assert captured.get("dangerous") is False
+    assert captured, "the ordinary prompting tool never asked for permission"
+    assert captured.get("dangerous") is False
 
 
 def test_every_dangerous_tool_still_asks(session):

@@ -393,25 +393,6 @@ export function sanitizeUpdateStatus(raw: unknown): UpdateStatus | null {
   };
 }
 
-/** The local, read-only status. `null` means the payload was not B.2-shaped. */
-export async function getUpdateStatus(): Promise<UpdateStatus | null> {
-  return sanitizeUpdateStatus(await api("/updates/status"));
-}
-
-/** The explicit check. Only a user click reaches this call. */
-export async function checkForUpdates(
-  refresh: boolean,
-  signal?: AbortSignal,
-): Promise<UpdateStatus | null> {
-  return sanitizeUpdateStatus(
-    await api("/updates/check", {
-      method: "POST",
-      body: JSON.stringify({ refresh }),
-      signal,
-    }),
-  );
-}
-
 /** The bounded retry hint a 429 carries, for display only — never auto-retried. */
 export function updateRetryAfterSeconds(error: unknown): number | null {
   const body = updateRecord((error as { body?: unknown } | null)?.body);

@@ -483,6 +483,14 @@ def _mcp_json_has_pubmed(raw: Any) -> bool:
 
 
 def _pubmed_ready(store: Any) -> bool:
+    try:
+        from openscidesk.connectors.state import ConnectorPreferences
+
+        enabled_map = ConnectorPreferences(store).to_dict().get("enabled", {})
+        if "pubmed" in enabled_map:
+            return bool(enabled_map["pubmed"])
+    except Exception:  # noqa: BLE001
+        pass
     for setting_name in (
         "pubmed",
         "pubmed_enabled",
@@ -821,7 +829,8 @@ def _error_specs() -> list[tuple[str, re.Pattern[str], dict]]:
         (
             "auth_401",
             re.compile(
-                r"\b401\b|invalid_api_key|invalid api key|authentication", re.IGNORECASE
+                r"(?:http|status|error|code|returned|api)[^\n]{0,16}\b401\b|\b401\s+(?:unauthorized|authentication|invalid)|invalid_api_key|invalid api key|authentication",
+                re.IGNORECASE,
             ),
             {
                 "title_zh": "API 密钥或认证失败",
@@ -837,7 +846,7 @@ def _error_specs() -> list[tuple[str, re.Pattern[str], dict]]:
         (
             "rate_limit_429",
             re.compile(
-                r"\b429\b|rate[ _-]?limit|insufficient_quota|\bquota\b|too many requests",
+                r"(?:http|status|error|code|returned)[^\n]{0,16}\b429\b|\b429\s+too many|rate[ _-]?limit|insufficient_quota|\bquota\b|too many requests",
                 re.IGNORECASE,
             ),
             {
@@ -854,7 +863,8 @@ def _error_specs() -> list[tuple[str, re.Pattern[str], dict]]:
         (
             "forbidden_403",
             re.compile(
-                r"\b403\b|permission denied|forbidden|access denied", re.IGNORECASE
+                r"(?:http|status|error|code|returned)[^\n]{0,16}\b403\b|\b403\s+forbidden|\bforbidden\b|access denied",
+                re.IGNORECASE,
             ),
             {
                 "title_zh": "访问被拒绝",

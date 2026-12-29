@@ -10,6 +10,7 @@ fallback keeps source archives and minimal release environments scannable.
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -24,29 +25,54 @@ class Finding:
     detector: str
 
 
-_TEXT_DETECTORS: tuple[tuple[str, re.Pattern[str]], ...] = (
+_TEXT_DETECTORS: tuple[tuple[str, re.Pattern[str], tuple[bytes, ...], bool], ...] = (
     (
         "private-key",
         re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
+        (b"PRIVATE KEY-----",),
+        False,
     ),
-    ("aws-access-key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
-    ("github-token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b")),
+    (
+        "aws-access-key",
+        re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+        (b"AKIA", b"ASIA"),
+        False,
+    ),
+    (
+        "github-token",
+        re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b"),
+        (b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_"),
+        False,
+    ),
     (
         "openai-api-key",
         re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{24,}\b"),
+        (b"sk-",),
+        False,
     ),
     (
         "ark-api-key",
         re.compile(r"\bark-[0-9a-z](?:[0-9a-z-]{30,})\b", re.IGNORECASE),
+        (b"ark-",),
+        True,
     ),
-    ("google-api-key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    (
+        "google-api-key",
+        re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+        (b"AIza",),
+        False,
+    ),
     (
         "slack-token",
         re.compile(r"\bxox(?:b|p|a|r|s)-[0-9A-Za-z-]{20,}\b"),
+        (b"xoxb-", b"xoxp-", b"xoxa-", b"xoxr-", b"xoxs-"),
+        False,
     ),
     (
         "stripe-live-key",
         re.compile(r"\b(?:sk|rk)_live_[0-9A-Za-z]{20,}\b"),
+        (b"_live_",),
+        False,
     ),
 )
 
@@ -155,10 +181,11 @@ def candidate_files(root: Path) -> list[Path]:
     return sorted(set(selected), key=lambda value: value.as_posix())
 
 
-def scan(root: Path) -> list[Finding]:
+def _scan_with_count(root: Path) -> tuple[list[Finding], int]:
     root = root.resolve()
+    candidates = candidate_files(root)
     findings: list[Finding] = []
-    for path in candidate_files(root):
+    for path in candidates:
         relative = path.relative_to(root).as_posix()
         lower_name = path.name.casefold()
         if (
@@ -176,20 +203,46 @@ def scan(root: Path) -> list[Finding]:
         ):
             findings.append(Finding(relative, 0, "credential-file"))
         try:
-            payload = path.read_bytes()
+            with path.open("rb") as fh:
+                if os.fstat(fh.fileno()).st_size > _MAX_TEXT_BYTES:
+                    continue
+                payload = fh.read(_MAX_TEXT_BYTES + 1)
         except OSError:
             findings.append(Finding(relative, 0, "unreadable-file"))
             continue
         if len(payload) > _MAX_TEXT_BYTES or b"\0" in payload[:8192]:
             continue
+        lowered: bytes | None = None
+        active: list[tuple[str, re.Pattern[str]]] = []
+        for detector, pattern, gates, case_insensitive in _TEXT_DETECTORS:
+            if case_insensitive:
+                if lowered is None:
+                    lowered = payload.lower()
+                haystack = lowered
+            else:
+                haystack = payload
+            if any(token in haystack for token in gates):
+                active.append((detector, pattern))
+        if not active:
+            continue
         text = payload.decode("utf-8", "replace")
+        matched_detectors = [
+            (detector, pattern) for detector, pattern in active if pattern.search(text)
+        ]
+        if not matched_detectors:
+            continue
         for line_number, line in enumerate(text.splitlines(), start=1):
-            for detector, pattern in _TEXT_DETECTORS:
-                matches = pattern.finditer(line)
+            for detector, pattern in matched_detectors:
                 if any(
-                    _SYNTHETIC_TOKEN.search(match.group(0)) is None for match in matches
+                    _SYNTHETIC_TOKEN.search(match.group(0)) is None
+                    for match in pattern.finditer(line)
                 ):
                     findings.append(Finding(relative, line_number, detector))
+    return findings, len(candidates)
+
+
+def scan(root: Path) -> list[Finding]:
+    findings, _count = _scan_with_count(root)
     return findings
 
 
@@ -202,7 +255,7 @@ def main(argv: list[str] | None = None) -> int:
         help="repository or unpacked source root (default: project root)",
     )
     args = parser.parse_args(argv)
-    findings = scan(args.root)
+    findings, count = _scan_with_count(args.root)
     if findings:
         for finding in findings:
             location = (
@@ -214,7 +267,7 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
-    print(f"source secret scan passed ({len(candidate_files(args.root))} files)")
+    print(f"source secret scan passed ({count} files)")
     return 0
 
 

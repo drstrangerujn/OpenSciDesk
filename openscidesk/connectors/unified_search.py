@@ -458,8 +458,13 @@ class UnifiedScienceConnector:
                     return missing
                 raise
         else:
+            if not identifier.isdigit():
+                missing = {"exists": False, "verified": False, "is_retracted": False, "id_type": "pmid", "value": identifier, "error": "invalid_pmid"}
+                if cache_key is not None and self._cache is not None:
+                    self._cache.set(cache_key, missing, ttl_s=300.0)
+                return missing
             records = search_pubmed(
-                f"{identifier}[uid]" if identifier.isdigit() else identifier,
+                f"{identifier}[uid]",
                 limit=1,
                 transport=self._transport,
                 timeout=self._timeout,

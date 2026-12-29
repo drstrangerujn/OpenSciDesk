@@ -1525,6 +1525,7 @@ class HostDispatcher:
             fetch_web=self._fetch_web,
             get_download_cancelled=self._current_download_cancellation,
             get_project_files=self._project_files,
+            get_store=lambda: self.store,
         )
 
     def _project_files(self) -> WorkspaceFileService:
@@ -2334,12 +2335,26 @@ class HostDispatcher:
             # nested/delegated dispatchers too. Headless runs (no UI channel)
             # pass through. Deny returns the single-key {"error": …} soft-fail
             # shape so the model sees a RuntimeError it can recover from.
+            _first_arg = args[0] if args and isinstance(args[0], dict) else {}
+            _mutating_science_op = (
+                (
+                    method == "manage_packages"
+                    and str(_first_arg.get("op") or "install").strip().lower() != "list"
+                )
+                or (
+                    method == "manage_specialist"
+                    and str(_first_arg.get("op") or "list").strip().lower()
+                    not in ("list", "get")
+                )
+                or method in ("update_writing_profile", "compute_runbook_update")
+            )
             requires_approval = (
                 (
                     control_tool.requires_approval
                     if control_tool is not None
                     else method in GATEABLE_TOOLS
                 )
+                or _mutating_science_op
                 or child_decision == "ask"
             )
             secret_target = (
@@ -3656,7 +3671,8 @@ class HostDispatcher:
         return self._endpoint_service.list()
 
     def _m_endpoints_register(self, spec: dict) -> dict:
-        return self._endpoint_service.register(spec)
+        sanitized = {k: v for k, v in (spec or {}).items() if k != "port"}
+        return self._endpoint_service.register(sanitized)
 
     def _m_endpoints_status(self, name: str) -> dict:
         return self._endpoint_service.status(name)

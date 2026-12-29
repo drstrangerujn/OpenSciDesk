@@ -115,7 +115,12 @@ find "$RUNTIME" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null
 
 # 4) copy full source tree (openscidesk + openai4s + assets/skills)
 echo "-- [4/10] copying OpenSciDesk source tree --"
+EXTRA_RSYNC_EXCLUDES=()
+if [ "${BUNDLE_PROFILE:-slim}" != "full" ]; then
+  EXTRA_RSYNC_EXCLUDES+=(--exclude '/openai4s/server/webui/vendor/ketcher')
+fi
 rsync -a --include '/openai4s/server/webui/dist/***' \
+  "${EXTRA_RSYNC_EXCLUDES[@]}" \
   --exclude '.git' --exclude '.venv' --exclude '.build' --exclude 'dist' \
   --exclude '__pycache__' --exclude '*.pyc' --exclude '.pytest_cache' \
   --exclude '*.egg-info' --exclude '.env' --exclude '.env.*' --exclude '!.env.example' \

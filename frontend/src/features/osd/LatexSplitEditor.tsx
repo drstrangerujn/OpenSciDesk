@@ -467,9 +467,15 @@ function threeWayMerge(base: string, mine: string, disk: string): string {
   if (mine === base) return disk;
   if (disk === base) return mine;
   if (mine === disk) return mine;
-  // Overlapping edits keep the user's draft; reloading the baseline lets a
-  // later save apply it cleanly without discarding local work.
-  return mine;
+  // Both sides diverged from the baseline: preserve both explicitly with
+  // conflict markers instead of silently dropping disk changes on the next save.
+  return [
+    "<<<<<<< LOCAL",
+    mine,
+    "=======",
+    disk,
+    ">>>>>>> DISK",
+  ].join("\n");
 }
 
 export function LatexSplitEditor({

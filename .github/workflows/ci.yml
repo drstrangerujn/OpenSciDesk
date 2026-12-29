@@ -25,13 +25,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
       - name: Install OpenSciDesk & test dependencies
         run: python -m pip install -e ".[chatgpt-plan]" pytest "pytest-xdist>=3.6" pyyaml pillow pandas openpyxl "mypy>=2.3,<3"
       - name: Typecheck strict core boundary
         run: mypy
       - name: Run OpenSciDesk backend & contract suites
         run: |
-          PYTHONPATH=. pytest \
+          PYTHONPATH=. pytest -n auto \
             tests/test_osd_*.py \
             tests/test_open_source_audit.py \
             tests/test_citation_metadata.py \

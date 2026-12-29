@@ -1234,19 +1234,20 @@ mod runtime {
             }
         }
 
-        /// Recovery action: drop tracked state and shut down the WSL VM so a
-        /// wedged probe or instance can restart cleanly.
+        /// Recovery action: drop tracked state and terminate only the
+        /// dedicated OpenSciDesk WSL distro so Docker Desktop or other user
+        /// distros keep running undisturbed.
         pub fn restart_wsl(&self) -> Result<(), String> {
             if let Some(mut child) = config::lock_unpoisoned(&self.serve_child).take() {
                 let _ = child.terminate(Duration::from_millis(500));
             }
             *config::lock_unpoisoned(&self.state) = None;
-            let out = run_wsl(["--shutdown"], Duration::from_secs(10))?;
+            let out = run_wsl(["--terminate", DEDICATED_DISTRO], Duration::from_secs(10))?;
             if out.success() {
                 Ok(())
             } else {
                 Err(format!(
-                    "wsl --shutdown failed (code {:?}): {}",
+                    "wsl --terminate {DEDICATED_DISTRO} failed (code {:?}): {}",
                     out.code,
                     tail(&wsl_text(&out), 10)
                 ))

@@ -131,8 +131,13 @@ def probe_ready(
             guard_url(probe_url)
         except Exception:  # noqa: BLE001 - a refusal is "not ready", not a raise
             return False
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(_NoRedirect)
     try:
-        with urllib.request.urlopen(probe_url, timeout=timeout) as response:
+        with opener.open(probe_url, timeout=timeout) as response:
             return 200 <= getattr(response, "status", response.getcode()) < 300
     except (urllib.error.URLError, OSError, ValueError):
         return False

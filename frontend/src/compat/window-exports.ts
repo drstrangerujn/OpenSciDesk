@@ -67,7 +67,6 @@ export const CONTRACT_GLOBAL_NAMES = [
   "setActiveTab",
   "steerDelegationChild",
   "t",
-  "telemetryRow",
   "timelineOverviewTimeToX",
   "toggleActionTimelineTurn",
   "updateActionTimelineLedger",

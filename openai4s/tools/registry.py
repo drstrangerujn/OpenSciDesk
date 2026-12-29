@@ -634,6 +634,18 @@ def _render_result_body(result: Any) -> str:
         parts.append(f"ok={result['ok']}")
     if result.get("error"):
         parts.append(f"error: {result['error']}")
+    trunc_notes: list[str] = []
+    body_so_far = "\n".join(parts).lower()
+    if result.get("truncated") and "truncated" not in body_so_far:
+        trunc_notes.append("truncated=true")
+    if result.get("scan_truncated") and "scan_truncated" not in body_so_far:
+        trunc_notes.append("scan_truncated=true")
+    for meta_key in ("total_lines", "total_count", "dropped"):
+        meta_val = result.get(meta_key)
+        if meta_val is not None and not isinstance(meta_val, bool):
+            trunc_notes.append(f"{meta_key}={meta_val}")
+    if trunc_notes:
+        parts.append(f"[meta: {', '.join(trunc_notes)}]")
     if len(parts) == warning_parts:
         payload = {
             key: value for key, value in result.items() if key != "_security_warning"

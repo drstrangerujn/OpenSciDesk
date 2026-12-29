@@ -807,6 +807,16 @@ def wrap_bwrap_command(
     if not allow_raw_network:
         wrapped.append("--unshare-net")
     wrapped.extend(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"])
+    if not wsl_host:
+        # Hide host /run sockets (e.g., Docker, Podman, DBus) that --unshare-net
+        # does not block; rebind /etc/resolv.conf target if it lives under /run.
+        wrapped.extend(["--tmpfs", "/run"])
+        try:
+            _resolv_target = os.path.realpath("/etc/resolv.conf")
+        except OSError:
+            _resolv_target = ""
+        if _resolv_target.startswith("/run/"):
+            wrapped.extend(["--ro-bind-try", _resolv_target, _resolv_target])
     # Restore only the workspace, the resolver and private temp below these
     # masks. Hiding the host PID namespace also closes /proc/<host>/root
     # mount aliases.
@@ -869,6 +879,15 @@ def wrap_bwrap_command(
     # Mask secret paths after the workspace/temp binds (so a denial still wins
     # when the workspace nests a secret) and before --chdir/--.
     wrapped.extend(_bwrap_read_masks(filtered_deny_read))
+    # Mask volatile SQLite sidecar files for prefix rules using --ro-bind-try
+    # so nested-workspace DB exposure is closed without crashing if a -wal/-shm
+    # file disappears between mask construction and bwrap exec.
+    for kind, path in filtered_deny_read:
+        if kind == "prefix":
+            for suffix in ("-wal", "-shm", "-journal"):
+                sidecar = f"{path}{suffix}"
+                if os.path.exists(sidecar):
+                    wrapped.extend(["--ro-bind-try", "/dev/null", sidecar])
     # ...and after `--proc /proc` above, which is what makes this reachable:
     # the mount would otherwise replace whatever was bound over it.
     if not isolation_roots and not wsl_host:

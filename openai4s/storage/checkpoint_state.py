@@ -820,7 +820,7 @@ class CheckpointStateRepository:
         for row in self._bounded_rows(
             "SELECT memory_id,project_id,block,content,created_at,updated_at,"
             "root_frame_id FROM memories "
-            "WHERE project_id=? AND (root_frame_id IS NULL OR root_frame_id=?) "
+            "WHERE project_id=? AND root_frame_id=? "
             "ORDER BY created_at,memory_id LIMIT ?",
             (project_id, root_frame_id, MAX_MEMORIES + 1),
             limit=MAX_MEMORIES,
@@ -1205,14 +1205,18 @@ class CheckpointStateRepository:
             ).fetchone()
             if foreign is not None:
                 raise ValueError("checkpoint memories identity belongs to another scope")
+        # Revert/switch only replaces memories owned by this session. Shared
+        # project-level rows (`root_frame_id IS NULL`, e.g. Settings edits)
+        # must survive restoring an older session checkpoint.
         self._connection.execute(
-            "DELETE FROM memories WHERE project_id=? "
-            "AND (root_frame_id IS NULL OR root_frame_id=?)",
+            "DELETE FROM memories WHERE project_id=? AND root_frame_id=?",
             (project_id, root_frame_id),
         )
         for item in memories:
             item_root = item.get("root_frame_id")
-            if item_root is not None and item_root != root_frame_id:
+            if item_root is None:
+                continue
+            if item_root != root_frame_id:
                 raise ValueError("checkpoint memory row escaped its session scope")
             self._connection.execute(
                 # `updated_at` too: retention asks when a memory was last

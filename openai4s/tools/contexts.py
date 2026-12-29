@@ -74,6 +74,7 @@ class ControlToolContext:
         fetch_web: Callable[..., dict[str, Any]] | None = None,
         get_download_cancelled: Callable[[], Callable[[], bool] | None] | None = None,
         get_project_files: Callable[[], WorkspaceToolContext] | None = None,
+        get_store: Callable[[], Any] | None = None,
     ) -> None:
         self._workspace = workspace
         self._get_active_env_bin = get_active_env_bin
@@ -87,6 +88,11 @@ class ControlToolContext:
         self._fetch_web = fetch_web
         self._get_download_cancelled = get_download_cancelled
         self._get_project_files = get_project_files
+        self._get_store = get_store
+
+    @property
+    def store(self) -> Any:
+        return self._get_store() if self._get_store is not None else None
 
     def project_files(self) -> WorkspaceToolContext:
         """Resolve the current project's explicitly attached read-only folder."""

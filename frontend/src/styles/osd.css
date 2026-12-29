@@ -1938,27 +1938,6 @@ dialog.osd-dialog[open] {
   display: grid;
   gap: 14px;
 }
-.osd-mode-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px;
-  border: 1px solid var(--osd-rule);
-  border-radius: var(--osd-r-sm, 6px);
-  background: var(--osd-canvas);
-}
-.osd-stale-banner {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 8px 12px;
-  border: 1px solid var(--osd-amber);
-  border-radius: var(--osd-r-sm, 6px);
-  background: var(--osd-amber-wash);
-  color: var(--osd-ink);
-}
 
 /* --- Motion polish: GPU-composited transitions (transform / opacity only). --- */
 

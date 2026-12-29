@@ -220,60 +220,6 @@ async function runEngine(engineName) {
       return `read retries=${result.readonlyRetries} refused exports=${result.failedExports} producer=${result.exactProducer}`;
     });
 
-    // ---- consent: the privacy control, in this engine --------------------
-    await check(engineName, "consent toggle serialises and reconciles", async () => {
-      await api("/telemetry/consent", { method: "PUT", data: { enabled: false } });
-      const outcome = await page.evaluate(async () => {
-        const host = document.createElement("div");
-        document.body.appendChild(host);
-        await telemetryRow(host);
-        const toggle = host.querySelector("button.toggle");
-        const realFetch = window.fetch.bind(window);
-        const isPut = (i, o) => String(i).includes("/telemetry/consent") && o && String(o.method).toUpperCase() === "PUT";
-        let puts = 0;
-        window.fetch = async (i, o) => {
-          if (!isPut(i, o)) return realFetch(i, o);
-          puts += 1;
-          await new Promise((r) => setTimeout(r, 120));
-          return realFetch(i, o);
-        };
-        toggle.click();
-        toggle.click();
-        toggle.click();
-        await new Promise((r) => setTimeout(r, 2500));
-        window.fetch = realFetch;
-        const server = await realFetch("/api/v1/telemetry/consent").then((r) => r.json());
-        return { puts, ui: toggle.classList.contains("on"), server: server.enabled };
-      });
-      if (outcome.ui !== outcome.server) throw new Error(`ui ${outcome.ui} != server ${outcome.server}`);
-      if (outcome.puts > 3) throw new Error(`${outcome.puts} requests for 3 clicks — not serialised`);
-      return `puts=${outcome.puts} state=${outcome.server}`;
-    });
-
-    await check(engineName, "consent rolls back a failed write", async () => {
-      await api("/telemetry/consent", { method: "PUT", data: { enabled: false } });
-      const outcome = await page.evaluate(async () => {
-        const host = document.createElement("div");
-        document.body.appendChild(host);
-        await telemetryRow(host);
-        const toggle = host.querySelector("button.toggle");
-        const before = toggle.classList.contains("on");
-        const realFetch = window.fetch.bind(window);
-        window.fetch = (i, o) =>
-          String(i).includes("/telemetry/consent") && o && String(o.method).toUpperCase() === "PUT"
-            ? Promise.reject(new TypeError("network down"))
-            : realFetch(i, o);
-        toggle.click();
-        await new Promise((r) => setTimeout(r, 1200));
-        window.fetch = realFetch;
-        const server = await realFetch("/api/v1/telemetry/consent").then((r) => r.json());
-        return { before, after: toggle.classList.contains("on"), server: server.enabled };
-      });
-      if (outcome.after !== outcome.before) throw new Error("the control did not roll back");
-      if (outcome.server !== outcome.before) throw new Error("the server changed after a failed write");
-      return "rolled back";
-    });
-
     // ---- cancel: a real running cell, stopped by its exact identity ------
     // This used to POST `{}` and pass on any status below 500. The route
     // rejects a missing identity with 400 before it looks the session up, so

@@ -120,6 +120,7 @@ def test_checkpoint_captures_full_structured_state_and_survives_reopen(tmp_path)
         project_id="science",
         block="facts",
         content="The active scaffold is 2XYZ.",
+        root_frame_id=root,
     )
     _review_step(store, root, "review-first", "pass")
     store.set_setting(f"review:auto:{root}", "1")
@@ -148,7 +149,7 @@ def test_checkpoint_captures_full_structured_state_and_survives_reopen(tmp_path)
         state["review"]["annotations"][0]["annotation_id"]
         == annotation["annotation_id"]
     )
-    assert state["memory"]["entries"] == [memory]
+    assert state["memory"]["entries"] == [{**memory, "root_frame_id": root}]
     digest = snapshot["state_sha256"]
     store.close()
 
@@ -175,7 +176,10 @@ def test_revert_restart_and_undo_restore_plan_review_and_memory(tmp_path):
         steps=[{"id": "s1", "title": "First step"}],
     )
     first_memory = store.add_memory(
-        project_id="science", block="facts", content="first memory"
+        project_id="science",
+        block="facts",
+        content="first memory",
+        root_frame_id=root,
     )
     _review_step(store, root, "review-first", "pass")
     store.set_setting(f"review:auto:{root}", "0")
@@ -193,7 +197,10 @@ def test_revert_restart_and_undo_restore_plan_review_and_memory(tmp_path):
     )
     store.delete_memory(first_memory["memory_id"], project_id="science")
     second_memory = store.add_memory(
-        project_id="science", block="facts", content="second memory"
+        project_id="science",
+        block="facts",
+        content="second memory",
+        root_frame_id=root,
     )
     store.update_step(
         "review-first",
@@ -285,7 +292,9 @@ def test_legacy_checkpoint_is_partial_and_preserves_live_state(tmp_path):
         )
         store._conn.commit()
     store.update_plan(plan["plan_id"], title="Live state must survive")
-    live_memory = store.add_memory(project_id="science", content="live memory")
+    live_memory = store.add_memory(
+        project_id="science", content="live memory", root_frame_id=root
+    )
 
     projection = store.activate_session_branch_checkpoint(
         root_frame_id=root,
@@ -316,7 +325,7 @@ def test_branch_activation_restores_an_exact_empty_domain_state(tmp_path):
         confidence="high",
         steps=[{"id": "s1", "title": "Later"}],
     )
-    store.add_memory(project_id="science", content="later memory")
+    store.add_memory(project_id="science", content="later memory", root_frame_id=root)
     _review_step(store, root, "review-later", "pass")
     store.set_setting(f"review:auto:{root}", "1")
     service.create_checkpoint(root, reason="later")
@@ -401,7 +410,10 @@ def test_quarantined_import_remaps_all_identities_and_forces_review_off(tmp_path
         steps=[{"id": "s1", "title": "One"}],
     )
     source_memory = store.add_memory(
-        project_id="science", block="facts", content="imported memory"
+        project_id="science",
+        block="facts",
+        content="imported memory",
+        root_frame_id=root,
     )
     _review_step(store, root, "review-source", "pass")
     store.set_setting(f"review:auto:{root}", "1")

@@ -14,6 +14,162 @@ from ..transport import apply_opencode_headers, bind_call_context, streaming_ref
 from ..usage import RawUsage
 
 _ANTHROPIC_VERSION = "2023-06-01"
+_EPHEMERAL_CACHE = {"type": "ephemeral"}
+_PROMPT_CACHE_MIN_SYSTEM_CHARS = 2048
+_UNCACHEABLE_BLOCK_TYPES = frozenset({"thinking", "redacted_thinking"})
+
+
+def _anthropic_prompt_cache_enabled() -> bool:
+    return os.environ.get("OPENAI4S_ANTHROPIC_PROMPT_CACHE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _apply_anthropic_prompt_cache(payload: dict[str, Any]) -> bool:
+    """Attach up to 3 ephemeral cache breakpoints without mutating caller objects."""
+    if not _anthropic_prompt_cache_enabled():
+        return False
+    system_val = payload.get("system")
+    system_len = len(system_val) if isinstance(system_val, str) else 0
+    tools = payload.get("tools")
+    tool_count = len(tools) if isinstance(tools, list) else 0
+    conv = payload.get("messages")
+    conv_len = len(conv) if isinstance(conv, list) else 0
+    if (
+        system_len < _PROMPT_CACHE_MIN_SYSTEM_CHARS
+        and tool_count < 2
+    ):
+        conv_chars = sum(
+            len(json.dumps(m.get("content", ""), ensure_ascii=False))
+            for m in (conv if isinstance(conv, list) else ())
+            if isinstance(m, dict)
+        )
+        if conv_len < 3 or conv_chars < _PROMPT_CACHE_MIN_SYSTEM_CHARS:
+            return False
+
+    applied = False
+    if isinstance(tools, list) and tools and (
+        tool_count >= 2 or system_len >= _PROMPT_CACHE_MIN_SYSTEM_CHARS
+    ):
+        tools_copy = list(tools)
+        tools_copy[-1] = {**tools_copy[-1], "cache_control": dict(_EPHEMERAL_CACHE)}
+        payload["tools"] = tools_copy
+        applied = True
+
+    if isinstance(system_val, str) and system_len >= _PROMPT_CACHE_MIN_SYSTEM_CHARS:
+        payload["system"] = [
+            {
+                "type": "text",
+                "text": system_val,
+                "cache_control": dict(_EPHEMERAL_CACHE),
+            }
+        ]
+        applied = True
+
+    if isinstance(conv, list) and conv_len >= 3:
+        for idx in range(conv_len - 1, -1, -1):
+            msg = conv[idx]
+            if not isinstance(msg, dict):
+                continue
+            content = msg.get("content")
+            if isinstance(content, str) and content:
+                conv_copy = list(conv)
+                conv_copy[idx] = {
+                    **msg,
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": content,
+                            "cache_control": dict(_EPHEMERAL_CACHE),
+                        }
+                    ],
+                }
+                payload["messages"] = conv_copy
+                applied = True
+                break
+            if isinstance(content, list):
+                target_b = None
+                for b_idx in range(len(content) - 1, -1, -1):
+                    blk = content[b_idx]
+                    if (
+                        isinstance(blk, dict)
+                        and blk.get("type") not in _UNCACHEABLE_BLOCK_TYPES
+                    ):
+                        target_b = b_idx
+                        break
+                if target_b is not None:
+                    content_copy = list(content)
+                    content_copy[target_b] = {
+                        **content_copy[target_b],
+                        "cache_control": dict(_EPHEMERAL_CACHE),
+                    }
+                    conv_copy = list(conv)
+                    conv_copy[idx] = {**msg, "content": content_copy}
+                    payload["messages"] = conv_copy
+                    applied = True
+                    break
+    return applied
+
+
+def _strip_anthropic_prompt_cache(payload: dict[str, Any]) -> None:
+    """Remove all ``cache_control`` markers added by ``_apply_anthropic_prompt_cache``."""
+    tools = payload.get("tools")
+    if isinstance(tools, list):
+        payload["tools"] = [
+            {k: v for k, v in item.items() if k != "cache_control"}
+            if isinstance(item, dict)
+            else item
+            for item in tools
+        ]
+    system_val = payload.get("system")
+    if (
+        isinstance(system_val, list)
+        and len(system_val) == 1
+        and isinstance(system_val[0], dict)
+        and system_val[0].get("type") == "text"
+        and "cache_control" in system_val[0]
+    ):
+        payload["system"] = system_val[0].get("text", "")
+    elif isinstance(system_val, list):
+        payload["system"] = [
+            {k: v for k, v in blk.items() if k != "cache_control"}
+            if isinstance(blk, dict)
+            else blk
+            for blk in system_val
+        ]
+    conv = payload.get("messages")
+    if isinstance(conv, list):
+        new_conv = []
+        for msg in conv:
+            if isinstance(msg, dict) and isinstance(msg.get("content"), list):
+                new_content = [
+                    {k: v for k, v in blk.items() if k != "cache_control"}
+                    if isinstance(blk, dict)
+                    else blk
+                    for blk in msg["content"]
+                ]
+                if (
+                    len(new_content) == 1
+                    and isinstance(new_content[0], dict)
+                    and new_content[0].get("type") == "text"
+                    and set(new_content[0]) == {"type", "text"}
+                ):
+                    new_conv.append({**msg, "content": new_content[0]["text"]})
+                else:
+                    new_conv.append({**msg, "content": new_content})
+            else:
+                new_conv.append(msg)
+        payload["messages"] = new_conv
+
+
+def _cache_control_refused(exc: TransportError) -> bool:
+    if exc.status != 400 or exc.output_committed:
+        return False
+    detail = f"{getattr(exc, 'body', '') or ''} {exc}".lower()
+    return "cache_control" in detail
 
 
 def _chat_anthropic(
@@ -49,6 +205,7 @@ def _chat_anthropic(
     if stop:
         payload["stop_sequences"] = stop
     _apply_anthropic_tools(payload, tools or [], tool_choice, parallel_tool_calls)
+    cache_applied = _apply_anthropic_prompt_cache(payload)
     headers = {
         "Content-Type": "application/json",
         "x-api-key": cfg.api_key,
@@ -69,9 +226,36 @@ def _chat_anthropic(
                 on_reasoning=on_reasoning,
                 post_sse=post_sse,
             )
+        except TransportError as exc:
+            if cache_applied and _cache_control_refused(exc):
+                _strip_anthropic_prompt_cache(payload)
+                cache_applied = False
+                try:
+                    return _chat_anthropic_stream(
+                        url,
+                        dict(payload),
+                        headers,
+                        cfg,
+                        on_delta,
+                        on_reasoning=on_reasoning,
+                        post_sse=bind_call_context(post_sse, max_attempts=1),
+                    )
+                except _StreamStartError:
+                    post_json = bind_call_context(post_json, max_attempts=1)
+            else:
+                raise
         except _StreamStartError:
             post_json = bind_call_context(post_json, max_attempts=1)
-    body = post_json(url, payload, headers, cfg.timeout_s)
+    try:
+        body = post_json(url, payload, headers, cfg.timeout_s)
+    except TransportError as exc:
+        if cache_applied and _cache_control_refused(exc):
+            _strip_anthropic_prompt_cache(payload)
+            cache_applied = False
+            post_json = bind_call_context(post_json, max_attempts=1)
+            body = post_json(url, payload, headers, cfg.timeout_s)
+        else:
+            raise
     try:
         blocks = body["content"]
         text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")

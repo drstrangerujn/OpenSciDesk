@@ -144,7 +144,7 @@ export function mdInline(t: string | null | undefined, options: MdRenderOptions 
   // underscore of its URL, nor the one in target="_blank". A token already in
   // it belongs to an attribute, so it goes back in as text.
   const tag = (html: string) => protect(html.replace(mdCodeRestore, (_m, k: string) =>
-    (tokens[+k] ?? "").replace(/^<code>|<\/code>$/g, "")));
+    escQuote((tokens[+k] ?? "").replace(/^<code>|<\/code>$/g, "").replace(/</g, "&lt;").replace(/>/g, "&gt;"))));
   t = t.replace(/`([^`]+)`/g, (_m, c: string) => {
     return protect("<code>" + esc(c) + "</code>");
   });

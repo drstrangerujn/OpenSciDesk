@@ -169,12 +169,7 @@ def _posture() -> dict[str, str]:
 
 
 def _channel(cfg: Any) -> str:
-    try:
-        from openai4s.update.channel import detect
-
-        return str(detect(cfg).id)
-    except Exception:  # noqa: BLE001 - an unidentifiable install is a finding
-        return "unknown"
+    return "unknown"
 
 
 def _version() -> str:

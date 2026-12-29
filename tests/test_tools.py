@@ -163,9 +163,11 @@ def test_control_tool_classes_own_their_security_policy():
         "skills_rollback",
         "exec_background",
         "citation_verify",
+        "compute_runbook_update",
         "docx_edit",
         "bionemo_infer",
         "handoff_export",
+        "update_writing_profile",
     }
     assert get_tool("read_text_file").secret_path({"path": "config/.env"}) == (
         "config/.env"
