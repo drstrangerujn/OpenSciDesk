@@ -18859,8 +18859,40 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                                 n += 1
                             arcname = f"{stem}-{n}{suffix}"
                         used.add(arcname)
+                        ext = os.path.splitext(arcname)[1].lower()
+                        compress = (
+                            zipfile.ZIP_STORED
+                            if ext
+                            in {
+                                ".png",
+                                ".jpg",
+                                ".jpeg",
+                                ".webp",
+                                ".gif",
+                                ".gz",
+                                ".tgz",
+                                ".zip",
+                                ".bz2",
+                                ".xz",
+                                ".zst",
+                                ".pdf",
+                                ".docx",
+                                ".xlsx",
+                                ".pptx",
+                                ".mp4",
+                                ".webm",
+                                ".mp3",
+                                ".bam",
+                                ".cram",
+                                ".h5",
+                                ".h5ad",
+                                ".parquet",
+                                ".npz",
+                            }
+                            else zipfile.ZIP_DEFLATED
+                        )
                         try:
-                            zf.write(path, arcname)
+                            zf.write(path, arcname, compress_type=compress)
                         except OSError:
                             continue
                 safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", filename).strip("-")

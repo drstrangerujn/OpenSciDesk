@@ -80,6 +80,7 @@ function residueColor(residue: string, mode: "Clustal" | "Taylor", nucleotide: b
 }
 
 function SequenceProperties({ sequence, alphabet }: { sequence: string; alphabet: string }) {
+  const [orfsOpen, setOrfsOpen] = useState(false);
   const stats = useMemo(() => {
     const cleaned = sequence.toUpperCase().replace(/[^A-Z]/g, "");
     const isNuc = /dna|rna|nucle/i.test(alphabet);
@@ -98,22 +99,25 @@ function SequenceProperties({ sequence, alphabet }: { sequence: string; alphabet
       }
       if (base === "G" || base === "C") gc++;
     }
-    const orfs = isDna ? longestOpenReadingFrames(cleaned) : [];
-    return { length: cleaned.length, isNuc, known, gc, molecularWeight, orfs };
+    return { cleaned, length: cleaned.length, isNuc, isDna, known, gc, molecularWeight };
   }, [sequence, alphabet]);
-  const { length, isNuc, known, gc, molecularWeight, orfs } = stats;
+  const orfs = useMemo(
+    () => (stats.isDna && orfsOpen ? longestOpenReadingFrames(stats.cleaned) : []),
+    [stats.cleaned, stats.isDna, orfsOpen],
+  );
+  const { length, isNuc, isDna, known, gc, molecularWeight } = stats;
   return <>
     <p>长度 {length.toLocaleString()} {isNuc ? "nt" : "aa"}
       {isNuc && ` · GC ${known ? (100 * gc / known).toFixed(1) + "%" : "—"}（${known} 个明确碱基）`}
       {known === length && known > 0
         ? ` · 估算 MW ${molecularWeight.toFixed(1)} Da（${isNuc ? "单链、无修饰" : "无修饰"}）`
         : " · 含不确定残基，分子量未估算"}</p>
-    {!!orfs.length && <details>
+    {isDna && <details open={orfsOpen} onToggle={(e) => setOrfsOpen(e.currentTarget.open)}>
       <summary>六读框 ORF · 标准遗传码，ATG 至终止密码子</summary>
-      <table class="sheet"><thead><tr><th>阅读框</th><th>最长 ORF（aa）</th><th>原序列区间</th></tr></thead><tbody>
+      {orfsOpen && <table class="sheet"><thead><tr><th>阅读框</th><th>最长 ORF（aa）</th><th>原序列区间</th></tr></thead><tbody>
         {orfs.map((row) => <tr key={row.frame}><td>{row.frame}</td><td>{row.longest || "—"}</td>
           <td>{row.start ? `${row.start}–${row.end}` : "—"}</td></tr>)}
-      </tbody></table>
+      </tbody></table>}
     </details>}
   </>;
 }

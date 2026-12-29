@@ -5419,14 +5419,87 @@ class AutoModeRepository:
                     + ")",
                     tuple(sorted(audit_ids)),
                 ).fetchall()
+
+            # Index already-decoded visible audit events once per export so
+            # proof checks avoid O(audits * events) SQL re-scans/JSON decodes.
+            # Keep the SQL fallback whenever a run's visible events do not cover
+            # every audit event stored for that run, or when an audit has
+            # duplicate start/completion events, so every fail-closed invariant
+            # behaves identically.
+            audit_starts: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            audit_completions: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            visible_audit_event_counts: dict[str, int] = {}
+            for event in events:
+                etype = event.get("type")
+                if etype not in ("auto_audit_started", "auto_audit_completed"):
+                    continue
+                ev_run_id = str(event.get("run_id") or "")
+                visible_audit_event_counts[ev_run_id] = (
+                    visible_audit_event_counts.get(ev_run_id, 0) + 1
+                )
+                ev_audit_id = str((event.get("payload") or {}).get("audit_id") or "")
+                if not ev_audit_id:
+                    continue
+                key = (ev_run_id, ev_audit_id)
+                if etype == "auto_audit_started":
+                    audit_starts.setdefault(key, []).append(event)
+                else:
+                    audit_completions.setdefault(key, []).append(event)
+
+            run_ids_for_audits = {
+                str(r["run_id"]) for r in raw_reviews
+            } | {
+                str(r["run_id"]) for r in raw_permissions
+            }
+            full_audit_runs: set[str] = set()
+            if run_ids_for_audits:
+                rmarks = ",".join("?" for _ in run_ids_for_audits)
+                with self._lock:
+                    db_counts = self._connection.execute(
+                        "SELECT run_id, COUNT(*) AS n FROM auto_mode_events "
+                        "WHERE run_id IN ("
+                        + rmarks
+                        + ") AND type IN ('auto_audit_started','auto_audit_completed') "
+                        "GROUP BY run_id",
+                        tuple(sorted(run_ids_for_audits)),
+                    ).fetchall()
+                db_count_map = {str(r["run_id"]): int(r["n"]) for r in db_counts}
+                for rid in run_ids_for_audits:
+                    if db_count_map.get(rid, 0) == visible_audit_event_counts.get(rid, 0):
+                        full_audit_runs.add(rid)
+
+            run_cache: dict[str, sqlite3.Row] = {}
+
+            def _owner_run_cached(rid: str) -> sqlite3.Row:
+                cached = run_cache.get(rid)
+                if cached is None:
+                    cached = self._run_locked(rid)
+                    run_cache[rid] = cached
+                return cached
+
+            def _indexed_event_pair(
+                rid: str, aid: str
+            ) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
+                if rid not in full_audit_runs:
+                    return None
+                starts = audit_starts.get((rid, aid))
+                completions = audit_completions.get((rid, aid))
+                if not starts or len(starts) != 1:
+                    return None
+                if completions and len(completions) > 1:
+                    return None
+                return (starts[0], completions[0] if completions else None)
+
             for raw in raw_reviews:
-                owner_run = self._run_locked(str(raw["run_id"]))
+                rid = str(raw["run_id"])
+                aid = str(raw["audit_id"])
+                owner_run = _owner_run_cached(rid)
                 if owner_run["trust_state"] == "local":
                     self._assert_review_assessment_proof_locked(
                         raw,
-                        completion_visible=(
-                            str(raw["audit_id"]) in completed_audit_ids
-                        ),
+                        completion_visible=(aid in completed_audit_ids),
+                        run=owner_run,
+                        event_pair=_indexed_event_pair(rid, aid),
                     )
                 review = self._decode_review(raw)
                 review_findings = review.pop("findings", [])
@@ -5449,13 +5522,15 @@ class AutoModeRepository:
                     findings.extend(review_findings)
                 review_rows.append(review)
             for raw in raw_permissions:
-                owner_run = self._run_locked(str(raw["run_id"]))
+                rid = str(raw["run_id"])
+                aid = str(raw["audit_id"])
+                owner_run = _owner_run_cached(rid)
                 if owner_run["trust_state"] == "local":
                     self._assert_permission_assessment_proof_locked(
                         raw,
-                        completion_visible=(
-                            str(raw["audit_id"]) in completed_audit_ids
-                        ),
+                        completion_visible=(aid in completed_audit_ids),
+                        run=owner_run,
+                        event_pair=_indexed_event_pair(rid, aid),
                     )
                 assessment = self._decode_permission(raw)
                 if str(assessment["audit_id"]) not in completed_audit_ids:

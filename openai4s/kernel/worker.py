@@ -485,6 +485,7 @@ def _peak_rss_kb() -> int:
 
 _HOST_CALL_SEQ = 0
 _ACTIVE_CELL_ID: list[str | None] = [None]
+_ACTIVE_STDOUT: list[_StreamingStdout | None] = [None]
 _ACTIVE_CELL_ORIGIN = [""]
 # The audit hook installed at worker initialization owns the observer.  A
 # Cell only opens/closes this narrow collection window around its actual
@@ -571,6 +572,12 @@ def host_call(method: str, args: list) -> object:
         )
 
     with _host_call_lock():
+        active_out = _ACTIVE_STDOUT[0]
+        if active_out is not None:
+            try:
+                active_out.flush()
+            except Exception:  # noqa: BLE001
+                pass
         with _write_lock():
             out = _proto_out()
             out.write(payload + "\n")
@@ -959,30 +966,137 @@ class _StreamingStdout(_BoundedBuffer):
     did not.
     """
 
+    _COALESCE_WINDOW_S = 0.03
+
     def __init__(self, cell_id: str) -> None:
         super().__init__()
         self._cell_id = cell_id
+        self._owner_pid = os.getpid()
         self._streamed = 0
         self._marked = False
+        self._lock = threading.RLock()
+        self._pending: list[str] = []
+        self._pending_chars = 0
+        self._last_emit = 0.0
+        self._timer: threading.Timer | None = None
+        self._closed = False
 
     def _emit(self, text: str) -> None:
         _write_frame({"type": "stdout_chunk", "id": self._cell_id, "text": text})
 
+    def _emit_chunks(self, chunks: list[str]) -> None:
+        for chunk in chunks:
+            self._emit(chunk)
+
+    def _pop_chunks_locked(self, *, drain_all: bool) -> list[str]:
+        if not self._pending:
+            return []
+        if not drain_all and self._pending_chars < _MAX_CHUNK_CHARS:
+            return []
+        joined = "".join(self._pending)
+        self._pending.clear()
+        self._pending_chars = 0
+        out: list[str] = []
+        if drain_all:
+            for start in range(0, len(joined), _MAX_CHUNK_CHARS):
+                out.append(joined[start : start + _MAX_CHUNK_CHARS])
+        else:
+            full_len = (len(joined) // _MAX_CHUNK_CHARS) * _MAX_CHUNK_CHARS
+            for start in range(0, full_len, _MAX_CHUNK_CHARS):
+                out.append(joined[start : start + _MAX_CHUNK_CHARS])
+            rem = joined[full_len:]
+            if rem:
+                self._pending.append(rem)
+                self._pending_chars = len(rem)
+        if out:
+            self._last_emit = time.monotonic()
+        return out
+
+    def _arm_timer_locked(self) -> None:
+        if self._closed or self._timer is not None or not self._pending:
+            return
+        timer = threading.Timer(self._COALESCE_WINDOW_S, self._on_timer)
+        timer.daemon = True
+        self._timer = timer
+        timer.start()
+
+    def _cancel_timer_locked(self) -> None:
+        timer = self._timer
+        self._timer = None
+        if timer is not None:
+            timer.cancel()
+
+    def _on_timer(self) -> None:
+        if os.getpid() != self._owner_pid:
+            return
+        with self._lock:
+            self._timer = None
+            if self._closed:
+                return
+            chunks = self._pop_chunks_locked(drain_all=True)
+        if chunks:
+            self._emit_chunks(chunks)
+
+    def flush(self) -> None:  # type: ignore[override]
+        if os.getpid() != self._owner_pid:
+            return
+        with self._lock:
+            self._cancel_timer_locked()
+            chunks = self._pop_chunks_locked(drain_all=True)
+        if chunks:
+            self._emit_chunks(chunks)
+
+    def close(self) -> None:  # type: ignore[override]
+        if os.getpid() != self._owner_pid:
+            return
+        with self._lock:
+            self._closed = True
+            self._cancel_timer_locked()
+            chunks = self._pop_chunks_locked(drain_all=True)
+        if chunks:
+            self._emit_chunks(chunks)
+
     def write(self, s: str) -> int:  # type: ignore[override]
         if not s:
             return 0
-        super().write(s)  # retention bound and `truncated` live in the base
+        chunks: list[str] = []
+        with self._lock:
+            super().write(s)  # retention bound and `truncated` live in the base
+            if self._closed or os.getpid() != self._owner_pid:
+                return len(s)
 
-        budget = MAX_OUTPUT - self._streamed
-        if budget > 0:
-            payload = s[:budget]
-            self._streamed += len(payload)
-            for start in range(0, len(payload), _MAX_CHUNK_CHARS):
-                self._emit(payload[start : start + _MAX_CHUNK_CHARS])
-        if self._streamed >= MAX_OUTPUT and not self._marked:
-            # Exactly one marker per cell, matching the R worker's contract.
-            self._marked = True
-            self._emit(_TRUNCATION_MARKER)
+            budget = MAX_OUTPUT - self._streamed
+            if budget > 0:
+                payload = s[:budget]
+                self._streamed += len(payload)
+                now = time.monotonic()
+                # Emit the first write (or first write after an idle window)
+                # immediately so interactive prints before sleep() have zero lag.
+                if (
+                    not self._pending
+                    and (self._last_emit == 0.0 or (now - self._last_emit) >= self._COALESCE_WINDOW_S)
+                    and len(payload) <= _MAX_CHUNK_CHARS
+                ):
+                    self._last_emit = now
+                    chunks.append(payload)
+                else:
+                    self._pending.append(payload)
+                    self._pending_chars += len(payload)
+                    if self._pending_chars >= _MAX_CHUNK_CHARS:
+                        self._cancel_timer_locked()
+                        chunks.extend(self._pop_chunks_locked(drain_all=False))
+
+            if self._streamed >= MAX_OUTPUT and not self._marked:
+                # Exactly one marker per cell, matching the R worker's contract.
+                self._marked = True
+                self._cancel_timer_locked()
+                chunks.extend(self._pop_chunks_locked(drain_all=True))
+                chunks.append(_TRUNCATION_MARKER)
+            elif self._pending:
+                self._arm_timer_locked()
+
+        if chunks:
+            self._emit_chunks(chunks)
 
         # Report the full length. `print` treats a short return as a failed
         # write and retries, which would turn a bounded stream into a loop.
@@ -1099,6 +1213,7 @@ def _run_cell(
     # protocol change this does not need.
     err_buf = _BoundedBuffer()
     real_out, real_err = sys.stdout, sys.stderr
+    _ACTIVE_STDOUT[0] = out_buf
     sys.stdout, sys.stderr = out_buf, err_buf
 
     error_str = None
@@ -1182,6 +1297,8 @@ def _run_cell(
         _in_user_code[0] = False
         files_read = _finish_file_read_observation()
         _disarm_sigint()  # outside user code, a signal must not raise here
+        _ACTIVE_STDOUT[0] = None
+        out_buf.close()
         sys.stdout, sys.stderr = real_out, real_err
 
     wall = time.time() - t0
