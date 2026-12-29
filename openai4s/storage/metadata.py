@@ -8,13 +8,15 @@ import sqlite3
 import uuid
 from typing import Any, Callable, Mapping
 
-# Credential reads are derivable and must never be duplicated in the audit log.
+# Credential reads and high-frequency read-only provenance path lookups are
+# derivable/internal plumbing and must not add an fsynced audit row per read.
 DERIVABLE_HOST_CALLS = frozenset(
     {
         "credentials_get",
         "credentials_issue",
         "credentials_redeem",
         "credentials_list",
+        "prov_resolve_path",
     }
 )
 

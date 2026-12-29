@@ -308,11 +308,52 @@ class SessionDeletionService:
     ) -> tuple[set[str], set[tuple[int, int]]]:
         resolved_paths: set[str] = set()
         file_ids: set[tuple[int, int]] = set()
+        by_parent: dict[Path, list[tuple[Path, str]]] = {}
+        fallback: list[Path] = []
         for raw_path in paths:
             if not isinstance(raw_path, str) or not raw_path:
                 continue
+            p = Path(raw_path).expanduser()
+            leaf = p.name
+            if not leaf or leaf in (".", ".."):
+                fallback.append(p)
+            else:
+                by_parent.setdefault(p.parent, []).append((p, leaf))
+
+        for parent, items in by_parent.items():
             try:
-                path = Path(raw_path).expanduser().resolve(strict=False)
+                resolved_parent = parent.resolve(strict=False)
+            except OSError:
+                continue
+            scanned: dict[str, os.DirEntry[str]] | None = None
+            try:
+                with os.scandir(resolved_parent) as entries:
+                    scanned = {entry.name: entry for entry in entries}
+            except OSError:
+                scanned = None
+            for original, leaf in items:
+                entry = scanned.get(leaf) if scanned is not None else None
+                if entry is not None:
+                    try:
+                        if entry.is_symlink():
+                            fallback.append(original)
+                            continue
+                        resolved_paths.add(os.path.normcase(str(resolved_parent / leaf)))
+                        info = entry.stat(follow_symlinks=True)
+                        file_ids.add((int(info.st_dev), int(info.st_ino)))
+                        continue
+                    except OSError:
+                        pass
+                elif scanned is not None and os.path.normcase("A") == "A":
+                    # On case-sensitive filesystems, an absent leaf is neither a
+                    # symlink nor an existing file.
+                    resolved_paths.add(os.path.normcase(str(resolved_parent / leaf)))
+                    continue
+                fallback.append(original)
+
+        for candidate in fallback:
+            try:
+                path = candidate.resolve(strict=False)
             except OSError:
                 continue
             resolved_paths.add(os.path.normcase(str(path)))

@@ -31,7 +31,12 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Mapping, TypedDict
 
 from openai4s.artifact_paths import is_utf8_name
-from openai4s.storage.blob_batch import BlobBatch, stores_blobs_together
+from openai4s.storage.blob_batch import (
+    BlobBatch,
+    BlobBatchFailed,
+    RestoreBatch,
+    stores_blobs_together,
+)
 from openai4s.storage.recipe_parts import (
     RECIPE_PARTS_SCHEMA,
     RecipeParts,
@@ -867,22 +872,18 @@ class WorkspaceCAS:
                 destination.unlink()
             except FileNotFoundError:
                 pass
+        writes: list[tuple[Path, bytes, int, bool]] = []
         for change in preview["writes"]:
             relative = _safe_relative(change["path"])
             destination = (base / relative).resolve()
             if base not in destination.parents:
                 raise ValueError(f"restore escaped workspace: {relative}")
-            if destination.is_dir():
-                # Fails, as it should, if anything is left inside.
-                for folder, _, _ in os.walk(destination, topdown=False):
-                    os.rmdir(folder)
+            is_dir_swap = destination.is_dir()
             entry = target[relative]
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            self._atomic_write(
-                destination,
-                self.get_blob(entry["blob"]),
-                mode=entry["mode"],
+            writes.append(
+                (destination, self.get_blob(entry["blob"]), entry["mode"], is_dir_swap)
             )
+        self._write_many(writes)
         return {**preview, "applied": True}
 
     def materialize(
@@ -919,6 +920,7 @@ class WorkspaceCAS:
         tree = self.get_tree(tree_id)
         wanted = None if paths is None else {_safe_relative(item) for item in paths}
         written: list[str] = []
+        writes: list[tuple[Path, bytes, int, bool]] = []
         for entry in tree.get("entries") or []:
             relative = _safe_relative(str(entry.get("path") or ""))
             if wanted is not None and relative not in wanted:
@@ -931,18 +933,54 @@ class WorkspaceCAS:
                 if file_mode is not None
                 else int(entry.get("mode") or 0o600)
             )
-            self._atomic_write(
-                target,
-                self.get_blob(str(entry["blob"])),
-                mode=mode & 0o777,
+            writes.append(
+                (target, self.get_blob(str(entry["blob"])), mode & 0o777, False)
             )
             written.append(relative)
+        self._write_many(writes)
         return {
             "tree_id": tree_id,
             "destination": str(base),
             "written": written,
             "deleted_versions": 0,
         }
+
+    def _write_many(self, writes: list[tuple[Path, bytes, int, bool]]) -> None:
+        if not writes:
+            return
+        uses_default_writer = (
+            "_atomic_write" not in self.__dict__
+            and type(self)._atomic_write is WorkspaceCAS._atomic_write
+        )
+        if len(writes) > 1 and uses_default_writer and RestoreBatch.supported():
+            batch = RestoreBatch()
+            group_start = 0
+            try:
+                for idx, (destination, data, mode, is_dir_swap) in enumerate(writes):
+                    if is_dir_swap or destination.is_dir():
+                        batch.publish()
+                        group_start = idx
+                        for folder, _, _ in os.walk(destination, topdown=False):
+                            os.rmdir(folder)
+                    before_pending = len(batch._pending)
+                    batch.add(destination, data, mode=mode)
+                    if len(batch._pending) == 0 and before_pending >= 0:
+                        group_start = idx + 1
+                batch.publish()
+                return
+            except BlobBatchFailed:
+                batch.discard()
+                remaining = writes[group_start:]
+            else:
+                remaining = []
+        else:
+            remaining = writes
+        for destination, data, mode, is_dir_swap in remaining:
+            if is_dir_swap or destination.is_dir():
+                for folder, _, _ in os.walk(destination, topdown=False):
+                    os.rmdir(folder)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            self._atomic_write(destination, data, mode=mode)
 
     def diff_trees(self, before_tree_id: str, after_tree_id: str) -> dict[str, Any]:
         """Compare two captured trees. Used to isolate a child's outputs."""

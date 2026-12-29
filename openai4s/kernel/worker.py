@@ -33,6 +33,11 @@ import hashlib
 import io
 import json
 import linecache
+
+# Capture the unpatched builtin open before provenance hooks wrap builtins.open
+# so worker housekeeping (/proc/self/status, /proc/self/clear_refs) does not
+# trigger host RPCs on every cell.
+_RAW_OPEN = open
 import math
 import os
 import resource
@@ -457,7 +462,7 @@ def _cpu_seconds() -> float:
 
 def _reset_peak_rss() -> None:
     try:
-        with open("/proc/self/clear_refs", "w") as f:
+        with _RAW_OPEN("/proc/self/clear_refs", "w") as f:
             f.write("5")
     except OSError:
         pass  # non-Linux / not permitted; best-effort
@@ -465,7 +470,7 @@ def _reset_peak_rss() -> None:
 
 def _peak_rss_kb() -> int:
     try:
-        with open("/proc/self/status") as f:
+        with _RAW_OPEN("/proc/self/status") as f:
             for row in f:
                 if row.startswith("VmHWM:"):
                     return int(row.split()[1])

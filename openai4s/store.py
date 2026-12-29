@@ -77,6 +77,8 @@ from openai4s.storage.artifacts import (
     create_dataset_verification_schema,
 )
 from openai4s.storage.artifacts import file_identity as _file_identity
+
+_DEFAULT_FILE_IDENTITY = _file_identity
 from openai4s.storage.artifacts import same_file_path as _same_file_path
 from openai4s.storage.auto_mode import (
     AutoModeRepository,
@@ -1549,6 +1551,7 @@ class Store:
             get_artifact=lambda artifact_id: self.get_artifact(artifact_id),
             get_env_snapshot=lambda snapshot_id: self.get_env_snapshot(snapshot_id),
             identify_file=lambda path: _file_identity(path),
+            is_default_identity=lambda: _file_identity is _DEFAULT_FILE_IDENTITY,
             paths_match=lambda left, right: _same_file_path(left, right),
             delete_related=self._datapro_index.delete_for_artifact,
         )
@@ -4906,6 +4909,12 @@ class Store:
 
     def list_artifacts(self, filters: dict | None = None) -> list[dict]:
         return self._artifacts.list_artifacts(filters)
+
+    def latest_artifact_paths(self, root_frame_id: str) -> dict[str, str]:
+        return self._artifacts.latest_artifact_paths(root_frame_id)
+
+    def unprotected_latest_versions(self, root_frame_id: str) -> list[dict]:
+        return self._artifacts.unprotected_latest_versions(root_frame_id)
 
     def browse_artifacts(
         self,

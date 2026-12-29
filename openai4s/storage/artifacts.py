@@ -14,6 +14,7 @@ import json
 import os
 import re
 import sqlite3
+import time
 import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -96,6 +97,108 @@ def same_file_path(left: str, right: str) -> bool:
         and right_identity is not None
         and left_identity == right_identity
     )
+
+
+_DIR_SYMLINK_CACHE_MAX = 256
+_DIR_MTIME_SETTLE_SECONDS = 2.0
+_PATH_INDEX_CACHE_MAX = 64
+
+
+def _symlink_names_in_dir(
+    directory: str,
+    cache: dict[str, tuple[int, int, frozenset[str]]] | None = None,
+) -> frozenset[str] | None:
+    """Return normcased symlink leaf names in ``directory``, or None on error.
+
+    A path's ``realpath`` basename can differ from its stored basename only when
+    the leaf itself is a symlink (or when the basename is empty/dot). Caching
+    ignores directories modified within the last 2 seconds so coarse filesystem
+    mtime ticks cannot hide a newly created symlink.
+    """
+    target_dir = directory or "."
+    try:
+        st = os.stat(target_dir)
+    except OSError:
+        return None
+    if cache is not None:
+        cached = cache.get(target_dir)
+        if (
+            cached is not None
+            and cached[0] == st.st_mtime_ns
+            and cached[1] == st.st_ctime_ns
+            and (time.time() - st.st_mtime) > _DIR_MTIME_SETTLE_SECONDS
+        ):
+            return cached[2]
+    names: set[str] = set()
+    try:
+        with os.scandir(target_dir) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_symlink():
+                        names.add(os.path.normcase(entry.name))
+                except OSError:
+                    return None
+    except OSError:
+        return None
+    result = frozenset(names)
+    if cache is not None and (time.time() - st.st_mtime) > _DIR_MTIME_SETTLE_SECONDS:
+        if len(cache) >= _DIR_SYMLINK_CACHE_MAX:
+            cache.clear()
+        cache[target_dir] = (st.st_mtime_ns, st.st_ctime_ns, result)
+    return result
+
+
+class _SessionPathIndex:
+    """In-memory scoped path index for ``ArtifactRepository.version_for_path``."""
+
+    __slots__ = (
+        "by_snapshot",
+        "by_path",
+        "by_basename",
+        "by_dir",
+        "always_check",
+    )
+
+    def __init__(self, rows: Sequence[sqlite3.Row]) -> None:
+        self.by_snapshot: dict[str, str] = {}
+        self.by_path: dict[str, tuple[int, str]] = {}
+        # normcased basename -> [(order_idx, version_id, path, snapshot_path)]
+        self.by_basename: dict[str, list[tuple[int, str, str, str | None]]] = {}
+        # parent_dir -> [(order_idx, version_id, path, normcase_basename)]
+        self.by_dir: dict[str, list[tuple[int, str, str, str]]] = {}
+        # paths with empty/dot basenames that cannot be indexed by basename
+        self.always_check: list[tuple[int, str, str, str | None]] = []
+
+        for idx, row in enumerate(rows):
+            version_id = row["version_id"]
+            raw_path = row["path"]
+            snapshot_path = row["snapshot_path"]
+            if snapshot_path is not None and snapshot_path not in self.by_snapshot:
+                self.by_snapshot[snapshot_path] = version_id
+            if raw_path is not None and raw_path not in self.by_path:
+                self.by_path[raw_path] = (idx, version_id)
+
+            entry = (idx, version_id, raw_path, snapshot_path)
+            if isinstance(raw_path, str):
+                base = os.path.basename(raw_path)
+                if not base or base in (".", ".."):
+                    self.always_check.append(entry)
+                else:
+                    norm_base = os.path.normcase(base)
+                    self.by_basename.setdefault(norm_base, []).append(entry)
+                    parent = os.path.dirname(raw_path)
+                    self.by_dir.setdefault(parent, []).append(
+                        (idx, version_id, raw_path, norm_base)
+                    )
+            if isinstance(snapshot_path, str):
+                sbase = os.path.basename(snapshot_path)
+                if sbase and sbase not in (".", ".."):
+                    snorm = os.path.normcase(sbase)
+                    # Avoid duplicate registration when path and snapshot share basename
+                    if not isinstance(raw_path, str) or os.path.normcase(
+                        os.path.basename(raw_path)
+                    ) != snorm:
+                        self.by_basename.setdefault(snorm, []).append(entry)
 
 
 def env_snapshot_id(
@@ -198,6 +301,7 @@ class ArtifactRepository:
         get_artifact: GetArtifact | None = None,
         get_env_snapshot: GetEnvironmentSnapshot | None = None,
         identify_file: FileIdentity | None = None,
+        is_default_identity: Callable[[], bool] | None = None,
         paths_match: SameFilePath | None = None,
         delete_related: DeleteArtifactRelated | None = None,
     ) -> None:
@@ -213,12 +317,26 @@ class ArtifactRepository:
         self._get_artifact = get_artifact or self.get_artifact
         self._get_env_snapshot = get_env_snapshot or self.get_env_snapshot
         self._identify_file = identify_file or file_identity
+        self._is_default_identity = (
+            is_default_identity
+            if is_default_identity is not None
+            else (lambda: self._identify_file is file_identity)
+        )
         self._paths_match = paths_match or same_file_path
         self._delete_related = delete_related
         self._observations = ArtifactObservationRepository(connection)
         # Both guarded by ``_lock``; see ``record_cell_artifacts_together``.
         self._recording_together = False
         self._last_recording_ms = 0
+        # Scoped in-memory index for ``version_for_path``; invalidated via
+        # SQLite TEMP triggers + ``PRAGMA data_version`` so any write (from any
+        # repository, raw SQL, or external connection) stays coherent.
+        self._path_rev_installed = False
+        self._path_rev_available = False
+        self._path_index_cache: dict[
+            tuple[str, str | None], tuple[int, int, _SessionPathIndex]
+        ] = {}
+        self._dir_symlink_cache: dict[str, tuple[int, int, frozenset[str]]] = {}
         # SQLite's built-in lower/LIKE only fold ASCII. The composer's filename
         # search uses Unicode lowercasing; keep its paginated query equivalent.
         self._connection.create_function(
@@ -331,23 +449,94 @@ class ArtifactRepository:
                 for value in (row["path"], row["snapshot_path"])
                 if value
             }
+            rev_before = self._artifact_path_revision_locked()
             keep = paths & surviving_paths
-            # The rest may still name a surviving file under another spelling.
-            # Resolving a path touches the filesystem, so each one is resolved
-            # once instead of once per pair.
-            unresolved = {
-                path: identity
-                for path in paths - keep
-                if (identity := self._identify_file(path)) is not None
+            remaining = paths - keep
+
+        # Resolve physical identities outside ``self._lock`` so a single
+        # artifact delete does not stall concurrent sessions.
+        unresolved = {
+            path: identity
+            for path in remaining
+            if (identity := self._identify_file(path)) is not None
+        }
+        if unresolved:
+            surviving_files = self._matching_surviving_identities(
+                surviving_paths, set(unresolved.values())
+            )
+            keep |= {
+                path
+                for path, identity in unresolved.items()
+                if identity in surviving_files
             }
-            if unresolved:
-                surviving_files = {self._identify_file(path) for path in surviving_paths}
-                keep |= {
-                    path
-                    for path, identity in unresolved.items()
-                    if identity in surviving_files
-                }
+            still_stale = remaining - keep
+            if still_stale:
+                with self._lock:
+                    rev_after = self._artifact_path_revision_locked()
+                    if rev_after is None or rev_after != rev_before:
+                        fresh_rows = self._connection.execute(
+                            "SELECT path,snapshot_path FROM artifact_versions"
+                        ).fetchall()
+                        fresh_paths = {
+                            value
+                            for row in fresh_rows
+                            for value in (row["path"], row["snapshot_path"])
+                            if value
+                        } - surviving_paths
+                        if fresh_paths:
+                            keep |= still_stale & fresh_paths
+                            fresh_ids = self._matching_surviving_identities(
+                                fresh_paths,
+                                {unresolved[p] for p in still_stale - keep},
+                            )
+                            keep |= {
+                                p
+                                for p in still_stale - keep
+                                if unresolved[p] in fresh_ids
+                            }
         return [path for path in paths if path not in keep]
+
+    def _matching_surviving_identities(
+        self, surviving_paths: set[str], target_identities: set[str]
+    ) -> set[str]:
+        if not surviving_paths or not target_identities:
+            return set()
+        if not self._is_default_identity():
+            return {
+                ident
+                for path in surviving_paths
+                if (ident := self._identify_file(path)) is not None
+            }
+        target_basenames = {os.path.basename(ident) for ident in target_identities}
+        candidates: list[str] = []
+        by_dir: dict[str, list[tuple[str, str]]] = {}
+        for raw_path in surviving_paths:
+            base = os.path.basename(raw_path)
+            if not base or base in (".", ".."):
+                candidates.append(raw_path)
+                continue
+            norm_base = os.path.normcase(base)
+            if norm_base in target_basenames:
+                candidates.append(raw_path)
+            else:
+                by_dir.setdefault(os.path.dirname(raw_path), []).append(
+                    (raw_path, norm_base)
+                )
+        for directory, entries in by_dir.items():
+            symlinks = _symlink_names_in_dir(directory)
+            if symlinks is None:
+                candidates.extend(raw_path for raw_path, _ in entries)
+            elif symlinks:
+                candidates.extend(
+                    raw_path
+                    for raw_path, norm_base in entries
+                    if norm_base in symlinks
+                )
+        return {
+            ident
+            for path in candidates
+            if (ident := file_identity(path)) is not None
+        }
 
     def rename_artifact(self, artifact_id: str, filename: str) -> None:
         now = self._clock_ms()
@@ -1765,6 +1954,34 @@ class ArtifactRepository:
             rows = self._connection.execute(sql, tuple(params)).fetchall()
         return [dict(row) for row in rows]
 
+    def latest_artifact_paths(self, root_frame_id: str) -> dict[str, str]:
+        """Return ``{artifact_id: latest_version_path}`` for one session in one query."""
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT a.artifact_id, v.path "
+                "FROM artifacts a "
+                "JOIN artifact_versions v ON a.latest_version_id=v.version_id "
+                "WHERE a.root_frame_id=? AND v.path IS NOT NULL AND v.path != ''",
+                (root_frame_id,),
+            ).fetchall()
+        return {str(row["artifact_id"]): str(row["path"]) for row in rows}
+
+    def unprotected_latest_versions(self, root_frame_id: str) -> list[dict]:
+        """Return latest versions lacking an immutable snapshot path in one query."""
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT v.version_id, v.path, "
+                "COALESCE(NULLIF(v.filename, ''), NULLIF(a.filename, ''), 'artifact') "
+                "AS filename "
+                "FROM artifacts a "
+                "JOIN artifact_versions v ON a.latest_version_id=v.version_id "
+                "WHERE a.root_frame_id=? "
+                "AND (v.snapshot_path IS NULL OR v.snapshot_path = '') "
+                "AND v.path IS NOT NULL AND v.path != ''",
+                (root_frame_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def browse_artifacts(
         self,
         *,
@@ -2015,6 +2232,94 @@ class ArtifactRepository:
             ).fetchone()
         return row["p"] if row else None
 
+    def _ensure_path_rev_triggers_locked(self) -> bool:
+        if self._path_rev_installed:
+            return self._path_rev_available
+        self._path_rev_installed = True
+        try:
+            self._connection.execute(
+                "CREATE TEMP TABLE IF NOT EXISTS _osd_artifact_path_rev "
+                "(rev INTEGER NOT NULL)"
+            )
+            self._connection.execute(
+                "INSERT INTO temp._osd_artifact_path_rev(rev) "
+                "SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM temp._osd_artifact_path_rev)"
+            )
+            self._connection.execute(
+                "CREATE TEMP TRIGGER IF NOT EXISTS _osd_av_ins "
+                "AFTER INSERT ON artifact_versions "
+                "BEGIN UPDATE _osd_artifact_path_rev SET rev = rev + 1; END"
+            )
+            self._connection.execute(
+                "CREATE TEMP TRIGGER IF NOT EXISTS _osd_av_upd "
+                "AFTER UPDATE OF path, snapshot_path, artifact_id, created_at "
+                "ON artifact_versions "
+                "BEGIN UPDATE _osd_artifact_path_rev SET rev = rev + 1; END"
+            )
+            self._connection.execute(
+                "CREATE TEMP TRIGGER IF NOT EXISTS _osd_av_del "
+                "AFTER DELETE ON artifact_versions "
+                "BEGIN UPDATE _osd_artifact_path_rev SET rev = rev + 1; END"
+            )
+            self._connection.execute(
+                "CREATE TEMP TRIGGER IF NOT EXISTS _osd_art_upd "
+                "AFTER UPDATE OF project_id, root_frame_id ON artifacts "
+                "BEGIN UPDATE _osd_artifact_path_rev SET rev = rev + 1; END"
+            )
+            self._connection.execute(
+                "CREATE TEMP TRIGGER IF NOT EXISTS _osd_art_del "
+                "AFTER DELETE ON artifacts "
+                "BEGIN UPDATE _osd_artifact_path_rev SET rev = rev + 1; END"
+            )
+            self._path_rev_available = True
+        except sqlite3.Error:
+            self._path_rev_available = False
+        return self._path_rev_available
+
+    def _artifact_path_revision_locked(self) -> tuple[int, int] | None:
+        if not self._ensure_path_rev_triggers_locked():
+            return None
+        try:
+            dv_row = self._connection.execute("PRAGMA data_version").fetchone()
+            rev_row = self._connection.execute(
+                "SELECT rev FROM temp._osd_artifact_path_rev LIMIT 1"
+            ).fetchone()
+            if dv_row is None or rev_row is None:
+                return None
+            return int(dv_row[0]), int(rev_row[0])
+        except sqlite3.Error:
+            return None
+
+    def _session_path_index(
+        self, *, root_frame_id: str | None, project_id: str
+    ) -> _SessionPathIndex | None:
+        key = (project_id, root_frame_id)
+        with self._lock:
+            token = self._artifact_path_revision_locked()
+            if token is None:
+                return None
+            cached = self._path_index_cache.get(key)
+            if cached is not None and cached[0] == token[0] and cached[1] == token[1]:
+                return cached[2]
+            root_clause = (
+                "a.root_frame_id=?"
+                if root_frame_id is not None
+                else "a.root_frame_id IS NULL"
+            )
+            root_args: tuple = (root_frame_id,) if root_frame_id is not None else ()
+            rows = self._connection.execute(
+                "SELECT v.version_id,v.path,v.snapshot_path FROM artifact_versions v "
+                "JOIN artifacts a ON a.artifact_id=v.artifact_id "
+                f"WHERE a.project_id=? AND {root_clause} "
+                "ORDER BY v.created_at DESC, v.rowid DESC",
+                (project_id, *root_args),
+            ).fetchall()
+            index = _SessionPathIndex(rows)
+            if len(self._path_index_cache) >= _PATH_INDEX_CACHE_MAX:
+                self._path_index_cache.clear()
+            self._path_index_cache[key] = (token[0], token[1], index)
+            return index
+
     def version_for_path(
         self, path: str, *, root_frame_id: str | None, project_id: str
     ) -> str | None:
@@ -2035,6 +2340,62 @@ class ArtifactRepository:
         candidate, so discarding a foreign winner would answer None even when an
         in-scope version for the same path exists further down the list.
         """
+        path_str = str(path)
+        if self._is_default_identity():
+            index = self._session_path_index(
+                root_frame_id=root_frame_id, project_id=project_id
+            )
+            if index is not None:
+                snap_hit = index.by_snapshot.get(path_str)
+                if snap_hit is not None:
+                    return snap_hit
+                exact_hit = index.by_path.get(path_str)
+                identity = file_identity(path_str)
+                if identity is None:
+                    return exact_hit[1] if exact_hit is not None else None
+                cutoff = exact_hit[0] if exact_hit is not None else None
+                target_base = os.path.basename(identity)
+                # Gather only candidates that could physically resolve to ``identity``:
+                # matching basename, empty/dot basename, or symlinked leaves.
+                shortlist: dict[int, tuple[str, str | None, str | None]] = {}
+                for idx, vid, cpath, csnap in index.by_basename.get(target_base, ()):
+                    if cutoff is not None and idx >= cutoff:
+                        break
+                    shortlist[idx] = (vid, cpath, csnap)
+                for idx, vid, cpath, csnap in index.always_check:
+                    if cutoff is not None and idx >= cutoff:
+                        break
+                    shortlist[idx] = (vid, cpath, csnap)
+                for directory, dir_entries in index.by_dir.items():
+                    if cutoff is not None and dir_entries[0][0] >= cutoff:
+                        continue
+                    symlinks = _symlink_names_in_dir(
+                        directory, self._dir_symlink_cache
+                    )
+                    if symlinks is None:
+                        for idx, vid, cpath, _norm_base in dir_entries:
+                            if cutoff is not None and idx >= cutoff:
+                                break
+                            if idx not in shortlist:
+                                shortlist[idx] = (vid, cpath, None)
+                    elif symlinks:
+                        for idx, vid, cpath, norm_base in dir_entries:
+                            if cutoff is not None and idx >= cutoff:
+                                break
+                            if norm_base in symlinks and idx not in shortlist:
+                                shortlist[idx] = (vid, cpath, None)
+                for idx in sorted(shortlist):
+                    vid, cpath, csnap = shortlist[idx]
+                    if (
+                        cpath is not None and file_identity(cpath) == identity
+                    ) or (
+                        csnap is not None
+                        and os.path.normcase(os.path.basename(csnap)) == target_base
+                        and file_identity(csnap) == identity
+                    ):
+                        return vid
+                return exact_hit[1] if exact_hit is not None else None
+
         root_clause = (
             "a.root_frame_id=?"
             if root_frame_id is not None
@@ -2051,7 +2412,7 @@ class ArtifactRepository:
                 "JOIN artifacts a ON a.artifact_id=v.artifact_id "
                 f"WHERE a.project_id=? AND {root_clause} AND v.snapshot_path=? "
                 "ORDER BY v.created_at DESC, v.rowid DESC LIMIT 1",
-                (*scope_args, str(path)),
+                (*scope_args, path_str),
             ).fetchone()
             if snapshot:
                 return snapshot["version_id"]
@@ -2061,9 +2422,9 @@ class ArtifactRepository:
                 "JOIN artifacts a ON a.artifact_id=v.artifact_id "
                 f"WHERE a.project_id=? AND {root_clause} AND v.path=? "
                 "ORDER BY v.created_at DESC, v.rowid DESC LIMIT 1",
-                (*scope_args, str(path)),
+                (*scope_args, path_str),
             ).fetchone()
-            identity = self._identify_file(path)
+            identity = self._identify_file(path_str)
             if identity is None:
                 return exact["version_id"] if exact else None
             if exact:

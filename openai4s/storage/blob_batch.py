@@ -122,3 +122,80 @@ def stores_blobs_together(capture: Callable[..., Any]) -> Callable[..., Any]:
             return capture(self, *args, **kwargs)
 
     return together
+
+
+class RestoreBatch:
+    """Group workspace restore/materialize writes so fsync overlaps writeback.
+
+    Every file is still fsynced through the descriptor it was written with
+    before ``os.replace`` publishes it at its destination path.
+    """
+
+    MAX_FILES = BlobBatch.MAX_FILES
+    MAX_BYTES = BlobBatch.MAX_BYTES
+
+    def __init__(self) -> None:
+        self._pending: list[tuple[int, str, Path]] = []
+        self._bytes = 0
+        self._checked_descriptors = False
+
+    @staticmethod
+    def supported() -> bool:
+        return hasattr(os, "posix_fadvise")
+
+    def add(self, destination: Path, data: bytes, *, mode: int) -> None:
+        try:
+            if not self._checked_descriptors:
+                self._check_descriptors()
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            fd, temporary = tempfile.mkstemp(
+                prefix=f".{destination.name}.", dir=destination.parent
+            )
+            self._pending.append((fd, temporary, destination))
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view) :]
+            os.fchmod(fd, mode & 0o777)
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        except OSError as error:
+            raise BlobBatchFailed from error
+        self._bytes += len(data)
+        if len(self._pending) >= self.MAX_FILES or self._bytes >= self.MAX_BYTES:
+            self.publish()
+
+    def publish(self) -> None:
+        """Sync every pending temp file, then atomically publish each name."""
+        if not self._pending:
+            return
+        try:
+            for fd, _temporary, _destination in self._pending:
+                os.fsync(fd)
+            while self._pending:
+                fd, temporary, destination = self._pending[0]
+                os.replace(temporary, destination)
+                self._pending.pop(0)
+                os.close(fd)
+        except OSError as error:
+            raise BlobBatchFailed from error
+        self._bytes = 0
+
+    def discard(self) -> None:
+        for fd, temporary, _destination in self._pending:
+            for release in (lambda f=fd: os.close(f), lambda t=temporary: os.unlink(t)):
+                try:
+                    release()
+                except OSError:
+                    pass
+        self._pending.clear()
+        self._bytes = 0
+
+    def _check_descriptors(self) -> None:
+        spare: list[int] = []
+        try:
+            fd = os.open(os.devnull, os.O_RDONLY)
+            spare.append(fd)
+            spare.extend(os.dup(fd) for _ in range(2 * self.MAX_FILES))
+        finally:
+            for descriptor in spare:
+                os.close(descriptor)
+        self._checked_descriptors = True

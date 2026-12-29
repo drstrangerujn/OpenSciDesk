@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import uuid
 from collections.abc import Mapping
@@ -897,27 +898,80 @@ class SessionDomainService:
             if item.get("latest_version_id")
         )
         artifact_hashes = {}
+        latest_paths_fn = getattr(self.store, "latest_artifact_paths", None)
+        latest_paths = (
+            latest_paths_fn(root_frame_id) if callable(latest_paths_fn) else None
+        )
+        # Resolve each parent directory once and scan its symlink names once so
+        # non-symlink leaves avoid per-artifact Path/lstat/relative_to overhead.
+        parent_info: dict[str, tuple[str | None, frozenset[str] | None]] = {}
         for item in artifacts:
             if not item.get("checksum"):
                 continue
-            name = str(item.get("filename") or item.get("artifact_id"))
-            version = (
-                self.store.version_meta(str(item["latest_version_id"]))
-                if item.get("latest_version_id")
-                else None
-            )
-            recorded_path = item.get("path") or (version or {}).get("path")
+            artifact_id = str(item.get("artifact_id") or "")
+            name = str(item.get("filename") or artifact_id)
+            recorded_path = item.get("path")
+            if not recorded_path:
+                if latest_paths is not None:
+                    recorded_path = latest_paths.get(artifact_id)
+                elif item.get("latest_version_id"):
+                    version = self.store.version_meta(str(item["latest_version_id"]))
+                    recorded_path = (version or {}).get("path")
             if recorded_path:
-                try:
-                    name = (
-                        Path(recorded_path)
-                        .expanduser()
-                        .resolve()
-                        .relative_to(workspace)
-                        .as_posix()
-                    )
-                except (OSError, ValueError):
-                    pass
+                raw_str = str(recorded_path)
+                leaf = os.path.basename(raw_str)
+                parent_raw = os.path.dirname(raw_str)
+                if not leaf or leaf in (".", "..") or not parent_raw:
+                    try:
+                        name = (
+                            Path(raw_str)
+                            .expanduser()
+                            .resolve()
+                            .relative_to(workspace)
+                            .as_posix()
+                        )
+                    except (OSError, ValueError):
+                        pass
+                else:
+                    cached_parent = parent_info.get(parent_raw)
+                    if cached_parent is None:
+                        try:
+                            resolved_parent = Path(parent_raw).expanduser().resolve()
+                            try:
+                                rel_dir = resolved_parent.relative_to(workspace).as_posix()
+                                if rel_dir == ".":
+                                    rel_dir = ""
+                            except ValueError:
+                                rel_dir = None
+                            symlinks: frozenset[str] | None
+                            try:
+                                with os.scandir(resolved_parent) as entries:
+                                    symlinks = frozenset(
+                                        os.path.normcase(e.name)
+                                        for e in entries
+                                        if e.is_symlink()
+                                    )
+                            except OSError:
+                                symlinks = None
+                            cached_parent = (rel_dir, symlinks)
+                        except OSError:
+                            cached_parent = (None, None)
+                        parent_info[parent_raw] = cached_parent
+                    rel_dir, symlinks = cached_parent
+                    if symlinks is not None and os.path.normcase(leaf) not in symlinks:
+                        if rel_dir is not None:
+                            name = f"{rel_dir}/{leaf}" if rel_dir else leaf
+                    else:
+                        try:
+                            name = (
+                                Path(raw_str)
+                                .expanduser()
+                                .resolve()
+                                .relative_to(workspace)
+                                .as_posix()
+                            )
+                        except (OSError, ValueError):
+                            pass
             artifact_hashes[name] = str(item.get("checksum") or "")
         return {
             "action_cursor": max(

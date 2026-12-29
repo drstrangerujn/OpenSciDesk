@@ -2215,6 +2215,24 @@ class ArtifactManager:
 
     def protect_latest(self, session: ArtifactSession) -> None:
         """Backfill immutable bytes before a later cell overwrites a live file."""
+        unprotected_fn = getattr(self.store, "unprotected_latest_versions", None)
+        if callable(unprotected_fn):
+            try:
+                rows = unprotected_fn(session.root_frame_id)
+            except Exception:  # noqa: BLE001
+                return
+            for meta in rows:
+                try:
+                    path = Path(meta["path"])
+                    if path.is_file():
+                        self.write_version_snapshot(
+                            meta["version_id"],
+                            meta.get("filename") or "artifact",
+                            src_path=path,
+                        )
+                except Exception:  # noqa: BLE001
+                    continue
+            return
         try:
             artifacts = self.store.list_artifacts(
                 {"root_frame_id": session.root_frame_id}
