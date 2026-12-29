@@ -1,7 +1,7 @@
-# OpenAI4S — container image for the daemon + web workbench.
+# OpenSciDesk — container image for the daemon + web workbench.
 #
-# Build:  docker build -t openai4s:local .
-# Run:    docker run --rm -p 127.0.0.1:8760:8760 -v openai4s-data:/data openai4s:local
+# Build:  docker build -f deploy/Dockerfile -t openscidesk:local .
+# Run:    docker run --rm -p 127.0.0.1:8760:8760 -v openscidesk-data:/data openscidesk:local
 #
 # Read docs/docker.md before exposing this beyond loopback. Two properties of
 # this image are decisions rather than defaults:

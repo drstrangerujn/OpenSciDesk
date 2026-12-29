@@ -17,6 +17,7 @@
 | [`chatgpt-plan-self-hosted.md`](chatgpt-plan-self-hosted.md) | 自托管环境下启用 ChatGPT 账号登录说明。 |
 | [`local-product-updates.md`](local-product-updates.md) | 本机源码部署的平滑更新说明。 |
 | [`upgrading_zh.md`](upgrading_zh.md) / [`upgrading.md`](upgrading.md) | 版本与数据库 schema 升级说明。 |
+| [`CHANGELOG.md`](CHANGELOG.md) | 版本发布与重要变更记录。 |
 
 ## 参考手册与架构
 

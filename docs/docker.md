@@ -14,8 +14,8 @@ Everything here is built from the repository:
 
 | File | What it is |
 |---|---|
-| [`Dockerfile`](../Dockerfile) | The image: Debian-slim CPython, the wheel this tree builds, and the `science` extra |
-| [`compose.yaml`](../compose.yaml) | One machine, one volume, published to loopback |
+| [`deploy/Dockerfile`](../deploy/Dockerfile) | The image: Debian-slim CPython, the wheel this tree builds, and the `science` extra |
+| [`deploy/docker-compose.yml`](../deploy/docker-compose.yml) | One machine, one volume, published to loopback |
 | [`deploy/kubernetes.yaml`](../deploy/kubernetes.yaml) | PVC + single-replica Deployment + ClusterIP Service |
 | [`deploy/kubernetes-ingress.yaml`](../deploy/kubernetes-ingress.yaml) | Optional, and the piece most likely to be got wrong |
 | [`scripts/container_smoke.sh`](../scripts/container_smoke.sh) | Builds the image and proves the daemon works inside it |
@@ -360,8 +360,8 @@ OpenAI4S 提供了 daemon 与 Web 工作台的容器镜像、面向单机的 `co
 
 | 文件 | 是什么 |
 |---|---|
-| [`Dockerfile`](../Dockerfile) | 镜像：Debian-slim 上的 CPython、由本仓库构建出的 wheel，以及 `science` extra |
-| [`compose.yaml`](../compose.yaml) | 单机一份、一个卷，只发布到 loopback |
+| [`deploy/Dockerfile`](../deploy/Dockerfile) | 镜像：Debian-slim 上的 CPython、由本仓库构建出的 wheel，以及 `science` extra |
+| [`deploy/docker-compose.yml`](../deploy/docker-compose.yml) | 单机一份、一个卷，只发布到 loopback |
 | [`deploy/kubernetes.yaml`](../deploy/kubernetes.yaml) | PVC + 单副本 Deployment + ClusterIP Service |
 | [`deploy/kubernetes-ingress.yaml`](../deploy/kubernetes-ingress.yaml) | 可选，也是最容易做错的一块 |
 | [`scripts/container_smoke.sh`](../scripts/container_smoke.sh) | 构建镜像并验证 daemon 在里面真的能跑 |

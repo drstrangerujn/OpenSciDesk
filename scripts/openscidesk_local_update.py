@@ -17,7 +17,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 VERSION = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 BUSY = ("running", "busy", "in_progress", "starting", "queued", "executing", "streaming", "reviewing", "repairing")
-PROTECTED = ("setup.sh", "scripts/openscidesk_local_update.py")
+PROTECTED = ("scripts/setup.sh", "scripts/openscidesk_local_update.py")
 
 
 class NoRedirects(HTTPRedirectHandler):

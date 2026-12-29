@@ -17,6 +17,7 @@ Documentation shipped with the OpenSciDesk repository.
 | [`chatgpt-plan-self-hosted.md`](chatgpt-plan-self-hosted.md) | Opt-in Sign in with ChatGPT companion setup. |
 | [`local-product-updates.md`](local-product-updates.md) | Local update workflow for self-hosted installations. |
 | [`upgrading.md`](upgrading.md) / [`upgrading_zh.md`](upgrading_zh.md) | Schema and version upgrade notes. |
+| [`CHANGELOG.md`](CHANGELOG.md) | Release history and notable changes. |
 
 ## Core Reference & Architecture
 

@@ -33,7 +33,7 @@ OpenSciDesk 是一个运行在自己电脑上的科研工作台，用来做医�
 
 - **Windows 提示启用 WSL2**：电脑此前没开过 WSL2 时，在软件启动页点击开启按钮，按提示重启一次即可，内置运行环境会自动完成初始化。
 - **数据备份与分享**：个人对话、记忆、API 密钥和结果文件都在 `~/.openscidesk`。换电脑时直接复制迁移该目录即可；要把某次分析发给同事或合作者，请在软件内使用“导出会话包”，不要直接发送整个 `~/.openscidesk` 目录或 `openai4s.db`。
-- **更多文档**：[新手图文手册](docs/lab-quickstart_zh.md) · [离线科研工具箱说明](docs/research-toolkit_zh.md) · [部署与启动说明](docs/startup-guide.md) · [更新日志](CHANGELOG.md) · [安全说明](SECURITY.md)
+- **更多文档**：[新手图文手册](docs/lab-quickstart_zh.md) · [离线科研工具箱说明](docs/research-toolkit_zh.md) · [部署与启动说明](docs/startup-guide.md) · [更新日志](docs/CHANGELOG.md) · [安全说明](.github/SECURITY.md)
 
 <details>
 <summary>从源码运行（开发者或服务器用户）</summary>
@@ -90,7 +90,7 @@ OpenSciDesk is a local research workbench for medical statistics, bioinformatics
 
 - **Windows WSL2 prompt**: If WSL2 has not been enabled on your PC, click the enable button on the startup screen and reboot once; the bundled runtime initializes automatically afterward.
 - **Backups and sharing**: All runtime data lives in `~/.openscidesk`. Copy that folder to move your setup to another computer. To share work with collaborators, use the in-app session export instead of sending `~/.openscidesk` or `openai4s.db` (which contain API keys).
-- **Further reading**: [Lab Quickstart](docs/lab-quickstart.md) · [Offline Research Toolkit](docs/research-toolkit.md) · [Startup & Deployment Guide](docs/startup-guide.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
+- **Further reading**: [Lab Quickstart](docs/lab-quickstart.md) · [Offline Research Toolkit](docs/research-toolkit.md) · [Startup & Deployment Guide](docs/startup-guide.md) · [Changelog](docs/CHANGELOG.md) · [Security](.github/SECURITY.md)
 
 <details>
 <summary>Run from source (developers and servers)</summary>

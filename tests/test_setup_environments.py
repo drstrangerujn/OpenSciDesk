@@ -210,7 +210,7 @@ def test_existing_environment_is_not_mutated_without_update(
 
 def test_root_setup_help_exposes_kernel_environment_modes():
     proc = subprocess.run(
-        ["bash", str(_REPO / "setup.sh"), "--help"],
+        ["bash", str(_REPO / "scripts" / "setup.sh"), "--help"],
         cwd=_REPO,
         capture_output=True,
         text=True,

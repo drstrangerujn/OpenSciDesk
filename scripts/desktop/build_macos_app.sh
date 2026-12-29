@@ -129,7 +129,7 @@ rsync -a --include '/openai4s/server/webui/dist/***' \
   "$REPO_ROOT/scripts" "$REPO_ROOT/docs" \
   "$SRC/"
 cp "$REPO_ROOT/README.md" "$REPO_ROOT/README_zh.md" "$REPO_ROOT/LICENSE" \
-   "$REPO_ROOT/NOTICE" "$REPO_ROOT/.env.example" "$REPO_ROOT/pyproject.toml" "$SRC/" 2>/dev/null || true
+   "$REPO_ROOT/NOTICE" "$REPO_ROOT/deploy/.env.example" "$REPO_ROOT/pyproject.toml" "$SRC/" 2>/dev/null || true
 
 # 4b) pip site config redirecting cell installs into ~/.openscidesk/pysite
 echo "-- [4b/10] writing pip site config --"

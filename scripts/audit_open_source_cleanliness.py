@@ -52,7 +52,8 @@ _OPAQUE_SUFFIXES = {
     ".jar", ".msi", ".rpm", ".so", ".wasm", ".whl", ".zip",
 }
 _SECRET_SUFFIXES = {".key", ".p12", ".pfx"}
-_REQUIRED = ("LICENSE", "NOTICE", "README.md", "README_zh.md", "SECURITY.md")
+_REQUIRED = ("LICENSE", "NOTICE", "README.md", "README_zh.md")
+_SECURITY_CANDIDATES = (".github/SECURITY.md", "SECURITY.md")
 _ATTRIBUTIONS = (
     "PKU-YuanGroup/OpenAI4S",
     "zotero-docx",
@@ -251,6 +252,18 @@ def _document_findings(root: Path):
             yield Finding(name, "mit-license")
         elif name == "NOTICE" and any(source not in body for source in _ATTRIBUTIONS):
             yield Finding(name, "required-attribution")
+
+
+    security_path = next(
+        (
+            root / candidate
+            for candidate in _SECURITY_CANDIDATES
+            if (root / candidate).is_file() and not (root / candidate).is_symlink()
+        ),
+        None,
+    )
+    if security_path is None or not security_path.read_text(encoding="utf-8").strip():
+        yield Finding(_SECURITY_CANDIDATES[0], "required-document")
 
 
 def scan(root: Path) -> list[Finding]:

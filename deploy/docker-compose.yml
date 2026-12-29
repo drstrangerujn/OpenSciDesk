@@ -1,5 +1,5 @@
 # From the repository root, build from tracked source and prepare deploy/data:
-# git archive HEAD | docker build -t openscidesk:local -
+# docker build -f deploy/Dockerfile -t openscidesk:local .
 # sudo install -d -m 0700 -o 1000 -g 1000 deploy/data
 # docker compose -f deploy/docker-compose.yml up -d
 services:

@@ -123,7 +123,7 @@ wait_for_health() {
 }
 
 echo "container smoke: building ${IMAGE}"
-docker build --tag "$IMAGE" . || fail "the image did not build"
+docker build -f deploy/Dockerfile --tag "$IMAGE" . || fail "the image did not build"
 
 docker volume create "$VOLUME" >/dev/null || fail "could not create the volume"
 

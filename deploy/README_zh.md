@@ -1,10 +1,9 @@
-# Kubernetes 部署清单
+# 部署清单
 
 [English](README.md)
 
-容器化 OpenAI4S 的集群那一半。镜像本身由仓库根目录的
-[`Dockerfile`](../Dockerfile) 构建，单机部署走
-[`compose.yaml`](../compose.yaml)；两者与这里的清单一起记在
+OpenSciDesk 的容器、systemd 与 Kubernetes 部署配置。在仓库根目录运行
+`docker build -f deploy/Dockerfile -t openscidesk:local .` 构建镜像，完整说明见
 [docs/docker.md](../docs/docker.md)。
 
 这里有意是朴素的清单，而不是 Helm chart。可部署的单元只有一个——一个带单个卷、
@@ -15,6 +14,11 @@
 
 | 文件 | 职责 |
 | --- | --- |
+| `Dockerfile` / `Dockerfile.dockerignore` | 容器镜像构建定义与忽略规则（`docker build -f deploy/Dockerfile .`）。 |
+| `docker-compose.yml` | 单机 Docker Compose 部署配置（仅监听 `127.0.0.1:8760`）。 |
+| `.env.example` | 自托管环境变量示例模板。 |
+| `systemd/` | Linux 服务器 systemd 服务示例模板。 |
+| `cloudflare-tunnel.example.yml` | 可选的 Cloudflare Tunnel 反向代理配置示例。 |
 | `container-requirements-build.txt` | `pyproject.toml` 所声明精确 setuptools 构建后端的哈希锁 wheel；Docker builder 先安装它，再关闭隔离构建。 |
 | `container-requirements-science.txt` | 从 `uv.lock` 导出的 `science` extra 哈希锁清单；运行时镜像通过 pip 的 `--require-hashes` 消费它。锁文件变化时，使用文件头记录的原样 `uv export` 命令重新生成。 |
 | `kubernetes.yaml` | 整套部署：给数据目录用的 `ReadWriteOnce` PersistentVolumeClaim、单副本 `Recreate` Deployment（startup/readiness/liveness 探针都打在 `/health` 上），以及一个 ClusterIP Service。所有对象都不写 namespace，因此 apply 到你指定的那个即可。其中三个值是承重的而非惯例，且都就地写了注释：`replicas: 1`（存储是 SQLite，daemon 又是 pidfile 单例）、`automountServiceAccountToken: false`（这个 Pod 跑的是模型写的代码，不该握着访问集群自身 API 的凭据），以及 `enableServiceLinks: false`（名为 `openai4s` 的 Service 会注入 `OPENAI4S_PORT=tcp://…`，而 daemon 用 `int(...)` 读它——那是崩溃，不是杂音）。LLM 凭据经由 secret broker 的环境注入后端进来——`OPENAI4S_SECRET_STORE=env`、`OPENAI4S_SECRET_ENV=1`，以及从可选的 Kubernetes Secret 读入的派生变量 `OPENAI4S_SECRET_LLM_LLM_API_KEY`——因此任何形似凭据的东西都不会写到卷上，UI 也会拒绝覆盖 Secret 提供的值。 |

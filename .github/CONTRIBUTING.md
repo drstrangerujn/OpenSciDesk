@@ -2,7 +2,7 @@
 
 Thank you for helping improve OpenSciDesk. Keep pull requests focused, small enough to review clearly, and free of private data.
 
-Community participation is governed by [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and security issues follow [SECURITY.md](../SECURITY.md).
+Community participation is governed by [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and security issues follow [SECURITY.md](SECURITY.md).
 
 ## Ground rules
 
