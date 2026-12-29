@@ -125,7 +125,7 @@ rsync -a --include '/openai4s/server/webui/dist/***' \
   --exclude 'desktop-rs/target' \
   "$REPO_ROOT/openscidesk" "$REPO_ROOT/openai4s" \
   "$REPO_ROOT/openai4s_compute_provider" "$REPO_ROOT/openai4s_worker_runtime" \
-  "$REPO_ROOT/envs" "$REPO_ROOT/skills" "$REPO_ROOT/workflows" \
+  "$REPO_ROOT/envs" "$REPO_ROOT/skills" \
   "$REPO_ROOT/scripts" "$REPO_ROOT/docs" \
   "$SRC/"
 cp "$REPO_ROOT/README.md" "$REPO_ROOT/README_zh.md" "$REPO_ROOT/LICENSE" \
