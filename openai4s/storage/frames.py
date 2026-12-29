@@ -896,6 +896,8 @@ class FrameRepository:
         branch_id: str | None = None,
         start: int = 0,
         limit: int | None = 300,
+        before_seq: int | None = None,
+        newest_first: bool = False,
     ) -> list[dict]:
         """Return public message identities plus exact fork proof, if present."""
 
@@ -904,10 +906,18 @@ class FrameRepository:
         if branch_id is not None:
             where += " AND m.branch_id=?"
             params.append(branch_id)
+        if before_seq is not None:
+            where += " AND m.seq<?"
+            params.append(int(before_seq))
+        order = "DESC" if (newest_first or before_seq is not None) else "ASC"
         suffix = ""
         if limit is not None:
-            suffix = " LIMIT ? OFFSET ?"
-            params.extend((max(0, int(limit)), max(0, int(start))))
+            if newest_first or before_seq is not None:
+                suffix = " LIMIT ?"
+                params.append(max(0, int(limit)))
+            else:
+                suffix = " LIMIT ? OFFSET ?"
+                params.extend((max(0, int(limit)), max(0, int(start))))
         with self._lock:
             rows = self._connection.execute(
                 # `m.metadata` rides along because the structured artifact
@@ -920,11 +930,13 @@ class FrameRepository:
                 "c.checkpoint_id FROM session_checkpoints AS c WHERE "
                 "c.root_frame_id=m.root_frame_id AND c.source_kind='message' "
                 "AND c.source_id=m.message_id LIMIT 1) AS fork_checkpoint_id "
-                "FROM messages AS m WHERE " + where + " ORDER BY m.seq ASC" + suffix,
+                f"FROM messages AS m WHERE {where} ORDER BY m.seq {order}{suffix}",
                 tuple(params),
             ).fetchall()
         values = [dict(row) for row in rows]
-        return values[start:] if limit is None and start else values
+        if limit is None and start and not (newest_first or before_seq is not None):
+            return values[start:]
+        return values
 
     def message_count(self, root_frame_id: str) -> int:
         with self._lock:

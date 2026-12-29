@@ -351,3 +351,54 @@ def test_restore_grouped_sync_handles_batches_swaps_and_fallback(
         p = dst_fallback / f"g_{i % 5}" / f"file_{i:03d}.txt"
         assert p.read_text(encoding="utf-8") == f"content-{i}\n"
     assert not list(dst_fallback.rglob(".*.*"))
+
+
+def test_pinned_read_opener_hostile_tree_and_lru_fd_cleanup(tmp_path: Path):
+    from openai4s.host.files import UnsafeWorkspaceCandidate, WorkspaceFileService
+    from openai4s.tools.content_search import ContentSearchTool
+    from openai4s.tools.glob_files import GlobFilesTool
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("OUTSIDE_SECRET\n", encoding="utf-8")
+
+    # Ordinary files across 40 directories (> _PINNED_DIR_CACHE_MAX=32)
+    for d in range(40):
+        sub = ws / f"d_{d:02d}"
+        sub.mkdir()
+        (sub / "ok.txt").write_text(f"hello-{d}\n", encoding="utf-8")
+
+    # Hostile entries: .env, .ssh alias, hardlink, symlinked dir
+    (ws / ".env").write_text("API_KEY=SECRET_ENV\n", encoding="utf-8")
+    (ws / ".ssh").mkdir()
+    (ws / ".ssh" / "id_rsa").write_text("SECRET_KEY\n", encoding="utf-8")
+    (ws / "hardlink.txt").hardlink_to(ws / "d_00" / "ok.txt")
+    (ws / "sym_dir").symlink_to(ws / "d_01", target_is_directory=True)
+
+    svc = WorkspaceFileService(data_dir=tmp_path, frame_id=lambda: "f1", workspace=lambda: ws)
+    g = GlobFilesTool().execute(svc, {"pattern": "**/*"})
+    assert "error" not in g
+    assert ".env" not in g["matches"]
+    assert ".ssh/id_rsa" not in g["matches"]
+    assert "hardlink.txt" not in g["matches"]
+    assert "sym_dir/ok.txt" not in g["matches"]
+    assert "d_00/ok.txt" not in g["matches"]  # st_nlink == 2 due to hardlink
+    assert "d_39/ok.txt" in g["matches"]
+
+    c = ContentSearchTool().execute(svc, {"pattern": "SECRET|hello-39"})
+    assert "error" not in c
+    assert [h["file"] for h in c["matches"]] == ["d_39/ok.txt"]
+
+    # Out-of-workspace symlink still produces ValueError (exact parity with slow path)
+    (ws / "escape.txt").symlink_to(outside)
+    opener = svc.verified_read_opener()
+    try:
+        with pytest.raises(ValueError, match="escapes the workspace"):
+            opener(ws / "escape.txt")
+        with pytest.raises(UnsafeWorkspaceCandidate, match="secret"):
+            opener(ws / ".env")
+    finally:
+        opener.close()
+    assert len(opener._cache) == 0
+

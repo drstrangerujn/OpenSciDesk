@@ -3279,6 +3279,65 @@ class Store:
     ) -> dict[str, Any]:
         return self._completion_deliveries.bind_imported_message(**fields)
 
+    def _is_linear_root_branch(self, root_frame_id: str, branch_id: str) -> bool:
+        """True only when ``branch_id`` is an unforked, unreverted linear root branch.
+
+        Guarantees that SQL pagination over ``messages`` for ``branch_id`` returns
+        the exact same visible rows as ``project_branch_records``.
+        """
+        if not root_frame_id or branch_id != root_frame_id:
+            return False
+        with self._lock:
+            branches = self._conn.execute(
+                "SELECT branch_id, parent_branch_id, base_checkpoint_id, head_checkpoint_id "
+                "FROM session_branches WHERE root_frame_id=?",
+                (root_frame_id,),
+            ).fetchall()
+            if not branches:
+                return True
+            if len(branches) != 1:
+                return False
+            br = branches[0]
+            if (
+                br["branch_id"] != branch_id
+                or br["parent_branch_id"] is not None
+                or br["base_checkpoint_id"] is not None
+            ):
+                return False
+            head_id = br["head_checkpoint_id"]
+            if not head_id:
+                return True
+            summary = self._conn.execute(
+                "SELECT "
+                "SUM(CASE WHEN c.checkpoint_id=? THEN 1 ELSE 0 END) AS has_head, "
+                "SUM(CASE WHEN c.parent_checkpoint_id IS NULL THEN 1 ELSE 0 END) AS roots, "
+                "SUM(CASE WHEN c.branch_id != ? "
+                "OR c.metadata LIKE '%history_projection%' "
+                "OR c.metadata LIKE '%reverted_to%' "
+                "OR c.message_cursor IS NULL OR c.message_cursor < 0 "
+                "OR (c.parent_checkpoint_id IS NOT NULL AND ("
+                "    p.checkpoint_id IS NULL "
+                "    OR c.parent_checkpoint_id = c.checkpoint_id "
+                "    OR p.rowid >= c.rowid "
+                "    OR p.message_cursor IS NULL "
+                "    OR p.message_cursor > c.message_cursor"
+                ")) THEN 1 ELSE 0 END) AS bad "
+                "FROM session_checkpoints c "
+                "LEFT JOIN session_checkpoints p "
+                "  ON p.checkpoint_id = c.parent_checkpoint_id "
+                " AND p.root_frame_id = c.root_frame_id "
+                "WHERE c.root_frame_id=?",
+                (head_id, branch_id, root_frame_id),
+            ).fetchone()
+            if (
+                summary is None
+                or (summary["has_head"] or 0) != 1
+                or (summary["roots"] or 0) != 1
+                or (summary["bad"] or 0) != 0
+            ):
+                return False
+        return True
+
     def get_message_preview(
         self,
         root_frame_id: str,
@@ -3286,6 +3345,29 @@ class Store:
         *,
         branch_id: str | None = None,
     ) -> dict[str, Any] | None:
+        effective_branch = branch_id or self.active_session_branch(root_frame_id)
+        if self._is_linear_root_branch(root_frame_id, effective_branch):
+            with self._lock:
+                row = self._conn.execute(
+                    "SELECT message_id, root_frame_id, branch_id, seq, role, "
+                    "content, metadata, created_at "
+                    "FROM messages "
+                    "WHERE root_frame_id=? AND branch_id=? AND message_id=? LIMIT 1",
+                    (root_frame_id, effective_branch, message_id),
+                ).fetchone()
+            if row is None:
+                return None
+            validated = self._completion_deliveries.validate_message_projection(
+                root_frame_id, [dict(row)]
+            )
+            if not validated:
+                return None
+            msg = validated[0]
+            return {
+                "message_id": msg["message_id"],
+                "content": msg["content"],
+                "created_at": msg["created_at"],
+            }
         visible = self.list_branch_message_boundaries(
             root_frame_id,
             branch_id=branch_id,
@@ -3330,12 +3412,16 @@ class Store:
         branch_id: str | None = None,
         start: int = 0,
         limit: int | None = 300,
+        before_seq: int | None = None,
+        newest_first: bool = False,
     ) -> list[dict]:
         messages = self._frames.list_message_boundaries(
             root_frame_id,
             branch_id=branch_id,
             start=start,
             limit=limit,
+            before_seq=before_seq,
+            newest_first=newest_first,
         )
         return self._completion_deliveries.validate_message_projection(
             root_frame_id,
@@ -3355,11 +3441,22 @@ class Store:
     ) -> list[dict]:
         """Project one branch's visible conversation without deleting rows."""
 
+        effective_branch = branch_id or self.active_session_branch(root_frame_id)
         reader = self.list_message_boundaries if boundaries else self.list_messages
+        if self._is_linear_root_branch(root_frame_id, effective_branch):
+            reverse = bool(newest_first or before_seq is not None)
+            return reader(
+                root_frame_id,
+                branch_id=effective_branch,
+                start=0 if reverse else max(0, int(start)),
+                limit=None if limit is None else max(0, int(limit)),
+                before_seq=before_seq,
+                newest_first=reverse,
+            )
         projected = project_branch_records(
             self,
             root_frame_id,
-            branch_id or self.active_session_branch(root_frame_id),
+            effective_branch,
             list_local=lambda selected: reader(
                 root_frame_id,
                 branch_id=selected,

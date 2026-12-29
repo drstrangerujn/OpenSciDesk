@@ -287,6 +287,41 @@ def search_pubmed(
     return records[:requested]
 
 
+def fetch_pubmed_by_pmids(
+    pmids: list[str] | tuple[str, ...],
+    transport: Transport | None = None,
+    *,
+    timeout: float = _DEFAULT_TIMEOUT,
+) -> dict[str, dict[str, Any]]:
+    """Batch-fetch normalized PubMed records for numeric PMIDs (up to 100/call)."""
+
+    clean: list[str] = []
+    seen: set[str] = set()
+    for raw in pmids:
+        val = str(raw or "").strip()
+        if val.isdigit() and val not in seen:
+            seen.add(val)
+            clean.append(val)
+    if not clean:
+        return {}
+    found: dict[str, dict[str, Any]] = {}
+    for offset in range(0, len(clean), 100):
+        chunk = clean[offset : offset + 100]
+        fetch_url = f"{_EUTILS}/efetch.fcgi?" + _with_key(
+            {"db": "pubmed", "id": ",".join(chunk), "retmode": "xml", "rettype": "abstract"}
+        )
+        response = _ncbi_request(fetch_url, transport=transport, timeout=timeout)
+        try:
+            root = ET.fromstring(response.text)
+        except ET.ParseError as exc:
+            raise ConnectorError("PubMed returned invalid XML") from exc
+        for article in root.findall(".//PubmedArticle"):
+            record = _normalize(article)
+            if record is not None and record.get("pmid"):
+                found[str(record["pmid"])] = record
+    return found
+
+
 def _resolve_pmcid(identifier: str, transport: Transport | None, timeout: float) -> str:
     value = str(identifier or "").strip()
     if value.upper().startswith("PMC"):

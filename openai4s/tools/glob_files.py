@@ -66,32 +66,37 @@ class GlobFilesTool(Tool):
         scanned = 0
         scan_truncated = False
         deadline = time.monotonic() + MAX_SCAN_SECONDS
-        for path in base.glob(pattern):
-            # The walk still descends into an excluded subtree, so its entries
-            # spend the seconds budget even though they are not counted.
-            if excluded is not None and excluded(path):
-                if time.monotonic() > deadline:
+        try:
+            for path in base.glob(pattern):
+                # The walk still descends into an excluded subtree, so its entries
+                # spend the seconds budget even though they are not counted.
+                if excluded is not None and excluded(path):
+                    if time.monotonic() > deadline:
+                        scan_truncated = True
+                        break
+                    continue
+                scanned += 1
+                # Seconds as well as entries: see `MAX_SCAN_SECONDS`.
+                if scanned > MAX_SCAN_ENTRIES or time.monotonic() > deadline:
+                    # Walking the tree is unbounded work, not merely unbounded
+                    # memory; stopping silently would make a partial answer look
+                    # exhaustive, so the receipt below says the walk was cut.
                     scan_truncated = True
                     break
-                continue
-            scanned += 1
-            # Seconds as well as entries: see `MAX_SCAN_SECONDS`.
-            if scanned > MAX_SCAN_ENTRIES or time.monotonic() > deadline:
-                # Walking the tree is unbounded work, not merely unbounded
-                # memory; stopping silently would make a partial answer look
-                # exhaustive, so the receipt below says the walk was cut.
-                scan_truncated = True
-                break
-            if not path.is_file():
-                continue
-            try:
-                with open_candidate(path) as opened:
-                    relative = opened.relative
-            except (FileNotFoundError, OSError, UnsafeWorkspaceCandidate):
-                continue
-            except ValueError as error:
-                return {"error": f"glob: {error}"}
-            matches.offer(relative)
+                if not path.is_file():
+                    continue
+                try:
+                    with open_candidate(path) as opened:
+                        relative = opened.relative
+                except (FileNotFoundError, OSError, UnsafeWorkspaceCandidate):
+                    continue
+                except ValueError as error:
+                    return {"error": f"glob: {error}"}
+                matches.offer(relative)
+        finally:
+            close_opener = getattr(open_candidate, "close", None)
+            if callable(close_opener):
+                close_opener()
         # `count` used to be the PRE-slice total beside a sliced list, with no
         # `truncated` key: a 5000-file glob answered `count: 5000` next to 1000
         # entries, and the UI printed "5000 items" over 1000 rows. It also

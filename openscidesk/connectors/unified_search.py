@@ -26,7 +26,7 @@ from .extended_catalog import (
     search_extended,
 )
 from .state import ConnectorPreferences
-from .pubmed_pmc import fetch_pmc_fulltext_sections, search_pubmed
+from .pubmed_pmc import fetch_pmc_fulltext_sections, fetch_pubmed_by_pmids, search_pubmed
 from .scholarly_extra import search_biorxiv, search_semanticscholar
 
 __all__ = [
@@ -476,8 +476,48 @@ class UnifiedScienceConnector:
             self._cache.set(cache_key, result, ttl_s=86400.0)
         return result
 
+    def prefetch_pmids(self, pmids: list[str] | tuple[str, ...]) -> int:
+        """Batch-fetch uncached numeric PMIDs and seed the per-PMID citation cache.
+
+        Any PMID omitted from the batch response is left uncached so the single
+        lookup path decides whether it is genuinely absent or transiently missed.
+        """
+        if self._cache is None:
+            return 0
+        uncached: list[str] = []
+        seen: set[str] = set()
+        for raw in pmids:
+            ident = str(raw or "").strip()
+            if not ident.isdigit() or ident in seen:
+                continue
+            seen.add(ident)
+            cache_key = make_cache_key("verify_citation", "pmid", ident)
+            if self._cache.get(cache_key) is None:
+                uncached.append(ident)
+        if len(uncached) < 2:
+            return 0
+        fetched = fetch_pubmed_by_pmids(
+            uncached, transport=self._transport, timeout=self._timeout
+        )
+        seeded = 0
+        for ident, record in fetched.items():
+            cache_key = make_cache_key("verify_citation", "pmid", ident)
+            result = dict(record)
+            result.update(
+                {"exists": True, "verified": True, "id_type": "pmid", "value": ident}
+            )
+            self._cache.set(cache_key, result, ttl_s=86400.0)
+            seeded += 1
+        return seeded
+
 
 def verify_citation(id_type: str, value: str, **kwargs: Any) -> dict[str, Any]:
     """Module-level convenience wrapper for deterministic gates."""
 
     return UnifiedScienceConnector(**kwargs).verify_citation(id_type, value)
+
+
+def prefetch_pmids(pmids: list[str] | tuple[str, ...], **kwargs: Any) -> int:
+    """Module-level convenience wrapper to batch-prefetch PMIDs into cache."""
+
+    return UnifiedScienceConnector(**kwargs).prefetch_pmids(pmids)

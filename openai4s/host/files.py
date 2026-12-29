@@ -21,7 +21,8 @@ import secrets
 import stat
 import time
 import unicodedata
-from collections import deque
+import weakref
+from collections import OrderedDict, deque
 from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -1381,6 +1382,180 @@ class BoundedSelection:
         return counters
 
 
+_PINNED_DIR_CACHE_MAX = 32
+
+
+def _close_pinned_dir_cache(cache: OrderedDict[tuple[str, ...], tuple[int, str]]) -> None:
+    while cache:
+        _, (fd, _) = cache.popitem(last=False)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+class _PinnedReadOpener:
+    """Operation-scoped verified reader that reuses pinned no-follow parent fds.
+
+    Each parent directory is validated once via ``_validated_parts`` and opened
+    with ``O_DIRECTORY | O_NOFOLLOW`` from the verified workspace root, then
+    reused from a bounded LRU cache. Regular non-symlink leaves open directly
+    against the pinned ``dir_fd`` with ``O_NOFOLLOW`` and full ``fstat``/nlink/
+    secret-identity checks; symlinks or unusual errors fall back to the full
+    ``_secure_parent`` path so hostile trees produce identical errors.
+    """
+
+    def __init__(
+        self,
+        service: "WorkspaceFileService",
+        workspace: Path,
+        aliases: _SecretAliasSnapshot,
+    ) -> None:
+        self._service = service
+        self._workspace = workspace
+        self._workspace_str = str(workspace)
+        self._workspace_prefix = (
+            self._workspace_str
+            if self._workspace_str.endswith(os.sep)
+            else self._workspace_str + os.sep
+        )
+        self._aliases = aliases
+        self._cache: OrderedDict[tuple[str, ...], tuple[int, str]] = OrderedDict()
+        self._finalizer = weakref.finalize(self, _close_pinned_dir_cache, self._cache)
+
+    def close(self) -> None:
+        self._finalizer()
+
+    def __enter__(self) -> "_PinnedReadOpener":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def _fast_parts(self, relative: str | Path) -> tuple[str, ...] | None:
+        raw = os.fspath(relative)
+        if not isinstance(raw, str) or not raw:
+            return None
+        if os.altsep and os.altsep in raw:
+            return None
+        if raw.startswith(self._workspace_prefix):
+            rel = raw[len(self._workspace_prefix) :]
+        elif not os.path.isabs(raw):
+            rel = raw
+        else:
+            return None
+        if not rel:
+            return ()
+        parts: list[str] = []
+        for seg in rel.split(os.sep):
+            if not seg or seg == ".":
+                continue
+            if seg == "..":
+                return None
+            parts.append(seg)
+        return tuple(parts)
+
+    def _slow_open(self, relative: str | Path) -> VerifiedWorkspaceFile:
+        with self._service._secure_parent(
+            relative,
+            aliases=self._aliases,
+            predicate=is_secret_path,
+            create_parents=False,
+        ) as parent:
+            return parent.open_verified_read()
+
+    def _pin_parent(self, parent_parts: tuple[str, ...]) -> tuple[int, str]:
+        cached = self._cache.get(parent_parts)
+        if cached is not None:
+            self._cache.move_to_end(parent_parts)
+            return cached
+        parent_target = (
+            self._workspace.joinpath(*parent_parts) if parent_parts else self._workspace
+        )
+        self._service._validated_parts(
+            parent_target,
+            aliases=self._aliases,
+            predicate=is_secret_path,
+            allow_root=True,
+        )
+        dir_fd = self._service._open_directory_descriptor(
+            parent_parts, aliases=self._aliases, create=False
+        )
+        try:
+            resolved_parent = parent_target.resolve()
+            rel_parent = resolved_parent.relative_to(self._workspace)
+            parent_rel = "" if rel_parent == Path(".") else str(rel_parent)
+        except Exception:
+            os.close(dir_fd)
+            raise
+        if len(self._cache) >= _PINNED_DIR_CACHE_MAX:
+            _, (evicted_fd, _) = self._cache.popitem(last=False)
+            try:
+                os.close(evicted_fd)
+            except OSError:
+                pass
+        entry = (dir_fd, parent_rel)
+        self._cache[parent_parts] = entry
+        return entry
+
+    def __call__(self, relative: str | Path) -> VerifiedWorkspaceFile:
+        parts = self._fast_parts(relative)
+        if parts is None:
+            return self._slow_open(relative)
+        if not parts:
+            raise ValueError("workspace file path must name a file")
+        parent_parts = parts[:-1]
+        leaf = parts[-1]
+        lexical = os.path.join(*parts)
+        if is_secret_path(lexical):
+            raise UnsafeWorkspaceCandidate(
+                "access to secret files (.env / keys / credential directories) "
+                f"is blocked: {relative}"
+            )
+        dir_fd, parent_rel = self._pin_parent(parent_parts)
+        resolved_inside = os.path.join(parent_rel, leaf) if parent_rel else leaf
+        if resolved_inside != lexical and is_secret_path(resolved_inside):
+            raise UnsafeWorkspaceCandidate(
+                "access to secret files (.env / keys / credential directories) "
+                f"is blocked: {relative}"
+            )
+        try:
+            descriptor = os.open(leaf, _secure_open_flags(), dir_fd=dir_fd)
+        except FileNotFoundError:
+            raise FileNotFoundError(f"no such file: {lexical}") from None
+        except OSError as error:
+            if error.errno in (errno.ELOOP, errno.EMLINK, errno.ENOTDIR):
+                # Symlink or non-directory leaf: delegate to the full slow path
+                # so out-of-workspace symlinks and secret symlinks preserve
+                # exact exception types and error messages.
+                return self._slow_open(relative)
+            raise
+        try:
+            metadata = os.fstat(descriptor)
+            if not stat.S_ISREG(metadata.st_mode):
+                raise UnsafeWorkspaceCandidate(
+                    f"workspace path is not a regular file: {lexical}"
+                )
+            if self._aliases.contains_exact_identity(metadata):
+                raise UnsafeWorkspaceCandidate(
+                    "access to secret files (.env / keys / credential directories) "
+                    f"is blocked: {lexical}"
+                )
+            if int(metadata.st_nlink) > 1:
+                raise UnsafeWorkspaceCandidate(
+                    "access to multiply-linked regular files is blocked: "
+                    f"{lexical}"
+                )
+            return VerifiedWorkspaceFile(
+                descriptor,
+                relative=lexical,
+                metadata=metadata,
+            )
+        except BaseException:
+            os.close(descriptor)
+            raise
+
+
 class WorkspaceFileService:
     """Execute file tools inside the workspace for the current frame.
 
@@ -1630,6 +1805,8 @@ class WorkspaceFileService:
 
         workspace = self.workspace()
         aliases = _SecretAliasSnapshot(workspace)
+        if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"):
+            return _PinnedReadOpener(self, workspace, aliases)
 
         def open_file(relative: str | Path) -> VerifiedWorkspaceFile:
             with self._secure_parent(

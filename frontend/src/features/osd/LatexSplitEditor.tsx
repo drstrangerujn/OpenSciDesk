@@ -54,8 +54,19 @@ function loadKatex(): Promise<KatexModule | null> {
   return katexLoading;
 }
 
-const TEX_CACHE_LIMIT = 256;
+const TEX_CACHE_LIMIT = 4096;
+const TEX_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 const texCache = new Map<string, string>();
+let texCacheBytes = 0;
+const macroSigCache = new WeakMap<object, string>();
+
+function macroSignature(macros: Readonly<Record<string, string>>): string {
+  const cached = macroSigCache.get(macros);
+  if (cached !== undefined) return cached;
+  const sig = JSON.stringify(macros);
+  macroSigCache.set(macros, sig);
+  return sig;
+}
 
 /** Bounded cache keyed by block identity/content and the active macro table. */
 function renderTexCached(
@@ -65,7 +76,7 @@ function renderTexCached(
   content: string,
   macros: Readonly<Record<string, string>>,
 ): string {
-  const cacheKey = `${display ? 1 : 0}|${blockHash}|${content}|${JSON.stringify(macros)}|${tex}`;
+  const cacheKey = `${display ? 1 : 0}|${blockHash}|${content}|${macroSignature(macros)}|${tex}`;
   const cached = texCache.get(cacheKey);
   if (cached !== undefined) {
     texCache.delete(cacheKey);
@@ -89,10 +100,13 @@ function renderTexCached(
     }).replace(/ xmlns="[^"]+"/g, "");
     if (html) {
       texCache.set(cacheKey, html);
-      while (texCache.size > TEX_CACHE_LIMIT) {
-        const oldest = texCache.keys().next().value;
-        if (oldest === undefined) break;
-        texCache.delete(oldest);
+      texCacheBytes += html.length * 2;
+      while (texCache.size > TEX_CACHE_LIMIT || texCacheBytes > TEX_CACHE_MAX_BYTES) {
+        const oldestKey = texCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        const evicted = texCache.get(oldestKey);
+        texCache.delete(oldestKey);
+        if (evicted !== undefined) texCacheBytes = Math.max(0, texCacheBytes - evicted.length * 2);
       }
     }
     return html;

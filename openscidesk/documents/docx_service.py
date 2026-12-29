@@ -2,16 +2,26 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from html import escape
 from pathlib import Path
-from zipfile import BadZipFile, ZipFile
+from zipfile import BadZipFile
 
 from . import zotero_docx_core as core
 from .text_match import TextMatcher
 
 _DOCUMENT = "word/document.xml"
+_CACHE_MAX_ENTRIES = 16
+_CACHE_MAX_BYTES = 16 * 1024 * 1024
+_CACHE_LOCK = threading.Lock()
+# sha256 -> (inspect_json_str, preview_html_str, size_bytes)
+_INSPECT_CACHE: OrderedDict[str, tuple[str, str, int]] = OrderedDict()
+_INSPECT_CACHE_BYTES = 0
 
 
 @dataclass
@@ -34,9 +44,7 @@ class _Piece:
 
 def _read(path: Path):
     try:
-        report = core.precheck(path, allow_no_zotero=True)
-        with ZipFile(path) as archive:
-            root = core._from_xml(archive.read(_DOCUMENT))
+        report, root = core._precheck_with_doc(path, allow_no_zotero=True)
     except (BadZipFile, core.etree.ParseError) as exc:
         raise core.Refused("The file is not a valid Word document.") from exc
     return report, root, core.Q(report["ns"])
@@ -126,14 +134,7 @@ def _inspect(path: Path) -> tuple[dict, list[list[_Piece]]]:
     return {**report, "paragraphs": paragraphs}, pieces
 
 
-def inspect_docx(path: Path) -> dict:
-    """Return zero-based paragraphs and citation spans in their visible text."""
-    return _inspect(path)[0]
-
-
-def render_docx_preview_html(path: Path) -> str:
-    """Render safe semantic HTML with the same paragraph indices as inspection."""
-    result, paragraphs = _inspect(path)
+def _render_html_from_inspect(result: dict, paragraphs: list[list[_Piece]]) -> str:
     html = ["<article>"]
     for row, parts in zip(result["paragraphs"], paragraphs):
         heading = re.fullmatch(r"heading\s*([1-6])", row["style"], re.IGNORECASE)
@@ -147,6 +148,60 @@ def render_docx_preview_html(path: Path) -> str:
         html.append(f"</{tag}>")
     html.append("</article>")
     return "".join(html)
+
+
+def _file_sha256(path: Path) -> str | None:
+    try:
+        h = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def _cached_inspect_and_html(path: Path) -> tuple[dict, str]:
+    global _INSPECT_CACHE_BYTES
+    digest = _file_sha256(path)
+    if digest is not None:
+        with _CACHE_LOCK:
+            hit = _INSPECT_CACHE.get(digest)
+            if hit is not None:
+                _INSPECT_CACHE.move_to_end(digest)
+                inspect_json, preview_html, _ = hit
+                parsed = json.loads(inspect_json)
+                parsed["path"] = str(path)
+                return parsed, preview_html
+    result, pieces = _inspect(path)
+    preview_html = _render_html_from_inspect(result, pieces)
+    if digest is not None:
+        inspect_json = json.dumps(result, ensure_ascii=False)
+        entry_bytes = len(inspect_json.encode("utf-8")) + len(preview_html.encode("utf-8"))
+        if entry_bytes <= _CACHE_MAX_BYTES:
+            with _CACHE_LOCK:
+                old = _INSPECT_CACHE.pop(digest, None)
+                if old is not None:
+                    _INSPECT_CACHE_BYTES -= old[2]
+                _INSPECT_CACHE[digest] = (inspect_json, preview_html, entry_bytes)
+                _INSPECT_CACHE_BYTES += entry_bytes
+                while (
+                    len(_INSPECT_CACHE) > _CACHE_MAX_ENTRIES
+                    or _INSPECT_CACHE_BYTES > _CACHE_MAX_BYTES
+                ):
+                    _, evicted = _INSPECT_CACHE.popitem(last=False)
+                    _INSPECT_CACHE_BYTES = max(0, _INSPECT_CACHE_BYTES - evicted[2])
+    return result, preview_html
+
+
+def inspect_docx(path: Path) -> dict:
+    """Return zero-based paragraphs and citation spans in their visible text."""
+    return _cached_inspect_and_html(path)[0]
+
+
+def render_docx_preview_html(path: Path) -> str:
+    """Render safe semantic HTML with the same paragraph indices as inspection."""
+    return _cached_inspect_and_html(path)[1]
 
 
 def _redistribute(old: list[str], new: str) -> list[str]:

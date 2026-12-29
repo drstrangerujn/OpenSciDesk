@@ -20005,14 +20005,18 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                     (q.get("newest_first") or ["0"])[0] in ("1", "true", "yes")
                 )
                 effective_branch = branch_id or store.active_session_branch(fid)
+                fetch_limit = (limit + 1) if newest_first else limit
                 msgs = store.list_branch_message_boundaries(
                     fid,
                     branch_id=effective_branch,
                     start=start,
-                    limit=limit,
+                    limit=fetch_limit,
                     before_seq=before_seq,
                     newest_first=newest_first,
                 )
+                has_earlier = bool(newest_first and len(msgs) > limit)
+                if has_earlier:
+                    msgs = msgs[:limit]
                 page_ids = {
                     str(mm.get("message_id"))
                     for mm in msgs
@@ -20077,21 +20081,11 @@ def make_handler(cfg: Config, hub: WSHub, runner: SessionRunner):
                 payload = {"messages": projected_msgs}
                 if newest_first:
                     # The cursor for the *next* (older) page, and whether one
-                    # exists. Reported rather than inferred from a short page:
-                    # a page can be short because the branch projection hid
-                    # rows, which a client cannot tell from the end of history.
+                    # exists. Derived directly from the ``limit + 1`` fetch
+                    # above so we avoid a second full branch walk.
                     oldest = min((int(mm.get("seq") or 0) for mm in msgs), default=None)
                     payload["next_before_seq"] = oldest
-                    payload["has_earlier"] = bool(
-                        oldest is not None
-                        and store.list_branch_message_boundaries(
-                            fid,
-                            branch_id=(branch_id or store.active_session_branch(fid)),
-                            before_seq=oldest,
-                            newest_first=True,
-                            limit=1,
-                        )
-                    )
+                    payload["has_earlier"] = bool(oldest is not None and has_earlier)
                 self._json(payload)
                 return
             m = re.fullmatch(r"/frames/([^/]+)/review-settings", sub)

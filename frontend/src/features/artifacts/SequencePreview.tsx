@@ -10,26 +10,62 @@ const PROTEIN_MASS: Record<string, number> = {
 };
 const DNA_MASS: Record<string, number> = { A: 313.21, T: 304.20, G: 329.21, C: 289.18 };
 const RNA_MASS: Record<string, number> = { A: 329.21, U: 306.17, G: 345.21, C: 305.18 };
-const COMPLEMENT: Record<string, string> = { A: "T", T: "A", C: "G", G: "C" };
 
 export function longestOpenReadingFrames(dna: string) {
-  const reverse = Array.from(dna).reverse().map((base) => COMPLEMENT[base] || "N").join("");
-  return [dna, reverse].flatMap((sequence, strand) => [0, 1, 2].map((frame) => {
-    let longest = 0, start = -1, result: { start: number; end: number } | undefined;
-    for (let i = frame; i <= sequence.length - 3; i += 3) {
-      const codon = sequence.slice(i, i + 3);
-      if (!/^[ACGT]{3}$/.test(codon)) { start = -1; continue; }
-      if (codon === "ATG" && start < 0) start = i;
-      if (codon === "TAA" || codon === "TAG" || codon === "TGA") {
+  const len = dna.length;
+  // Code values: A=65, C=67, G=71, T=84. Scan forward and reverse complement
+  // without allocating intermediate codon substrings or running regexes per base.
+  const scan = (reverseStrand: boolean, frame: number) => {
+    let longest = 0;
+    let start = -1;
+    let result: { start: number; end: number } | undefined;
+    for (let i = frame; i <= len - 3; i += 3) {
+      let c0: number, c1: number, c2: number;
+      if (!reverseStrand) {
+        c0 = dna.charCodeAt(i);
+        c1 = dna.charCodeAt(i + 1);
+        c2 = dna.charCodeAt(i + 2);
+      } else {
+        const r0 = dna.charCodeAt(len - 1 - i);
+        const r1 = dna.charCodeAt(len - 2 - i);
+        const r2 = dna.charCodeAt(len - 3 - i);
+        c0 = r0 === 65 ? 84 : r0 === 84 ? 65 : r0 === 67 ? 71 : r0 === 71 ? 67 : 78;
+        c1 = r1 === 65 ? 84 : r1 === 84 ? 65 : r1 === 67 ? 71 : r1 === 71 ? 67 : 78;
+        c2 = r2 === 65 ? 84 : r2 === 84 ? 65 : r2 === 67 ? 71 : r2 === 71 ? 67 : 78;
+      }
+      if (
+        (c0 !== 65 && c0 !== 67 && c0 !== 71 && c0 !== 84) ||
+        (c1 !== 65 && c1 !== 67 && c1 !== 71 && c1 !== 84) ||
+        (c2 !== 65 && c2 !== 67 && c2 !== 71 && c2 !== 84)
+      ) {
+        start = -1;
+        continue;
+      }
+      if (c0 === 65 && c1 === 84 && c2 === 71 && start < 0) start = i; // ATG
+      if (
+        c0 === 84 &&
+        ((c1 === 65 && (c2 === 65 || c2 === 71)) || (c1 === 71 && c2 === 65))
+      ) {
+        // TAA | TAG | TGA
         if (start >= 0 && (i - start) / 3 > longest) {
           longest = (i - start) / 3;
-          result = strand ? { start: dna.length - i - 2, end: dna.length - start } : { start: start + 1, end: i + 3 };
+          result = reverseStrand
+            ? { start: len - i - 2, end: len - start }
+            : { start: start + 1, end: i + 3 };
         }
         start = -1;
       }
     }
-    return { frame: (strand ? "-" : "+") + (frame + 1), longest, ...result };
-  }));
+    return { frame: (reverseStrand ? "-" : "+") + (frame + 1), longest, ...result };
+  };
+  return [
+    scan(false, 0),
+    scan(false, 1),
+    scan(false, 2),
+    scan(true, 0),
+    scan(true, 1),
+    scan(true, 2),
+  ];
 }
 
 function residueColor(residue: string, mode: "Clustal" | "Taylor", nucleotide: boolean): string | undefined {
@@ -44,22 +80,32 @@ function residueColor(residue: string, mode: "Clustal" | "Taylor", nucleotide: b
 }
 
 function SequenceProperties({ sequence, alphabet }: { sequence: string; alphabet: string }) {
-  const cleaned = sequence.toUpperCase().replace(/[^A-Z]/g, "");
-  const isNuc = /dna|rna|nucle/i.test(alphabet);
-  const isRna = isNuc && /U/.test(cleaned) && !/T/.test(cleaned);
-  const isDna = isNuc && !/U/.test(cleaned) && /[ACGT]/.test(cleaned);
-  const mass = isNuc ? isRna ? RNA_MASS : DNA_MASS : PROTEIN_MASS;
-  let molecularWeight = isNuc ? -61.96 : 18.02;
-  let known = 0, gc = 0;
-  for (const base of cleaned) {
-    if (mass[base] !== undefined) { molecularWeight += mass[base]!; known++; }
-    if (base === "G" || base === "C") gc++;
-  }
-  const orfs = useMemo(() => isDna ? longestOpenReadingFrames(cleaned) : [], [cleaned, isDna]);
+  const stats = useMemo(() => {
+    const cleaned = sequence.toUpperCase().replace(/[^A-Z]/g, "");
+    const isNuc = /dna|rna|nucle/i.test(alphabet);
+    const isRna = isNuc && /U/.test(cleaned) && !/T/.test(cleaned);
+    const isDna = isNuc && !/U/.test(cleaned) && /[ACGT]/.test(cleaned);
+    const mass = isNuc ? (isRna ? RNA_MASS : DNA_MASS) : PROTEIN_MASS;
+    let molecularWeight = isNuc ? -61.96 : 18.02;
+    let known = 0;
+    let gc = 0;
+    for (let i = 0; i < cleaned.length; i++) {
+      const base = cleaned[i]!;
+      const m = mass[base];
+      if (m !== undefined) {
+        molecularWeight += m;
+        known++;
+      }
+      if (base === "G" || base === "C") gc++;
+    }
+    const orfs = isDna ? longestOpenReadingFrames(cleaned) : [];
+    return { length: cleaned.length, isNuc, known, gc, molecularWeight, orfs };
+  }, [sequence, alphabet]);
+  const { length, isNuc, known, gc, molecularWeight, orfs } = stats;
   return <>
-    <p>长度 {cleaned.length.toLocaleString()} {isNuc ? "nt" : "aa"}
+    <p>长度 {length.toLocaleString()} {isNuc ? "nt" : "aa"}
       {isNuc && ` · GC ${known ? (100 * gc / known).toFixed(1) + "%" : "—"}（${known} 个明确碱基）`}
-      {known === cleaned.length && known > 0
+      {known === length && known > 0
         ? ` · 估算 MW ${molecularWeight.toFixed(1)} Da（${isNuc ? "单链、无修饰" : "无修饰"}）`
         : " · 含不确定残基，分子量未估算"}</p>
     {!!orfs.length && <details>

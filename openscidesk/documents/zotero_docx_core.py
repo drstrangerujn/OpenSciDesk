@@ -30,6 +30,7 @@
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import os
 import posixpath
@@ -240,10 +241,11 @@ def _refuse_oversized(zf):
                       % (total >> 20, MAX_UNPACKED_BYTES >> 20))
 
 
-def precheck(path, *, allow_no_zotero=False):
-    """体检。返回一份报告，任何一项不满足直接 Refused。"""
+def _precheck_with_doc(path, *, allow_no_zotero=False):
+    """体检并返回已解析的 word/document.xml 根节点，避免调用方重复解析。"""
     rep = {'path': str(path), 'parts': [], 'fields': 0, 'bibl': 0, 'ns': None,
            'storage_mode': None, 'style': None, 'has_revisions': False}
+    doc_root = None
     with zipfile.ZipFile(path) as zf:
         _refuse_oversized(zf)
         names = zf.namelist()
@@ -277,22 +279,25 @@ def precheck(path, *, allow_no_zotero=False):
         story = [n for n in names if STORY_PARTS.match(n)]
         if 'word/document.xml' not in story:
             raise Refused('包里找不到 word/document.xml，这不像一个 docx。')
-        # 命名空间必须最先确认。放在后面的话，strict 文档会因为找不到任何
-        # transitional 元素而被当成「0 个域」，看起来像安全文件。
-        rep['ns'] = _detect_ns(
-            _from_xml(zf.read('word/document.xml')), allow_strict=allow_no_zotero
-        )
+        # Parse each story part once and reuse the parsed ElementTree across all
+        # checks (namespace, altChunk, fields, revisions, and Zotero bookmarks).
+        parsed_story = {}
+        doc_root = _from_xml(zf.read('word/document.xml'))
+        parsed_story['word/document.xml'] = doc_root
+        rep['ns'] = _detect_ns(doc_root, allow_strict=allow_no_zotero)
 
-        # altChunk 必须查元素，不能查文件名。真实的 <w:altChunk r:id="rId9"/>
-        # 关联的 part 可以叫任意名字（Word 常用 afchunk.htm），查文件名等于没查。
         q0 = Q(rep['ns'])
-        for name in [n for n in names if STORY_PARTS.match(n)]:
-            if _from_xml(zf.read(name)).find('.//' + q0('altChunk')) is not None:
+        for name in story:
+            root = parsed_story.get(name)
+            if root is None:
+                root = _from_xml(zf.read(name))
+                parsed_story[name] = root
+            if root.find('.//' + q0('altChunk')) is not None:
                 raise Refused('%s 里含 altChunk（嵌入了其它格式的内容），'
                               '本工具扫不到那部分，拒绝处理。' % name)
 
         for name in story:
-            root = _from_xml(zf.read(name))
+            root = parsed_story[name]
             ns = _detect_ns(root, allow_strict=allow_no_zotero)
             if rep['ns'] and rep['ns'] != ns:
                 raise Refused('同一文档里出现两种命名空间，拒绝处理。')
@@ -305,11 +310,11 @@ def precheck(path, *, allow_no_zotero=False):
             rep['parts'].append(name)
 
         # Bookmark 模式的另一个特征：书签名带 ZOTERO_ / CSL_ 前缀
+        q_final = Q(rep['ns'])
         for name in story:
-            root = _from_xml(zf.read(name))
-            q = Q(rep['ns'])
-            for bm in root.iter(q('bookmarkStart')):
-                bn = bm.get(q('name')) or ''
+            root = parsed_story[name]
+            for bm in root.iter(q_final('bookmarkStart')):
+                bn = bm.get(q_final('name')) or ''
                 if bn.startswith(('ZOTERO_', 'CSL_')):
                     raise Refused('检测到 Zotero 书签 %s，说明引用存成了 Bookmark 模式，拒绝处理。' % bn)
 
@@ -318,6 +323,12 @@ def precheck(path, *, allow_no_zotero=False):
     if rep['fields'] == 0 and not allow_no_zotero:
         raise Refused('没有发现任何 Zotero 引用域。可能这份文档本来就没有引用，'
                       '也可能引用用了本工具不认识的形式。为免误判成安全，拒绝处理。')
+    return rep, doc_root
+
+
+def precheck(path, *, allow_no_zotero=False):
+    """体检。返回一份报告，任何一项不满足直接 Refused。"""
+    rep, _ = _precheck_with_doc(path, allow_no_zotero=allow_no_zotero)
     return rep
 
 
@@ -449,12 +460,17 @@ class _Segment:
         return 1
 
 
+@functools.lru_cache(maxsize=2048)
+def _canonical_rpr(raw_bytes: bytes) -> str:
+    return etree.canonicalize(raw_bytes, rewrite_prefixes=True)
+
+
 def _rpr_key(run, q):
     """run 的格式指纹。格式不同的 run 不能合并，否则改完格式会串。"""
     rpr = run.find(q('rPr'))
     if rpr is None:
-        return b''
-    return etree.canonicalize(etree.tostring(rpr), rewrite_prefixes=True)
+        return ''
+    return _canonical_rpr(etree.tostring(rpr))
 
 
 # run 之间夹着的独立标记。文本被搬走会让这些标记框住空区间，

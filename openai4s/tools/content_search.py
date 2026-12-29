@@ -93,67 +93,72 @@ class ContentSearchTool(Tool):
         scanned = 0
         scan_truncated = False
         deadline = time.monotonic() + MAX_SCAN_SECONDS
-        for path in paths:
-            # The walk still descends into an excluded subtree, so its entries
-            # spend the seconds budget even though they are not counted.
-            if excluded is not None and excluded(path):
-                if time.monotonic() > deadline:
-                    scan_truncated = True
-                    break
-                continue
-            scanned += 1
-            # Two budgets, one flag. The entry cap bounds syscalls; this bounds
-            # the seconds they take, which the entry cap cannot -- how long
-            # 100,000 entries need is the filesystem's property, not ours.
-            if scanned > MAX_SCAN_ENTRIES or time.monotonic() > deadline:
-                scan_truncated = True
-                break
-            if not path.is_file():
-                continue
-            try:
-                with open_candidate(path) as opened:
-                    relative = opened.relative
-            except (FileNotFoundError, OSError, UnsafeWorkspaceCandidate):
-                continue
-            except ValueError as error:
-                return {"error": f"grep: {error}"}
-            candidates.offer(relative, path)
         hits: list[dict] = []
         hit_cap = False
         files_searched = 0
         files_truncated = 0
-        for _relative, path in candidates.items():
-            try:
-                opened = open_candidate(path)
-            except (FileNotFoundError, OSError, UnsafeWorkspaceCandidate):
-                continue
-            except ValueError as error:
-                return {"error": f"grep: {error}"}
-            files_searched += 1
-            # Streamed under a byte budget from the same descriptor whose
-            # identity and link count were validated.  Reopening `path` here
-            # would recreate the check/use race this boundary exists to close.
-            reader = BoundedTextReader(opened.handle)
-            try:
-                with opened:
-                    for line_number, line in enumerate(reader.lines(), 1):
-                        if regex.search(line):
-                            hits.append(
-                                {
-                                    "file": opened.relative,
-                                    "line": line_number,
-                                    "text": line[:400],
-                                }
-                            )
-                            if len(hits) >= _MAX_HITS:
-                                hit_cap = True
-                                break
-            except (OSError, UnicodeDecodeError):
-                continue
-            if reader.budget_exhausted:
-                files_truncated += 1
-            if hit_cap:
-                break
+        try:
+            for path in paths:
+                # The walk still descends into an excluded subtree, so its entries
+                # spend the seconds budget even though they are not counted.
+                if excluded is not None and excluded(path):
+                    if time.monotonic() > deadline:
+                        scan_truncated = True
+                        break
+                    continue
+                scanned += 1
+                # Two budgets, one flag. The entry cap bounds syscalls; this bounds
+                # the seconds they take, which the entry cap cannot -- how long
+                # 100,000 entries need is the filesystem's property, not ours.
+                if scanned > MAX_SCAN_ENTRIES or time.monotonic() > deadline:
+                    scan_truncated = True
+                    break
+                if not path.is_file():
+                    continue
+                try:
+                    with open_candidate(path) as opened:
+                        relative = opened.relative
+                except (FileNotFoundError, OSError, UnsafeWorkspaceCandidate):
+                    continue
+                except ValueError as error:
+                    return {"error": f"grep: {error}"}
+                candidates.offer(relative, path)
+            for _relative, path in candidates.items():
+                try:
+                    opened = open_candidate(path)
+                except (FileNotFoundError, OSError, UnsafeWorkspaceCandidate):
+                    continue
+                except ValueError as error:
+                    return {"error": f"grep: {error}"}
+                files_searched += 1
+                # Streamed under a byte budget from the same descriptor whose
+                # identity and link count were validated.  Reopening `path` here
+                # would recreate the check/use race this boundary exists to close.
+                reader = BoundedTextReader(opened.handle)
+                try:
+                    with opened:
+                        for line_number, line in enumerate(reader.lines(), 1):
+                            if regex.search(line):
+                                hits.append(
+                                    {
+                                        "file": opened.relative,
+                                        "line": line_number,
+                                        "text": line[:400],
+                                    }
+                                )
+                                if len(hits) >= _MAX_HITS:
+                                    hit_cap = True
+                                    break
+                except (OSError, UnicodeDecodeError):
+                    continue
+                if reader.budget_exhausted:
+                    files_truncated += 1
+                if hit_cap:
+                    break
+        finally:
+            close_opener = getattr(open_candidate, "close", None)
+            if callable(close_opener):
+                close_opener()
         result = {"pattern": pattern, "count": len(hits), "matches": hits}
         if hit_cap or candidates.dropped or scan_truncated or files_truncated:
             # An unqualified empty-ish result reads as "not in this tree", so a

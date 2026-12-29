@@ -200,7 +200,18 @@ def _check_citations(
             references.setdefault(("pmid", match.group(1)), line_number)
     if not references:
         return
+    used_default = resolver is None
     resolver = resolver if resolver is not None else _default_resolver()
+    if used_default and resolver is not None:
+        pmids = [ident for (kind, ident) in references if kind == "pmid" and ident.isdigit()]
+        if len(pmids) >= 2:
+            try:
+                from openscidesk.connectors import unified_search as _us
+
+                if resolver is _us.verify_citation:
+                    _us.prefetch_pmids(pmids)
+            except Exception:
+                pass
     failed_wait = 0.0
     for (kind, identifier), line_number in references.items():
         started = time.monotonic()
