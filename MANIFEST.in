@@ -17,7 +17,6 @@ recursive-include docs *.md
 # The next extensionless or novel-suffix recipe asset would have gone
 # missing from the sdist with no gate able to notice.
 recursive-include skills *
-recursive-include workflows *.json
 recursive-include openai4s/compute/templates *.tmpl
 recursive-include openai4s/kernel *.R
 recursive-include openai4s/server/webui *.css *.gif *.html *.js *.woff2

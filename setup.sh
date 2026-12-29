@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# OpenAI4S · environment setup (uv)
+# OpenSciDesk · environment setup (uv)
 # Creates the .venv and installs the project + tooling with uv. Optionally also
 # creates the comprehensive Python and R kernel environments. Run this once,
 # then launch the app with ./start.sh.
