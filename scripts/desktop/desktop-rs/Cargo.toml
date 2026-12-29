@@ -1,6 +1,6 @@
 [package]
 name = "openscidesk-desktop"
-version = "0.6.0"
+version = "0.6.1"
 rust-version = "1.89"
 edition = "2021"
 description = "OpenSciDesk cross-platform desktop launcher and WebView shell"

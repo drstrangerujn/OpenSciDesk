@@ -30,11 +30,13 @@ import builtins
 import functools
 import json as _json
 import os
+import stat
 import sys
 from typing import Any, Callable
 
 _PROV_ATTR = "_openai4s_src"
 _PROV_JSON_LEAF_CAP = 10_000
+_MAX_TAGGED_LINES_PER_HANDLE = 2_000
 PROVENANCE_VERSION = "1"
 
 _installed = False
@@ -401,29 +403,96 @@ class _ProvFileWriter:
         _report_location(self._location, self._tags)
 
 
+def _exceeds_tagged_line_cap(fh: Any, cap: int = _MAX_TAGGED_LINES_PER_HANDLE) -> bool:
+    """Return True when a regular seekable file has strictly more than ``cap`` lines.
+
+    Uses ``os.pread`` so the file descriptor offset and Python's buffered text
+    reader state are never modified, and stops scanning as soon as line ``cap+1``
+    is observed. Non-regular files, UTF-16/32 encodings, and platforms without
+    ``os.pread`` return False and fall back to the per-handle line counter.
+    """
+    if not hasattr(os, "pread"):
+        return False
+    enc = str(getattr(fh, "encoding", "") or "").lower().replace("_", "-")
+    if enc.startswith(("utf-16", "utf-32", "utf16", "utf32")):
+        return False
+    try:
+        fd = fh.fileno()
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+            return False
+        newlines = 0
+        pos = 0
+        chunk_size = 65_536
+        last_ended_nl = True
+        while pos < st.st_size:
+            chunk = os.pread(fd, chunk_size, pos)
+            if not chunk:
+                break
+            pos += len(chunk)
+            newlines += chunk.count(b"\n")
+            last_ended_nl = chunk[-1] == 10
+            if newlines > cap or (newlines == cap and (pos < st.st_size or not last_ended_nl)):
+                return True
+        return False
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
 class _ProvFileReader:
-    """Wraps a read-mode handle so.read/.readline(s) return TAGGED scalars,
-    carrying the source version_id forward through downstream string ops."""
+    """Wraps a read-mode handle so .read/.readline(s) return TAGGED scalars,
+    carrying the source version_id forward through downstream string ops.
+
+    Line-oriented reads over files exceeding ``_MAX_TAGGED_LINES_PER_HANDLE``
+    (2,000 lines) return plain ``str``/``bytes`` so ``seq += line.strip()`` loops
+    retain CPython's in-place O(n) concatenation instead of O(n²) copies, while
+    files at or below 2,000 lines keep full line-level object provenance.
+    """
 
     def __init__(self, fh: Any, tags: frozenset):
         self._fh = fh
         self._tags = tags
+        self._skip_line_tags = _exceeds_tagged_line_cap(fh)
+        self._lines_yielded = 0
 
     def read(self, *a: Any, **k: Any) -> Any:
         return _tag_scalar(self._fh.read(*a, **k), self._tags)
 
     def readline(self, *a: Any, **k: Any) -> Any:
-        return _tag_scalar(self._fh.readline(*a, **k), self._tags)
+        line = self._fh.readline(*a, **k)
+        if not line or self._skip_line_tags:
+            return line
+        if self._lines_yielded >= _MAX_TAGGED_LINES_PER_HANDLE:
+            self._skip_line_tags = True
+            return line
+        self._lines_yielded += 1
+        return _tag_scalar(line, self._tags)
 
     def readlines(self, *a: Any, **k: Any) -> Any:
-        return [_tag_scalar(ln, self._tags) for ln in self._fh.readlines(*a, **k)]
+        lines = self._fh.readlines(*a, **k)
+        if (
+            self._skip_line_tags
+            or self._lines_yielded + len(lines) > _MAX_TAGGED_LINES_PER_HANDLE
+        ):
+            self._skip_line_tags = True
+            self._lines_yielded += len(lines)
+            return lines
+        self._lines_yielded += len(lines)
+        return [_tag_scalar(ln, self._tags) for ln in lines]
 
     # A file is its own iterator: ``next(f)`` is how a header line is skipped.
     def __iter__(self) -> "_ProvFileReader":
         return self
 
     def __next__(self) -> Any:
-        return _tag_scalar(next(self._fh), self._tags)
+        line = next(self._fh)
+        if self._skip_line_tags:
+            return line
+        if self._lines_yielded >= _MAX_TAGGED_LINES_PER_HANDLE:
+            self._skip_line_tags = True
+            return line
+        self._lines_yielded += 1
+        return _tag_scalar(line, self._tags)
 
     def __getattr__(self, item: str) -> Any:
         return getattr(self._fh, item)

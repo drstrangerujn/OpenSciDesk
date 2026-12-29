@@ -113,3 +113,66 @@ def test_harvest_reconcile_preserves_order_deduplicates_and_tracks_unmatched():
     assert ordered[0] == "shards/part_0000.csv"
     assert ordered[-1] == "shards/part_0499.csv"
     assert unmatched == ["*.parquet"]
+
+
+def test_provenance_file_reader_2000_line_threshold(tmp_path):
+    import io
+    from openai4s.kernel import provenance
+
+    tags = frozenset({"ver-src-1"})
+
+    # 1) Exactly 2,000 lines: every line stays tagged via iteration & readlines
+    exact_2k = tmp_path / "exact_2000.txt"
+    exact_2k.write_text("".join(f"row-{i}\n" for i in range(2000)), encoding="utf-8")
+    with open(exact_2k, encoding="utf-8") as fh:
+        reader = provenance._ProvFileReader(fh, tags)
+        lines = list(reader)
+    assert len(lines) == 2000
+    assert all(isinstance(ln, provenance._TaggedStr) for ln in lines)
+    assert provenance.get_tags(lines[0]) == tags
+    assert provenance.get_tags(lines[-1]) == tags
+
+    with open(exact_2k, encoding="utf-8") as fh:
+        reader = provenance._ProvFileReader(fh, tags)
+        all_lines = reader.readlines()
+    assert len(all_lines) == 2000
+    assert all(isinstance(ln, provenance._TaggedStr) for ln in all_lines)
+
+    # 2) 2,001 lines (with and without trailing newline): skips line tagging -> plain str
+    over_2k = tmp_path / "over_2001.fa"
+    over_2k.write_text(">seq\n" + "".join("ACGT" * 20 + "\n" for _ in range(2000)), encoding="utf-8")
+    with open(over_2k, encoding="utf-8") as fh:
+        reader = provenance._ProvFileReader(fh, tags)
+        first = reader.readline()
+        assert type(first) is str
+        seq = ""
+        for ln in reader:
+            assert type(ln) is str
+            seq += ln.strip()
+    assert len(seq) == 2000 * 80
+
+    # 2,001 lines without trailing newline on final line
+    over_2k_nonl = tmp_path / "over_2001_nonl.txt"
+    over_2k_nonl.write_text("\n".join(f"r{i}" for i in range(2001)), encoding="utf-8")
+    with open(over_2k_nonl, encoding="utf-8") as fh:
+        reader = provenance._ProvFileReader(fh, tags)
+        lines_nonl = list(reader)
+    assert len(lines_nonl) == 2001
+    assert all(type(ln) is str for ln in lines_nonl)
+
+    # 3) Non-seekable stream (StringIO): tags up to 2,000 lines, then plain str
+    stream = io.StringIO("".join(f"s{i}\n" for i in range(2010)))
+    reader = provenance._ProvFileReader(stream, tags)
+    s_lines = list(reader)
+    assert len(s_lines) == 2010
+    assert isinstance(s_lines[0], provenance._TaggedStr)
+    assert isinstance(s_lines[1999], provenance._TaggedStr)
+    assert type(s_lines[2000]) is str
+    assert type(s_lines[-1]) is str
+
+    # 4) Whole-file read() still preserves object provenance
+    with open(exact_2k, encoding="utf-8") as fh:
+        reader = provenance._ProvFileReader(fh, tags)
+        blob = reader.read()
+    assert isinstance(blob, provenance._TaggedStr)
+    assert provenance.get_tags(blob) == tags
