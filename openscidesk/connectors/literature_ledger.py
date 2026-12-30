@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+import unicodedata
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -20,8 +21,14 @@ def _clean(value: Any, limit: int = 0) -> str:
     return text[:limit] if limit else text
 
 
+_MIN_TITLE_ONLY_CHARS = 8
+_RIS_LAST_INITIALS_RE = re.compile(r"^(.+?)\s+([A-Z]{1,4})$")
+_COLLECTIVE_AND_RE = re.compile(r"\s+and\s+", re.IGNORECASE)
+
+
 def normalized_title(value: Any) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", str(value or "").lower()).strip()
+    text = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    return re.sub(r"[\W_]+", " ", text, flags=re.UNICODE).strip()
 
 
 def first_author(record: Mapping[str, Any]) -> str:
@@ -33,7 +40,20 @@ def first_author(record: Mapping[str, Any]) -> str:
         value = author.get("family") or author.get("name") or ""
     else:
         value = str(author)
-    return re.sub(r"[^a-z0-9]+", "", str(value).split(",")[0].lower())
+    text = unicodedata.normalize("NFKC", str(value).split(",")[0]).casefold()
+    return re.sub(r"[\W_]+", "", text, flags=re.UNICODE)
+
+
+def _format_ris_author(author: str, collective_set: set[str]) -> str:
+    name = _clean(author)
+    if not name or "," in name:
+        return name
+    if name.casefold() in collective_set or _COLLECTIVE_AND_RE.search(name):
+        return name
+    match = _RIS_LAST_INITIALS_RE.fullmatch(name)
+    if match:
+        return f"{match.group(1)}, {match.group(2)}"
+    return name
 
 
 class LiteratureLedger:
@@ -73,6 +93,8 @@ class LiteratureLedger:
         author = first_author(record)
         year = re.sub(r"[^0-9]", "", str(record.get("year") or ""))
         if not title:
+            return ""
+        if not author and len(title.replace(" ", "")) < _MIN_TITLE_ONLY_CHARS:
             return ""
         return f"t:{title}|{author}|{year}"
 
@@ -128,6 +150,12 @@ class LiteratureLedger:
             _clean(author.get("name") if isinstance(author, Mapping) else author)
             for author in item.get("authors") or []
         ]
+        if isinstance(item.get("collective_authors"), (list, tuple)):
+            collective = [_clean(c) for c in item["collective_authors"] if _clean(c)]
+            if collective:
+                item["collective_authors"] = collective
+            else:
+                item.pop("collective_authors", None)
         item["authors"] = [name for name in item["authors"] if name]
         item["year"] = _clean(item.get("year"))
         item["journal"] = _clean(item.get("journal") or item.get("container_title") or item.get("venue"))
@@ -173,6 +201,8 @@ class LiteratureLedger:
         if incoming.get("peer_reviewed") is True:
             existing["peer_reviewed"] = True
         existing["authors"] = existing.get("authors") or incoming.get("authors") or []
+        if not existing.get("collective_authors") and incoming.get("collective_authors"):
+            existing["collective_authors"] = list(incoming["collective_authors"])
         merged_sources = list(existing.get("sources") or [])
         for source in incoming.get("sources") or []:
             if source not in merged_sources:
@@ -269,8 +299,13 @@ class LiteratureLedger:
             for entry in self._entries:
                 kind = "UNPB" if entry.get("evidence_tier") == "preprint" else "JOUR"
                 lines = [f"TY  - {kind}", f"TI  - {entry.get('title') or ''}"]
+                collective_set = {
+                    _clean(c).casefold()
+                    for c in (entry.get("collective_authors") or ())
+                    if _clean(c)
+                }
                 for author in entry.get("authors") or []:
-                    lines.append(f"AU  - {author}")
+                    lines.append(f"AU  - {_format_ris_author(author, collective_set)}")
                 if entry.get("year"):
                     lines.append(f"PY  - {entry['year']}")
                 if entry.get("journal"):

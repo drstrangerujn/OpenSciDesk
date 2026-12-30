@@ -144,7 +144,7 @@ def test_pubmed_xml_parses_mesh_abstract_and_retraction():
     assert record["pmcid"] == "PMC999"
     assert record["doi"] == "10.1000/xyz"
     assert "retracted" in record["title"]
-    assert record["authors"] == ["Doe J"]
+    assert record["authors"] == ["Doe, J"]
     assert record["journal"] == "Journal of Reproducible Tests"
     assert record["year"] == "2021"
     assert record["mesh_terms"] == ["Neoplasms"]

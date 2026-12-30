@@ -32,6 +32,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from openscidesk.conda_isolation import _SAFE_ENV_NAME
 from openscidesk.migration.evidence_memory import (
     EVIDENCE_TIERS,
     connect_knowledge_db,
@@ -156,6 +157,7 @@ _COUNT_KEYS = (
 
 _HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
 _SAFE_FILENAME = re.compile(r"[^A-Za-z0-9._\u4e00-\u9fff-]+")
+_SAFE_PATH_COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _MAX_AUTO_HASH_BYTES = 256 * 1024 * 1024
 
 _TOOL_KIND_MAP = {
@@ -287,6 +289,7 @@ def import_operon_sqlite(
                 conn, writer, origin, "compute_providers", "osd_compute_runbooks",
                 _RUNBOOK_COLUMNS, "name", "compute_runbooks_imported", result,
             )
+            _verify_imported_counts(conn, target, origin)
             sha_after = _sha256_file(source)
             if sha_after != sha_before:
                 raise RuntimeError("source database changed during import; keeping nothing")
@@ -334,8 +337,13 @@ class _TargetWriter:
         content_hash = _content_hash(values)
         columns = ["source_origin", "source_id", *values.keys(), "content_hash"]
         placeholders = ", ".join("?" for _ in columns)
+        conflict_clause = (
+            "ON CONFLICT(source_origin, source_id) WHERE source_id IS NOT NULL DO NOTHING"
+            if table == "osd_memories"
+            else "ON CONFLICT(source_origin, source_id) DO NOTHING"
+        )
         inserted = self._conn.execute(
-            f"INSERT OR IGNORE INTO {table}({', '.join(columns)}) VALUES({placeholders})",
+            f"INSERT INTO {table}({', '.join(columns)}) VALUES({placeholders}) {conflict_clause}",
             (source_origin, source_id, *values.values(), content_hash),
         )
         if inserted.rowcount == 1:
@@ -467,6 +475,15 @@ def _import_memories(
         if raw_category is not None:
             values["category"] = categories.get(str(raw_category), str(raw_category))
         values["evidence_tier"] = _evidence_tier(data.get("evidence_tier") or values.get("evidence"))
+        if values.get("body") is None:
+            values["body"] = ""
+        created_at = values.get("created_at")
+        updated_at = values.get("updated_at")
+        if created_at in (None, ""):
+            created_at = updated_at if updated_at not in (None, "") else now_iso()
+            values["created_at"] = created_at
+        if updated_at in (None, ""):
+            values["updated_at"] = created_at
         if values.get("superseded_by") is not None:
             values["superseded_by"] = str(values["superseded_by"])
         if writer.upsert("osd_memories", origin, str(data["id"]), values):
@@ -484,7 +501,9 @@ def _import_frame_messages(
         frame_id = data.get("frame_id") if "frame_id" in available else None
         idx = data.get("idx") if "idx" in available else None
         msg_uuid = data.get("msg_uuid") if "msg_uuid" in available else None
-        if msg_uuid:
+        if msg_uuid and frame_id is not None:
+            source_id = f"{frame_id}:{msg_uuid}"
+        elif msg_uuid:
             source_id = str(msg_uuid)
         elif frame_id is not None and idx is not None:
             source_id = f"{frame_id}:{idx}"
@@ -498,6 +517,47 @@ def _import_frame_messages(
         }
         if writer.upsert("osd_frame_messages", origin, source_id, values):
             result["messages_imported"] += 1
+
+
+def _verify_imported_counts(
+    conn: sqlite3.Connection, target: sqlite3.Connection, origin: str
+) -> None:
+    """Abort before commit if any eligible memory or message row was lost."""
+    src_tables = _tables(conn)
+    if "memories" in src_tables:
+        expected_memories = conn.execute(
+            'SELECT COUNT(DISTINCT CAST(id AS TEXT)) FROM "memories" WHERE id IS NOT NULL'
+        ).fetchone()[0]
+        actual_memories = target.execute(
+            "SELECT COUNT(*) FROM osd_memories WHERE source_origin = ? AND source_id IS NOT NULL",
+            (origin,),
+        ).fetchone()[0]
+        if actual_memories < expected_memories:
+            raise RuntimeError(
+                f"lossless import count mismatch for memories: source={expected_memories}, target={actual_memories}"
+            )
+    if "frame_messages" in src_tables:
+        available = set(_source_columns(conn, "frame_messages"))
+        seen_ids: set[str] = set()
+        for row in conn.execute('SELECT * FROM "frame_messages"'):
+            data = dict(row)
+            frame_id = data.get("frame_id") if "frame_id" in available else None
+            idx = data.get("idx") if "idx" in available else None
+            msg_uuid = data.get("msg_uuid") if "msg_uuid" in available else None
+            if msg_uuid and frame_id is not None:
+                seen_ids.add(f"{frame_id}:{msg_uuid}")
+            elif msg_uuid:
+                seen_ids.add(str(msg_uuid))
+            elif frame_id is not None and idx is not None:
+                seen_ids.add(f"{frame_id}:{idx}")
+        actual_msgs = target.execute(
+            "SELECT COUNT(*) FROM osd_frame_messages WHERE source_origin = ?",
+            (origin,),
+        ).fetchone()[0]
+        if actual_msgs < len(seen_ids):
+            raise RuntimeError(
+                f"lossless import count mismatch for frame_messages: source={len(seen_ids)}, target={actual_msgs}"
+            )
 
 
 def _import_artifact_versions(
@@ -544,6 +604,20 @@ def _safe_name(raw: object, fallback: str = "artifact.bin") -> str:
     cleaned = Path(str(raw or "")).name.strip()
     cleaned = _SAFE_FILENAME.sub("_", cleaned).strip("._")
     return cleaned[:180] if cleaned else fallback
+
+
+def _safe_path_component(raw: object, fallback: str = "imported") -> str:
+    """Return a single directory component guaranteed not to traverse paths."""
+    text = str(raw or "").strip()
+    if not text:
+        return fallback
+    if _SAFE_PATH_COMPONENT.fullmatch(text) and ".." not in text:
+        return text
+    digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:12]
+    cleaned = _SAFE_FILENAME.sub("_", text).strip("._-")
+    if cleaned:
+        return f"{cleaned[:100]}_{digest}"
+    return f"{fallback}_{digest}"
 
 
 def _link_or_copy_blob(
@@ -1202,7 +1276,7 @@ def _bridge_execution_log(
         cenv = str(data.get("conda_env") or "").strip()
         if root_id and cenv:
             mapped_env = "python" if cenv == "_operon" else cenv
-            if not mapped_env.startswith("."):
+            if _SAFE_ENV_NAME.fullmatch(mapped_env):
                 sconn.execute(
                     "UPDATE frames SET runtime_env = CASE "
                     "WHEN runtime_env IS NULL OR runtime_env = '' OR runtime_env = 'python' "
@@ -1333,8 +1407,18 @@ def _bridge_artifacts_to_store(
         if latest_ctype is None and vlist and vlist[-1].get("content_type"):
             latest_ctype = str(vlist[-1]["content_type"])
 
-        # Allocate workspace path inside <data_dir>/agent-workspaces/<root_id>/
-        ws_dir = workspaces_root / (root_id or proj_id)
+        # Allocate workspace path strictly inside <data_dir>/agent-workspaces/<safe_id>/
+        workspaces_root_resolved = workspaces_root.resolve(strict=False)
+        safe_ws_comp = _safe_path_component(root_id or proj_id)
+        ws_dir = (workspaces_root_resolved / safe_ws_comp).resolve(strict=False)
+        try:
+            ws_dir.relative_to(workspaces_root_resolved)
+            ws_dir_safe = ws_dir != workspaces_root_resolved
+        except ValueError:
+            ws_dir_safe = False
+        if not ws_dir_safe:
+            result["store_bridge_errors"].append(f"{aid}: unsafe workspace path component")
+            continue
         safe_fn = _safe_name(filename)
         taken = used_ws_names.setdefault(str(ws_dir), set())
         ws_name = safe_fn
@@ -1342,7 +1426,12 @@ def _bridge_artifacts_to_store(
             stem, ext = os.path.splitext(safe_fn)
             ws_name = f"{stem}_{aid[:8]}{ext}"
         taken.add(ws_name)
-        ws_file = ws_dir / ws_name
+        ws_file = (ws_dir / ws_name).resolve(strict=False)
+        try:
+            ws_file.relative_to(ws_dir)
+        except ValueError:
+            result["store_bridge_errors"].append(f"{aid}: unsafe workspace filename")
+            continue
 
         u_ms = c_ms
         for v in vlist:

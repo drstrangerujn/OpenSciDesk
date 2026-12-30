@@ -593,7 +593,11 @@ def test_extra_secret_value_is_caught(tmp_path):
         user_text="q",
         assistant_text="a",
         code="print('x')",
-        stdout="token=RELAYSECRETXYZ0\n",
+        # Not secret-SHAPED, so _safe_text leaves it intact and only the
+        # configured-secret byte check can catch it. (Previously this wrote
+        # "token=RELAYSECRETXYZ0\n", which _safe_text redacted and only raised
+        # because the old raw-byte JSON scan falsely flagged "[REDACTED]\n".)
+        stdout="value is RELAYSECRETXYZ0\n",
     )
     builder = _builder(
         store,

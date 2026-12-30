@@ -121,12 +121,14 @@ def _article_ids(article: ET.Element) -> tuple[str, str]:
     return doi, pmcid
 
 
-def _authors(article: ET.Element) -> list[str]:
+def _authors_with_collective(article: ET.Element) -> tuple[list[str], list[str]]:
     names: list[str] = []
+    collective_names: list[str] = []
     for author in article.findall(".//AuthorList/Author"):
         collective = _text(author, "CollectiveName")
         if collective:
             names.append(collective)
+            collective_names.append(collective)
             continue
         last = _text(author, "LastName")
         initials = _text(author, "Initials")
@@ -134,13 +136,22 @@ def _authors(article: ET.Element) -> list[str]:
         suffix = _text(author, "Suffix")
         if last:
             given = initials or fore
-            name = f"{last} {given}".strip()
-            if suffix:
-                name = f"{name} {suffix}".strip()
+            if suffix and given:
+                name = f"{last}, {suffix}, {given}"
+            elif suffix:
+                name = f"{last}, {suffix}"
+            elif given:
+                name = f"{last}, {given}"
+            else:
+                name = last
             names.append(name)
         elif fore:
             names.append(fore)
-    return names[:100]
+    return names[:100], collective_names[:100]
+
+
+def _authors(article: ET.Element) -> list[str]:
+    return _authors_with_collective(article)[0]
 
 
 def _abstract(article: ET.Element) -> str:
@@ -213,13 +224,14 @@ def _normalize(article: ET.Element) -> dict[str, Any] | None:
         doi = _text(body, ".//ELocationID[ @EIdType='doi' ]")
     pub_types = _pub_types(article)
     is_retracted, detail = _retraction(article, pub_types)
-    return {
+    authors, collective_authors = _authors_with_collective(body)
+    record: dict[str, Any] = {
         "id": pmid,
         "pmid": pmid,
         "pmcid": pmcid,
         "doi": doi.lower(),
         "title": title,
-        "authors": _authors(body),
+        "authors": authors,
         "journal": journal,
         "year": year,
         "abstract": _abstract(body),
@@ -232,6 +244,85 @@ def _normalize(article: ET.Element) -> dict[str, Any] | None:
         "source": "pubmed",
         "url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
     }
+    if collective_authors:
+        record["collective_authors"] = collective_authors
+    return record
+
+
+def _book_ids(article: ET.Element) -> tuple[str, str]:
+    doi = ""
+    pmcid = ""
+    for node in article.findall(".//ArticleIdList/ArticleId"):
+        kind = (node.attrib.get("IdType") or "").lower()
+        value = (node.text or "").strip()
+        if kind == "doi" and not doi:
+            doi = value
+        elif kind == "pmc" and not pmcid:
+            pmcid = value
+    return doi, pmcid
+
+
+def _normalize_book(article: ET.Element) -> dict[str, Any] | None:
+    doc = article.find("BookDocument")
+    if doc is None:
+        return None
+    pmid = _text(doc, "PMID")
+    if not pmid:
+        return None
+    title = _text(doc, "ArticleTitle", 2000) or _text(doc, "Book/BookTitle", 2000) or pmid
+    journal = _text(doc, "Book/BookTitle") or _text(doc, "Book/Publisher/PublisherName")
+    year = (
+        _year(_text(doc, "ContributionDate/Year"))
+        or _year(_text(doc, "Book/PubDate/Year"))
+        or _year(_text(doc, "Book/PubDate/MedlineDate"))
+    )
+    doi, pmcid = _book_ids(article)
+    authors, collective_authors = _authors_with_collective(doc)
+    record: dict[str, Any] = {
+        "id": pmid,
+        "pmid": pmid,
+        "pmcid": pmcid,
+        "doi": doi.lower(),
+        "title": title,
+        "authors": authors,
+        "journal": journal,
+        "year": year,
+        "abstract": _abstract(doc),
+        "mesh_terms": _mesh(doc),
+        "pub_types": ["Book"],
+        "is_retracted": False,
+        "is_retraction_notice": False,
+        "retraction_detail": "",
+        "type": "book",
+        "source": "pubmed",
+        "url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
+    }
+    if collective_authors:
+        record["collective_authors"] = collective_authors
+    return record
+
+
+def _parse_pubmed_articles(root: ET.Element) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for child in root:
+        if child.tag == "PubmedArticle":
+            record = _normalize(child)
+        elif child.tag == "PubmedBookArticle":
+            record = _normalize_book(child)
+        else:
+            continue
+        if record is not None:
+            records.append(record)
+    if not records:
+        for article in root.findall(".//PubmedArticle"):
+            record = _normalize(article)
+            if record is not None:
+                records.append(record)
+        for book in root.findall(".//PubmedBookArticle"):
+            record = _normalize_book(book)
+            if record is not None:
+                records.append(record)
+    return records
 
 
 def search_pubmed(
@@ -279,11 +370,11 @@ def search_pubmed(
     except ET.ParseError as exc:
         raise ConnectorError("PubMed returned invalid XML") from exc
 
-    records: list[dict[str, Any]] = []
-    for article in root.findall(".//PubmedArticle"):
-        record = _normalize(article)
-        if record is not None:
-            records.append(record)
+    records = _parse_pubmed_articles(root)
+    if pmids and not records:
+        raise ConnectorError(
+            f"PubMed returned {len(pmids)} record(s) that could not be parsed"
+        )
     return records[:requested]
 
 
@@ -315,9 +406,8 @@ def fetch_pubmed_by_pmids(
             root = ET.fromstring(response.text)
         except ET.ParseError as exc:
             raise ConnectorError("PubMed returned invalid XML") from exc
-        for article in root.findall(".//PubmedArticle"):
-            record = _normalize(article)
-            if record is not None and record.get("pmid"):
+        for record in _parse_pubmed_articles(root):
+            if record.get("pmid"):
                 found[str(record["pmid"])] = record
     return found
 

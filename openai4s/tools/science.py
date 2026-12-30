@@ -51,6 +51,13 @@ _DOMAINS = list(
 )
 
 
+#: Supported filters for non-delegated rich/extended connectors routed
+#: directly through ``UnifiedScienceConnector.search``.
+_NON_DELEGATED_FILTERS: dict[str, frozenset[str]] = {
+    "pubmed": frozenset({"year_from", "year_to"}),
+}
+
+
 def _rich_fetch(url: str, **options: Any) -> Any:
     method = str(options.get("method") or "GET").upper()
     body = options.get("body")
@@ -269,6 +276,28 @@ class ScienceSearchTool(Tool):
                     database != "pubmed" or not _stage10(_runtime) and store is not None
                 )
             ):
+                cursor = arguments.get("cursor")
+                if cursor not in (None, ""):
+                    return {
+                        "error": (
+                            "science_search: pagination cursor is not supported "
+                            f"for database '{database}'"
+                        )
+                    }
+                if isinstance(filters, dict):
+                    supported = _NON_DELEGATED_FILTERS.get(database, frozenset())
+                    unsupported = sorted(
+                        key
+                        for key, value in filters.items()
+                        if value is not None and key not in supported
+                    )
+                    if unsupported:
+                        return {
+                            "error": (
+                                f"science_search: unsupported filter(s) for "
+                                f"database '{database}': {', '.join(unsupported)}"
+                            )
+                        }
                 try:
                     result = connector.search(
                         database, query, limit=limit, filters=filters

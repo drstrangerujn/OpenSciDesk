@@ -359,8 +359,20 @@ class _Verifier:
                 algorithms=["RS256"],
                 issuer=ISSUER,
                 audience=audience,
+                leeway=60,
                 options={"require": required, "strict_aud": access},
             )
+        except self.jwt.ImmatureSignatureError:
+            raise PlanAuthError(
+                "OpenAI returned a token that is not yet valid.",
+                code="token_not_yet_valid",
+                temporary=True,
+            ) from None
+        except self.jwt.ExpiredSignatureError:
+            raise PlanAuthError(
+                "OpenAI returned an expired token.",
+                code="token_expired",
+            ) from None
         except (self.jwt.PyJWTError, ValueError, TypeError, OverflowError):
             raise PlanAuthError(
                 "OpenAI returned a token that could not be verified."
@@ -456,8 +468,12 @@ def _authorization_record(
     refresh_token = _token_text(
         payload,
         "refresh_token",
-        optional=not refreshing and "offline_access" not in granted,
+        optional=refreshing or "offline_access" not in granted,
     )
+    refresh_expires_at = received_at + _REFRESH_LIFETIME if refresh_token else 0
+    if refreshing and not refresh_token:
+        refresh_token = previous.get("refresh_token", "")
+        refresh_expires_at = previous.get("refresh_expires_at", 0) if refresh_token else 0
     expires_at = 0.0
     direct = _DIRECT_SCOPE in granted
     if access_token:
@@ -492,7 +508,10 @@ def _authorization_record(
                 )
         expires_at = min(received_at + seconds, access_claims["exp"])
         if expires_at <= time.time():
-            raise PlanAuthError("OpenAI returned an expired ChatGPT access token.")
+            raise PlanAuthError(
+                "OpenAI returned an expired ChatGPT access token.",
+                code="token_expired",
+            )
     return {
         "version": 1,
         "host_id": previous["host_id"],
@@ -506,7 +525,7 @@ def _authorization_record(
         "scopes": sorted(granted),
         "expires_at": expires_at,
         "refresh_after": _earliest_refresh(payload.get("earliest_refresh_at")),
-        "refresh_expires_at": received_at + _REFRESH_LIFETIME if refresh_token else 0,
+        "refresh_expires_at": refresh_expires_at,
     }
 
 
@@ -777,6 +796,7 @@ def _exchange_and_save_attempt(
     verifier_secret: str,
     redirect_uri: str,
     nonce: str,
+    should_abort: Callable[[], bool] | None = None,
 ) -> tuple[str, dict]:
     with _locked(data_dir) as root:
         if _host(root) != host:
@@ -810,6 +830,8 @@ def _exchange_and_save_attempt(
             time.time(),
             nonce=nonce,
         )
+        if should_abort is not None and should_abort():
+            raise _AttemptCancelled()
         selected = selected or f"account-{uuid.uuid4().hex[:12]}"
         _write(_record_path(root, selected), record)
         _write(
@@ -912,6 +934,7 @@ class WebLoginManager:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
+        self._lifecycle_lock = threading.Lock()
         self._current: _WebLoginAttempt | None = None
 
     @staticmethod
@@ -952,60 +975,61 @@ class WebLoginManager:
         host, selected, previous = _prepare_login_context(
             data_dir, account=account, add=add
         )
-        self.cancel()
+        with self._lifecycle_lock:
+            self._cancel_unlocked()
 
-        listener: _Listener | None = None
-        if mode == "loopback":
-            listener = _Listener(
-                0, host["host_id"], previous, reconsent=reconsent
-            )
-            origin = listener.origin
-            oauth_state = listener.state
-            nonce = listener.nonce
-            verifier = listener.verifier
-            redirect_uri = listener.redirect_uri
-            authorization_url = listener.authorization_url
-            start_url = listener.origin + listener.start_path
-        else:
-            session = _AuthAttempt(
-                1455, host["host_id"], previous, reconsent=reconsent
-            )
-            origin = session.origin
-            oauth_state = session.state
-            nonce = session.nonce
-            verifier = session.verifier
-            redirect_uri = session.redirect_uri
-            authorization_url = session.authorization_url
-            start_url = ""
-
-        attempt = _WebLoginAttempt(
-            attempt_id=secrets.token_urlsafe(24),
-            mode=mode,
-            data_dir=Path(data_dir).expanduser(),
-            data_dir_key=self._dir_key(data_dir),
-            host=host,
-            selected=selected,
-            previous=previous,
-            origin=origin,
-            oauth_state=oauth_state,
-            nonce=nonce,
-            verifier=verifier,
-            redirect_uri=redirect_uri,
-            authorization_url=authorization_url,
-            start_url=start_url,
-            deadline=time.monotonic() + max(5.0, float(timeout)),
-            listener=listener,
-        )
-        with self._lock:
-            self._current = attempt
+            listener: _Listener | None = None
             if mode == "loopback":
-                thread = threading.Thread(
-                    target=self._run_loopback,
-                    args=(attempt, max(5.0, float(timeout))),
-                    daemon=True,
+                listener = _Listener(
+                    0, host["host_id"], previous, reconsent=reconsent
                 )
-                attempt.thread = thread
-                thread.start()
+                origin = listener.origin
+                oauth_state = listener.state
+                nonce = listener.nonce
+                verifier = listener.verifier
+                redirect_uri = listener.redirect_uri
+                authorization_url = listener.authorization_url
+                start_url = listener.origin + listener.start_path
+            else:
+                session = _AuthAttempt(
+                    1455, host["host_id"], previous, reconsent=reconsent
+                )
+                origin = session.origin
+                oauth_state = session.state
+                nonce = session.nonce
+                verifier = session.verifier
+                redirect_uri = session.redirect_uri
+                authorization_url = session.authorization_url
+                start_url = ""
+
+            attempt = _WebLoginAttempt(
+                attempt_id=secrets.token_urlsafe(24),
+                mode=mode,
+                data_dir=Path(data_dir).expanduser(),
+                data_dir_key=self._dir_key(data_dir),
+                host=host,
+                selected=selected,
+                previous=previous,
+                origin=origin,
+                oauth_state=oauth_state,
+                nonce=nonce,
+                verifier=verifier,
+                redirect_uri=redirect_uri,
+                authorization_url=authorization_url,
+                start_url=start_url,
+                deadline=time.monotonic() + max(5.0, float(timeout)),
+                listener=listener,
+            )
+            with self._lock:
+                self._current = attempt
+                if mode == "loopback":
+                    thread = threading.Thread(
+                        target=self._run_loopback,
+                        args=(attempt, max(5.0, float(timeout))),
+                        daemon=True,
+                    )
+                    attempt.thread = thread
+                    thread.start()
         return {
             "attempt_id": attempt.attempt_id,
             "mode": attempt.mode,
@@ -1065,6 +1089,10 @@ class WebLoginManager:
             attempt.listener = None
         self._close_listener(listener)
 
+        def _should_abort() -> bool:
+            with self._lock:
+                return self._current is not attempt or attempt.state == "cancelled"
+
         try:
             client_id = _resolve_client_id(attempt.previous, received_id)
             account_id, _ = _exchange_and_save_attempt(
@@ -1077,7 +1105,10 @@ class WebLoginManager:
                 verifier_secret=attempt.verifier,
                 redirect_uri=attempt.redirect_uri,
                 nonce=attempt.nonce,
+                should_abort=_should_abort,
             )
+        except _AttemptCancelled:
+            return
         except PlanAuthError as exc:
             with self._lock:
                 if self._current is attempt:
@@ -1134,6 +1165,10 @@ class WebLoginManager:
             thread.join(timeout=0.35)
         self._close_listener(listener)
 
+        def _should_abort() -> bool:
+            with self._lock:
+                return self._current is not attempt or attempt.state == "cancelled"
+
         try:
             client_id = _resolve_client_id(attempt.previous, received_id)
             account_id, _ = _exchange_and_save_attempt(
@@ -1146,7 +1181,12 @@ class WebLoginManager:
                 verifier_secret=attempt.verifier,
                 redirect_uri=attempt.redirect_uri,
                 nonce=attempt.nonce,
+                should_abort=_should_abort,
             )
+        except _AttemptCancelled:
+            raise PlanAuthError(
+                "The ChatGPT sign-in attempt was cancelled.", code="cancelled"
+            ) from None
         except PlanAuthError as exc:
             with self._lock:
                 if self._current is attempt:
@@ -1207,7 +1247,7 @@ class WebLoginManager:
             attempt.activation_checked = True
             return True
 
-    def cancel(self) -> dict[str, Any]:
+    def _cancel_unlocked(self) -> dict[str, Any]:
         with self._lock:
             attempt = self._current
             if attempt is None:
@@ -1223,7 +1263,7 @@ class WebLoginManager:
             attempt.listener = None
             thread = attempt.thread
             attempt.stop_event.set()
-            if attempt.state == "pending":
+            if attempt.state in ("pending", "completing"):
                 attempt.state = "cancelled"
                 attempt.error = None
             state_payload = {
@@ -1238,6 +1278,10 @@ class WebLoginManager:
             thread.join(timeout=0.35)
         self._close_listener(listener)
         return state_payload
+
+    def cancel(self) -> dict[str, Any]:
+        with self._lifecycle_lock:
+            return self._cancel_unlocked()
 
 
 _WEB_LOGIN_MANAGER = WebLoginManager()
@@ -1366,9 +1410,36 @@ def _refresh(root: Path, account: str, record: dict) -> dict:
         # Checkpoint the unverified replacement without exposing it to transport.
         pending = {"response": payload, "received_at": time.time()}
         _write(_record_path(root, account), {**record, "pending": pending})
-    updated = _authorization_record(
-        pending["response"], record, verifier, pending["received_at"]
-    )
+    try:
+        updated = _authorization_record(
+            pending["response"], record, verifier, pending["received_at"]
+        )
+    except PlanAuthError as exc:
+        if exc.code != "token_expired":
+            raise
+        pending_rt = _token_text(
+            pending.get("response", {}), "refresh_token", optional=True
+        )
+        refresh_token = pending_rt or record.get("refresh_token", "")
+        if not refresh_token:
+            raise
+        payload = _request(
+            _TOKEN,
+            {
+                "grant_type": "refresh_token",
+                "client_id": record["client_id"],
+                "refresh_token": refresh_token,
+                "resource": RESOURCE,
+            },
+        )
+        pending = {"response": payload, "received_at": time.time()}
+        _write(_record_path(root, account), {**record, "pending": pending})
+        updated = _authorization_record(
+            pending["response"],
+            {**record, "refresh_token": refresh_token},
+            verifier,
+            pending["received_at"],
+        )
     _write(_record_path(root, account), updated)
     return updated
 

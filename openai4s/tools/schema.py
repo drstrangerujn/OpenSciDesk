@@ -92,13 +92,15 @@ def _validate_schema_definition(schema: Any, *, path: str, depth: int) -> None:
         )
 
     declared_type = schema.get("type")
-    if declared_type is not None and declared_type not in SUPPORTED_TYPES:
+    if declared_type is not None and (
+        not isinstance(declared_type, str) or declared_type not in SUPPORTED_TYPES
+    ):
         raise SchemaDefinitionError(
             f"{path}.type: expected one of {sorted(SUPPORTED_TYPES)!r}"
         )
 
-    enum = schema.get("enum")
-    if enum is not None:
+    if "enum" in schema:
+        enum = schema["enum"]
         if not isinstance(enum, list) or not enum:
             raise SchemaDefinitionError(f"{path}.enum: expected a non-empty array")
         for value in enum:
@@ -392,11 +394,11 @@ def _is_integer(value: Any) -> bool:
 
 
 def _is_number(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    return isinstance(value, float) and math.isfinite(value)
 
 
 def _json_type_name(value: Any) -> str:

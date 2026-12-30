@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextvars
 import dataclasses
+import json
 import math
 import os
 import re
@@ -551,8 +552,8 @@ class _Child:
             self.error = None
             self.finished_at = self._clock()
             self._discard_queued_locked()
-            self._release_budget_locked()
             self.completion.set()
+            self._release_budget_locked()
             return True
 
     def finish_failed(self, error: str, result: dict[str, Any]) -> bool:
@@ -565,8 +566,8 @@ class _Child:
             self.result = result
             self.finished_at = self._clock()
             self._discard_queued_locked()
-            self._release_budget_locked()
             self.completion.set()
+            self._release_budget_locked()
             return True
 
     def stopped_result(self) -> dict[str, Any]:
@@ -772,9 +773,9 @@ class _Child:
             "artifacts": [],
         }
         self._discard_queued_locked()
+        self.completion.set()
         if not was_terminal:
             self._release_budget_locked()
-        self.completion.set()
 
     def _discard_queued_locked(self) -> None:
         self._inbox.clear()
@@ -784,8 +785,11 @@ class _Child:
     def _release_budget_locked(self) -> None:
         if self._budget_released:
             return
+        try:
+            self.budget.release()
+        except Exception:  # noqa: BLE001 - best-effort; reconcile from rows later
+            return
         self._budget_released = True
-        self.budget.release()
 
 
 #: Child step kinds that are worth relaying into the parent Timeline: skill
@@ -1580,6 +1584,61 @@ class DelegationRunner:
             )
         return child_frame_id, recorder, capture_hooks, scratch
 
+    def _settle_failed(
+        self,
+        child: _Child,
+        error: BaseException,
+        *,
+        child_frame_id: str | None,
+        max_turns: int,
+        scratch: Any = None,
+    ) -> dict[str, Any]:
+        """Single terminal failure boundary that never lets post-run errors escape."""
+
+        if child.stop_event.is_set():
+            self._persist_status(child, "stopped")
+            self._tree.emit("stopped", child)
+            return child.stopped_result()
+        detail = str(error) or type(error).__name__
+        artifact_refs: list[dict[str, Any]]
+        if scratch is not None:
+            try:
+                artifact_refs = self._publish_scratch(child, scratch, child_frame_id)
+            except Exception:  # noqa: BLE001 - failure settlement must not re-raise
+                artifact_refs = list(child.artifact_refs)
+        else:
+            artifact_refs = list(child.artifact_refs)
+        failed = {
+            "child_id": child.child_id,
+            "name": child.name,
+            "stop_reason": "error",
+            "task_status": "failed",
+            "output": None,
+            "completion_bullets": [],
+            "error": detail,
+            "frame_id": child_frame_id,
+            "turns": None,
+            "max_turns": max_turns,
+            "environment": self._child_environment(child_frame_id),
+            "limitations": [],
+            "artifacts": self._child_artifacts(child_frame_id),
+            "artifact_refs": artifact_refs,
+        }
+        self._attach_artifact_evidence(failed, child_frame_id)
+        if not child.finish_failed(detail, failed):
+            self._persist_status(child, "stopped")
+            self._tree.emit("stopped", child)
+            return child.stopped_result()
+        self._persist_status(child, "failed")
+        self._tree.emit("failed", child)
+        return failed
+
+    def _interrupt_child_subtree(self, child: _Child, error: BaseException) -> None:
+        reason = f"interrupted: {type(error).__name__}"
+        with self._tree.lock:
+            stopped = self._tree.cancel_retry_subtrees([child.child_id], reason)
+        self._signal_stopped(stopped, direct_ids={child.child_id})
+
     def _run_one(self, child: _Child) -> dict[str, Any]:
         spec = child.spec
         execution_policy = child_execution_policy(spec)
@@ -1663,33 +1722,17 @@ class DelegationRunner:
             if child.attach_agent(agent):
                 return child.stopped_result()
             result = agent.run(_spec_to_task(spec))
-        except BaseException as error:  # noqa: BLE001 - child failure is a result
-            if child.stop_event.is_set():
-                self._persist_status(child, "stopped")
-                self._tree.emit("stopped", child)
-                return child.stopped_result()
-            detail = str(error) or type(error).__name__
-            failed = {
-                "child_id": child.child_id,
-                "name": child.name,
-                "stop_reason": "error",
-                "task_status": "failed",
-                "output": None,
-                "completion_bullets": [],
-                "error": detail,
-                "frame_id": child_frame_id,
-                "turns": None,
-                "max_turns": max_turns,
-                "environment": self._child_environment(child_frame_id),
-                "limitations": [],
-                "artifacts": self._child_artifacts(child_frame_id),
-                "artifact_refs": self._publish_scratch(child, scratch, child_frame_id),
-            }
-            self._attach_artifact_evidence(failed, child_frame_id)
-            child.finish_failed(detail, failed)
-            self._persist_status(child, "failed")
-            self._tree.emit("failed", child)
-            return failed
+        except (KeyboardInterrupt, SystemExit) as error:
+            self._interrupt_child_subtree(child, error)
+            raise
+        except Exception as error:  # noqa: BLE001 - child failure is a result
+            return self._settle_failed(
+                child,
+                error,
+                child_frame_id=child_frame_id,
+                max_turns=max_turns,
+                scratch=scratch,
+            )
         finally:
             if agent is not None:
                 child.detach_agent(agent)
@@ -1704,76 +1747,93 @@ class DelegationRunner:
             self._tree.emit("stopped", child)
             return child.stopped_result()
 
-        submitted = result.get("submitted_output") or {}
-        artifact_refs = self._publish_scratch(child, scratch, child_frame_id)
-        out = {
-            "child_id": child.child_id,
-            "name": spec.get("name"),
-            "stop_reason": result.get("stop_reason"),
-            "output": submitted.get("output"),
-            "completion_bullets": submitted.get("completion_bullets", []),
-            "final_message": result.get("final_message"),
-            "frame_id": child_frame_id,
-            "turns": result.get("turns"),
-            "max_turns": max_turns,
-            "environment": self._child_environment(child_frame_id),
-            "limitations": _completion_limitations(submitted.get("output")),
-            "artifacts": self._child_artifacts(child_frame_id),
-            "artifact_refs": artifact_refs,
-            "request_id": child.request_id,
-            "attempt_id": child.attempt_id,
-        }
-        self._attach_artifact_evidence(out, child_frame_id)
-        schema = spec.get("output_schema")
-        if schema is not None:
-            from openai4s.host.completion import validate_output_schema
+        try:
+            submitted = result.get("submitted_output") or {}
+            artifact_refs = self._publish_scratch(child, scratch, child_frame_id)
+            out = {
+                "child_id": child.child_id,
+                "name": spec.get("name"),
+                "stop_reason": result.get("stop_reason"),
+                "output": submitted.get("output"),
+                "completion_bullets": submitted.get("completion_bullets", []),
+                "final_message": result.get("final_message"),
+                "frame_id": child_frame_id,
+                "turns": result.get("turns"),
+                "max_turns": max_turns,
+                "environment": self._child_environment(child_frame_id),
+                "limitations": _completion_limitations(submitted.get("output")),
+                "artifacts": self._child_artifacts(child_frame_id),
+                "artifact_refs": artifact_refs,
+                "request_id": child.request_id,
+                "attempt_id": child.attempt_id,
+            }
+            self._attach_artifact_evidence(out, child_frame_id)
+            schema = spec.get("output_schema")
+            if schema is not None:
+                from openai4s.host.completion import validate_output_schema
 
-            violation = validate_output_schema(out["output"], schema)
-            if violation:
-                error = f"output_schema violation: {violation}"
+                violation = validate_output_schema(out["output"], schema)
+                if violation:
+                    error = f"output_schema violation: {violation}"
+                    out["error"] = error
+                    out["task_status"] = "failed"
+                    if not child.finish_failed(error, out):
+                        self._persist_status(child, "stopped")
+                        self._tree.emit("stopped", child)
+                        return child.stopped_result()
+                    self._persist_status(child, "failed")
+                    self._tree.emit("failed", child)
+                    return out
+
+            # Single-writer task_status derivation: the child's declaration is
+            # input; require_artifacts is verified against the store and can only
+            # downgrade the claim.
+            missing = _missing_required_artifacts(
+                _validated_require_artifacts(spec), out["artifacts"]
+            )
+            if missing is not None:
+                out["missing_artifacts"] = missing
+            out["task_status"] = _derive_task_status(
+                result.get("stop_reason"), submitted, result.get("final_message"), missing
+            )
+
+            if result.get("stop_reason") in ("max_turns", "no_progress"):
+                # A child that exhausted its turn budget, or whose no-progress
+                # circuit tripped, did not finish its task; 'done' would launder
+                # that into success. The envelope keeps the raw stop_reason; the
+                # durable lifecycle records failure.
+                error = (
+                    "max_turns exhausted before completion"
+                    if result.get("stop_reason") == "max_turns"
+                    else "no_progress: the child kept repeating the same action"
+                )
                 out["error"] = error
-                out["task_status"] = "failed"
-                child.finish_failed(error, out)
+                if not child.finish_failed(error, out):
+                    self._persist_status(child, "stopped")
+                    self._tree.emit("stopped", child)
+                    return child.stopped_result()
                 self._persist_status(child, "failed")
                 self._tree.emit("failed", child)
                 return out
 
-        # Single-writer task_status derivation: the child's declaration is
-        # input; require_artifacts is verified against the store and can only
-        # downgrade the claim.
-        missing = _missing_required_artifacts(
-            _validated_require_artifacts(spec), out["artifacts"]
-        )
-        if missing is not None:
-            out["missing_artifacts"] = missing
-        out["task_status"] = _derive_task_status(
-            result.get("stop_reason"), submitted, result.get("final_message"), missing
-        )
-
-        if result.get("stop_reason") in ("max_turns", "no_progress"):
-            # A child that exhausted its turn budget, or whose no-progress
-            # circuit tripped, did not finish its task; 'done' would launder
-            # that into success. The envelope keeps the raw stop_reason; the
-            # durable lifecycle records failure.
-            error = (
-                "max_turns exhausted before completion"
-                if result.get("stop_reason") == "max_turns"
-                else "no_progress: the child kept repeating the same action"
-            )
-            out["error"] = error
-            child.finish_failed(error, out)
-            self._persist_status(child, "failed")
-            self._tree.emit("failed", child)
+            # A stop arriving between schema validation and publication still wins.
+            if not child.finish_done(out):
+                self._persist_status(child, "stopped")
+                self._tree.emit("stopped", child)
+                return child.stopped_result()
+            self._persist_status(child, "done")
+            self._tree.emit("done", child)
             return out
-
-        # A stop arriving between schema validation and publication still wins.
-        if not child.finish_done(out):
-            self._persist_status(child, "stopped")
-            self._tree.emit("stopped", child)
-            return child.stopped_result()
-        self._persist_status(child, "done")
-        self._tree.emit("done", child)
-        return out
+        except (KeyboardInterrupt, SystemExit) as error:
+            self._interrupt_child_subtree(child, error)
+            raise
+        except Exception as error:  # noqa: BLE001 - post-run failure settles child
+            return self._settle_failed(
+                child,
+                error,
+                child_frame_id=child_frame_id,
+                max_turns=max_turns,
+            )
 
     def _child_environment(self, child_frame_id: str | None) -> dict[str, Any]:
         """The environment actually in effect for one child, honestly sourced.
@@ -1992,6 +2052,27 @@ class DelegationRunner:
         """Spawn after trusted-capture admission has become exclusive."""
 
         child_specs = [_normalize_item(item, spec) for item in items]
+        if any(
+            spec.get(key) is not None
+            for key in (
+                "capabilities",
+                "permissions",
+                "unrestricted",
+                "skill_names",
+                "connectors",
+            )
+        ):
+            try:
+                child_specs = [
+                    _apply_parent_execution_ceiling(child_spec, spec)
+                    for child_spec in child_specs
+                ]
+            except (TypeError, ValueError) as error:
+                if isinstance(error, DelegationError):
+                    raise
+                raise DelegationError(
+                    f"invalid child execution policy: {error}"
+                ) from error
         if self.parent_child_id is not None:
             with self._tree.lock:
                 parent = self._tree.children.get(self.parent_child_id)
@@ -2104,7 +2185,32 @@ class DelegationRunner:
             ]
             for child, future in zip(children, futures):
                 child.set_future(future)
-            results = [future.result() for future in futures]
+            results = []
+            try:
+                for child, future in zip(children, futures):
+                    try:
+                        results.append(future.result())
+                    except CancelledError:
+                        child.request_stop(child.stop_event_reason())
+                        self._persist_status(child, "stopped")
+                        self._tree.emit("stopped", child)
+                        results.append(child.stopped_result())
+                    except Exception as error:  # noqa: BLE001 - isolate sibling failure
+                        results.append(
+                            self._settle_failed(
+                                child,
+                                error,
+                                child_frame_id=child.frame_id,
+                                max_turns=child.max_turns or 1,
+                            )
+                        )
+            except (KeyboardInterrupt, SystemExit) as error:
+                reason = f"interrupted: {type(error).__name__}"
+                child_ids = [child.child_id for child in children]
+                with self._tree.lock:
+                    stopped = self._tree.cancel_retry_subtrees(child_ids, reason)
+                self._signal_stopped(stopped, direct_ids=set(child_ids))
+                raise
         return results if is_list else results[0]
 
     def children(self) -> list[dict[str, Any]]:
@@ -2181,7 +2287,10 @@ class DelegationRunner:
                     future.result(timeout=wait_for)
                 except TimeoutError:
                     pass
-                except BaseException:  # noqa: BLE001 - handled in the final snapshot
+                except (KeyboardInterrupt, SystemExit) as error:
+                    self.cancel_all(f"interrupted: {type(error).__name__}")
+                    raise
+                except Exception:  # noqa: BLE001 - handled in the final snapshot
                     break
             if stop_waiting:
                 break
@@ -2194,7 +2303,10 @@ class DelegationRunner:
                     future.result(timeout=0)
                 except CancelledError:
                     child.request_stop(child.stop_event_reason())
-                except BaseException as error:  # noqa: BLE001
+                except (KeyboardInterrupt, SystemExit) as error:
+                    self.cancel_all(f"interrupted: {type(error).__name__}")
+                    raise
+                except Exception as error:  # noqa: BLE001
                     detail = str(error) or type(error).__name__
                     failed = {
                         "child_id": child.child_id,
@@ -2299,6 +2411,7 @@ class DelegationRunner:
                     agent.interrupt_foreground()
                 except Exception:  # noqa: BLE001 - exact interrupt is best effort
                     pass
+        for child, _first, _agent, _future in stopped:
             if child.snapshot()["status"] == "stopped":
                 self._persist_status(child, "stopped")
                 self._tree.emit(
@@ -2800,6 +2913,26 @@ def _spec_to_task(spec: dict[str, Any]) -> str:
             parts.append(str(request))
     if spec.get("context_summary"):
         parts.append(f"\nContext from the parent agent:\n{spec['context_summary']}")
+    schema = spec.get("output_schema")
+    if schema is not None:
+        try:
+            rendered_schema = json.dumps(schema, ensure_ascii=False, indent=2)
+        except (TypeError, ValueError):
+            rendered_schema = str(schema)
+        parts.append(
+            "\nRequired output schema (your submitted `output` must conform):\n"
+            f"```json\n{rendered_schema}\n```"
+        )
+    required_artifacts = spec.get("require_artifacts")
+    if isinstance(required_artifacts, Sequence) and not isinstance(
+        required_artifacts, (str, bytes)
+    ):
+        names = [str(item) for item in required_artifacts if str(item).strip()]
+        if names:
+            parts.append(
+                "\nRequired artifacts (must be saved via host.save_artifact):\n"
+                + "\n".join(f"- {name}" for name in names)
+            )
     return "\n".join(part for part in parts if part).strip() or "(no task provided)"
 
 

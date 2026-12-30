@@ -20,7 +20,9 @@ from openscidesk.dual_slot.profiles import (
 
 from .deterministic_gates import GateReceipt, blocks_review, run_deterministic_gates
 from .readonly_probes import (
+    inspect_pptx_slide,
     inspect_table_slice,
+    inspect_xlsx_sheet,
     quote_pdf_page,
     read_docx_paragraph,
     read_text_excerpt,
@@ -29,12 +31,21 @@ from .readonly_probes import (
 logger = logging.getLogger(__name__)
 
 _PROBES: dict[str, Callable[..., dict]] = {
+    "inspect_pptx_slide": inspect_pptx_slide,
     "inspect_table_slice": inspect_table_slice,
+    "inspect_xlsx_sheet": inspect_xlsx_sheet,
     "quote_pdf_page": quote_pdf_page,
     "read_docx_paragraph": read_docx_paragraph,
     "read_text_excerpt": read_text_excerpt,
 }
-_ANCHORS = {"docx_paragraph", "markdown_line", "pdf_page", "csv_cell"}
+_ANCHORS = {
+    "docx_paragraph",
+    "markdown_line",
+    "pdf_page",
+    "csv_cell",
+    "pptx_slide",
+    "xlsx_cell",
+}
 _BLOCKING = {"high", "medium"}
 _MAX_PROBES = 3
 _PROBE_OUTPUT_RESERVE = 48
@@ -147,7 +158,8 @@ _STRICT_SUBMISSION_RUBRIC = (
 _PROBE_INSTRUCTIONS = (
     ' Request evidence with {"probe":{"name":"...","arguments":{"rel_path":"..."}}}. '
     "Use paths listed in the gate receipt or delivered documents. Available probes are inspect_table_slice "
-    "(optional columns and limit), quote_pdf_page (page), read_docx_paragraph "
+    "(optional columns and limit), inspect_xlsx_sheet (optional sheet name or 1-based index), "
+    "inspect_pptx_slide (1-based slide), quote_pdf_page (page), read_docx_paragraph "
     "(paragraph_index), and read_text_excerpt (start_line and end_line). "
     "Use read_text_excerpt to inspect omitted document lines and verify document anchors."
 )
@@ -244,7 +256,50 @@ def _json(value: Any) -> str:
 
 
 def _sha256(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
+def gate_view_for_reviewer(gate_receipt: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a compact view of ``gate_receipt`` safe to embed in reviewer prompts."""
+    view = dict(gate_receipt)
+    if view.get("xlsx_checks"):
+        compact_xlsx = []
+        for entry in view["xlsx_checks"]:
+            if not isinstance(entry, Mapping):
+                continue
+            item = dict(entry)
+            if isinstance(item.get("sheets"), list):
+                item["sheets"] = [
+                    {k: v for k, v in sheet.items() if k != "cells"}
+                    for sheet in item["sheets"]
+                    if isinstance(sheet, Mapping)
+                ]
+            compact_xlsx.append(item)
+        view["xlsx_checks"] = compact_xlsx
+    if view.get("pptx_checks"):
+        compact_pptx = []
+        for entry in view["pptx_checks"]:
+            if not isinstance(entry, Mapping):
+                continue
+            item = dict(entry)
+            if isinstance(item.get("slides"), list):
+                item["slides"] = [
+                    (
+                        {
+                            "slide": slide.get("slide"),
+                            "chars": slide["chars"]
+                            if "chars" in slide
+                            else len(str(slide.get("text") or "")),
+                            "truncated": bool(slide.get("truncated")),
+                        }
+                        if isinstance(slide, Mapping)
+                        else slide
+                    )
+                    for slide in item["slides"]
+                ]
+            compact_pptx.append(item)
+        view["pptx_checks"] = compact_pptx
+    return view
 
 
 def finding_fingerprint(finding: dict) -> str:
@@ -291,6 +346,10 @@ def _parse_json_object(raw: str) -> Any:
         raise
 
 
+_SEVERITY_ALIASES = {"critical": "high"}
+_DEFAULT_ANCHOR = {"kind": "markdown_line", "target": "candidate", "index": 1}
+
+
 def _parse_verdict(reply: dict) -> tuple[str, list[dict]]:
     raw_verdict, raw_findings = reply.get("verdict"), reply.get("findings")
     verdict = raw_verdict.strip().lower() if isinstance(raw_verdict, str) else raw_verdict
@@ -299,50 +358,85 @@ def _parse_verdict(reply: dict) -> tuple[str, list[dict]]:
     if verdict not in ("pass", "fail") or not isinstance(raw_findings, list):
         raise ValueError("invalid review verdict")
     findings = []
+    first_error: ValueError | None = None
     for row in raw_findings:
-        if not isinstance(row, dict):
-            raise ValueError("invalid review finding")
-        raw_severity = row.get("severity")
-        severity = (
-            raw_severity.strip().lower() if isinstance(raw_severity, str) else raw_severity
-        )
-        if severity not in ("high", "medium", "low"):
-            raise ValueError("invalid review finding")
-        fields = ("category", "claim_ref", "evidence", "suggested_fix")
-        if not all(
-            isinstance(row.get(key), str) and row[key].strip() for key in fields
-        ):
-            raise ValueError("missing review finding fields")
-        anchor = row.get("anchor")
-        if not isinstance(anchor, dict) or not {"kind", "target", "index"}.issubset(anchor):
-            raise ValueError("invalid review anchor")
-        kind, target, raw_index = anchor["kind"], anchor["target"], anchor["index"]
-        if type(raw_index) is int:
-            index = raw_index
-        elif isinstance(raw_index, str) and re.fullmatch(r"\d+(?:\s*,\s*\d+)?", raw_index.strip()):
-            index = int(raw_index.strip().split(",", 1)[0].strip())
-        else:
-            raise ValueError("invalid review anchor")
-        if (
-            not isinstance(kind, str)
-            or kind not in _ANCHORS
-            or not isinstance(target, str)
-            or not target.strip()
-            or index < 0
-        ):
-            raise ValueError("invalid review anchor")
-        normalized_anchor = {
-            "kind": kind,
-            "target": target,
-            "index": 1 if kind != "docx_paragraph" and index == 0 else index,
-        }
-        findings.append(
-            {
-                "severity": severity,
-                **{key: row[key] for key in fields},
-                "anchor": normalized_anchor,
-            }
-        )
+        try:
+            if not isinstance(row, dict):
+                raise ValueError("invalid review finding")
+            raw_severity = row.get("severity")
+            severity = (
+                raw_severity.strip().lower()
+                if isinstance(raw_severity, str)
+                else raw_severity
+            )
+            if isinstance(severity, str):
+                severity = _SEVERITY_ALIASES.get(severity, severity)
+            if severity not in ("high", "medium", "low"):
+                raise ValueError("invalid review finding")
+            category = row.get("category")
+            evidence = row.get("evidence")
+            if not (
+                isinstance(category, str)
+                and category.strip()
+                and isinstance(evidence, str)
+                and evidence.strip()
+            ):
+                raise ValueError("missing review finding fields")
+            raw_claim_ref = row.get("claim_ref")
+            claim_ref = (
+                raw_claim_ref.strip()
+                if isinstance(raw_claim_ref, str) and raw_claim_ref.strip()
+                else category.strip()
+            )
+            raw_fix = row.get("suggested_fix")
+            suggested_fix = raw_fix.strip() if isinstance(raw_fix, str) else ""
+            anchor = row.get("anchor")
+            if (
+                not isinstance(anchor, dict)
+                or not {"kind", "target", "index"}.issubset(anchor)
+                or not isinstance(anchor.get("kind"), str)
+                or anchor.get("kind") not in _ANCHORS
+                or not isinstance(anchor.get("target"), str)
+                or not anchor.get("target", "").strip()
+            ):
+                normalized_anchor = dict(_DEFAULT_ANCHOR)
+            else:
+                kind, target, raw_index = (
+                    anchor["kind"],
+                    anchor["target"],
+                    anchor["index"],
+                )
+                if type(raw_index) is int:
+                    index = raw_index
+                elif isinstance(raw_index, str) and re.fullmatch(
+                    r"\d+(?:\s*,\s*\d+)?", raw_index.strip()
+                ):
+                    index = int(raw_index.strip().split(",", 1)[0].strip())
+                else:
+                    raise ValueError("invalid review anchor")
+                if index < 0:
+                    raise ValueError("invalid review anchor")
+                normalized_anchor = {
+                    "kind": kind,
+                    "target": target,
+                    "index": 1 if kind != "docx_paragraph" and index == 0 else index,
+                }
+            findings.append(
+                {
+                    "severity": severity,
+                    "category": category,
+                    "claim_ref": claim_ref,
+                    "evidence": evidence,
+                    "suggested_fix": suggested_fix,
+                    "anchor": normalized_anchor,
+                }
+            )
+        except ValueError as exc:
+            if first_error is None:
+                first_error = exc
+            logger.warning("fast_auditor skipped malformed finding row: %s", exc)
+    if raw_findings and not findings and first_error is not None:
+        raise first_error
     return verdict, findings
 
 
@@ -418,6 +512,7 @@ def run_fast_audit(
     else:
         probe_limit = 0
     is_followup_diff = bool(review_delta)
+    compact_gate = gate_view_for_reviewer(gate_receipt)
     if is_followup_diff and isinstance(review_delta, Mapping):
         user_payload: dict[str, Any] = {
             "user_prompt": user_prompt,
@@ -425,8 +520,10 @@ def run_fast_audit(
             "frozen_plan_hash": frozen_plan_hash,
             "review_round": review_delta.get("round", 2),
             "prior_open_findings": list(review_delta.get("prior_open_findings") or ()),
-            "gate_receipt": gate_receipt,
+            "gate_receipt": compact_gate,
         }
+        if review_delta.get("diff_truncated"):
+            user_payload["diff_truncated"] = True
         if review_delta.get("mode") != "unified_diff":
             user_payload["revised_candidate_text"] = candidate_text
         if review_delta.get("candidate_diff"):
@@ -449,7 +546,7 @@ def run_fast_audit(
             "project_redlines": project_redlines,
             "frozen_plan_hash": frozen_plan_hash,
             "candidate_text": candidate_text,
-            "gate_receipt": gate_receipt,
+            "gate_receipt": compact_gate,
             **({"evidence_bundle": dict(evidence_bundle)} if evidence_bundle else {}),
         }
 
@@ -497,7 +594,25 @@ def run_fast_audit(
             and not reply["content"].strip()
             and request_limit < 2048
         ):
+            first_usage = reply.get("usage")
+            first_actual = (
+                first_usage.get("output_tokens")
+                if isinstance(first_usage, dict)
+                else None
+            )
+            if type(first_actual) is int and reviewer_profile.protocol == "gemini":
+                first_reasoning = first_usage.get("reasoning_tokens", 0)
+                if type(first_reasoning) is int and first_reasoning > 0:
+                    first_actual += first_reasoning
+            first_spent = (
+                first_actual
+                if type(first_actual) is int and first_actual > 0
+                else request_limit
+            )
+            remaining -= first_spent
+            outcome["reviewer_tokens_reserved"] += first_spent
             retry_limit = min(2048, max(request_limit * 2, 1024))
+            remaining = max(remaining, retry_limit)
             outcome["reviewer_calls"] += 1
             try:
                 reply = send(reviewer_profile, list(messages), max_tokens=retry_limit)

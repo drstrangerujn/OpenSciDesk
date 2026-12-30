@@ -23,6 +23,7 @@ import posixpath
 import re
 import statistics
 import tempfile
+import unicodedata
 import zipfile
 from collections import Counter
 from datetime import date, datetime
@@ -100,6 +101,8 @@ _EMAIL_HINT_RE = re.compile(r"[A-Za-z0-9._%+-]@[A-Za-z0-9-]+\.[A-Za-z0-9-]")
 _DIGIT_RE = re.compile(r"\d")
 _DATE_VALUE_RE = re.compile(
     r"^(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}"
+    r"(?:[T\s]+\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?"
+    r"|\d{1,2}([-/.])\d{1,2}\1(?:1[89]|2[01])\d{2}"
     r"|\d{4}年\d{1,2}月\d{1,2}日"
     r"|\d{8})$"
 )
@@ -112,9 +115,16 @@ _WESTERN_ADDRESS_RE = re.compile(
     r"(?:\s+[A-Za-z][A-Za-z0-9.\-]*){0,4}\s+"
     r"(?:street|st|road|rd|avenue|ave|boulevard|blvd|lane|ln|drive|dr)\b"
 )
+_DATA_CN_ADDR_RE = re.compile(
+    r"(?:路|街|巷|弄|大厦|小区)\s*\d|\d+\s*(?:号|弄|栋|室)"
+)
 _INT_RE = re.compile(r"^[+-]?(?:0|[1-9]\d*)$")
 _LEADING_ZERO_RE = re.compile(r"^[+-]?0\d+$")
-_ISO_DATE_RE = re.compile(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$")
+_ISO_DATE_RE = re.compile(
+    r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})"
+    r"(?:[T\s]+\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$"
+)
+_DMY_DATE_RE = re.compile(r"^(\d{1,2})([-/.])(\d{1,2})\2((?:1[89]|2[01])\d{2})$")
 _CN_DATE_RE = re.compile(r"^(\d{4})年(\d{1,2})月(\d{1,2})日$")
 _COMPACT_DATE_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
 
@@ -169,6 +179,36 @@ def _mask_generic(value: str) -> str:
     return s[:keep] + "*" * stars + s[-keep:]
 
 
+def _is_western_letter(ch: str) -> bool:
+    code = ord(ch)
+    if 0x4E00 <= code <= 0x9FFF or 0x3400 <= code <= 0x4DBF:
+        return False
+    return unicodedata.category(ch).startswith("L")
+
+
+def _is_western_name_word(word: str) -> bool:
+    if not word or not _is_western_letter(word[0]):
+        return False
+    return all(_is_western_letter(ch) or ch in "'-" for ch in word)
+
+
+def _looks_like_western_name(value: str) -> bool:
+    s = value.strip()
+    if not s or any(ch.isdigit() for ch in s):
+        return False
+    if "," in s:
+        if s.count(",") != 1:
+            return False
+        last, rest = (part.strip() for part in s.split(",", 1))
+        last_words = last.split()
+        rest_words = rest.split()
+        return bool(last_words and rest_words) and all(
+            _is_western_name_word(w) for w in (*last_words, *rest_words)
+        )
+    words = s.split()
+    return len(words) >= 2 and all(_is_western_name_word(w) for w in words)
+
+
 def _mask_name(value: str) -> str:
     s = str(value).strip()
     if not s:
@@ -177,14 +217,17 @@ def _mask_name(value: str) -> str:
         if len(s) == 1:
             return "*"
         return s[0] + "*" * (len(s) - 1)
-    if _WESTERN_NAME_RE.fullmatch(s):
-        parts = []
-        for word in s.split():
-            if len(word) <= 1:
-                parts.append(word[0] + "*")
+    if _looks_like_western_name(s):
+        tokens = re.split(r"(\s+|,\s*)", s)
+        out: list[str] = []
+        for token in tokens:
+            if not token or token[0].isspace() or token.startswith(","):
+                out.append(token)
+            elif len(token) <= 1:
+                out.append(token[0] + "*")
             else:
-                parts.append(word[0] + "*" * (len(word) - 1))
-        return " ".join(parts)
+                out.append(token[0] + "*" * (len(token) - 1))
+        return "".join(out)
     return _mask_generic(s)
 
 
@@ -241,6 +284,9 @@ def _mask_dob(value: str) -> str:
     m = _ISO_DATE_RE.fullmatch(s)
     if m:
         return f"{m.group(1)}-**-**"
+    m = _DMY_DATE_RE.fullmatch(s)
+    if m:
+        return f"{m.group(4)}-**-**"
     m = _CN_DATE_RE.fullmatch(s)
     if m:
         return f"{m.group(1)}年**月**日"
@@ -345,7 +391,11 @@ def _header_category(header: str) -> tuple[str, bool] | None:
         n,
     ):
         return ("patient_name", True)
-    if n == "name":
+    if (
+        n in {"name", "patient", "subject", "participant", "contact", "contactname"}
+        or "联系人" in raw
+        or raw in {"患者", "受试者"}
+    ):
         return ("patient_name", False)
     return None
 
@@ -358,6 +408,15 @@ def _parse_date_like(value: str) -> date | None:
             return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
         except ValueError:
             return None
+    m = _DMY_DATE_RE.fullmatch(s)
+    if m:
+        first, second, year = int(m.group(1)), int(m.group(3)), int(m.group(4))
+        for month, day in ((first, second), (second, first)):
+            try:
+                return date(year, month, day)
+            except ValueError:
+                continue
+        return None
     m = _CN_DATE_RE.fullmatch(s)
     if m:
         try:
@@ -377,7 +436,7 @@ def _looks_like_name(value: str) -> bool:
     s = value.strip()
     if not s:
         return False
-    return bool(_CJK_NAME_RE.fullmatch(s) or _WESTERN_NAME_RE.fullmatch(s))
+    return bool(_CJK_NAME_RE.fullmatch(s) or _looks_like_western_name(s))
 
 
 def _looks_like_address(value: str, *, has_digit: bool = True) -> bool:
@@ -488,13 +547,37 @@ def _scan_columns(
     return findings, ordered_by_col
 
 
+def _looks_like_data_address(value: str) -> bool:
+    """Stricter address check for headerless first-row detection.
+
+    Chinese headers such as ``身份证号`` or ``电话号码`` contain ``号`` and have
+    length >= 4, so bare marker matching would reject valid clinical headers.
+    """
+    s = value.strip()
+    if len(s) < 4:
+        return False
+    has_digit = _DIGIT_RE.search(s) is not None
+    if has_digit and (_WESTERN_ADDRESS_RE.search(s) or _DATA_CN_ADDR_RE.search(s)):
+        return True
+    if ("省" in s and ("市" in s or "县" in s or "区" in s)) or (
+        "市" in s and "区" in s
+    ):
+        return True
+    return False
+
+
 def _first_row_is_data(header: list[str]) -> bool:
     """Whether the "column names" are really the first patient's record."""
 
-    return any(
-        _cell_categories(name) & {"prc_national_id", "phone", "email"}
-        for name in header
-    )
+    for name in header:
+        if _header_category(name) is not None:
+            continue
+        cats = _cell_categories(name)
+        if cats & {"prc_national_id", "phone", "email", "dob"}:
+            return True
+        if "address" in cats and _looks_like_data_address(name):
+            return True
+    return False
 
 
 def _display_columns(header: list[str]) -> list[str]:
@@ -1472,11 +1555,17 @@ def anonymize_tabular_file(
 
     _write_rows_atomic(out, header, _transform_rows(), delimiter=out_delimiter)
 
+    out_digest = hashlib.sha256()
+    with out.open("rb") as out_fh:
+        for chunk in iter(lambda: out_fh.read(1 << 20), b""):
+            out_digest.update(chunk)
+
     mapping_payload: dict[str, Any] = {
         "version": 1,
         "mapping_kind": "openscidesk_anonymization",
         "source_name": src.name,
         "output_path": str(out.expanduser().resolve()),
+        "output_sha256": out_digest.hexdigest(),
         "columns": [],
     }
     for idx in target_indices:
@@ -1526,6 +1615,38 @@ def anonymize_tabular_file(
         "row_count": row_count,
         "unique_values_mapped": unique_values_mapped,
     }
+
+
+def find_unverified_text_columns(
+    path: Path | str,
+    *,
+    excluded: set[str] | None = None,
+    max_rows: int = 500,
+) -> list[str]:
+    """Return non-numeric text columns that were not anonymized or kept as dates."""
+
+    skip = excluded or set()
+    table = _read_table(Path(path), max_rows=max_rows, count_all=False)
+    header = _display_columns(table["header"])
+    rows = table["rows"]
+    unverified: list[str] = []
+    for idx, name in enumerate(header):
+        if name in skip:
+            continue
+        has_text = False
+        for row in rows:
+            if idx >= len(row):
+                continue
+            s = row[idx].strip() if isinstance(row[idx], str) else str(row[idx]).strip()
+            if not s or s in _MISSING_MARKERS:
+                continue
+            if _parse_number(s) is not None:
+                continue
+            has_text = True
+            break
+        if has_text:
+            unverified.append(name)
+    return unverified
 
 
 def deanonymize_table(
@@ -1857,7 +1978,7 @@ def _inspect_bib(path: Path, size_bytes: int) -> dict[str, Any]:
     text = path.read_text(encoding="utf-8", errors="replace")
     counts: Counter[str] = Counter()
     for match in re.finditer(
-        r"(?im)^\s*@([A-Za-z][A-Za-z0-9_-]*)\s*[{(]", text
+        r"(?im)^[^\S\n]*@([A-Za-z][A-Za-z0-9_-]*)[^\S\n]*[{(]", text
     ):
         entry_type = match.group(1).lower()
         if entry_type in {"comment", "string", "preamble"}:

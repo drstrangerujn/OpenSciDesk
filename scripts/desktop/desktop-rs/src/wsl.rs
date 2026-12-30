@@ -187,10 +187,13 @@ const MISSING_HINTS: &[&str] = &[
     "is not enabled",
 ];
 
-/// Classify the probe outputs. `wsl_available` is false when `wsl.exe` could
-/// not be started at all.
-pub fn classify_probe(
+/// Classify the probe outputs, including whether `wsl --status` succeeded.
+/// When `wsl --status` succeeds and no distributions are parsed (e.g. localized
+/// Windows where `wsl --list` emits non-English text), treat it as
+/// `NeedsRootfsImport` instead of `Error`.
+pub fn classify_probe_with_status(
     wsl_available: bool,
+    status_ok: bool,
     status_text: &str,
     list_ok: bool,
     list_text: &str,
@@ -214,10 +217,75 @@ pub fn classify_probe(
     if MISSING_HINTS.iter().any(|h| text.contains(h)) {
         return WslProbeKind::WslMissingOrDisabled;
     }
-    if list_ok || text.contains("no installed distributions") {
+    if list_ok || (status_ok && distros.is_empty()) || text.contains("no installed distributions") {
         return WslProbeKind::NeedsRootfsImport;
     }
     WslProbeKind::Error
+}
+
+/// Classify the probe outputs. `wsl_available` is false when `wsl.exe` could
+/// not be started at all.
+#[cfg(test)]
+pub fn classify_probe(
+    wsl_available: bool,
+    status_text: &str,
+    list_ok: bool,
+    list_text: &str,
+    distros: &[WslDistroInfo],
+    target: &str,
+) -> WslProbeKind {
+    classify_probe_with_status(wsl_available, false, status_text, list_ok, list_text, distros, target)
+}
+
+/// Convert `HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss\<guid>` values
+/// into a [`WslDistroInfo`]. Bit `0x08` of `Flags` marks WSL2.
+pub fn distro_from_registry_values(name: &str, flags: u32, is_default: bool) -> Option<WslDistroInfo> {
+    let name = name.trim();
+    if name.is_empty() || is_helper_distro(name) {
+        return None;
+    }
+    let version = if (flags & 0x08) != 0 { 2 } else { 1 };
+    Some(WslDistroInfo {
+        name: name.to_string(),
+        state: "Registered".to_string(),
+        version,
+        is_default,
+    })
+}
+
+/// Observation of our own recorded WSL server during startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnServerProbe {
+    Healthy,
+    VersionMismatch,
+    Foreign,
+    Refused,
+    TimedOut,
+}
+
+/// Pure startup decision table so another user's server on `preferred` can
+/// never cause us to stop our own healthy server, and an alive-but-slow server
+/// is never killed automatically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WslStartupAction {
+    Reuse(u16),
+    StopAndSpawn(u16),
+    WaitUnresponsive(u16),
+    SpawnNew,
+}
+
+pub fn decide_wsl_startup(own_port: Option<u16>, own_probe: Option<OwnServerProbe>) -> WslStartupAction {
+    let Some(port) = own_port else {
+        return WslStartupAction::SpawnNew;
+    };
+    match own_probe {
+        Some(OwnServerProbe::Healthy) => WslStartupAction::Reuse(port),
+        Some(OwnServerProbe::TimedOut) => WslStartupAction::WaitUnresponsive(port),
+        Some(OwnServerProbe::VersionMismatch)
+        | Some(OwnServerProbe::Foreign)
+        | Some(OwnServerProbe::Refused)
+        | None => WslStartupAction::StopAndSpawn(port),
+    }
 }
 
 /// True when `.wslconfig` disables localhost forwarding (and mirrored
@@ -420,15 +488,60 @@ const RESERVED_ENV: &[&str] = &[
     "no_proxy",
 ];
 
-/// Build `wsl.exe` arguments:
-/// `-d <distro> [-u <user>] --exec env K=V... sh <bootstrap_linux> <args...>`.
-pub fn build_bootstrap_args(
+/// `wsl.exe` invocation separating command-line args from secret-bearing
+/// environment variables forwarded via `WSLENV`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootstrapInvocation {
+    pub args: Vec<String>,
+    pub child_env: Vec<(String, String)>,
+    pub wslenv: String,
+}
+
+/// Merge variable names into an existing `WSLENV` string without duplicates
+/// (preserving existing `/flags` entries).
+pub fn merge_wslenv(existing: Option<&str>, names: &[String]) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    fn entry_key(entry: &str) -> &str {
+        entry.split('/').next().unwrap_or(entry).trim()
+    }
+    for raw in existing.unwrap_or("").split(':') {
+        let entry = raw.trim();
+        let key = entry_key(entry);
+        if !entry.is_empty()
+            && !entries
+                .iter()
+                .any(|e| entry_key(e).eq_ignore_ascii_case(key))
+        {
+            entries.push(entry.to_string());
+        }
+    }
+    for name in names {
+        let name = name.trim();
+        if !is_valid_env_name(name) {
+            continue;
+        }
+        if !entries
+            .iter()
+            .any(|e| entry_key(e).eq_ignore_ascii_case(name))
+        {
+            entries.push(name.to_string());
+        }
+    }
+    entries.join(":")
+}
+
+/// Build a `wsl.exe` invocation:
+/// non-secret runtime settings stay on `--exec env`, while `extra_env` (proxy
+/// credentials and passthrough secrets) are placed in `child_env` and forwarded
+/// by name via `WSLENV` so they never appear on the `wsl.exe` command line.
+pub fn build_bootstrap_invocation(
     distro: &str,
     user: Option<&str>,
     bootstrap_linux: &str,
     env: &BootstrapEnv,
     args: &[String],
-) -> Vec<String> {
+    existing_wslenv: Option<&str>,
+) -> BootstrapInvocation {
     let mut out = vec!["-d".to_string(), distro.to_string()];
     if let Some(user) = user.filter(|u| !u.is_empty()) {
         out.push("-u".into());
@@ -448,15 +561,35 @@ pub fn build_bootstrap_args(
     }
     out.push(format!("NO_PROXY={}", env.no_proxy));
     out.push(format!("no_proxy={}", env.no_proxy));
+    let mut child_env: Vec<(String, String)> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
     for (key, value) in &env.extra_env {
         if is_valid_env_name(key) && !RESERVED_ENV.contains(&key.as_str()) {
-            out.push(format!("{key}={value}"));
+            child_env.push((key.clone(), value.clone()));
+            names.push(key.clone());
         }
     }
+    let wslenv = merge_wslenv(existing_wslenv, &names);
     out.push("sh".into());
     out.push(bootstrap_linux.to_string());
     out.extend(args.iter().cloned());
-    out
+    BootstrapInvocation {
+        args: out,
+        child_env,
+        wslenv,
+    }
+}
+
+/// Build `wsl.exe` arguments (without secret `extra_env` values on the command line).
+#[cfg(test)]
+pub fn build_bootstrap_args(
+    distro: &str,
+    user: Option<&str>,
+    bootstrap_linux: &str,
+    env: &BootstrapEnv,
+    args: &[String],
+) -> Vec<String> {
+    build_bootstrap_invocation(distro, user, bootstrap_linux, env, args, None).args
 }
 
 #[cfg(target_os = "windows")]
@@ -546,17 +679,156 @@ mod runtime {
         lines[start..].join("\n")
     }
 
-    fn run_wsl<I, S>(args: I, timeout: Duration) -> Result<CmdOutput, String>
+    fn run_wsl_with_env<I, S>(
+        args: I,
+        extra_env: &[(String, String)],
+        wslenv: Option<&str>,
+        timeout: Duration,
+    ) -> Result<CmdOutput, String>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<std::ffi::OsStr>,
     {
         let mut cmd = hidden_command(wsl_exe());
+        cmd.env("WSL_UTF8", "1");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        if let Some(wslenv) = wslenv.filter(|s| !s.is_empty()) {
+            cmd.env("WSLENV", wslenv);
+        }
         cmd.args(args);
         run_with_timeout(&mut cmd, timeout).map_err(|e| format!("cannot run wsl.exe: {e}"))
     }
 
-    /// Probe WSL availability (`--status`, `--list --verbose`) concurrently for `distro`.
+    fn run_wsl<I, S>(args: I, timeout: Duration) -> Result<CmdOutput, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        run_wsl_with_env(args, &[], None, timeout)
+    }
+
+    /// Locale-independent WSL distribution enumeration from `HKCU\...\Lxss`.
+    fn read_registry_distros() -> Vec<WslDistroInfo> {
+        use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+        use windows_sys::Win32::System::Registry::{
+            RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+            KEY_READ, REG_DWORD, REG_SZ,
+        };
+
+        unsafe fn query_sz(hkey: HKEY, name: &str) -> Option<String> {
+            let name_w = wide(name);
+            let mut ty = 0u32;
+            let mut bytes = 0u32;
+            let rc = RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                std::ptr::null(),
+                &mut ty,
+                std::ptr::null_mut(),
+                &mut bytes,
+            );
+            if rc != ERROR_SUCCESS || ty != REG_SZ || bytes == 0 {
+                return None;
+            }
+            let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+            let rc = RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                std::ptr::null(),
+                &mut ty,
+                buf.as_mut_ptr() as *mut u8,
+                &mut bytes,
+            );
+            if rc != ERROR_SUCCESS {
+                return None;
+            }
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            Some(String::from_utf16_lossy(&buf[..len]))
+        }
+
+        unsafe fn query_dword(hkey: HKEY, name: &str) -> Option<u32> {
+            let name_w = wide(name);
+            let mut ty = 0u32;
+            let mut value = 0u32;
+            let mut bytes = std::mem::size_of::<u32>() as u32;
+            let rc = RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                std::ptr::null(),
+                &mut ty,
+                &mut value as *mut u32 as *mut u8,
+                &mut bytes,
+            );
+            (rc == ERROR_SUCCESS && ty == REG_DWORD).then_some(value)
+        }
+
+        let mut out = Vec::new();
+        let root_path = wide(r"Software\Microsoft\Windows\CurrentVersion\Lxss");
+        let mut root: HKEY = std::ptr::null_mut();
+        if unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                root_path.as_ptr(),
+                0,
+                KEY_READ,
+                &mut root,
+            )
+        } != ERROR_SUCCESS
+        {
+            return out;
+        }
+        let default_guid = unsafe { query_sz(root, "DefaultDistribution") };
+        let mut index = 0u32;
+        loop {
+            let mut name_buf = [0u16; 256];
+            let mut name_len = name_buf.len() as u32;
+            let rc = unsafe {
+                RegEnumKeyExW(
+                    root,
+                    index,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            index += 1;
+            if rc == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if rc != ERROR_SUCCESS && rc != ERROR_MORE_DATA {
+                continue;
+            }
+            let sub_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            let sub_w = wide(&sub_name);
+            let mut sub: HKEY = std::ptr::null_mut();
+            if unsafe { RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &mut sub) }
+                != ERROR_SUCCESS
+            {
+                continue;
+            }
+            let dist_name = unsafe { query_sz(sub, "DistributionName") };
+            let flags = unsafe { query_dword(sub, "Flags") }.unwrap_or(0);
+            unsafe { RegCloseKey(sub) };
+            if let Some(name) = dist_name {
+                let is_default = default_guid
+                    .as_deref()
+                    .is_some_and(|g| g.eq_ignore_ascii_case(&sub_name));
+                if let Some(info) = distro_from_registry_values(&name, flags, is_default) {
+                    out.push(info);
+                }
+            }
+        }
+        unsafe { RegCloseKey(root) };
+        out
+    }
+
+    /// Probe WSL availability (`--status`, `--list --verbose`) concurrently for `distro`,
+    /// falling back to `HKCU\...\Lxss` when CLI parsing yields no distros.
     pub fn probe_wsl(distro: &str) -> WslProbeResult {
         let (status_res, list_res) = std::thread::scope(|scope| {
             let status_handle = scope.spawn(|| run_wsl(["--status"], PROBE_TIMEOUT));
@@ -584,8 +856,19 @@ mod runtime {
         let list = list_res.unwrap_or_default();
         let status_text = wsl_text(&status);
         let list_text = wsl_text(&list);
-        let distros = parse_distros(&list_text);
-        let mut kind = classify_probe(true, &status_text, list.success(), &list_text, &distros, distro);
+        let mut distros = parse_distros(&list_text);
+        if distros.is_empty() {
+            distros = read_registry_distros();
+        }
+        let mut kind = classify_probe_with_status(
+            true,
+            status.success(),
+            &status_text,
+            list.success(),
+            &list_text,
+            &distros,
+            distro,
+        );
         if status.timed_out && list.timed_out {
             kind = WslProbeKind::Error;
         }
@@ -662,7 +945,7 @@ mod runtime {
             let text = wsl_text(&out);
             self.logger.log(&format!("wsl --import: {text}"));
             if !out.success() {
-                let kind = classify_probe(true, &text, false, "", &[], &self.distro);
+                let kind = classify_probe_with_status(true, false, &text, false, "", &[], &self.distro);
                 let kind = if kind.offers_enable() { Some(kind) } else { None };
                 return Err(BackendError {
                     kind,
@@ -721,8 +1004,18 @@ mod runtime {
             extract_first_non_loopback_ipv4(&clean_wsl_output(&out.stdout))
         }
 
-        fn stop_cli(&self, state: &RunState, bundle: &str, timeout: Duration) {
-            let _ = self.bootstrap(state, false, &["cli", bundle, "stop"], timeout);
+        fn stop_cli(&self, state: &RunState, bundle: &str, timeout: Duration) -> Result<CmdOutput, BackendError> {
+            self.bootstrap(state, false, &["cli", bundle, "stop"], timeout)
+        }
+
+        pub fn is_child_alive(&self) -> Option<bool> {
+            let mut guard = config::lock_unpoisoned(&self.serve_child);
+            let child = guard.as_mut()?;
+            match child.try_wait() {
+                Ok(Some(_)) => Some(false),
+                Ok(None) => Some(true),
+                Err(_) => None,
+            }
         }
 
         fn bootstrap(
@@ -734,8 +1027,17 @@ mod runtime {
         ) -> Result<CmdOutput, BackendError> {
             let user = if as_root { Some("root") } else { self.user.as_deref() };
             let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-            let full = build_bootstrap_args(&self.distro, user, &state.bootstrap_linux, &state.env, &args);
-            let out = run_wsl(&full, timeout).map_err(BackendError::new)?;
+            let existing_wslenv = std::env::var("WSLENV").ok();
+            let inv = build_bootstrap_invocation(
+                &self.distro,
+                user,
+                &state.bootstrap_linux,
+                &state.env,
+                &args,
+                existing_wslenv.as_deref(),
+            );
+            let out = run_wsl_with_env(&inv.args, &inv.child_env, Some(&inv.wslenv), timeout)
+                .map_err(BackendError::new)?;
             self.logger.log(&format!(
                 "bootstrap {} -> {:?}{}\n{}",
                 args.join(" "),
@@ -1042,34 +1344,70 @@ mod runtime {
             progress(Progress::Status("Starting OpenSciDesk server…".into(), 70));
             let mut health_target = (connect_host.clone(), preferred);
             let mut already_running = false;
-            match health::classify_identity(&health_target.0, preferred, &reuse_expected) {
-                HealthProbeResult::VersionMismatch(_) => {
-                    self.logger.log("stopping stale server with mismatched version");
-                    self.stop_cli(&state, &bundle, Duration::from_secs(10));
-                    let _ = config::wait_port_free_on(&bind_host, preferred, Duration::from_secs(2));
+            // Check our own server first so another user's older server on
+            // `preferred` never causes us to stop our own healthy instance.
+            let own_port = if has_running_daemon {
+                self.own_server_port(&state, &bundle)
+            } else {
+                None
+            };
+            let own_probe = own_port.map(|port| {
+                match health::classify_identity(&connect_host, port, &reuse_expected) {
+                    HealthProbeResult::Healthy(_) => OwnServerProbe::Healthy,
+                    HealthProbeResult::VersionMismatch(_) => OwnServerProbe::VersionMismatch,
+                    HealthProbeResult::Foreign => OwnServerProbe::Foreign,
+                    HealthProbeResult::Unreachable => match health::probe_watchdog_with_timeout(
+                        &connect_host,
+                        port,
+                        &reuse_expected,
+                        health::CONNECT_TIMEOUT,
+                    ) {
+                        health::WatchdogProbeOutcome::Healthy => OwnServerProbe::Healthy,
+                        health::WatchdogProbeOutcome::Refused => OwnServerProbe::Refused,
+                        health::WatchdogProbeOutcome::TimedOut => OwnServerProbe::TimedOut,
+                    },
                 }
-                // A healthy answer alone does not make the server ours.
-                _ if has_running_daemon => {
-                    if let Some(port) = self.own_server_port(&state, &bundle) {
-                        if health::probe_identity(&connect_host, port, &reuse_expected) {
-                            health_target.1 = port;
-                            already_running = true;
-                            self.logger.log(&format!(
-                                "reusing running server at {}",
-                                logging::redact_url(&format!("http://{connect_host}:{port}/"))
-                            ));
-                        } else {
-                            self.stop_cli(&state, &bundle, Duration::from_secs(10));
-                            let _ = config::wait_port_free_on(&bind_host, port, Duration::from_secs(2));
-                        }
+            });
+            match decide_wsl_startup(own_port, own_probe) {
+                WslStartupAction::Reuse(port) => {
+                    health_target.1 = port;
+                    already_running = true;
+                    self.logger.log(&format!(
+                        "reusing running server at {}",
+                        logging::redact_url(&format!("http://{connect_host}:{port}/"))
+                    ));
+                }
+                WslStartupAction::WaitUnresponsive(port) => {
+                    return Err(BackendError::new(format!(
+                        "OpenSciDesk is already running on port {port} but is busy or not responding yet. Wait for running work to finish, or restart WSL from the menu."
+                    )));
+                }
+                WslStartupAction::StopAndSpawn(port) => {
+                    self.logger.log(&format!(
+                        "stopping unhealthy or outdated OpenSciDesk server on port {port}"
+                    ));
+                    let stop_out = self.stop_cli(&state, &bundle, Duration::from_secs(35))?;
+                    if !stop_out.success() {
+                        return Err(BackendError::new(format!(
+                            "Could not stop the existing OpenSciDesk server on port {port}: {}",
+                            tail(&wsl_text(&stop_out), 10)
+                        )));
                     }
+                    let _ = config::wait_port_free_on(&bind_host, port, Duration::from_secs(2));
                 }
-                _ => {}
+                WslStartupAction::SpawnNew => {}
             }
             if !already_running {
+                // Stop any previous serve child BEFORE allocating a port so retries
+                // keep the same origin (and localStorage).
+                if let Some(mut old) = config::lock_unpoisoned(&self.serve_child).take() {
+                    let _ = old.terminate(Duration::from_secs(12));
+                    let _ = config::wait_port_free_on(&bind_host, preferred, Duration::from_secs(2));
+                }
                 let port = config::allocate_port(&bind_host, preferred);
                 state.env.port = port;
                 health_target.1 = port;
+                *config::lock_unpoisoned(&self.state) = Some(state.clone());
                 self.spawn_serve(&state, &bind_host, port)?;
             }
 
@@ -1117,7 +1455,7 @@ mod runtime {
                             progress(Progress::Log(format!(
                                 "localhost forwarding unavailable; retrying via {ip}"
                             )));
-                            self.stop_cli(&state, &bundle, Duration::from_secs(10));
+                            let _ = self.stop_cli(&state, &bundle, Duration::from_secs(12));
                             if let Some(mut old) = config::lock_unpoisoned(&self.serve_child).take() {
                                 let _ = old.terminate(Duration::from_millis(500));
                             }
@@ -1130,6 +1468,7 @@ mod runtime {
                             state.env.host = bind_host.clone();
                             nat_ip = Some(ip.clone());
                             health_target.0 = ip;
+                            *config::lock_unpoisoned(&self.state) = Some(state.clone());
                             self.spawn_serve(&state, &bind_host, health_target.1)?;
                             start = Instant::now();
                             deadline = ProgressDeadline::new(HEALTH_DEADLINE, HEALTH_HARD_DEADLINE);
@@ -1179,7 +1518,15 @@ mod runtime {
                 .iter()
                 .map(|s| s.to_string())
                 .collect();
-            let full = build_bootstrap_args(&self.distro, self.user.as_deref(), &state.bootstrap_linux, &state.env, &args);
+            let existing_wslenv = std::env::var("WSLENV").ok();
+            let inv = build_bootstrap_invocation(
+                &self.distro,
+                self.user.as_deref(),
+                &state.bootstrap_linux,
+                &state.env,
+                &args,
+                existing_wslenv.as_deref(),
+            );
             let log_path = self.config.logs_dir().join("wsl-serve.log");
             let _ = std::fs::create_dir_all(self.config.logs_dir());
             let _ = logging::rotate_if_larger(&log_path, logging::MAX_LOG_BYTES);
@@ -1201,7 +1548,14 @@ mod runtime {
                 let _ = old.terminate(Duration::from_millis(500));
             }
             let mut cmd = hidden_command(wsl_exe());
-            cmd.args(&full).stdout(stdout).stderr(stderr);
+            cmd.env("WSL_UTF8", "1");
+            for (k, v) in &inv.child_env {
+                cmd.env(k, v);
+            }
+            if !inv.wslenv.is_empty() {
+                cmd.env("WSLENV", &inv.wslenv);
+            }
+            cmd.args(&inv.args).stdout(stdout).stderr(stderr);
             let child = spawn_managed(&mut cmd)
                 .map_err(|e| BackendError::new(format!("cannot start the server: {e}")))?;
             self.logger.log(&format!("spawned serve on {bind_host}:{port} (pid {})", child.id()));
@@ -1224,7 +1578,7 @@ mod runtime {
             }
             let state = config::lock_unpoisoned(&self.state).clone();
             if let Some(state) = state {
-                self.stop_cli(&state, &self.facts.bundle_dir, Duration::from_secs(5));
+                let _ = self.stop_cli(&state, &self.facts.bundle_dir, Duration::from_secs(12));
             }
             if let Some(mut child) = child.take() {
                 if child.wait_timeout(Duration::from_secs(3)).is_none() {
@@ -1438,9 +1792,55 @@ mod tests {
             classify_probe(true, "garbage", false, "garbage", &[], "OpenSciDesk"),
             WslProbeKind::Error
         );
+        // Localized Windows: `wsl --status` succeeds even when `wsl --list` fails in non-English text.
+        assert_eq!(
+            classify_probe_with_status(
+                true,
+                true,
+                "默认版本: 2",
+                false,
+                "适用于 Linux 的 Windows 子系统没有已安装的分发版。",
+                &[],
+                "OpenSciDesk"
+            ),
+            WslProbeKind::NeedsRootfsImport
+        );
         assert!(WslProbeKind::WslMissingOrDisabled.offers_enable());
         assert!(!WslProbeKind::Ready.offers_enable());
         assert_eq!(serde_json::to_string(&WslProbeKind::Wsl1Only).unwrap(), "\"wsl1_only\"");
+    }
+
+    #[test]
+    fn registry_distro_flags_and_startup_decision_table() {
+        let wsl2 = distro_from_registry_values("OpenSciDesk", 0x0F, true).unwrap();
+        assert_eq!(wsl2.version, 2);
+        assert!(wsl2.is_default);
+        let wsl1 = distro_from_registry_values("Legacy", 0x07, false).unwrap();
+        assert_eq!(wsl1.version, 1);
+        assert!(distro_from_registry_values("docker-desktop", 0x0F, false).is_none());
+        assert!(distro_from_registry_values("  ", 0x0F, false).is_none());
+
+        assert_eq!(decide_wsl_startup(None, None), WslStartupAction::SpawnNew);
+        assert_eq!(
+            decide_wsl_startup(Some(8765), Some(OwnServerProbe::Healthy)),
+            WslStartupAction::Reuse(8765)
+        );
+        assert_eq!(
+            decide_wsl_startup(Some(8765), Some(OwnServerProbe::TimedOut)),
+            WslStartupAction::WaitUnresponsive(8765)
+        );
+        assert_eq!(
+            decide_wsl_startup(Some(8765), Some(OwnServerProbe::VersionMismatch)),
+            WslStartupAction::StopAndSpawn(8765)
+        );
+        assert_eq!(
+            decide_wsl_startup(Some(8765), Some(OwnServerProbe::Foreign)),
+            WslStartupAction::StopAndSpawn(8765)
+        );
+        assert_eq!(
+            decide_wsl_startup(Some(8765), Some(OwnServerProbe::Refused)),
+            WslStartupAction::StopAndSpawn(8765)
+        );
     }
 
     #[test]
@@ -1521,7 +1921,7 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_args_forward_env() {
+    fn bootstrap_args_forward_secrets_via_wslenv_not_cmdline() {
         let env = BootstrapEnv {
             host: "127.0.0.1".into(),
             port: 8761,
@@ -1530,20 +1930,21 @@ mod tests {
             no_proxy: merge_no_proxy(None),
             launch_nonce: Some("nonce-1".into()),
             extra_env: vec![
-                ("HTTPS_PROXY".into(), "http://proxy:3128".into()),
+                ("HTTPS_PROXY".into(), "http://user:pass@proxy:3128".into()),
                 ("OPENAI4S_PORT".into(), "1".into()),
                 ("bad-name".into(), "x".into()),
             ],
         };
-        let args = build_bootstrap_args(
+        let inv = build_bootstrap_invocation(
             "OpenSciDesk",
             Some("root"),
             "/mnt/c/App/wsl/bootstrap.sh",
             &env,
             &["preflight".to_string(), "x86_64".to_string()],
+            Some("EXISTING/u:https_proxy"),
         );
         assert_eq!(
-            args,
+            inv.args,
             [
                 "-d",
                 "OpenSciDesk",
@@ -1559,12 +1960,21 @@ mod tests {
                 "OPENSCIDESK_DATA_DIR=/home/u/.openscidesk",
                 "NO_PROXY=127.0.0.1,localhost,::1",
                 "no_proxy=127.0.0.1,localhost,::1",
-                "HTTPS_PROXY=http://proxy:3128",
                 "sh",
                 "/mnt/c/App/wsl/bootstrap.sh",
                 "preflight",
                 "x86_64",
             ]
+        );
+        assert!(!inv.args.iter().any(|a| a.contains("user:pass")));
+        assert_eq!(
+            inv.child_env,
+            vec![("HTTPS_PROXY".into(), "http://user:pass@proxy:3128".into())]
+        );
+        assert_eq!(inv.wslenv, "EXISTING/u:https_proxy");
+        assert_eq!(
+            merge_wslenv(Some("FOO/u"), &["HTTPS_PROXY".into(), "NVIDIA_API_KEY".into(), "foo".into()]),
+            "FOO/u:HTTPS_PROXY:NVIDIA_API_KEY"
         );
     }
 

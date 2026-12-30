@@ -509,16 +509,27 @@ class StatSanityTool(_PathTool):
         if kind not in ("auto", *_CHECKS):
             raise ValueError("unknown statistical check")
         assessed, missing, findings = [], [], []
+        reasons: dict[str, str] = {}
         for name in _CHECKS if kind == "auto" else [kind]:
-            ok, notes = _check_stat(name, table, {**spec, "check_type": kind})
+            try:
+                ok, notes = _check_stat(name, table, {**spec, "check_type": kind})
+            except ValueError as exc:
+                if kind != "auto":
+                    raise
+                missing.append(name)
+                reasons[name] = str(exc)
+                continue
             (assessed if ok else missing).append(name)
             findings.extend(notes)
-        return {
+        result = {
             "check_type": kind,
             "assessed": assessed,
             "not_assessable": missing,
             "findings": findings,
         }
+        if reasons:
+            result["not_assessable_reasons"] = reasons
+        return result
 
 
 class ArtifactSchemaDiffTool(_PathTool):
@@ -539,7 +550,8 @@ class ArtifactSchemaDiffTool(_PathTool):
                 tables.append(_dataframe(path))
         left, right = tables
         dtypes, numeric, categories = {}, {}, {}
-        for key in sorted(set(left.columns) & set(right.columns)):
+        col_sort_key = lambda c: (type(c).__name__, str(c))
+        for key in sorted(set(left.columns) & set(right.columns), key=col_sort_key):
             a, b = left[key], right[key]
             if a.dtype != b.dtype:
                 dtypes[key] = {"left": str(a.dtype), "right": str(b.dtype)}
@@ -582,8 +594,12 @@ class ArtifactSchemaDiffTool(_PathTool):
         return {
             "row_counts": {"left": len(left), "right": len(right)},
             "row_count_delta": len(right) - len(left),
-            "added_columns": sorted(set(right.columns) - set(left.columns)),
-            "removed_columns": sorted(set(left.columns) - set(right.columns)),
+            "added_columns": sorted(
+                set(right.columns) - set(left.columns), key=col_sort_key
+            ),
+            "removed_columns": sorted(
+                set(left.columns) - set(right.columns), key=col_sort_key
+            ),
             "dtype_changes": dtypes,
             "numeric_shifts": numeric,
             "category_changes": categories,
@@ -789,6 +805,48 @@ class PdfSearchQuoteTool(_PathTool):
             return search_pdf_quote(path, arguments["quote"])
 
 
+def _fit_table_page(payload: dict, *, char_budget: int = 18_000) -> dict:
+    """Keep table_inspect JSON complete within the tool output budget."""
+    rows = payload.get("rows")
+    if not isinstance(rows, list):
+        return payload
+    rendered = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
+    if len(rendered) <= char_budget:
+        return payload
+    offset = int(payload.get("offset") or 0)
+    base = {k: v for k, v in payload.items() if k != "rows"}
+    fitted: list = []
+    # Reserve space for the top-level JSON wrapper and metadata fields.
+    used = len(
+        json.dumps(
+            {
+                **base,
+                "rows": [],
+                "limit": len(rows),
+                "next_offset": offset + len(rows),
+                "truncated": True,
+            },
+            ensure_ascii=False,
+            indent=2,
+            default=str,
+        )
+    )
+    for row in rows:
+        row_text = json.dumps(row, ensure_ascii=False, indent=2, default=str)
+        # Inside `"rows": [...]`, every line gains 2 spaces of indent plus ",\n".
+        cost = len(row_text) + 2 * (row_text.count("\n") + 1) + 2
+        if used + cost > char_budget:
+            break
+        fitted.append(row)
+        used += cost
+    result = dict(payload)
+    result["rows"] = fitted
+    result["limit"] = len(fitted)
+    result["next_offset"] = offset + len(fitted)
+    result["truncated"] = len(fitted) < len(rows) or bool(payload.get("truncated"))
+    return result
+
+
 class TableInspectTool(_PathTool):
     name = host_method = "table_inspect"
     description = (
@@ -810,9 +868,10 @@ class TableInspectTool(_PathTool):
         from openscidesk.preview.tabular import inspect_table
 
         with _source(context, arguments["path"]) as path:
-            return inspect_table(
+            page = inspect_table(
                 path, **{k: v for k, v in arguments.items() if k != "path"}
             )
+        return _fit_table_page(page, char_budget=max(2_000, cls.output_limit - 2_000))
 
 
 class MatrixInspectTool(_PathTool):
@@ -833,13 +892,25 @@ class MatrixInspectTool(_PathTool):
             )
 
 
+def _is_effective_admin(context) -> bool:
+    from openai4s import execution_principal
+
+    cfg = context.get("cfg")
+    team_mode = bool(getattr(cfg, "team_mode", False))
+    principal = execution_principal.current()
+    if team_mode:
+        if principal is not None:
+            return bool(principal.is_admin)
+        return context.get("is_admin") is True
+    if context.get("is_admin") is False:
+        return False
+    return True
+
+
 def _compute_admin(context):
     # The team HTTP surfaces are admin-only. Session ownership is not proof
     # that the current caller is an administrator.
-    if (
-        getattr(context["cfg"], "team_mode", False)
-        and context.get("is_admin") is not True
-    ):
+    if getattr(context["cfg"], "team_mode", False) and not _is_effective_admin(context):
         raise PermissionError(
             "compute configuration requires team administrator authority"
         )
@@ -894,10 +965,11 @@ def _nim_client(context):
 
 
 def _nim_outputs(context, directory, result):
+    base = Path(directory).resolve()
     for artifact in result.get("artifacts", []):
         relative = artifact["path"]
-        source = (directory / relative).resolve()
-        if not source.is_relative_to(directory) or source == directory:
+        source = (base / relative).resolve()
+        if not source.is_relative_to(base) or source == base:
             raise ValueError("invalid BioNeMo artifact")
         _publish(context, relative, source)
     return {"request_id": None, "result": None, **result}
@@ -1064,6 +1136,12 @@ class AskUserTool(_ScienceTool):
         "question",
     )
 
+    @staticmethod
+    def permission_target(arguments):
+        if isinstance(arguments, dict):
+            return str(arguments.get("question") or "")
+        return ""
+
     @classmethod
     def run_host(cls, context, arguments):
         options = [
@@ -1079,6 +1157,13 @@ class AskUserTool(_ScienceTool):
             "status": "awaiting_user_choice",
             "instruction": "Present these choices and wait for the user's reply before continuing.",
         }
+
+
+def _specialist_profiles_service(store, *, project_id, frame_id):
+    factory = getattr(store, "specialist_profiles", None)
+    if callable(factory):
+        return factory(project_id=project_id, session_id=frame_id)
+    return None
 
 
 class SwitchSpecialistTool(_ScienceTool):
@@ -1098,6 +1183,12 @@ class SwitchSpecialistTool(_ScienceTool):
         },
         "name",
     )
+
+    @staticmethod
+    def permission_target(arguments):
+        if isinstance(arguments, dict):
+            return str(arguments.get("name") or "")
+        return ""
 
     @classmethod
     def run_host(cls, context, arguments):
@@ -1122,6 +1213,9 @@ class SwitchSpecialistTool(_ScienceTool):
                 "reason": reason,
             }
 
+        profiles = _specialist_profiles_service(
+            store, project_id=project_id, frame_id=frame_id
+        )
         custom_rows = []
         if hasattr(store, "list_agents"):
             custom_rows = list(
@@ -1143,15 +1237,17 @@ class SwitchSpecialistTool(_ScienceTool):
         if custom is not None:
             canonical = str(custom.get("name") or requested).strip()
             description = str(custom.get("description") or "").strip()
-            instructions = str(
-                custom.get("system_prompt") or custom.get("instructions") or ""
-            ).strip()
         else:
             profile = builtin_specialist(requested)
             if profile is None:
                 available = sorted(
                     {
-                        *[str(entry.get("name") or "") for entry in builtin_catalog()],
+                        *[
+                            str(entry.get("name") or "")
+                            for entry in builtin_catalog()
+                            if profiles is None
+                            or profiles.enabled(str(entry.get("name") or ""))
+                        ],
                         *[str(row.get("name") or "") for row in custom_rows],
                     }
                     - {""}
@@ -1159,9 +1255,10 @@ class SwitchSpecialistTool(_ScienceTool):
                 raise ValueError(
                     f"unknown specialist {requested!r}; available: {', '.join(available)}"
                 )
+            if profiles is not None and not profiles.enabled(profile.name):
+                raise ValueError(f"specialist {profile.name!r} is disabled")
             canonical = profile.name
             description = profile.description
-            instructions = profile.system_prompt
 
         store.set_setting(
             setting_key,
@@ -1183,9 +1280,7 @@ class SwitchSpecialistTool(_ScienceTool):
 
 
 def _require_admin(context, action: str) -> None:
-    cfg = context.get("cfg")
-    is_admin = context.get("is_admin")
-    if is_admin is False or (getattr(cfg, "team_mode", False) and not is_admin):
+    if not _is_effective_admin(context):
         raise PermissionError(f"only an administrator may {action}")
 
 
@@ -1231,6 +1326,14 @@ class ManageSpecialistTool(_ScienceTool):
         "op",
     )
 
+    @staticmethod
+    def permission_target(arguments):
+        if not isinstance(arguments, dict):
+            return ""
+        op = str(arguments.get("op") or "").strip()
+        name = str(arguments.get("name") or "").strip()
+        return f"{op} {name}".strip()
+
     @classmethod
     def run_host(cls, context, arguments):
         from openai4s.specialists import builtin_catalog, builtin_specialist
@@ -1241,6 +1344,9 @@ class ManageSpecialistTool(_ScienceTool):
         if store is None:
             raise ValueError("managing specialists requires an active store")
 
+        profiles = _specialist_profiles_service(
+            store, project_id=project_id, frame_id=frame_id
+        )
         op = str(arguments["op"]).strip().lower()
         name = str(arguments.get("name") or "").strip()
 
@@ -1267,7 +1373,9 @@ class ManageSpecialistTool(_ScienceTool):
                     "name": row.get("name"),
                     "description": row.get("description") or "",
                     "builtin": True,
-                    "enabled": True,
+                    "enabled": True
+                    if profiles is None
+                    else bool(profiles.enabled(str(row.get("name") or ""))),
                 }
                 for row in builtin_catalog()
             ]
@@ -1282,7 +1390,7 @@ class ManageSpecialistTool(_ScienceTool):
 
         if op == "get":
             row = (
-                store.get_agent(name, session_id=frame_id, include_disabled=True)
+                store.get_agent(name, project_id=project_id, session_id=frame_id, include_disabled=True)
                 if hasattr(store, "get_agent")
                 else None
             )
@@ -1290,11 +1398,13 @@ class ManageSpecialistTool(_ScienceTool):
                 return {"ok": True, "builtin": False, "specialist": row}
             prof = builtin_specialist(name)
             if prof is not None:
+                enabled = True if profiles is None else bool(profiles.enabled(prof.name))
                 return {
                     "ok": True,
                     "builtin": True,
                     "specialist": {
                         **prof.catalog_entry(),
+                        "enabled": enabled,
                         "system_prompt": prof.system_prompt,
                     },
                 }
@@ -1328,6 +1438,13 @@ class ManageSpecialistTool(_ScienceTool):
             )
             activated = False
             if arguments.get("activate") and frame_id:
+                if not (
+                    created.get("enabled", True)
+                    and (profiles is None or profiles.enabled(str(created["name"])))
+                ):
+                    raise ValueError(
+                        f"cannot activate disabled specialist {created['name']!r}"
+                    )
                 store.set_setting(
                     f"osd.session_specialist.{frame_id}",
                     json.dumps(
@@ -1347,9 +1464,18 @@ class ManageSpecialistTool(_ScienceTool):
             }
 
         if op == "update":
-            existing = store.get_agent(name, include_disabled=True)
+            existing = store.get_agent(
+                name, project_id=project_id, session_id=frame_id, include_disabled=True
+            )
             if existing is None:
                 raise ValueError(f"unknown custom specialist {name!r}")
+            if arguments.get("activate") and not (
+                existing.get("enabled", True)
+                and (profiles is None or profiles.enabled(str(existing["name"])))
+            ):
+                raise ValueError(
+                    f"cannot activate disabled specialist {existing['name']!r}"
+                )
             fields: dict[str, object] = {}
             if "description" in arguments:
                 fields["description"] = str(arguments["description"] or "").strip()
@@ -1421,6 +1547,16 @@ class UpdateWritingProfileTool(_ScienceTool):
         }
     )
 
+    @staticmethod
+    def permission_target(arguments):
+        if isinstance(arguments, dict):
+            return str(
+                arguments.get("default_tone")
+                or arguments.get("voice_rules")
+                or "writing_profile"
+            )
+        return "writing_profile"
+
     @classmethod
     def run_host(cls, context, arguments):
         from openscidesk.review.writing_profile import (
@@ -1471,6 +1607,23 @@ class ManagePackagesTool(_ScienceTool):
         },
         "op",
     )
+
+    @staticmethod
+    def permission_target(arguments):
+        if not isinstance(arguments, dict):
+            return ""
+        op = str(arguments.get("op") or "").strip().lower()
+        mode = str(arguments.get("mode") or "hot").strip().lower()
+        language = str(arguments.get("language") or "python").strip().lower()
+        packages = [
+            str(pkg).strip()
+            for pkg in (arguments.get("packages") or [])
+            if str(pkg).strip()
+        ]
+        parts = [part for part in (op, mode, language) if part]
+        if packages:
+            parts.extend(packages)
+        return " ".join(parts)
 
     @classmethod
     def run_host(cls, context, arguments):
@@ -1561,14 +1714,24 @@ class HandoffExportTool(_ScienceTool):
         with ExitStack() as stack:
             if include.get("artifacts", True):
                 versions = (Path(cfg.data_dir) / "artifact-versions").resolve()
+                artifacts_dir = (
+                    Path(cfg.artifacts_dir).resolve()
+                    if getattr(cfg, "artifacts_dir", None)
+                    else (Path(cfg.data_dir) / "artifacts").resolve()
+                )
                 target = PromotionTarget(frame_id, project_id, workspace)
                 for artifact in _session_artifacts(
-                    store, cfg, target, cells, (workspace,)
+                    store, cfg, target, cells, (workspace, artifacts_dir)
                 ):
                     if is_secret_path(artifact["name"]):
                         raise ValueError("refusing to package a credential file")
-                    path = Path(artifact["path"])
-                    root = versions if path.is_relative_to(versions) else workspace
+                    path = Path(artifact["path"]).resolve()
+                    if path.is_relative_to(versions):
+                        root = versions
+                    elif path.is_relative_to(artifacts_dir):
+                        root = artifacts_dir
+                    else:
+                        root = workspace
                     pinned = stack.enter_context(
                         _source({**context, "workspace": root}, path)
                     )

@@ -33,7 +33,7 @@ vi.mock("../sessions/conversation", () => ({ openConversation: vi.fn(), resumeWa
 vi.mock("../sessions/compute", () => ({ openRunLocationDialog: vi.fn() }));
 
 import { setLang, t } from "../../i18n";
-import { _openGen, currentId } from "../../stores/session";
+import { currentId } from "../../stores/session";
 import { resetStoreFields } from "../../stores/signal-field";
 import { _modalMode } from "../../stores/ui";
 import { closeMenu, openMenu, repositionMenu, type MenuItem } from "../sessions/chrome";
@@ -47,7 +47,6 @@ import {
   auditPageBody,
   auditRowBody,
   autoModeBody,
-  deferred,
   json,
   meter,
   routeFetch,
@@ -123,16 +122,12 @@ afterEach(() => {
 });
 
 describe("the menu block", () => {
-  it.each(["switch", "reopen"])("drops a menu whose settings read outlives a conversation %s", async (change) => {
+  it("opens without issuing the removed discarded /review-settings GET", async () => {
     vi.mocked(openMenu).mockClear();
-    const settings = deferred<Response>();
-    calls = routeFetch((url) => url.pathname.endsWith("/review-settings") ? settings.promise : json(autoModeBody()));
-    const opening = sessionOptionsMenu({} as Element);
-    if (change === "switch") currentId.value = "f-other";
-    else _openGen.value += 1;
-    settings.resolve(json({ auto_review: true }));
-    await opening;
-    expect(openMenu).not.toHaveBeenCalled();
+    calls = routeFetch(() => json(autoModeBody()));
+    await sessionOptionsMenu({} as Element);
+    expect(calls.some((c) => c.path.endsWith("/review-settings"))).toBe(false);
+    expect(openMenu).toHaveBeenCalledTimes(1);
   });
 
   it("keeps the composer session options menu concise and delegates rigor policy to global Settings", async () => {

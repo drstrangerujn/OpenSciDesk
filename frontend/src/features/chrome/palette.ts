@@ -482,7 +482,9 @@ export function palRender(): void {
 /** app.js:11057 */
 export function palPick(i: number): void {
   const it = PAL.items[i];
-  if (it && it.run) it.run();
+  if (!it || !it.run) return;
+  closePalette();
+  it.run();
 }
 
 /** app.js:13370-13373 — ⌘K / Ctrl-K. */

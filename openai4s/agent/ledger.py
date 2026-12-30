@@ -13,7 +13,9 @@ passing a half-open provider tool batch back to an LLM.
 
 from __future__ import annotations
 
+from collections import defaultdict, deque
 import copy
+from functools import lru_cache
 import json
 import re
 import uuid
@@ -81,6 +83,7 @@ _SECRET_FORMATS = frozenset(
     {"password", "secret", "token", "credential", "private-key"}
 )
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
+_NUMERIC_LITERAL_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
 
 
 class LedgerStore(Protocol):
@@ -158,26 +161,38 @@ def _redact_value(value: Any, secret_keys: frozenset[str]) -> Any:
         return out
     if isinstance(value, (list, tuple)):
         return [_redact_value(item, secret_keys) for item in value]
+    if isinstance(value, str):
+        return _redact_free_text(value, secret_keys)
     return value
+
+
+@lru_cache(maxsize=64)
+def _secret_assignment_patterns(secret_keys: frozenset[str]) -> tuple[re.Pattern[str], ...]:
+    names = sorted(_COMMON_SECRET_KEYS | secret_keys, key=len, reverse=True)
+    return tuple(
+        re.compile(
+            rf'(?i)(?<![A-Za-z0-9_])(?P<prefix>["\']?{re.escape(name).replace(r"\_", "[-_ ]?")}["\']?\s*(?::|(?<![=!<>])=(?!=))\s*)'
+            r'(?P<value>"(?:\\.|[^"\\\r\n])*"|'
+            r"'(?:\\.|[^'\\\r\n])*'|[^\s,;}]+)"
+        )
+        for name in names
+    )
 
 
 def _redact_free_text(text: str, secret_keys: frozenset[str]) -> str:
     """Redact bounded key assignments and bearer credentials in free text."""
     redacted = _BEARER_RE.sub("Bearer " + REDACTED, text)
-    names = sorted(_COMMON_SECRET_KEYS | secret_keys, key=len, reverse=True)
     # Only a finite metadata/common-key vocabulary is considered; arbitrary
-    # prose is not heuristically erased.  Each value pattern is delimiter-
-    # bounded so it cannot consume a following field or line.
-    for name in names:
-        flexible = re.escape(name).replace(r"\_", "[-_ ]?")
-        pattern = re.compile(
-            rf'(?i)(?P<prefix>["\']?{flexible}["\']?\s*[:=]\s*)'
-            r'(?P<value>"(?:\\.|[^"\\\r\n])*"|'
-            r"'(?:\\.|[^'\\\r\n])*'|[^\s,;}]+)"
-        )
+    # prose is not heuristically erased.  Require a word boundary before the
+    # key, exclude comparison operators (==, !=, <=, >=), and leave unquoted
+    # numeric literals untouched so code like `max_token = 512` and
+    # `token == "stop"` survive intact.
+    for pattern in _secret_assignment_patterns(secret_keys):
 
         def replace(match: re.Match[str]) -> str:
             value = match.group("value")
+            if _NUMERIC_LITERAL_RE.fullmatch(value):
+                return match.group(0)
             quote = (
                 value[0]
                 if len(value) >= 2 and value[0] in {'"', "'"} and value[-1] == value[0]
@@ -517,7 +532,9 @@ class RuntimeActionLedger:
                 cost_usd=cost_usd,
             )
             proposed = (
-                {"language": action.language, "code": action.code}
+                _redact_value(
+                    {"language": action.language, "code": action.code}, frozenset()
+                )
                 if isinstance(action, CodeCell)
                 else {"action": None}
             )
@@ -629,13 +646,15 @@ class RuntimeActionLedger:
                 if isinstance(self._action, NativeToolBatch)
                 else (self._action.call,)
             )
-            results = {
-                str(message.get("tool_call_id")): dict(message)
-                for message in event.outcome.history_messages
-                if message.get("role") == "tool" and message.get("tool_call_id")
-            }
+            results_by_id: dict[str, deque[dict[str, Any]]] = defaultdict(deque)
+            for message in event.outcome.history_messages:
+                if message.get("role") == "tool" and message.get("tool_call_id"):
+                    results_by_id[str(message.get("tool_call_id"))].append(
+                        dict(message)
+                    )
             for call in calls:
-                message = results.get(str(call.id))
+                queue = results_by_id.get(str(call.id))
+                message = queue.popleft() if queue else None
                 if message is None:
                     # The reducer will close a genuinely interrupted batch.  In
                     # a normal engine outcome, make the missing result explicit.
@@ -668,6 +687,8 @@ class RuntimeActionLedger:
         }
         if event.outcome.completion is not None:
             result["completion"] = _redact_value(event.outcome.completion, frozenset())
+        if event.outcome.is_error:
+            result["is_error"] = True
         self.store.append_action_event(
             group_id=group_id,
             type="observation",
@@ -977,19 +998,20 @@ def _reduce_action_groups_annotated(
             ]
             if len(calls) != len(raw_calls):
                 continue
-            by_call: dict[str, dict[str, Any]] = {}
+            by_call: dict[str, deque[dict[str, Any]]] = defaultdict(deque)
             for event in events:
                 if event.get("type") != "result":
                     continue
                 result = event.get("result")
                 call_id = event.get("tool_call_id")
                 if call_id is not None and isinstance(result, Mapping):
-                    by_call.setdefault(str(call_id), copy.deepcopy(dict(result)))
+                    by_call[str(call_id)].append(copy.deepcopy(dict(result)))
             cancelled = terminal.get(str(group.get("turn_id") or "")) == "cancelled"
             stop_reason = terminal.get(str(group.get("turn_id") or ""))
             unit = [message]
             for call in calls:
-                result = by_call.get(str(call.id))
+                queue = by_call.get(str(call.id))
+                result = queue.popleft() if queue else None
                 if result is None:
                     detail = (
                         "plan mode ended before tools were executed"

@@ -115,7 +115,10 @@ function mdHref(href: string): string {
 
 const MDC0 = String.fromCharCode(0xe000);
 const MDC1 = String.fromCharCode(0xe001);
+const MDH0 = String.fromCharCode(0xe003);
+const MDH1 = String.fromCharCode(0xe004);
 const mdCodeRestore = new RegExp(MDC0 + "(\\d+)" + MDC1, "g");
+const mdHtmlRestore = new RegExp(MDH0 + "(\\d+)" + MDH1, "g");
 
 /**
  * A link or image. Its address may hold balanced parentheses, as publisher
@@ -137,20 +140,28 @@ export type MdRenderOptions = {
 };
 
 export function mdInline(t: string | null | undefined, options: MdRenderOptions = {}): string {
-  t = String(t == null ? "" : t).replace(/[\uE000\uE001]/g, "\uFFFD");
-  const tokens: string[] = [];
-  const protect = (html: string) => MDC0 + (tokens.push(html) - 1) + MDC1;
+  t = String(t == null ? "" : t).replace(/[\uE000\uE001\uE003\uE004]/g, "\uFFFD");
+  // Keep inline code-span plain text separate from generated HTML / math tokens
+  // so tag() can restore code text safely inside attributes without ever
+  // unwrapping nested <img>, <a>, <button>, or <span class="md-math"> markup.
+  const codeTokens: string[] = [];
+  const htmlTokens: string[] = [];
+  const protectCode = (escapedText: string) => MDC0 + (codeTokens.push(escapedText) - 1) + MDC1;
+  const protectHtml = (html: string) => MDH0 + (htmlTokens.push(html) - 1) + MDH1;
   // A generated tag is set aside like a code span: emphasis must not match an
-  // underscore of its URL, nor the one in target="_blank". A token already in
-  // it belongs to an attribute, so it goes back in as text.
-  const tag = (html: string) => protect(html.replace(mdCodeRestore, (_m, k: string) =>
-    escQuote((tokens[+k] ?? "").replace(/^<code>|<\/code>$/g, "").replace(/</g, "&lt;").replace(/>/g, "&gt;"))));
-  t = t.replace(/`([^`]+)`/g, (_m, c: string) => {
-    return protect("<code>" + esc(c) + "</code>");
-  });
+  // underscore of its URL, nor the one in target="_blank". Code spans inside
+  // it belong to an attribute and restore as escaped text; nested HTML/math
+  // tokens inside an attribute are dropped so raw markup can never break out.
+  const tag = (html: string) =>
+    protectHtml(
+      html
+        .replace(mdHtmlRestore, "")
+        .replace(mdCodeRestore, (_m, k: string) => escQuote(codeTokens[+k] ?? "")),
+    );
+  t = t.replace(/`([^`]+)`/g, (_m, c: string) => protectCode(esc(c)));
   // Keep Markdown destinations and image alt attributes out of TeX tokenization.
   t = t.split(LINK_LIKE)
-    .map((part, index) => index % 2 ? part : inlineMath(part, protect)).join("");
+    .map((part, index) => index % 2 ? part : inlineMath(part, protectHtml)).join("");
   t = esc(t);
   // esc() now also escapes quotes (F-08). Capture groups interpolated into a
   // double-quoted HTML attribute still go through escQuote so an alt/href/src
@@ -201,7 +212,9 @@ export function mdInline(t: string | null | undefined, options: MdRenderOptions 
   t = t.replace(/(^|[^*])\*([^*\n]+?)\*/g, "$1<em>$2</em>");
   t = t.replace(/(^|[^\w_])_([^_\n]+?)_(?!\w)/g, "$1<em>$2</em>");
   t = t.replace(/~~([^~]+?)~~/g, "<del>$1</del>");
-  return t.replace(mdCodeRestore, (_m, k: string) => tokens[+k] ?? "");
+  return t
+    .replace(mdHtmlRestore, (_m, k: string) => htmlTokens[+k] ?? "")
+    .replace(mdCodeRestore, (_m, k: string) => "<code>" + (codeTokens[+k] ?? "") + "</code>");
 }
 
 type MdListItem = { indent: number; ordered: boolean; number: number; text: string };

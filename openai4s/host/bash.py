@@ -35,9 +35,10 @@ _MAX_OUTSTANDING = 1024
 _RESULT_RETENTION_SECONDS = 3600.0
 
 _SECRET_ASSIGNMENT_RE = re.compile(
-    r"(?i)\b([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)"
-    r"[A-Z0-9_]*)\s*=\s*(?:'[^']*'|\"[^\"]*\"|[^\s;&|]+)"
+    r"(?i)(?:[\"']?)([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)"
+    r"[A-Z0-9_]*)(?:[\"']?)\s*[=:]\s*(?:'[^']*'|\"[^\"]*\"|[^\s;&|,}\]]+)"
 )
+_URL_CREDENTIALS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@")
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
 _CREDENTIAL_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:(?:sk|ark|xox[baprs])-|(?:ghp|github_pat|hf)_)" r"[A-Za-z0-9_\-]{8,}"
@@ -54,6 +55,7 @@ def redact_shell_text(value: Any, *, limit: int = 4000) -> str:
     """
 
     text = str(value or "")
+    text = _URL_CREDENTIALS_RE.sub(r"\1<redacted>@", text)
     text = _BEARER_RE.sub("Bearer <redacted>", text)
     text = _CREDENTIAL_TOKEN_RE.sub("<redacted-token>", text)
     text = _SECRET_ASSIGNMENT_RE.sub(lambda m: f"{m.group(1)}=<redacted>", text)
@@ -85,26 +87,47 @@ _SECRET_SAMPLE_NAMES = (
 
 
 def _contains_secret_path(command: str) -> bool:
+    from openai4s.host.files import is_secret_path
+
     try:
-        words = shlex.split(command, posix=True)
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        words = list(lexer)
     except ValueError:
-        words = re.split(r"\s+", command)
+        words = re.split(r"[\s;&|<>()]+", command)
+    # Also scan inside $(...) and backticks so command substitutions cannot
+    # smuggle a credential path as a single glued token.
+    words.extend(re.findall(r"\$\(([^)]*)\)", command))
+    words.extend(re.findall(r"`([^`]*)`", command))
     candidates: list[str] = []
     for raw in words:
-        value = raw.strip("'\";|&<>")
-        candidates.append(value)
-        # ``VAR=path`` hides the real target on the value side of the token
-        # (e.g. ``f=.env; cat $f``); scan it too.
-        if "=" in value and not value.startswith("="):
-            candidates.append(value.split("=", 1)[1])
+        for piece in re.split(r"[\s;&|<>()]+", raw):
+            value = piece.strip("'\";|&<>()`")
+            if not value:
+                continue
+            candidates.append(value)
+            # ``VAR=path`` hides the real target on the value side of the token
+            # (e.g. ``f=.env; cat $f``); scan it too.
+            if "=" in value and not value.startswith("="):
+                candidates.append(value.split("=", 1)[1].strip("'\";|&<>()`"))
     for value in candidates:
+        if not value:
+            continue
+        if is_secret_path(value):
+            return True
         name = Path(value).name.lower()
         if _looks_secret_name(name):
             return True
         # A shell glob (``.e*``, ``*.key``, ``.env*``) expands at runtime to a
-        # secret file even though the literal token is not one.
-        if any(ch in name for ch in "*?[") and any(
-            fnmatch.fnmatchcase(sample, name) for sample in _SECRET_SAMPLE_NAMES
+        # secret file even though the literal token is not one. Require at
+        # least one alphanumeric character so a bare arithmetic/unpacking ``*``
+        # token (e.g. ``python -c "'z' * 5"``) is not mistaken for a glob.
+        if (
+            any(ch in name for ch in "*?[")
+            and any(ch.isalnum() for ch in name)
+            and any(
+                fnmatch.fnmatchcase(sample, name) for sample in _SECRET_SAMPLE_NAMES
+            )
         ):
             return True
     return False
@@ -381,7 +404,7 @@ class BashAuthorizationService:
 
         now = self._clock()
         with self._lock:
-            self._purge_locked(now)
+            purged = self._purge_locked(now)
             if len(self._issued) >= _MAX_OUTSTANDING:
                 return {
                     "error": "bash authorization: too many outstanding capabilities"
@@ -407,7 +430,8 @@ class BashAuthorizationService:
             self._issued[token] = capability
             payload = capability.public_payload()
             payload["skill_network"] = network.as_dict()
-            return payload
+        self._emit_abandoned_steps(purged)
+        return payload
 
     def attach_step(
         self,
@@ -538,7 +562,7 @@ class BashAuthorizationService:
     ) -> dict[str, Any]:
         try:
             exit_code = int(spec.get("exit_code", -1))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             exit_code = -1
         status = str(spec.get("status") or "failed")
         if status not in {"completed", "timed_out", "launch_failed", "failed"}:
@@ -551,7 +575,7 @@ class BashAuthorizationService:
         duration = spec.get("duration_ms") or 0
         try:
             duration_ms = max(0, int(duration))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             duration_ms = 0
 
         def cut(stream: str, text: str) -> dict[str, Any]:
@@ -566,7 +590,7 @@ class BashAuthorizationService:
             """
             try:
                 claimed = int(spec.get(f"{stream}_seen_chars") or 0)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 claimed = 0
             seen = max(len(text), claimed)
             return channel_counters(seen=seen, retained=len(text), unit="chars")
@@ -622,7 +646,26 @@ class BashAuthorizationService:
         suffix = f" · {changed} file change" + ("s" if changed != 1 else "")
         return f"exit {safe['exit_code']}{suffix}"
 
-    def _purge_locked(self, now: float) -> None:
+    def _emit_abandoned_steps(self, abandoned: list[_IssuedCapability]) -> None:
+        sink = self._step_sink()
+        if sink is None or not abandoned:
+            return
+        for capability in abandoned:
+            if not capability.step_id:
+                continue
+            try:
+                sink(
+                    {
+                        "phase": "end",
+                        "step_id": capability.step_id,
+                        "status": "error",
+                        "summary": "outcome unknown (no result reported before expiry)",
+                    }
+                )
+            except Exception:  # noqa: BLE001 — audit projection is best-effort
+                pass
+
+    def _purge_locked(self, now: float) -> list[_IssuedCapability]:
         stale = [
             token
             for token, capability in self._issued.items()
@@ -641,8 +684,17 @@ class BashAuthorizationService:
                 + _RESULT_RETENTION_SECONDS
             )
         ]
+        abandoned: list[_IssuedCapability] = []
         for token in stale:
-            self._issued.pop(token, None)
+            capability = self._issued.pop(token, None)
+            if (
+                capability is not None
+                and capability.consumed_at is not None
+                and capability.recorded_at is None
+                and capability.step_id
+            ):
+                abandoned.append(capability)
+        return abandoned
 
 
 __all__ = [

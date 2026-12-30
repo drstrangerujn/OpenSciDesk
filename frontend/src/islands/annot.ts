@@ -708,7 +708,7 @@ export function renderAnnotatableImage(body: HTMLElement, a: ArtifactRow, url: s
       // The island is the production image viewer, so a failed read has to
       // say why and offer retry here. The glue's failure card never runs
       // once this function has taken the container.
-      rendererFailure(body, a, url, error, () => renderAnnotatableImage(body, a, url));
+      rendererFailure(body, currentArt(), url, error, () => renderAnnotatableImage(body, currentArt(), url));
     });
 
   const zs = { z: 1, fitW: 0, max: 8 };
@@ -854,10 +854,10 @@ export function renderAnnotatableImage(body: HTMLElement, a: ArtifactRow, url: s
     const locator = buildAnnotationLocator(drag.shape, drag.start, end, drag.path);
     const { rel_x = 0, rel_y = 0, rel_w = 0, rel_h = 0 } = locator;
     if ((rel_w >= MIN_REGION || rel_h >= MIN_REGION) && (locator.points?.length ?? 3) >= 3) {
-      openAnnotDraft(stage, a, rel_x + rel_w / 2, rel_y + rel_h / 2, locator);
+      openAnnotDraft(stage, currentArt(), rel_x + rel_w / 2, rel_y + rel_h / 2, locator);
     } else if (Math.max(drag.travel, distance(drag.start, end)) < MAX_CLICK) {
       const pin = buildAnnotationLocator("pin", drag.start, end);
-      openAnnotDraft(stage, a, pin.rel_x, pin.rel_y, pin);
+      openAnnotDraft(stage, currentArt(), pin.rel_x, pin.rel_y, pin);
     }
   });
   const cancel = (event: PointerEvent): void => { if (gesture?.id === event.pointerId) clearGesture(); };

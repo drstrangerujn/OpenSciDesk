@@ -7,7 +7,7 @@ use crate::ipc_policy::{IpcPolicy, IpcPolicyState};
 use crate::logging::{self, Logger};
 use crate::manifest::{self, PackageFacts};
 use crate::shell_state::{ShellFailure, ShellOptions, ShellState};
-use crate::single_instance::{self, InstanceRole};
+use crate::single_instance::{self, InstanceRole, NotifyOutcome};
 use crate::splash::{self, Locale};
 use crate::url_policy;
 use crate::win_util::wide;
@@ -147,6 +147,11 @@ impl GuiHost for WindowsHost {
         }
     }
 
+    fn child_alive_probe(&self) -> Option<gui_common::ChildAliveProbe> {
+        let backend = self.backend.clone()?;
+        Some(Arc::new(move || backend.is_child_alive()))
+    }
+
     fn on_open_browser_app(&mut self, url: &str) {
         open_in_browser_app(url);
     }
@@ -214,15 +219,25 @@ fn run_app() -> i32 {
     let key = single_instance::build_instance_key(&config.app_dir);
     let guard = match single_instance::acquire(&key) {
         Ok(InstanceRole::Primary(guard)) => Some(guard),
-        Ok(InstanceRole::Secondary) => {
-            single_instance::notify_existing(&key);
-            return 0;
-        }
+        Ok(InstanceRole::Secondary) => match single_instance::notify_existing(&key) {
+            NotifyOutcome::Quitting => {
+                match single_instance::acquire_after_quitting(&key, Duration::from_secs(16)) {
+                    Ok(InstanceRole::Primary(guard)) => Some(guard),
+                    Ok(InstanceRole::Secondary) => return 0,
+                    Err(err) => {
+                        logger.log(&format!("single-instance retry failed: {err}"));
+                        None
+                    }
+                }
+            }
+            NotifyOutcome::Shown | NotifyOutcome::Failed => return 0,
+        },
         Err(err) => {
             logger.log(&format!("single-instance check failed: {err}"));
             None
         }
     };
+    let quitting = guard.as_ref().map(|g| g.quitting_flag());
 
     let facts: Result<PackageFacts, String> = manifest::read_package_facts(&config.app_dir);
     let server_version = facts
@@ -375,6 +390,7 @@ fn run_app() -> i32 {
         logger,
         policy,
         proxy,
+        quitting,
     };
     gui_common::run_gui_shell(
         event_loop,
@@ -678,11 +694,12 @@ fn run_smoke_test(report_path: &Path) -> i32 {
                         UserEvent::Menu(_) => "Menu",
                         UserEvent::TrayActivate => "TrayActivate",
                         UserEvent::Ipc(_) => "Ipc",
-                        UserEvent::Navigate(_) => "Navigate",
                         UserEvent::EnableWslDone(_) => "EnableWslDone",
                         UserEvent::RestartWslDone(_) => "RestartWslDone",
                         UserEvent::RevealSplash => "RevealSplash",
                         UserEvent::PageLoaded(_) => "PageLoaded",
+                        UserEvent::ServerSlow => "ServerSlow",
+                        UserEvent::ServerRecovered => "ServerRecovered",
                         UserEvent::ServerLost => "ServerLost",
                     };
                     record_stage(

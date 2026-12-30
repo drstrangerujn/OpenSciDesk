@@ -124,13 +124,18 @@ class DelegationService:
                     # Lightweight embedders/test doubles can retain the
                     # historical one-argument Store protocol.
                     agent = self._store().get_agent(name)
-            except Exception:  # noqa: BLE001 - optional profile lookup
-                agent = None
+            except Exception as error:
+                # Fail closed on lookup errors (e.g. locked DB): falling back
+                # to `agent = None` silently drops specialist restrictions.
+                raise RuntimeError(
+                    f"failed to load specialist profile {name!r}: {error}"
+                ) from error
             builtin = builtin_specialist(str(name))
             builtin_prompt = builtin.system_prompt if builtin is not None else None
             system_prompt = (
                 agent.get("system_prompt") if agent else None
             ) or builtin_prompt
+            profile: dict[str, Any] | None = None
             if agent:
                 # Profiles may grow richer than the current SQLite form. Keep
                 # every supported per-agent execution override on the delegate
@@ -140,6 +145,7 @@ class DelegationService:
                 # A stored row with a builtin's name OVERRIDES the builtin:
                 # only the row's overrides apply (its empty prompt still falls
                 # back to the builtin persona above).
+                profile = agent
                 spec = _with_profile_overrides(spec, agent)
             elif builtin is not None:
                 # The builtin supplies the runtime policy the catalog always
@@ -149,7 +155,13 @@ class DelegationService:
                 # existing `set_child_execution_policy` choke point.
                 overrides = builtin.profile_overrides()
                 if overrides:
+                    profile = overrides
                     spec = _with_profile_overrides(spec, overrides)
+            if profile is not None and isinstance(spec.get("request"), (dict, list)):
+                spec = {
+                    **spec,
+                    "request": _narrow_request_items(spec["request"], profile),
+                }
             if system_prompt:
                 request = spec.get("request")
                 persona = (
@@ -190,33 +202,103 @@ class DelegationService:
         )
 
 
+_PERMISSION_SEVERITY = {"allow": 0, "ask": 1, "deny": 2}
+
+
+def _merge_permissions_by_severity(
+    profile_permissions: Any, call_permissions: Any
+) -> dict[str, str]:
+    """Combine permissions where the stricter decision (deny > ask > allow) wins."""
+    profile_policy = child_execution_policy({"permissions": profile_permissions})
+    call_policy = child_execution_policy({"permissions": call_permissions})
+    combined = dict(profile_policy.permissions)
+    for key, decision in call_policy.permissions.items():
+        floor = profile_policy.decision(key)
+        if (
+            floor is not None
+            and _PERMISSION_SEVERITY[floor] > _PERMISSION_SEVERITY[decision]
+        ):
+            decision = floor
+        combined[key] = decision
+    return combined
+
+
+def _apply_profile_ceiling_to_item(item: dict, profile: dict) -> dict:
+    """Enforce ``profile`` restrictions on a single dict/fan-out request item."""
+    merged = dict(item)
+    profile_capabilities = profile.get("capabilities")
+    if profile_capabilities is not None and "capabilities" in merged:
+        if merged["capabilities"] is None:
+            merged["capabilities"] = list(profile_capabilities)
+        else:
+            profile_policy = child_execution_policy(
+                {
+                    "capabilities": profile_capabilities,
+                    "unrestricted": False,
+                }
+            )
+            requested_policy = child_execution_policy(
+                {"capabilities": merged.get("capabilities")}
+            )
+            denied = sorted(
+                capability
+                for capability in requested_policy.allowed
+                if not profile_policy.permits_capability(capability)
+            )
+            if denied:
+                raise DelegationPolicyError(
+                    "delegated capabilities exceed specialist profile: "
+                    + ", ".join(denied)
+                )
+
+    if profile.get("permissions") is not None and "permissions" in merged:
+        merged["permissions"] = _merge_permissions_by_severity(
+            profile.get("permissions"), merged.get("permissions")
+        )
+
+    row_skills: object = profile.get("skill_names")
+    if profile.get("skills") is not None:
+        row_skills = resource_allowlist.narrow(row_skills, profile.get("skills"))
+    for target, row_value in (
+        ("skill_names", row_skills),
+        ("connectors", profile.get("connectors")),
+    ):
+        if target in merged:
+            effective = resource_allowlist.narrow(row_value, merged.get(target))
+            if effective is not None:
+                merged[target] = sorted(effective)
+            else:
+                merged.pop(target, None)
+
+    if profile.get("unrestricted") is False and merged.get("unrestricted") is True:
+        merged["unrestricted"] = False
+    return merged
+
+
+def _narrow_request_items(request: Any, profile: dict) -> Any:
+    """Recursively enforce ``profile`` restrictions on every dict/list item."""
+    if isinstance(request, list):
+        return [_narrow_request_items(item, profile) for item in request]
+    if isinstance(request, dict):
+        narrowed = _apply_profile_ceiling_to_item(request, profile)
+        if isinstance(narrowed.get("request"), (dict, list)):
+            narrowed["request"] = _narrow_request_items(narrowed["request"], profile)
+        return narrowed
+    return request
+
+
 def _with_profile_overrides(spec: dict, profile: dict) -> dict:
     """Merge a stored Specialist row into one `delegate` call's spec.
 
-    Two different merges, because two of these fields are restrictions and the
-    rest are settings.
+    Two different merges, because some fields are restrictions and the rest are
+    settings.
 
     A setting the caller named wins; the row is only a default. That is what
     `if target not in merged` implements and it is right for model, provider,
-    steps and permissions.
+    and step budgets.
 
-    A *restriction* must not work that way, and it did. `skill_names`,
-    `connectors` and `unrestricted` all took the call-site value verbatim
-    whenever the call named one, so the stored row was advisory: measured
-    against a row of `{skill_names: ["only-this"], connectors: [],
-    unrestricted: False}`, a call naming three skills got three, a call naming a
-    connector got it despite `[]` meaning *denied*, and a call passing
-    `unrestricted=True` got it. Both are reachable through the documented
-    `host.delegate(...)` signature and the `delegate_task` tool schema, so the
-    agent chose its own allowlist and the exit criterion -- "a child may only
-    narrow" -- was inverted.
-
-    `resource_allowlist.narrow` is the intersection this needed and it already
-    existed; its own docstring warns that treating the child's value as the
-    answer "would hand a restricted parent's delegate an unrestricted set, and
-    delegation would become the way out of every restriction". Nothing called
-    it here. `SkillService.set_allowed_skills` does narrow correctly -- it was
-    being handed a value that had already been widened.
+    A *restriction* (`capabilities`, `permissions`, `skill_names`, `connectors`,
+    `unrestricted`) may only be narrowed by the call site, never widened.
     """
     merged = dict(spec)
     for source, target in (
@@ -225,10 +307,17 @@ def _with_profile_overrides(spec: dict, profile: dict) -> dict:
         ("steps", "steps"),
         ("max_steps", "max_steps"),
         ("max_turns", "max_turns"),
-        ("permissions", "permissions"),
     ):
         if target not in merged and profile.get(source) is not None:
             merged[target] = profile[source]
+
+    if profile.get("permissions") is not None:
+        if "permissions" not in merged or merged.get("permissions") is None:
+            merged["permissions"] = profile["permissions"]
+        else:
+            merged["permissions"] = _merge_permissions_by_severity(
+                profile["permissions"], merged["permissions"]
+            )
 
     # Capability lists are authority, not a cosmetic setting.  A restricted
     # profile is the ceiling: omission inherits it, while an explicit list is

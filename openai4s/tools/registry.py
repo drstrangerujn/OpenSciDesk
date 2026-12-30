@@ -593,20 +593,28 @@ def _safe_json(value: Any) -> str:
         return str(value)
 
 
-def _render_list(key: str, value: Any) -> str:
-    """Compactly render a list-valued result field (results/matches/entries)."""
+def _render_list(key: str, value: Any, *, char_budget: int = 15_000) -> str:
+    """Compactly render a list-valued result field within a character budget."""
     if not isinstance(value, list):
         return f"{key}: {value}"
-    head = value[:50]
-    body = "\n".join(_safe_json(item) for item in head)
-    if len(value) > len(head):
-        body += f"\n… ({len(value) - len(head)} more)"
+    lines: list[str] = []
+    used = 0
+    max_items = 1000
+    for item in value[:max_items]:
+        rendered = _safe_json(item)
+        if lines and used + len(rendered) + 1 > char_budget:
+            break
+        lines.append(rendered)
+        used += len(rendered) + 1
+    body = "\n".join(lines)
+    if len(value) > len(lines):
+        body += f"\n… ({len(value) - len(lines)} more)"
     return f"{key} ({len(value)}):\n{body}"
 
 
 def _render_result_body(result: Any) -> str:
     """Turn a handler result into a compact readable string, preferring common
-    text fields before falling back to JSON."""
+    text fields while preserving unrendered metadata fields first."""
     if isinstance(result, str):
         return result
     if not isinstance(result, dict):
@@ -614,38 +622,75 @@ def _render_result_body(result: Any) -> str:
     if set(result.keys()) == {"error"}:
         return f"error: {result['error']}"
     parts: list[str] = []
+    consumed: set[str] = {"_security_warning"}
     warning = result.get("_security_warning")
     if isinstance(warning, str) and warning:
         parts.append(f"[SECURITY WARNING]\n{warning}")
     warning_parts = len(parts)
+    non_warning_keys = {key for key in result if key != "_security_warning"}
+    if non_warning_keys == {"ok"}:
+        parts.append(f"ok={result['ok']}")
+        return "\n".join(parts)
+
+    body_parts: list[str] = []
     for key in ("content", "stdout", "output"):
         val = result.get(key)
         if isinstance(val, str) and val:
-            parts.append(val if key == "content" else f"[{key}]\n{val}")
+            body_parts.append(val if key == "content" else f"[{key}]\n{val}")
+            consumed.add(key)
     stderr = result.get("stderr")
     if isinstance(stderr, str) and stderr:
-        parts.append(f"[stderr]\n{stderr}")
+        body_parts.append(f"[stderr]\n{stderr}")
+        consumed.add("stderr")
     for key in ("results", "matches", "entries"):
         if result.get(key):
-            parts.append(_render_list(key, result[key]))
+            body_parts.append(_render_list(key, result[key]))
+            consumed.add(key)
+
+    header_parts: list[str] = []
     if "exit_code" in result:
-        parts.append(f"exit_code={result['exit_code']}")
-    if not parts and "ok" in result:
-        parts.append(f"ok={result['ok']}")
+        header_parts.append(f"exit_code={result['exit_code']}")
+        consumed.add("exit_code")
     if result.get("error"):
-        parts.append(f"error: {result['error']}")
+        header_parts.append(f"error: {result['error']}")
+        consumed.add("error")
     trunc_notes: list[str] = []
-    body_so_far = "\n".join(parts).lower()
-    if result.get("truncated") and "truncated" not in body_so_far:
+    if result.get("truncated"):
         trunc_notes.append("truncated=true")
-    if result.get("scan_truncated") and "scan_truncated" not in body_so_far:
+        consumed.add("truncated")
+    if result.get("scan_truncated"):
         trunc_notes.append("scan_truncated=true")
-    for meta_key in ("total_lines", "total_count", "dropped"):
+        consumed.add("scan_truncated")
+    for meta_key in ("total_lines", "total_count", "dropped", "files_skipped"):
         meta_val = result.get(meta_key)
         if meta_val is not None and not isinstance(meta_val, bool):
             trunc_notes.append(f"{meta_key}={meta_val}")
+            consumed.add(meta_key)
     if trunc_notes:
-        parts.append(f"[meta: {', '.join(trunc_notes)}]")
+        header_parts.append(f"[meta: {', '.join(trunc_notes)}]")
+
+    extra = {key: value for key, value in result.items() if key not in consumed}
+    _passive_content_meta = {"url", "content_type", "raw_bytes", "truncated"}
+    if (
+        extra
+        and not header_parts
+        and len(body_parts) == 1
+        and "content" in consumed
+        and set(extra).issubset(_passive_content_meta)
+        and not extra.get("truncated")
+    ):
+        extra = {}
+    if extra:
+        # Preserve status/identifier/error metadata before bulky body fields so
+        # truncation at `output_limit` cannot drop the structured envelope.
+        if header_parts:
+            parts.extend(header_parts)
+        parts.append(_safe_json(extra))
+        parts.extend(body_parts)
+    else:
+        parts.extend(body_parts)
+        parts.extend(header_parts)
+
     if len(parts) == warning_parts:
         payload = {
             key: value for key, value in result.items() if key != "_security_warning"
@@ -782,10 +827,43 @@ def finalize_tool_batch(parts: list[str], n_total: int, errors: list[str]) -> st
         notices.append(f"[Tool error] {err}")
     # Control-plane notices come first so a large result cannot hide the fact
     # that later calls were skipped or malformed.
+    header = "[Tool Results]\n"
     sections = notices + list(parts)
-    obs = "[Tool Results]\n" + (
-        "\n\n".join(sections) if sections else "(no tool output)"
-    )
+    if not sections:
+        return header + "(no tool output)"
+    joined = "\n\n".join(sections)
+    if len(header) + len(joined) <= MAX_TOOL_OBS_CHARS:
+        return header + joined
+    # When the batch exceeds the total budget, divide the available space so
+    # every executed call keeps at least its status/header line visible.
+    notice_text = "\n\n".join(notices)
+    sep_overhead = 2 * len(parts) if (notices and parts) else max(0, 2 * (len(parts) - 1))
+    remaining = MAX_TOOL_OBS_CHARS - len(header) - len(notice_text) - sep_overhead
+    if parts and remaining > 0:
+        per_part = max(1, remaining // len(parts))
+        clipped_parts: list[str] = []
+        # Two-pass: let short parts donate unused room to longer parts.
+        short_used = sum(min(len(p), per_part) for p in parts if len(p) <= per_part)
+        long_count = sum(1 for p in parts if len(p) > per_part)
+        long_budget = (
+            max(per_part, (remaining - short_used) // long_count)
+            if long_count
+            else per_part
+        )
+        marker = "\n… [tool results truncated]"
+        for part in parts:
+            if len(part) <= per_part:
+                clipped_parts.append(part)
+            else:
+                first_line = part.split("\n", 1)[0]
+                if long_budget >= len(marker) + 1:
+                    clipped_parts.append(_truncate_with_marker(part, long_budget, marker))
+                else:
+                    clipped_parts.append(first_line[: max(1, long_budget)])
+        sections = notices + clipped_parts
+        obs = header + "\n\n".join(sections)
+        return _truncate_with_marker(obs, MAX_TOOL_OBS_CHARS, marker)
+    obs = header + joined
     return _truncate_with_marker(
         obs, MAX_TOOL_OBS_CHARS, "\n… [tool results truncated]"
     )

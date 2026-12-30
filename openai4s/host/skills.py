@@ -327,6 +327,17 @@ class SkillService:
                 raise ValueError(f"unsafe skill name: {name!r}")
 
         target = self._safe_path(root, relative)
+        target_name = existing.name if existing is not None else name
+        installation = (
+            self.versions.get_installation(
+                target_name, scope=scope, project_id=project_id
+            )
+            if existing is not None
+            else None
+        )
+        expected_active_version_id = (
+            installation.get("active_version_id") if installation is not None else None
+        )
         files = self.versions.read_package(root) if (root / "SKILL.md").exists() else {}
         if "SKILL.md" not in files and relative != "SKILL.md":
             files["SKILL.md"] = (
@@ -352,13 +363,18 @@ class SkillService:
             )
         files[relative] = updated_content.encode("utf-8")
         self.versions.install(
-            existing.name if existing is not None else name,
+            target_name,
             files,
             event="upgraded" if existing is not None else "installed",
             slug=root.name,
             scope=scope,
             project_id=project_id,
             require_sidecar_gate=False,
+            **(
+                {"expected_active_version_id": expected_active_version_id}
+                if installation is not None
+                else {}
+            ),
             metadata={
                 "source": "host_skills_edit",
                 "path": relative,
@@ -441,6 +457,8 @@ class SkillService:
             limit = 200
         if not name:
             raise ValueError("skill name is required")
+        if not self._permits(name):
+            raise KeyError(f"no such skill: {name!r}")
         if scope not in {"personal", "project"}:
             raise ValueError("skill scope must be 'personal' or 'project'")
         if scope == "personal":

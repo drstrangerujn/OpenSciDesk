@@ -276,11 +276,18 @@ def test_the_self_test_probes_the_argv_the_runtime_actually_launches(tmp_path):
         assert sandbox.status.self_test_passed is True
         probed = calls[0][0]
         assert "--new-session" not in probed
-        # Not just "the flag is absent" -- the sandbox flags the probe ran
-        # under are the ones the runtime emits, in the same order.
+        # Not just "the flag is absent" -- the sandbox boundary flags the probe
+        # ran under are the ones the runtime emits, in the same order. Runtime
+        # also appends `--info-fd` for parent-side PID adoption under unified
+        # `--unshare-pid`, which the one-shot self-test probe does not need.
         runtime = sandbox.wrap_command(["/bin/true"])
+        assert "--unshare-pid" in probed and "--unshare-pid" in runtime
+        assert "--info-fd" in runtime
         flags = [part for part in probed if part.startswith("--")]
-        assert flags == [part for part in runtime if part.startswith("--")]
+        runtime_flags = [
+            part for part in runtime if part.startswith("--") and part != "--info-fd"
+        ]
+        assert flags == runtime_flags
     finally:
         sandbox.close()
 
@@ -318,14 +325,34 @@ def test_bwrap_hides_shared_root_and_rebinds_only_workspace(tmp_path):
     )
 
     assert "--unshare-pid" in wrapped
-    tmpfs = wrapped.index("--tmpfs")
+    # /run is masked as a read-only tmpfs to hide host control sockets.
+    run_tmpfs = next(
+        index
+        for index, value in enumerate(wrapped)
+        if value == "--tmpfs" and wrapped[index + 1] == "/run"
+    )
+    run_remount = next(
+        index
+        for index, value in enumerate(wrapped)
+        if value == "--remount-ro" and wrapped[index + 1] == "/run"
+    )
+    assert run_tmpfs < run_remount
+    tmpfs = next(
+        index
+        for index, value in enumerate(wrapped)
+        if value == "--tmpfs" and wrapped[index + 1] == str(root)
+    )
     workspace_bind = next(
         index
         for index, value in enumerate(wrapped)
         if value == "--bind"
         and wrapped[index + 1 : index + 3] == [str(workspace), str(workspace)]
     )
-    remount = wrapped.index("--remount-ro")
+    remount = next(
+        index
+        for index, value in enumerate(wrapped)
+        if value == "--remount-ro" and wrapped[index + 1] == str(root)
+    )
     assert wrapped[tmpfs : tmpfs + 2] == ["--tmpfs", str(root)]
     assert tmpfs < workspace_bind < remount
     assert wrapped[remount : remount + 2] == ["--remount-ro", str(root)]
@@ -358,7 +385,13 @@ def test_bwrap_masks_every_private_root_and_ro_binds_only_exact_exceptions(tmp_p
     tmpfs_roots = {
         wrapped[index + 1] for index, value in enumerate(wrapped) if value == "--tmpfs"
     }
-    assert tmpfs_roots == {str(data_dir), str(users)}
+    assert tmpfs_roots == {"/run", str(data_dir), str(users)}
+    remount_roots = {
+        wrapped[index + 1]
+        for index, value in enumerate(wrapped)
+        if value == "--remount-ro"
+    }
+    assert {"/run", str(data_dir), str(users)}.issubset(remount_roots)
     ro_binds = {
         wrapped[index + 1]
         for index, value in enumerate(wrapped)
@@ -757,24 +790,36 @@ def test_interrupt_target_uses_launcher_outside_enforced_bwrap(
 def test_bwrap_interrupt_pins_worker_with_pidfd_before_signalling(
     tmp_path, monkeypatch
 ):
+    """Single-user Linux bubblewrap now shares the unified --unshare-pid +
+    --info-fd + adopt_process() pidfd path with team/WSL kernels."""
     launcher = 4100
-    worker = 4101
-    task_dir = tmp_path / str(launcher) / "task" / str(launcher)
-    task_dir.mkdir(parents=True)
-    (task_dir / "children").write_text(f"{worker}\n", encoding="ascii")
-    worker_dir = tmp_path / str(worker)
-    worker_dir.mkdir()
-    (worker_dir / "status").write_text(
-        f"Name:\tpython\nPPid:\t{launcher}\n", encoding="utf-8"
+    init_pid = 4101
+    worker = 4102
+    proc_root = tmp_path / "proc"
+    _seed_team_bwrap_proc(proc_root, launcher=launcher, init=init_pid, command=worker)
+    sandbox = KernelSandbox(
+        status=SandboxStatus(
+            mode="enforce",
+            state="enabled",
+            backend="bubblewrap",
+            enforced=True,
+            self_test_passed=True,
+            network_policy="blocked",
+            workspace=str(tmp_path),
+            temp_dir=str(tmp_path / "private"),
+            detail="single-user private PID interrupt test",
+        ),
+        executable="/usr/bin/bwrap",
+        temp_dir=str(tmp_path / "private"),
     )
-    sandbox = _interrupt_sandbox(tmp_path)
-    read_fd, write_fd = os.pipe()
+    init_pidfd, init_peer = os.pipe()
+    worker_pidfd, worker_peer = os.pipe()
     opened = []
     sent = []
 
     def pidfd_open(pid, flags):
         opened.append((pid, flags))
-        return read_fd
+        return {init_pid: init_pidfd, worker: worker_pidfd}[pid]
 
     def pidfd_send_signal(fd, signum, siginfo, flags):
         sent.append((fd, signum, siginfo, flags))
@@ -787,39 +832,58 @@ def test_bwrap_interrupt_pins_worker_with_pidfd_before_signalling(
         raising=False,
     )
     try:
+        wrapped = sandbox.wrap_command(["/bin/true"])
+        assert "--unshare-pid" in wrapped
+        (info_fd,) = sandbox.popen_pass_fds()
+        os.write(info_fd, f'{{"child-pid": {init_pid}}}'.encode("ascii"))
+        sandbox.adopt_process(launcher, proc_root=proc_root)
         assert (
-            sandbox.send_interrupt(launcher, signal.SIGINT, proc_root=tmp_path) is True
+            sandbox.send_interrupt(launcher, signal.SIGINT, proc_root=proc_root) is True
         )
-        with pytest.raises(OSError):
-            os.fstat(read_fd)
     finally:
-        os.close(write_fd)
+        sandbox.close()
+        os.close(init_peer)
+        os.close(worker_peer)
 
-    assert opened == [(worker, 0)]
-    assert sent == [(read_fd, signal.SIGINT, None, 0)]
+    assert opened == [(init_pid, 0), (worker, 0)]
+    assert sent[-1] == (worker_pidfd, signal.SIGINT, None, 0)
 
 
 def test_bwrap_interrupt_refuses_a_target_that_changes_after_pidfd_open(
     tmp_path, monkeypatch
 ):
     launcher = 4100
-    worker = 4101
-    sandbox = _interrupt_sandbox(tmp_path)
-    targets = iter((worker, launcher))
-    read_fd, write_fd = os.pipe()
+    init_pid = 4101
+    worker = 4102
+    proc_root = tmp_path / "proc"
+    _seed_team_bwrap_proc(proc_root, launcher=launcher, init=init_pid, command=worker)
+    sandbox = KernelSandbox(
+        status=SandboxStatus(
+            mode="enforce",
+            state="enabled",
+            backend="bubblewrap",
+            enforced=True,
+            self_test_passed=True,
+            network_policy="blocked",
+            workspace=str(tmp_path),
+            temp_dir=str(tmp_path / "private"),
+            detail="single-user target-change test",
+        ),
+        executable="/usr/bin/bwrap",
+        temp_dir=str(tmp_path / "private"),
+    )
+    init_pidfd, init_peer = os.pipe()
+    worker_pidfd, worker_peer = os.pipe()
     sent = []
 
-    monkeypatch.setattr(
-        sandbox,
-        "interrupt_target_pid",
-        lambda *_a, **_k: next(targets),
-    )
-    monkeypatch.setattr(
-        sandbox_module.os,
-        "pidfd_open",
-        lambda _pid, _flags: read_fd,
-        raising=False,
-    )
+    def open_pidfd(pid, _flags):
+        if pid == init_pid:
+            return init_pidfd
+        # Simulate command reparenting between pidfd_open and revalidation.
+        _write_proc_status(proc_root, worker, 9999)
+        return worker_pidfd
+
+    monkeypatch.setattr(sandbox_module.os, "pidfd_open", open_pidfd, raising=False)
     monkeypatch.setattr(
         sandbox_module.signal,
         "pidfd_send_signal",
@@ -827,15 +891,19 @@ def test_bwrap_interrupt_refuses_a_target_that_changes_after_pidfd_open(
         raising=False,
     )
     try:
-        assert (
-            sandbox.send_interrupt(launcher, signal.SIGINT, proc_root=tmp_path) is True
-        )
+        sandbox.wrap_command(["/bin/true"])
+        (info_fd,) = sandbox.popen_pass_fds()
+        os.write(info_fd, f'{{"child-pid": {init_pid}}}'.encode("ascii"))
+        with pytest.raises(SandboxUnavailableError, match="command changed parent"):
+            sandbox.adopt_process(launcher, proc_root=proc_root)
         with pytest.raises(OSError):
-            os.fstat(read_fd)
+            os.fstat(worker_pidfd)
     finally:
-        os.close(write_fd)
+        sandbox.close()
+        os.close(init_peer)
+        os.close(worker_peer)
 
-    assert sent == []
+    assert all(call[1] == 0 for call in sent)
 
 
 @pytest.mark.parametrize("failure", ["unsupported", "exited"])
@@ -891,24 +959,44 @@ def test_bwrap_interrupt_reports_an_unreachable_worker_once(
         raising=False,
     )
 
-    # tmp_path carries no procfs structure, so the resolver falls back to the
-    # launcher: the adapter owns the request and deliberately drops it.
+    # Without an adopted private-PID worker identity, the adapter owns the
+    # request and deliberately drops it rather than signalling a racy PID.
     assert sandbox.send_interrupt(4100, signal.SIGINT, proc_root=tmp_path) is True
     first = capsys.readouterr().err
     assert "cell interrupt cannot reach the sandboxed worker" in first
-    assert "did not name one direct worker child" in first
+    assert "pinned command identity" in first
 
     assert sandbox.send_interrupt(4100, signal.SIGINT, proc_root=tmp_path) is True
     assert capsys.readouterr().err == ""
 
 
 def test_bwrap_interrupt_reports_missing_pidfd_support(tmp_path, monkeypatch, capsys):
-    sandbox = _interrupt_sandbox(tmp_path)
+    sandbox = KernelSandbox(
+        status=SandboxStatus(
+            mode="enforce",
+            state="enabled",
+            backend="bubblewrap",
+            enforced=True,
+            self_test_passed=True,
+            network_policy="blocked",
+            workspace=str(tmp_path),
+            temp_dir=str(tmp_path / "private"),
+            detail="missing pidfd test",
+        ),
+        executable="/usr/bin/bwrap",
+        temp_dir=str(tmp_path / "private"),
+    )
     monkeypatch.setattr(sandbox_module.os, "pidfd_open", None, raising=False)
     monkeypatch.setattr(sandbox_module.signal, "pidfd_send_signal", None, raising=False)
 
+    sandbox.wrap_command(["/bin/true"])
+    (info_fd,) = sandbox.popen_pass_fds()
+    os.write(info_fd, b'{"child-pid": 4101}')
+    with pytest.raises(SandboxUnavailableError, match="requires pidfd support"):
+        sandbox.adopt_process(4100)
     assert sandbox.send_interrupt(4100, signal.SIGINT, proc_root=tmp_path) is True
-    assert "no pidfd support" in capsys.readouterr().err
+    assert "pinned command identity" in capsys.readouterr().err
+    sandbox.close()
 
 
 def test_kernel_interrupt_lets_the_sandbox_own_bwrap_signal_delivery():

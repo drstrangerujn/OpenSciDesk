@@ -160,7 +160,27 @@ _ARXIV_ID = re.compile(
     r"(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[a-z-]+)?/\d{7})(?:v\d+)?",
     re.IGNORECASE,
 )
+_API_KEY_PARAM = re.compile(r"(api_key=)[^&\s\"'<>]+", re.IGNORECASE)
 _MAX_RESPONSE_CHARS = 5_000_000
+
+
+def redact_api_key(text: str) -> str:
+    """Redact ``api_key=...`` query values from error messages."""
+    return _API_KEY_PARAM.sub(r"\1[REDACTED]", str(text or ""))
+
+
+def _http_status(error: BaseException) -> int | None:
+    """Return an HTTP status code attached to ``error`` (urllib or requests)."""
+    code = getattr(error, "code", None)
+    if code is None:
+        resp = getattr(error, "response", None)
+        code = getattr(resp, "status_code", None)
+    if isinstance(code, bool) or code is None:
+        return None
+    try:
+        return int(code)
+    except (TypeError, ValueError):
+        return None
 
 
 def _normalize_arxiv_id(value: str) -> str:
@@ -193,6 +213,7 @@ class ScienceConnectorService:
         # Upstream responses observed during the call in flight. Reset per
         # search so one query never inherits another's provenance.
         self._responses: list[dict[str, Any]] = []
+        self._last_truncated = False
         self._stage10 = bool(stage10)
 
     def _catalog(self) -> tuple[ScienceDatabase, ...]:
@@ -294,6 +315,7 @@ class ScienceConnectorService:
         if adapter is None:
             raise ScienceConnectorError(f"unknown scientific database {database_id!r}")
         self._responses = []
+        self._last_truncated = False
         retrieved_at = int(time.time() * 1000)
         try:
             results, next_cursor, request_url = adapter(
@@ -307,11 +329,14 @@ class ScienceConnectorService:
             raise
         except Exception as exc:  # noqa: BLE001 - normalize public API failures
             raise ScienceConnectorError(
-                f"{metadata.label} request failed: {type(exc).__name__}: {exc}"
-            ) from exc
+                f"{metadata.label} request failed: {type(exc).__name__}: "
+                f"{redact_api_key(str(exc))}"
+            ) from None
         responses = list(self._responses)
+        truncated = self._last_truncated
         self._responses = []
-        return {
+        self._last_truncated = False
+        envelope = {
             "database": database_id,
             "source": metadata.label,
             "query": normalized_query,
@@ -334,6 +359,9 @@ class ScienceConnectorService:
                 "response_sha256": _combined_digest(responses),
             },
         }
+        if truncated:
+            envelope["truncated"] = True
+        return envelope
 
     @staticmethod
     def _filters(filters: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -672,7 +700,12 @@ class ScienceConnectorService:
             "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/"
             f"{urllib.parse.quote(query, safe='')}/property/{properties}/JSON"
         )
-        payload = self._json(url, timeout)
+        try:
+            payload = self._json(url, timeout)
+        except Exception as exc:  # noqa: BLE001
+            if _http_status(exc) == 404:
+                return [], "", url
+            raise
         table = payload.get("PropertyTable") if isinstance(payload, dict) else None
         rows = table.get("Properties") if isinstance(table, dict) else None
         if not isinstance(rows, list):
@@ -742,6 +775,13 @@ class ScienceConnectorService:
         results = []
         for entry in root.findall(f"{atom}entry")[:limit]:
             record_url = _element_text(entry, f"{atom}id")
+            if "/api/errors" in record_url:
+                detail = (
+                    _element_text(entry, f"{atom}summary")
+                    or _element_text(entry, f"{atom}title")
+                    or record_url
+                )
+                raise ScienceConnectorError(f"arXiv returned an error entry: {detail}")
             identifier = _normalize_arxiv_id(record_url) or record_url.rsplit("/", 1)[-1]
             if not identifier:
                 continue
@@ -884,8 +924,8 @@ class ScienceConnectorService:
         if not isinstance(payload, list):
             raise ScienceConnectorError("STRING returned an unexpected result schema")
 
-        results = []
-        for row in payload[:limit]:
+        parsed_rows: list[dict[str, Any]] = []
+        for row in payload:
             if not isinstance(row, dict):
                 continue
             string_id_a = _string(row.get("stringId_A"))
@@ -903,7 +943,7 @@ class ScienceConnectorService:
             canonical_url = f"https://string-db.org/network/{urllib.parse.quote(string_id_a, safe='')}"
             if network_type == "physical":
                 canonical_url += "?network_type=physical"
-            results.append(
+            parsed_rows.append(
                 _record(
                     identifier,
                     title,
@@ -927,6 +967,25 @@ class ScienceConnectorService:
                     },
                 )
             )
+        if len(parsed_rows) > limit:
+            self._last_truncated = True
+        # Share the limit round-robin across query proteins so a multi-protein
+        # query does not return only the first protein's partners.
+        buckets: dict[str, list[dict[str, Any]]] = {}
+        for item in parsed_rows:
+            src_key = item["attributes"].get("source_string_id") or ""
+            buckets.setdefault(src_key, []).append(item)
+        if len(buckets) <= 1:
+            results = parsed_rows[:limit]
+        else:
+            results = []
+            queues = list(buckets.values())
+            idx = 0
+            while len(results) < limit and any(queues):
+                bucket = queues[idx % len(queues)]
+                idx += 1
+                if bucket:
+                    results.append(bucket.pop(0))
         return results, "", url
 
     def _search_bindingdb(self, query, limit, cursor, filters, timeout):

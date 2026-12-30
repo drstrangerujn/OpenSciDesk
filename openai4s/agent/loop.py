@@ -1011,6 +1011,7 @@ class Agent:
             if self.generations is not None and self.frame_id
             else None
         )
+        exited_with_exception = False
         try:
             with lazy_kernel:
                 tool_catalog = self.dispatcher.tool_catalog()
@@ -1128,6 +1129,7 @@ class Agent:
                         tool_catalog=tool_catalog,
                         prose_nudge=prose_nudge,
                         action_ledger=action_ledger,
+                        cancelled=self._cancelled,
                         apply_pending_env=(
                             lambda: self._apply_pending_env(lazy_kernel)
                         ),
@@ -1143,8 +1145,11 @@ class Agent:
                     max_turns=self.max_turns,
                 )
                 result = engine.run(messages)
+        except BaseException:
+            exited_with_exception = True
+            raise
         finally:
-            self._close_run()
+            self._close_run(cancel_children=exited_with_exception)
 
         final_reply = None
         if result.stop_reason == "submitted":
@@ -1541,7 +1546,7 @@ class Agent:
             "transcript": [{"role": t.role, "content": t.content} for t in transcript],
         }
 
-    def _close_run(self) -> None:
+    def _close_run(self, *, cancel_children: bool = False) -> None:
         """Release run-scoped runtimes and persist the optional replay tape."""
         self._shutdown_r_kernel()
         recorder = self._generation_recorder
@@ -1553,10 +1558,16 @@ class Agent:
                 pass
         runner = self._delegation_runner
         if runner is not None:
-            cancelled = self._cancelled()
+            probed_cancelled = self._cancelled()
+            cancelled = probed_cancelled or cancel_children
             if cancelled:
+                reason = (
+                    "parent agent cancelled"
+                    if probed_cancelled
+                    else "parent agent exited with exception"
+                )
                 try:
-                    runner.cancel_all("parent agent cancelled")
+                    runner.cancel_all(reason)
                 except Exception:  # noqa: BLE001 - cancellation cleanup is best effort
                     pass
             # Always shut down the delegation ThreadPoolExecutor.  A per-run

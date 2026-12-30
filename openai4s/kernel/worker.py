@@ -85,6 +85,7 @@ from openai4s.kernel.protocol import MAX_FRAME_BYTES as _MAX_FRAME_BYTES  # noqa
 from openai4s.kernel.protocol import MAX_OUTPUT_CHARS as MAX_OUTPUT  # noqa: E402
 
 _DISCARD_BUDGET = 8  # bounded discard for desync
+_HOST_CALL_OWNER_PID = os.getpid()
 _HOST_CALL_WIRE_CAP = 15_000_000  # 15MB host_call payload cap
 #: A Cell can open an unbounded number of paths.  ``files_read`` is evidence
 #: metadata carried in the one response frame, so bound both its cardinality
@@ -627,6 +628,11 @@ def host_call(method: str, args: list) -> object:
     is active, responses are routed by call id so background threads never steal
     control frames (execute / inspect_variables / shutdown) from main().
     """
+    if os.getpid() != _HOST_CALL_OWNER_PID:
+        raise RuntimeError(
+            "host_call is unavailable in a forked child process "
+            "(the protocol demux thread does not survive fork)"
+        )
     global _HOST_CALL_SEQ
     _HOST_CALL_SEQ += 1
     call_id = f"hc-{int(time.time())}-{_HOST_CALL_SEQ}"

@@ -3,6 +3,8 @@
  * fork-without-checkpoint is distinguishable from other errors.
  */
 
+import { fetchWithTimeout } from "../../lib/http";
+
 /** Local copy so this module does not import the WS layer (and its stores). */
 export const API = "/api/v1";
 
@@ -14,10 +16,10 @@ export function setExecutionFetch(fn: FetchFn | null): void {
   fetchImpl = fn;
 }
 
-function executionFetch(input: string, init?: RequestInit): Promise<Response> {
+function executionFetch(input: string, init?: RequestInit, timeoutMs?: number): Promise<Response> {
   const impl = fetchImpl ?? (globalThis as { fetch?: FetchFn }).fetch;
   if (!impl) return Promise.reject(new Error("fetch is not available"));
-  return impl(input, init);
+  return fetchWithTimeout(input, init, timeoutMs, impl);
 }
 
 export class ApiError extends Error {
@@ -43,14 +45,18 @@ export function apiErrorText(e: unknown): string {
   return err && err.requestId ? `${msg} [${err.requestId}]` : msg;
 }
 
-export async function api(p: string, o: RequestInit = {}): Promise<unknown> {
+export async function api(p: string, o: RequestInit = {}, timeoutMs?: number): Promise<unknown> {
   if (typeof p !== "string" || p[0] !== "/" || p[1] === "/") {
     throw new Error("invalid api path");
   }
-  const r = await executionFetch(API + p, {
-    headers: { "content-type": "application/json" },
-    ...o,
-  });
+  const r = await executionFetch(
+    API + p,
+    {
+      headers: { "content-type": "application/json" },
+      ...o,
+    },
+    timeoutMs,
+  );
   const text = await r.text();
   let j: unknown = null;
   try {

@@ -11,6 +11,7 @@ import os
 import posixpath
 import re
 import stat
+import zlib
 from collections import Counter
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -318,11 +319,17 @@ def _read_ooxml_part(doc: ZipFile, part: str) -> ET.Element:
     info = doc.getinfo(part)
     if info.file_size > _OOXML_PART_LIMIT:
         raise ValueError("Office XML exceeds size limit")
-    xml = doc.read(info)
+    try:
+        xml = doc.read(info)
+    except (zlib.error, EOFError, BadZipFile, RuntimeError, OSError) as exc:
+        raise ValueError("Office XML part could not be decompressed") from exc
     # Reject declarations, including in UTF-16/32 documents.
     if b"<!DOCTYPE" in xml.replace(b"\x00", b""):
         raise ValueError("Office XML contains a document type declaration")
-    return ET.fromstring(xml)
+    try:
+        return ET.fromstring(xml)
+    except (ET.ParseError, LookupError) as exc:
+        raise ValueError("Office XML could not be parsed") from exc
 
 
 def read_docx_parts(

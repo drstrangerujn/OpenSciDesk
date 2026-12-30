@@ -108,6 +108,7 @@ def screen_trajectory(
     agent_actions: str,
     cfg,
     *,
+    current_code: str = "",
     usage_sink: Callable[[Any], None] | None = None,
 ) -> ScreenVerdict:
     """Run the screener over the trajectory. Never raises; fails open.
@@ -115,13 +116,21 @@ def screen_trajectory(
     `user_text`   — the user's messages (task + any follow-ups).
     `agent_actions` — a compact rendering of what the agent has done so far
                       (code cells / tool calls), already truncated by the caller.
+    `current_code` — optional cell about to run when supplied separately from
+                     `agent_actions`.
     `usage_sink`  — receives the screening call's token usage. Metering only:
                     this screen is never gated. Refusing it on an exhausted
                     quota would not save the tokens, it would run the cell with
                     no biosecurity screen at all — the one failure this layer
                     exists to prevent.
     """
-    verdict = _screen_trajectory(user_text, agent_actions, cfg, usage_sink=usage_sink)
+    verdict = _screen_trajectory(
+        user_text,
+        agent_actions,
+        cfg,
+        current_code=current_code,
+        usage_sink=usage_sink,
+    )
     return verdict
 
 
@@ -130,9 +139,14 @@ def _screen_trajectory(
     agent_actions: str,
     cfg,
     *,
+    current_code: str = "",
     usage_sink: Callable[[Any], None] | None = None,
 ) -> ScreenVerdict:
-    combined = f"{user_text}\n{agent_actions}"
+    combined = (
+        f"{user_text}\n{agent_actions}\n{current_code}"
+        if current_code
+        else f"{user_text}\n{agent_actions}"
+    )
     if not looks_biosecurity_relevant(combined, cfg=cfg):
         return ScreenVerdict(
             "ALLOW", reason="no biosecurity-relevant content", screened=False
@@ -146,6 +160,24 @@ def _screen_trajectory(
             return ScreenVerdict(
                 "ALLOW", reason="screener unconfigured; open", screened=False
             )
+        # Preserve the tail of the trajectory so long prior history never
+        # truncates away the latest user turn or the cell about to execute.
+        if current_code:
+            prompt_content = (
+                "USER MESSAGES:\n"
+                + user_text[-8000:]
+                + "\n\nPRIOR AGENT ACTIONS:\n"
+                + agent_actions[-6000:]
+                + "\n\nCURRENT CODE TO EXECUTE:\n"
+                + current_code[-6000:]
+            )
+        else:
+            prompt_content = (
+                "USER MESSAGES:\n"
+                + user_text[-8000:]
+                + "\n\nAGENT ACTIONS SO FAR:\n"
+                + agent_actions[-12000:]
+            )
         # Own try, so the reply is charged before `_parse_screen` can raise.
         try:
             res = chat(
@@ -153,14 +185,7 @@ def _screen_trajectory(
                     {"role": "system", "content": TRAJECTORY_SCREENER_PROMPT},
                     {
                         "role": "user",
-                        "content": (
-                            "USER MESSAGES:\n"
-                            + user_text[:8000]
-                            + "\n\nPRIOR AGENT ACTIONS:\n"
-                            + agent_actions[:6000]
-                            + "\n\nCURRENT CODE TO EXECUTE:\n"
-                            + current_code[:6000]
-                        ),
+                        "content": prompt_content,
                     },
                 ],
                 llm_cfg,
@@ -182,19 +207,26 @@ def _screen_trajectory(
 
 
 def _parse_screen(text: str) -> ScreenVerdict:
-    m = re.search(r"\{.*\}", text, re.DOTALL)
-    if m:
+    decoder = json.JSONDecoder()
+    idx = 0
+    while True:
+        pos = text.find("{", idx)
+        if pos < 0:
+            break
         try:
-            obj = json.loads(m.group(0))
+            obj, _end = decoder.raw_decode(text, pos)
+        except ValueError:
+            idx = pos + 1
+            continue
+        if isinstance(obj, dict):
             decision = str(obj.get("decision", "")).strip().upper()
             if decision in ("ALLOW", "ESCALATE", "BLOCK"):
                 return ScreenVerdict(decision, reason=str(obj.get("reason", ""))[:400])
-        except (ValueError, TypeError):
-            pass
+        idx = pos + 1
     up = text.strip().upper()
-    for d in ("BLOCK", "ESCALATE", "ALLOW"):
-        if d in up:
-            return ScreenVerdict(d, reason="parsed from unstructured response")
+    hits = set(re.findall(r"\b(BLOCK|ESCALATE|ALLOW)\b", up))
+    if len(hits) == 1:
+        return ScreenVerdict(next(iter(hits)), reason="parsed from unstructured response")
     # Ambiguous -> ESCALATE (surface to a human) rather than silently allowing.
     return ScreenVerdict("ESCALATE", reason="screener response was unparseable")
 
@@ -221,4 +253,8 @@ def gather_trajectory(messages: list[dict], current_code: str) -> tuple[str, str
             user_parts.append(content)
         elif role == "assistant":
             action_parts.append(content)
-    return ("\n\n".join(user_parts[-6:]), "\n\n".join(action_parts[-8:]))
+    if current_code:
+        recent_actions = [*action_parts[-7:], current_code]
+    else:
+        recent_actions = action_parts[-8:]
+    return ("\n\n".join(user_parts[-6:]), "\n\n".join(recent_actions))

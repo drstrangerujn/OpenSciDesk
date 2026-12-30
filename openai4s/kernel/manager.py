@@ -289,6 +289,11 @@ class Kernel:
         self._protocol_transaction_lock = threading.Lock()
         self._action_context_local = threading.local()
         self._skill_sidecar_capture_failed = False
+        # Set when a host-side error interrupts execute() after the request
+        # frame was written and before its matching response frame was read.
+        # A subsequent execute() would otherwise consume the previous cell's
+        # response indefinitely while is_alive() still reported True.
+        self._desynced = False
         # Chunks that arrived stamped with someone else's cell id. Counted
         # rather than silently dropped: a number nobody can read is the same
         # dropped frame with a better conscience.
@@ -506,7 +511,15 @@ class Kernel:
         )
 
     def _send(self, obj: dict) -> None:
-        self._transport.write_line(json.dumps(obj, ensure_ascii=False) + "\n")
+        line = json.dumps(obj, ensure_ascii=False) + "\n"
+        try:
+            line.encode("utf-8")
+        except UnicodeEncodeError:
+            line = "".join(
+                f"\\\\u{ord(char):04x}" if "\ud800" <= char <= "\udfff" else char
+                for char in line
+            )
+        self._transport.write_line(line)
 
     def _readline(self) -> dict | None:
         line = self._transport.read_line()
@@ -544,6 +557,8 @@ class Kernel:
                 else inherited_context or {}
             )
             capture: SinkCapture | None = None
+            sent_request = False
+            got_response = False
             try:
                 if not self.is_alive():
                     raise RuntimeError("kernel worker is not alive")
@@ -582,9 +597,12 @@ class Kernel:
                     request["sink_out"] = capture.out_path
                     request["sink_err"] = capture.err_path
                 self._send(request)
+                sent_request = True
+                got_response = False
 
                 stdout_chunks: list[str] = []
                 sidecar_loads: list[dict[str, Any]] = []
+                on_chunk_failed = False
                 while True:
                     frame = self._readline()
                     if frame is None:
@@ -616,6 +634,7 @@ class Kernel:
                             raise RuntimeError(
                                 f"kernel protocol mismatch: expected response for cell {cell_id!r}, got {resp_id!r}"
                             )
+                        got_response = True
                         if capture is not None and frame.get("sink_capture"):
                             # The worker declares it sank to the host's fifos,
                             # so the host — not the worker — is what has the
@@ -674,8 +693,14 @@ class Kernel:
                             continue
                         text = frame.get("text", "")
                         stdout_chunks.append(text)
-                        if on_chunk is not None and text:
-                            on_chunk(text)
+                        if on_chunk is not None and text and not on_chunk_failed:
+                            try:
+                                on_chunk(text)
+                            except Exception as chunk_err:  # noqa: BLE001
+                                on_chunk_failed = True
+                                self.worker_log_tail.append(
+                                    f"on_chunk callback failed (suppressed for rest of cell): {type(chunk_err).__name__}"
+                                )
                     elif ftype == "skill_sidecar_load":
                         # A MAC generated inside the untrusted Cell interpreter
                         # cannot attest that a sidecar executed: Python
@@ -698,6 +723,12 @@ class Kernel:
                         if isinstance(message, str) and message:
                             self.worker_log_tail.append(message[:2000])
             finally:
+                # Exiting after sending a request without receiving its own
+                # response frame leaves the worker pipe desynchronized. Mark
+                # the kernel dead so callers recover instead of reading stale
+                # frames on the next cell.
+                if sent_request and not got_response:
+                    self._desynced = True
                 # No execute is in flight on the way out, including a refusal
                 # that never chose an id. A later host call must not reuse it.
                 self._inflight_execute_cell_id = None
@@ -1109,6 +1140,7 @@ class Kernel:
         # in-flight interrupt naming the previous incarnation has to be
         # refused, and this counter is the whole of how it is refused.
         self._skill_sidecar_capture_failed = False
+        self._desynced = False
         self.generation += 1
         if not self._transport.alive():
             # A local respawn that produced a dead child. The remote case is
@@ -1123,7 +1155,7 @@ class Kernel:
             )
 
     def is_alive(self) -> bool:
-        return self._transport.alive()
+        return not self._desynced and self._transport.alive()
 
     def shutdown(self) -> None:
         try:

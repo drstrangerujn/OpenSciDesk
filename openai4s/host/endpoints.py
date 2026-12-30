@@ -78,11 +78,12 @@ def _is_own_managed_endpoint(url: str, own_port: int | None) -> bool:
         return False
     try:
         parts = urllib_parse.urlsplit(url)
+        port = parts.port
     except ValueError:
         return False
     if parts.hostname not in ("127.0.0.1", "::1", "localhost"):
         return False
-    return parts.port == int(own_port)
+    return port == int(own_port)
 
 
 def probe_ready(
@@ -111,6 +112,7 @@ def probe_ready(
     everything and then exempting the one address the daemon chose itself is
     narrower than trusting whatever URL was registered.
     """
+    import http.client
     import urllib.error
     import urllib.parse
     import urllib.request
@@ -139,7 +141,7 @@ def probe_ready(
     try:
         with opener.open(probe_url, timeout=timeout) as response:
             return 200 <= getattr(response, "status", response.getcode()) < 300
-    except (urllib.error.URLError, OSError, ValueError):
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
         return False
 
 
@@ -158,6 +160,23 @@ class EndpointService:
         self.allocate_port = allocate_port
         self.readiness_probe = readiness_probe
         self.fingerprint = fingerprint
+        self._register_lock = threading.Lock()
+
+    def _allocate_unused_port(self, reserved_ports: set[int]) -> int:
+        if self.allocate_port is free_port:
+            for lo_start in range(20000, 30000):
+                if lo_start in reserved_ports:
+                    continue
+                try:
+                    return free_port(lo_start, 29999)
+                except RuntimeError:
+                    break
+            raise RuntimeError("free_port: no free port found in 20000-29999")
+        for _ in range(32):
+            candidate = self.allocate_port()
+            if candidate not in reserved_ports:
+                return candidate
+        raise RuntimeError("free_port: no unused port returned by allocator")
 
     def free_port(self) -> int:
         return self.allocate_port()
@@ -169,74 +188,80 @@ class EndpointService:
         name = spec["name"]
         url = spec.get("url") or ""
         is_remote = url.startswith("https://")
-        existing = next(
-            (
-                endpoint
-                for endpoint in self.store.list_endpoints()
-                if endpoint["name"] == name
-            ),
-            None,
-        )
-
-        if is_remote:
-            start = stop = live = None
-            port = None
-        else:
-            port = (
-                spec.get("port") or (existing or {}).get("port") or self.allocate_port()
+        with self._register_lock:
+            endpoints = self.store.list_endpoints()
+            existing = next(
+                (endpoint for endpoint in endpoints if endpoint["name"] == name),
+                None,
             )
-            url = url or f"http://127.0.0.1:{port}"
-            start = spec.get("start") or spec.get("start_script")
-            stop = spec.get("stop") or spec.get("stop_script")
-            live = spec.get("live") or spec.get("live_route") or "/health"
+            reserved_ports = {
+                int(endpoint["port"])
+                for endpoint in endpoints
+                if endpoint.get("port") is not None
+                and endpoint.get("name") != name
+            }
 
-        credential = spec.get("credential")
-        new_fingerprint = self.fingerprint(
-            url,
-            start,
-            stop,
-            live,
-            spec.get("skill"),
-            credential,
-        )
-        approval = None
-        if existing is not None:
-            old_fingerprint = self.fingerprint(
-                existing.get("url"),
-                existing.get("start_script"),
-                existing.get("stop_script"),
-                existing.get("live_route"),
-                existing.get("skill"),
-                existing.get("credential"),
+            if is_remote:
+                start = stop = live = None
+                port = None
+            else:
+                port = (
+                    spec.get("port")
+                    or (existing or {}).get("port")
+                    or self._allocate_unused_port(reserved_ports)
+                )
+                url = url or f"http://127.0.0.1:{port}"
+                start = spec.get("start") or spec.get("start_script")
+                stop = spec.get("stop") or spec.get("stop_script")
+                live = spec.get("live") or spec.get("live_route") or "/health"
+
+            credential = spec.get("credential")
+            new_fingerprint = self.fingerprint(
+                url,
+                start,
+                stop,
+                live,
+                spec.get("skill"),
+                credential,
             )
-            if old_fingerprint == new_fingerprint:
-                return {
-                    "name": name,
-                    "url": url,
-                    "port": port,
-                    "status": existing.get("status", "registered"),
-                    "changed": False,
-                }
-            if not spec.get("approved"):
-                approval = {
-                    "required": True,
-                    "reason": "endpoint script changed",
-                    "start_script": start,
-                    "stop_script": stop,
-                }
+            approval = None
+            if existing is not None:
+                old_fingerprint = self.fingerprint(
+                    existing.get("url"),
+                    existing.get("start_script"),
+                    existing.get("stop_script"),
+                    existing.get("live_route"),
+                    existing.get("skill"),
+                    existing.get("credential"),
+                )
+                if old_fingerprint == new_fingerprint:
+                    return {
+                        "name": name,
+                        "url": url,
+                        "port": port,
+                        "status": existing.get("status", "registered"),
+                        "changed": False,
+                    }
+                if not spec.get("approved"):
+                    approval = {
+                        "required": True,
+                        "reason": "endpoint script changed",
+                        "start_script": start,
+                        "stop_script": stop,
+                    }
 
-        status = "registered" if approval is None else "awaiting_approval"
-        self.store.upsert_endpoint(
-            name,
-            url=url,
-            skill=spec.get("skill"),
-            port=port,
-            status=status,
-            credential=credential,
-            start_script=start,
-            stop_script=stop,
-            live_route=live,
-        )
+            status = "registered" if approval is None else "awaiting_approval"
+            self.store.upsert_endpoint(
+                name,
+                url=url,
+                skill=spec.get("skill"),
+                port=port,
+                status=status,
+                credential=credential,
+                start_script=start,
+                stop_script=stop,
+                live_route=live,
+            )
         result = {
             "name": name,
             "url": url,

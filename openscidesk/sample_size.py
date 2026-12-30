@@ -420,6 +420,152 @@ def sample_size_two_means(
     )
 
 
+def _binom_pmf(n: int, p: float) -> list[float]:
+    if p <= 0.0:
+        return [1.0] + [0.0] * n
+    if p >= 1.0:
+        return [0.0] * n + [1.0]
+    lgamma_n1 = math.lgamma(n + 1)
+    log_p = math.log(p)
+    log_q = math.log1p(-p)
+    return [
+        math.exp(
+            lgamma_n1
+            - math.lgamma(k + 1)
+            - math.lgamma(n - k + 1)
+            + k * log_p
+            + (n - k) * log_q
+        )
+        for k in range(n + 1)
+    ]
+
+
+def _fisher_exact_pvalue(
+    a: int, n1: int, c: int, n2: int, *, two_sided: bool, direction: int
+) -> float:
+    total = n1 + n2
+    events = a + c
+    non_events = total - events
+    lo = max(0, events - n2)
+    hi = min(n1, events)
+    if lo == hi:
+        return 1.0
+    denom = math.lgamma(total + 1) - math.lgamma(events + 1) - math.lgamma(non_events + 1)
+    lg_n1 = math.lgamma(n1 + 1)
+    lg_n2 = math.lgamma(n2 + 1)
+
+    def hyper(x: int) -> float:
+        y = events - x
+        return math.exp(
+            lg_n1
+            - math.lgamma(x + 1)
+            - math.lgamma(n1 - x + 1)
+            + lg_n2
+            - math.lgamma(y + 1)
+            - math.lgamma(n2 - y + 1)
+            - denom
+        )
+
+    if not two_sided:
+        if direction >= 0:
+            return min(1.0, sum(hyper(x) for x in range(a, hi + 1)))
+        return min(1.0, sum(hyper(x) for x in range(lo, a + 1)))
+    p_obs = hyper(a) * (1.0 + 1e-12)
+    return min(1.0, sum(p for x in range(lo, hi + 1) if (p := hyper(x)) <= p_obs))
+
+
+def _fisher_exact_power(
+    p1: float,
+    p2: float,
+    n1: int,
+    n2: int,
+    *,
+    alpha: float,
+    two_sided: bool,
+) -> float:
+    pmf1 = _binom_pmf(n1, p1)
+    pmf2 = _binom_pmf(n2, p2)
+    direction = 1 if p1 > p2 else -1
+    cache: dict[tuple[int, int], float] = {}
+    power = 0.0
+    for a, w1 in enumerate(pmf1):
+        if w1 < 1e-12:
+            continue
+        for c, w2 in enumerate(pmf2):
+            w = w1 * w2
+            if w < 1e-12:
+                continue
+            key = (a, c)
+            pval = cache.get(key)
+            if pval is None:
+                pval = _fisher_exact_pvalue(
+                    a, n1, c, n2, two_sided=two_sided, direction=direction
+                )
+                cache[key] = pval
+            if pval <= alpha:
+                power += w
+    return power
+
+
+def _two_proportions_sparse_info(
+    p1: float,
+    p2: float,
+    n1: int,
+    n2: int,
+    *,
+    ratio: float,
+    alpha: float,
+    power: float,
+    two_sided: bool,
+    dropout_rate: float,
+) -> dict[str, Any]:
+    p_bar = (p1 + ratio * p2) / (1.0 + ratio)
+    min_expected = min(
+        n1 * p_bar,
+        n1 * (1.0 - p_bar),
+        n2 * p_bar,
+        n2 * (1.0 - p_bar),
+    )
+    info: dict[str, Any] = {
+        "min_expected_count": round(min_expected, 4),
+        "sparse_design": min_expected < 5.0,
+    }
+    if min_expected >= 5.0:
+        return info
+    warnings = [
+        f"Sparse 2x2 table (minimum expected cell count = {min_expected:.2f} < 5); "
+        "normal-approximation z-test power may be inaccurate — consider Fisher's exact test."
+    ]
+    info["warnings"] = warnings
+    if n1 + n2 <= 80:
+        at_normal = _fisher_exact_power(
+            p1, p2, n1, n2, alpha=alpha, two_sided=two_sided
+        )
+        exact_n1 = n1
+        exact_n2 = n2
+        exact_power = at_normal
+        while exact_power < power and exact_n1 + exact_n2 < 80:
+            exact_n1 += 1
+            exact_n2 = max(1, _ceil(exact_n1 * ratio))
+            exact_power = _fisher_exact_power(
+                p1, p2, exact_n1, exact_n2, alpha=alpha, two_sided=two_sided
+            )
+        n1d = _inflate(exact_n1, dropout_rate)
+        n2d = _inflate(exact_n2, dropout_rate)
+        exact_info: dict[str, Any] = {
+            "n_group1": exact_n1,
+            "n_group2": exact_n2,
+            "n_total": exact_n1 + exact_n2,
+            "n_group1_with_dropout": n1d,
+            "n_group2_with_dropout": n2d,
+            "n_total_with_dropout": n1d + n2d,
+            "power_at_normal_n": round(at_normal, 4),
+            "achieved_power": round(exact_power, 4),
+        }
+        info["exact_fisher"] = exact_info
+    return info
+
+
 def sample_size_two_proportions(
     p1: float,
     p2: float,
@@ -476,6 +622,17 @@ def sample_size_two_proportions(
     formula = "Fleiss pooled two-proportion z-test with continuity correction" if cc_value else (
         "Pooled two-proportion z-test (pooled variance under H0, unpooled under H1)"
     )
+    sparse_extra = _two_proportions_sparse_info(
+        p1_value,
+        p2_value,
+        n1,
+        n2,
+        ratio=ratio_value,
+        alpha=alpha_value,
+        power=power_value,
+        two_sided=two_sided_value,
+        dropout_rate=dropout_value,
+    )
     return _build_result(
         method="two_proportions",
         formula_name=formula,
@@ -492,6 +649,7 @@ def sample_size_two_proportions(
         n_group1=n1,
         n_group2=n2,
         dropout_rate=dropout_value,
+        extra=sparse_extra,
     )
 
 
@@ -808,6 +966,35 @@ def _t_test_note(result: dict[str, Any], lang: str) -> str:
     )
 
 
+def _sparse_note(result: dict[str, Any], lang: str) -> str:
+    """Note sparse expected cell counts and Fisher's exact requirement."""
+    if not result.get("sparse_design"):
+        return ""
+    min_exp = result.get("min_expected_count")
+    fisher = result.get("exact_fisher")
+    if lang != "en":
+        base = f" 注意：最小期望频数为 {min_exp}（< 5），建议改用 Fisher 精确检验复核。"
+        if isinstance(fisher, dict):
+            return (
+                base
+                + f"（Fisher 精确检验：n1 = {fisher['n_group1']}, n2 = {fisher['n_group2']}, "
+                f"N = {fisher['n_total']}；当前正态近似效能 = {fisher['power_at_normal_n']}）。"
+            )
+        return base
+    base = (
+        f" Note: the minimum expected cell count is {min_exp} (< 5), so the normal "
+        "approximation may be inaccurate; verify with Fisher's exact test."
+    )
+    if isinstance(fisher, dict):
+        return (
+            base
+            + f" Exact Fisher requirement: n1 = {fisher['n_group1']}, "
+            f"n2 = {fisher['n_group2']} (total N = {fisher['n_total']}; "
+            f"exact power at normal n = {fisher['power_at_normal_n']})."
+        )
+    return base
+
+
 def format_grant_justification(result: dict[str, Any], *, lang: str = "zh") -> str:
     """Render a grant/IRB/manuscript sample-size justification paragraph.
 
@@ -948,7 +1135,7 @@ def format_grant_justification(result: dict[str, Any], *, lang: str = "zh") -> s
                 f"{_fmt_pct(dropout)} ({_fmt_num(dropout)}), ceiling-adjusted enrolment is "
                 f"{n1d} participants (n1 = {n1d}; total N = {n_total_d})."
             )
-        return head + body + _t_test_note(result, lang)
+        return head + body + _t_test_note(result, lang) + _sparse_note(result, lang)
 
     # Chinese justification.
     if alpha is None or power is None:  # single_proportion_ci
@@ -1013,4 +1200,4 @@ def format_grant_justification(result: dict[str, Any], *, lang: str = "zh") -> s
             f"{_fmt_pct(dropout)}（{_fmt_num(dropout)}）的失访率，按向上取整校正后需纳入 "
             f"{n1d} 例（n1 = {n1d}；合计 N = {n_total_d}）。"
         )
-    return head + body + _t_test_note(result, lang)
+    return head + body + _t_test_note(result, lang) + _sparse_note(result, lang)

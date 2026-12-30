@@ -8,8 +8,87 @@ import json
 import re
 import sqlite3
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from typing import Any, Callable
+
+try:
+    from re import _parser as _re_parser
+except ImportError:  # pragma: no cover - Python < 3.11
+    import sre_parse as _re_parser  # type: ignore[no-redef]
+
+_MAX_SEARCH_PATTERN_LENGTH = 512
+
+
+@contextmanager
+def _write_transaction(
+    connection: sqlite3.Connection, *, immediate: bool = False
+) -> Iterator[None]:
+    """Run a write with rollback on ``BaseException`` (savepoint-safe when nested)."""
+    if connection.in_transaction:
+        savepoint = f"_osd_sp_{uuid.uuid4().hex[:8]}"
+        connection.execute(f"SAVEPOINT {savepoint}")
+        try:
+            yield
+        except BaseException:
+            connection.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+            connection.execute(f"RELEASE SAVEPOINT {savepoint}")
+            raise
+        connection.execute(f"RELEASE SAVEPOINT {savepoint}")
+        return
+    if immediate:
+        connection.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        connection.commit()
+    except BaseException:
+        if connection.in_transaction:
+            connection.rollback()
+        raise
+
+
+def _has_unsafe_repeat(nodes: Any, *, in_repeat: bool = False) -> bool:
+    """Detect nested quantifiers, backreferences, or ambiguous repeated branches."""
+    repeat_ops = (
+        _re_parser.MAX_REPEAT,
+        _re_parser.MIN_REPEAT,
+        getattr(_re_parser, "POSSESSIVE_REPEAT", None),
+    )
+    for op, av in nodes:
+        if op in repeat_ops and op is not None:
+            _min_c, max_c, inner = av
+            multi = max_c == _re_parser.MAXREPEAT or max_c > 1
+            if in_repeat and multi:
+                return True
+            if _has_unsafe_repeat(inner, in_repeat=in_repeat or multi):
+                return True
+        elif op == _re_parser.SUBPATTERN:
+            if _has_unsafe_repeat(av[-1], in_repeat=in_repeat):
+                return True
+        elif op == _re_parser.BRANCH:
+            branches = av[1]
+            if in_repeat and len(branches) > 1:
+                for branch in branches:
+                    if _has_unsafe_repeat(branch, in_repeat=True):
+                        return True
+                # Repeated alternation over overlapping or variable-length
+                # prefixes (such as ``(a|aa)+``) can backtrack exponentially.
+                if len(branches) >= 2:
+                    return True
+            for branch in branches:
+                if _has_unsafe_repeat(branch, in_repeat=in_repeat):
+                    return True
+        elif op == _re_parser.GROUPREF and in_repeat:
+            return True
+    return False
+
+
+def _check_safe_search_pattern(pattern: str) -> None:
+    if len(pattern) > _MAX_SEARCH_PATTERN_LENGTH:
+        raise re.error("search pattern exceeds maximum length")
+    parsed = _re_parser.parse(pattern)
+    if _has_unsafe_repeat(parsed):
+        raise re.error("search pattern contains unsafe nested quantifiers")
 
 from openai4s.execution.dependencies import (
     REPLAY_POLICIES,
@@ -349,13 +428,12 @@ class FrameRepository:
         the revision history, a rebuilt profile, or seeded builtins dropped on
         first open of an upgraded database. Same 409, same dead end.
         """
-        with self._lock:
+        with self._lock, _write_transaction(self._connection):
             self._connection.execute(
                 "UPDATE frames SET model_profile_id=NULL, "
                 "model_profile_revision=NULL WHERE frame_id=?",
                 (str(frame_id),),
             )
-            self._connection.commit()
 
     def release_model_binding(self, profile_id: str) -> int:
         """Unpin every frame bound to a model profile that no longer exists.
@@ -378,13 +456,12 @@ class FrameRepository:
         profile_id = str(profile_id or "").strip()
         if not profile_id:
             return 0
-        with self._lock:
+        with self._lock, _write_transaction(self._connection):
             cursor = self._connection.execute(
                 "UPDATE frames SET model_profile_id=NULL, "
                 "model_profile_revision=NULL WHERE model_profile_id=?",
                 (profile_id,),
             )
-            self._connection.commit()
             return int(cursor.rowcount or 0)
 
     def update_frame(self, frame_id: str, **fields: Any) -> None:
@@ -405,7 +482,7 @@ class FrameRepository:
         output_tokens: int = 0,
         cost_usd: float = 0.0,
     ) -> None:
-        with self._lock:
+        with self._lock, _write_transaction(self._connection):
             self._connection.execute(
                 "UPDATE frames SET input_tokens=COALESCE(input_tokens,0)+?,"
                 "output_tokens=COALESCE(output_tokens,0)+?,"
@@ -418,7 +495,6 @@ class FrameRepository:
                     frame_id,
                 ),
             )
-            self._connection.commit()
 
     # --- projects ----------------------------------------------------
     def create_project(
@@ -588,7 +664,7 @@ class FrameRepository:
         now = created_at if created_at is not None else self._clock_ms()
         message_id = f"m-{uuid.uuid4().hex[:12]}"
         branch_id = branch_id or root_frame_id
-        with self._lock:
+        with self._lock, _write_transaction(self._connection, immediate=True):
             seq = self._connection.execute(
                 "SELECT COALESCE(MAX(seq),-1)+1 AS s FROM messages "
                 "WHERE root_frame_id=?",
@@ -609,7 +685,6 @@ class FrameRepository:
                     now,
                 ),
             )
-            self._connection.commit()
         return {
             "message_id": message_id,
             "root_frame_id": root_frame_id,
@@ -633,7 +708,7 @@ class FrameRepository:
         Merged, not replaced: the blob is shared with whatever else a caller
         stamps on a message, and an overwrite here would silently drop it.
         """
-        with self._lock:
+        with self._lock, _write_transaction(self._connection, immediate=True):
             row = self._connection.execute(
                 "SELECT metadata FROM messages WHERE message_id=?",
                 (message_id,),
@@ -651,7 +726,6 @@ class FrameRepository:
                 "UPDATE messages SET metadata=? WHERE message_id=?",
                 (json.dumps(current, ensure_ascii=False), message_id),
             )
-            self._connection.commit()
         return current
 
     def promote_candidate_message(
@@ -1008,7 +1082,7 @@ class FrameRepository:
         status: str = "running",
     ) -> dict:
         now = self._clock_ms()
-        with self._lock:
+        with self._lock, _write_transaction(self._connection, immediate=True):
             seq = self._connection.execute(
                 "SELECT COALESCE(MAX(seq),-1)+1 AS s FROM frame_steps "
                 "WHERE frame_id=?",
@@ -1034,7 +1108,6 @@ class FrameRepository:
                     now,
                 ),
             )
-            self._connection.commit()
         return {"step_id": step_id, "seq": seq, "created_at": now}
 
     def update_step(
@@ -1063,12 +1136,11 @@ class FrameRepository:
         sets.append("updated_at=?")
         params.append(now)
         params.append(step_id)
-        with self._lock:
+        with self._lock, _write_transaction(self._connection):
             self._connection.execute(
                 f"UPDATE frame_steps SET {','.join(sets)} WHERE step_id=?",
                 params,
             )
-            self._connection.commit()
 
     def list_steps(
         self,
@@ -1264,7 +1336,7 @@ class FrameRepository:
         by ``created_at``, so every imported card would pile up after the
         last message instead of between the turns it belonged to.
         """
-        with self._lock:
+        with self._lock, _write_transaction(self._connection, immediate=True):
             seq = self._connection.execute(
                 "SELECT COALESCE(MAX(seq),-1)+1 AS s FROM frame_steps "
                 "WHERE frame_id=?",
@@ -1296,7 +1368,6 @@ class FrameRepository:
                     int(updated_at),
                 ),
             )
-            self._connection.commit()
         return {"step_id": step_id, "seq": seq, "created_at": int(created_at)}
 
     def list_session_frames(self, root_frame_id: str) -> list[dict]:
@@ -1451,6 +1522,7 @@ class FrameRepository:
         exactly how `host.frames(pattern=..., project_id="all")` became a
         regex search over every tenant's cells.
         """
+        _check_safe_search_pattern(pattern)
         regex = re.compile(pattern, re.IGNORECASE)
         clauses, params = [], []
         if project_id and project_id != "all":
@@ -1861,9 +1933,8 @@ class FrameRepository:
         return dict(row) if row else None
 
     def _execute(self, sql: str, params: tuple = ()) -> None:
-        with self._lock:
+        with self._lock, _write_transaction(self._connection):
             self._connection.execute(sql, params)
-            self._connection.commit()
 
 
 __all__ = [

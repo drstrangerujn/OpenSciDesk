@@ -399,6 +399,43 @@ def _native_key() -> str:
     return f"{_FINGERPRINT_KEY}_{_FINGERPRINT_VERSION}_store"
 
 
+def _native_fingerprint_matches(
+    conn: sqlite3.Connection | None, expected: str | None
+) -> bool:
+    """Compare row counts and max ids first; hash project_id rows only on match."""
+    if conn is None:
+        return expected == ""
+    if expected is None:
+        return False
+    expected_parts = expected.split("|") if expected else []
+    available = _tables(conn)
+    observed_counts: list[tuple[str, int, Any]] = []
+    for table in _NATIVE_FINGERPRINT_TABLES:
+        if table not in available:
+            continue
+        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        key = next(
+            (name for name in ("id", "rowid") if name in columns),
+            "rowid",
+        )
+        try:
+            row = conn.execute(
+                f"SELECT COUNT(*), COALESCE(MAX({key}), 0) FROM {table}"
+            ).fetchone()
+        except sqlite3.Error:
+            continue
+        observed_counts.append((table, row[0], row[1]))
+    if len(observed_counts) != len(expected_parts):
+        return False
+    for (table, count, max_id), part in zip(observed_counts, expected_parts):
+        fields = part.split(":")
+        if len(fields) not in (3, 4):
+            return _native_fingerprint(conn) == expected
+        if fields[0] != table or fields[1] != str(count) or fields[2] != str(max_id):
+            return False
+    return _native_fingerprint(conn) == expected
+
+
 def _fts_ready(conn: sqlite3.Connection | None, native: sqlite3.Connection | None) -> bool:
     """Read-only freshness proof: the index exists and matches the current rows."""
     if not fts_available() or not _fts_state(conn):
@@ -406,7 +443,7 @@ def _fts_ready(conn: sqlite3.Connection | None, native: sqlite3.Connection | Non
     return (
         _meta_get(conn, "archive_fts_version") == _ARCHIVE_FTS_VERSION
         and _meta_get(conn, _knowledge_key()) == _table_fingerprint(conn)
-        and _meta_get(conn, _native_key()) == _native_fingerprint(native)
+        and _native_fingerprint_matches(native, _meta_get(conn, _native_key()))
     )
 
 

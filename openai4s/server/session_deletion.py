@@ -89,8 +89,9 @@ class SessionDeletionService:
     ) -> dict[str, Any]:
         roots = self.store.project_session_ids(project_id)
         # `drop_runtime` may refuse (the Gateway archives each session first).
-        # Finish every refusable step before releasing compute or revoking a
-        # share, so a refusal on a later root leaves earlier ones intact.
+        # The Gateway pre-probes all sessions before calling this method; here
+        # we still finish every refusable step before releasing compute or
+        # revoking a share.
         for root_frame_id in roots:
             self._drop_runtime(root_frame_id, reason)
         for root_frame_id in roots:
@@ -191,6 +192,8 @@ class SessionDeletionService:
             if self._remove_session_import(root_frame_id):
                 freed_workspaces += 1
             if self._remove_kernel_artifact_inputs(root_frame_id):
+                freed_workspaces += 1
+            if self._remove_pii_mappings(root_frame_id):
                 freed_workspaces += 1
 
         cas = self.cas.release_trees(
@@ -422,6 +425,22 @@ class SessionDeletionService:
             return False
         parent = path.parent
         removed = self._remove_owned_tree(path, direct_parent=parent)
+        try:
+            parent.rmdir()
+        except OSError:
+            pass
+        return removed
+
+    def _remove_pii_mappings(self, root_frame_id: str) -> bool:
+        """Reclaim session-scoped PII anonymization mapping keys."""
+
+        if Path(root_frame_id).name != root_frame_id or root_frame_id in {".", ".."}:
+            return False
+        parent = self.data_dir / "pii-mappings"
+        removed = self._remove_owned_tree(
+            parent / root_frame_id,
+            direct_parent=parent,
+        )
         try:
             parent.rmdir()
         except OSError:

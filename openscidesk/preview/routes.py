@@ -12,6 +12,7 @@ import json
 import os
 import weakref
 from pathlib import Path
+from typing import Any
 from zipfile import BadZipFile
 
 from openai4s.host.files import WorkspaceFileService
@@ -30,7 +31,12 @@ from openai4s.server.preview_engine import (
 
 from .budget import bounded_payload
 from .chemistry import inspect_chemistry
-from .data_health import anonymize_tabular_file, deanonymize_table, inspect_data_health
+from .data_health import (
+    anonymize_tabular_file,
+    deanonymize_table,
+    find_unverified_text_columns,
+    inspect_data_health,
+)
 from .figures import inspect_figure
 from .matrix import inspect_matrix
 from .references import inspect_references
@@ -250,13 +256,19 @@ def _handle_anonymize(handler, cfg, store, runner) -> bool:
         result = anonymize_tabular_file(
             src, out_path, mapping_dir, columns=columns
         )
+        mapping_path = Path(result["mapping_path"])
+        excluded = set(result["anonymized_columns"]) | set(result["date_columns_kept"])
+        unverified_text = find_unverified_text_columns(out_path, excluded=excluded)
         handler._json(
             {
                 "ok": True,
                 "out_path": str(out_path.relative_to(root)),
+                "output_path": str(out_path),
+                "mapping_filename": mapping_path.name,
                 "mapping_sha256": result["mapping_sha256"],
                 "anonymized_columns": result["anonymized_columns"],
                 "remaining_pii_columns": result["remaining_pii_columns"],
+                "unverified_text_columns": unverified_text,
                 "date_columns_kept": result["date_columns_kept"],
                 "skipped_sheets": result["skipped_sheets"],
                 "row_count": result["row_count"],
@@ -308,6 +320,33 @@ def _authorized_session_id(handler, store, raw_session_id: Any) -> str:
     return raw_session_id
 
 
+def _iter_valid_pii_mappings(mapping_dir: Path) -> list[tuple[Path, bytes, dict[str, Any]]]:
+    entries: list[tuple[Path, bytes, dict[str, Any]]] = []
+    if not mapping_dir.is_dir() or mapping_dir.is_symlink():
+        return entries
+    for entry in sorted(mapping_dir.iterdir(), key=lambda p: p.name):
+        if (
+            entry.is_symlink()
+            or not entry.is_file()
+            or not entry.name.endswith(".mapping.json")
+        ):
+            continue
+        if not entry.resolve().is_relative_to(mapping_dir):
+            continue
+        try:
+            raw = entry.read_bytes()
+            payload = json.loads(raw.decode("utf-8"))
+        except (OSError, ValueError):
+            continue
+        if (
+            not isinstance(payload, dict)
+            or payload.get("mapping_kind") != "openscidesk_anonymization"
+        ):
+            continue
+        entries.append((entry, raw, payload))
+    return entries
+
+
 def _handle_list_pii_mappings(handler, cfg, store, query) -> bool:
     try:
         raw_sid = query.get("session_id")
@@ -316,41 +355,24 @@ def _handle_list_pii_mappings(handler, cfg, store, query) -> bool:
         session_id = _authorized_session_id(handler, store, raw_sid)
         mapping_dir = _pii_mapping_dir(cfg, session_id)
         mappings: list[dict[str, Any]] = []
-        if mapping_dir.is_dir() and not mapping_dir.is_symlink():
-            import hashlib as _hashlib
+        import hashlib as _hashlib
 
-            for entry in sorted(mapping_dir.iterdir(), key=lambda p: p.name):
-                if (
-                    entry.is_symlink()
-                    or not entry.is_file()
-                    or not entry.name.endswith(".mapping.json")
-                ):
-                    continue
-                if not entry.resolve().is_relative_to(mapping_dir):
-                    continue
-                try:
-                    raw = entry.read_bytes()
-                    payload = json.loads(raw.decode("utf-8"))
-                except (OSError, ValueError):
-                    continue
-                if (
-                    not isinstance(payload, dict)
-                    or payload.get("mapping_kind") != "openscidesk_anonymization"
-                ):
-                    continue
-                cols = [
-                    str(item.get("column"))
-                    for item in payload.get("columns", [])
-                    if isinstance(item, dict) and item.get("column")
-                ]
-                mappings.append(
-                    {
-                        "mapping_filename": entry.name,
-                        "source_name": str(payload.get("source_name") or ""),
-                        "columns": cols,
-                        "mapping_sha256": _hashlib.sha256(raw).hexdigest(),
-                    }
-                )
+        for entry, raw, payload in _iter_valid_pii_mappings(mapping_dir):
+            cols = [
+                str(item.get("column"))
+                for item in payload.get("columns", [])
+                if isinstance(item, dict) and item.get("column")
+            ]
+            item: dict[str, Any] = {
+                "mapping_filename": entry.name,
+                "source_name": str(payload.get("source_name") or ""),
+                "output_path": str(payload.get("output_path") or ""),
+                "columns": cols,
+                "mapping_sha256": _hashlib.sha256(raw).hexdigest(),
+            }
+            if payload.get("output_sha256"):
+                item["output_sha256"] = str(payload["output_sha256"])
+            mappings.append(item)
         handler._json({"ok": True, "mappings": mappings}, 200)
     except GatewayError as error:
         handler._json({"error": error.message}, error.code)
@@ -359,6 +381,70 @@ def _handle_list_pii_mappings(handler, cfg, store, query) -> bool:
     except (ValueError, OSError) as error:
         handler._json({"error": str(error) or "failed to list mappings"}, 400)
     return True
+
+
+def _file_sha256(path: Path) -> str:
+    import hashlib as _hashlib
+
+    digest = _hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _resolve_mapping_for_source(
+    mapping_dir: Path, src: Path, explicit_name: Any
+) -> tuple[Path, dict[str, Any]]:
+    if explicit_name is not None and explicit_name != "":
+        if (
+            not isinstance(explicit_name, str)
+            or "/" in explicit_name
+            or "\\" in explicit_name
+            or ".." in explicit_name
+            or "\x00" in explicit_name
+            or not explicit_name.endswith(".mapping.json")
+        ):
+            raise ValueError("invalid mapping_filename")
+        mapping_path_raw = mapping_dir / explicit_name
+        if mapping_path_raw.is_symlink():
+            raise ValueError("invalid mapping_filename")
+        mapping_path = mapping_path_raw.resolve()
+        if not mapping_path.is_relative_to(mapping_dir) or not mapping_path.is_file():
+            raise FileNotFoundError()
+        payload = json.loads(mapping_path.read_text(encoding="utf-8"))
+        if (
+            not isinstance(payload, dict)
+            or payload.get("mapping_kind") != "openscidesk_anonymization"
+        ):
+            raise ValueError("Invalid anonymization mapping file")
+        return mapping_path, payload
+
+    matches: list[tuple[Path, dict[str, Any]]] = []
+    for entry, _raw, payload in _iter_valid_pii_mappings(mapping_dir):
+        recorded = payload.get("output_path")
+        if not isinstance(recorded, str) or not recorded:
+            continue
+        try:
+            recorded_resolved = Path(recorded).expanduser().resolve()
+        except (OSError, ValueError):
+            continue
+        if recorded_resolved == src:
+            matches.append((entry, payload))
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        names = ", ".join(entry.name for entry, _ in matches)
+        raise GatewayError(
+            409,
+            f"Multiple anonymization mappings match {src.name} ({names}); "
+            "specify mapping_filename explicitly",
+        )
+    raise GatewayError(
+        409,
+        f"No anonymization mapping matches output_path for {src.name}; "
+        "specify mapping_filename explicitly",
+    )
 
 
 def _handle_deanonymize(handler, cfg, store, runner) -> bool:
@@ -376,23 +462,18 @@ def _handle_deanonymize(handler, cfg, store, runner) -> bool:
         ).resolve()
         if src == root or not src.is_relative_to(root) or not src.is_file():
             raise FileNotFoundError()
-        mapping_filename = body.get("mapping_filename") or f"{src.name}.mapping.json"
-        if (
-            not isinstance(mapping_filename, str)
-            or "/" in mapping_filename
-            or "\\" in mapping_filename
-            or ".." in mapping_filename
-            or "\x00" in mapping_filename
-            or not mapping_filename.endswith(".mapping.json")
-        ):
-            raise ValueError("invalid mapping_filename")
         mapping_dir = _pii_mapping_dir(cfg, session_id)
-        mapping_path_raw = mapping_dir / mapping_filename
-        if mapping_path_raw.is_symlink():
-            raise ValueError("invalid mapping_filename")
-        mapping_path = mapping_path_raw.resolve()
-        if not mapping_path.is_relative_to(mapping_dir) or not mapping_path.is_file():
-            raise FileNotFoundError()
+        mapping_path, mapping_payload = _resolve_mapping_for_source(
+            mapping_dir, src, body.get("mapping_filename")
+        )
+        warnings: list[str] = []
+        recorded_sha = mapping_payload.get("output_sha256")
+        if isinstance(recorded_sha, str) and recorded_sha:
+            if _file_sha256(src) != recorded_sha:
+                warnings.append(
+                    "Source file SHA-256 differs from the recorded anonymized output; "
+                    "verify that this is the matching mapping."
+                )
         overwrite = body.get("overwrite", False)
         if not isinstance(overwrite, bool):
             raise ValueError("overwrite must be a boolean")
@@ -415,16 +496,18 @@ def _handle_deanonymize(handler, cfg, store, runner) -> bool:
                 409, f"{out_name} already exists; choose another name or set overwrite"
             )
         result = deanonymize_table(src, mapping_path, out_path)
-        handler._json(
-            {
-                "ok": True,
-                "out_path": str(out_path.relative_to(root)),
-                "row_count": result["row_count"],
-                "restored_values": result["restored_values"],
-                "restored_columns": result["restored_columns"],
-            },
-            200,
-        )
+        response: dict[str, Any] = {
+            "ok": True,
+            "out_path": str(out_path.relative_to(root)),
+            "output_path": str(src),
+            "mapping_filename": mapping_path.name,
+            "row_count": result["row_count"],
+            "restored_values": result["restored_values"],
+            "restored_columns": result["restored_columns"],
+        }
+        if warnings:
+            response["warnings"] = warnings
+        handler._json(response, 200)
     except GatewayError as error:
         handler._json({"error": error.message}, error.code)
     except FileNotFoundError:

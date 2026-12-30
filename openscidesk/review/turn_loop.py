@@ -104,6 +104,10 @@ _SHORT_CANDIDATE_REWRITE_THRESHOLD = 1400
 _HIGH_CHANGE_RATIO_THRESHOLD = 0.70
 
 
+def _safe_sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
 def _clip(text: Any, limit: int) -> str:
     raw = str(text or "").strip()
     if limit <= 0:
@@ -253,10 +257,19 @@ def build_conversation_context(
     try:
         try:
             raw_messages = list(
-                store.list_messages(root_frame_id, branch_id=branch_id, limit=30) or ()
+                store.list_messages(
+                    root_frame_id, branch_id=branch_id, limit=30, newest_first=True
+                )
+                or ()
             )
+            raw_messages.reverse()
         except TypeError:
-            raw_messages = list(store.list_messages(root_frame_id) or ())
+            try:
+                raw_messages = list(
+                    store.list_messages(root_frame_id, branch_id=branch_id, limit=30) or ()
+                )
+            except TypeError:
+                raw_messages = list(store.list_messages(root_frame_id) or ())
     except Exception:  # noqa: BLE001
         return [], []
 
@@ -534,7 +547,14 @@ def _document_diffs(previous: Mapping[str, str], current: Mapping[str, str]) -> 
         info = build_candidate_diff(
             previous.get(path, ""), current.get(path, ""), path=path
         )
-        diffs.append({"path": path, "diff": info["candidate_diff"], "stats": info["stats"]})
+        diffs.append(
+            {
+                "path": path,
+                "diff": info["candidate_diff"],
+                "truncated": bool(info["stats"]["truncated"]),
+                "stats": info["stats"],
+            }
+        )
     return diffs
 
 
@@ -593,6 +613,7 @@ def build_candidate_diff(
 
     if (
         not clipped_diff
+        or truncated
         or len(str(current_text or "")) <= _SHORT_CANDIDATE_REWRITE_THRESHOLD
         or changed_ratio > _HIGH_CHANGE_RATIO_THRESHOLD
     ):
@@ -931,9 +952,7 @@ def run_converging_turn_review(
                 "audit_verdict": "skipped",
                 "reviewed_artifacts": collect_reviewed_artifacts(gate),
                 "revision_notice": "",
-                "reviewed_candidate_sha256": hashlib.sha256(
-                    candidate_text.encode("utf-8")
-                ).hexdigest(),
+                "reviewed_candidate_sha256": _safe_sha256(candidate_text),
             }
 
     prompt_cfg = load_review_prompt_config(store)
@@ -983,434 +1002,539 @@ def run_converging_turn_review(
     prev_document_texts: dict[str, str] = {}
     baseline_document_paths: list[str] = []
     reviewed_artifacts: list[str] = []
+    baseline_l2_done = False
     round_cell_cursor = int(cell_count_before)
     round_step_cursor = int(step_count_before)
+    active_step_id: str | None = None
 
-    while True:
-        if cancel_check():
-            return {
-                "handled": True,
-                "cancelled": True,
-                "status": "cancelled",
-                "tier": tier.tier,
-                "version": "v2" if repair_round > 0 else "v1",
-                "revision_round": repair_round,
-                "reviewed_artifacts": reviewed_artifacts,
-                "findings": [],
-                "actionable": [],
-                "needs_user_input": [],
-                "stop_reason": "cancelled",
-                "revision_notice": "",
-                "reviewed_candidate_sha256": None,
-            }
-
-        is_diff_round = repair_round > 0 and prev_candidate_text is not None
-        step_id = f"review-{uuid.uuid4().hex[:12]}"
-        if is_diff_round:
-            step_title = (
-                f"Reviewer · Round {repair_round + 1} (Diff)"
-                if is_en
-                else f"审阅 · 第 {repair_round + 1} 轮（增量核验）"
-            )
-        else:
-            step_title = (
-                f"Reviewer · Round {repair_round + 1}"
-                if is_en
-                else f"审阅 · 第 {repair_round + 1} 轮"
-            )
-        step_input = {
-            "mode": slots.review_mode,
-            "scope": "diff" if is_diff_round else "baseline",
-            "round": repair_round + 1,
-            "max_rounds": max_rounds,
-            "model": reviewer_model_name,
-        }
-        try:
-            store.add_step(
-                step_id=step_id,
-                frame_id=root_frame_id,
-                kind="review",
-                title=step_title,
-                input=step_input,
-                status="running",
-            )
-            emit(
-                {
-                    "type": "step",
-                    "frame_id": root_frame_id,
-                    "step_id": step_id,
-                    "kind": "review",
-                    "title": step_title,
-                    "input": step_input,
-                    "status": "running",
-                }
-            )
-        except Exception:  # noqa: BLE001
-            logger.debug("failed to emit review step start", exc_info=True)
-
-        artifact_names = _artifact_names_from(produced_artifacts)
-        from .bridge import _resolve_active_pack
-
-        active_pack = _resolve_active_pack(
-            {"session_id": root_frame_id, "frame_id": root_frame_id},
-            store=store,
-            data_dir=data_dir,
-        )
-        active_pack_id = str((active_pack or {}).get("id") or "general_science")
-        domain_checklist = (active_pack or {}).get("review_checklist", ())
-        domain_rules = (active_pack or {}).get("system_rules", ())
-        gate = run_deterministic_gates(
-            candidate_text,
-            workspace,
-            artifact_names,
-            domain_pack=active_pack_id,
-        )
-        l0_passed = bool(gate.get("passed", True))
-        findings = [dict(f) for f in gate.get("findings") or ()]
-        verdict = "pass"
-        audit_usage: dict[str, Any] = {}
-        diff_info: dict[str, Any] | None = None
-        evidence_bundle: dict[str, Any] = {}
-        current_document_texts: dict[str, str] | None = None
-
-        if blocks_review(gate):
-            verdict = "fail"
-        elif author is None or reviewer is None:
-            verdict = "unavailable"
-        else:
-            review_delta: dict[str, Any] | None = None
-            if is_diff_round and prev_candidate_text is not None:
-                changed_arts = _changed_artifacts_since(
-                    prev_artifact_map, produced_artifacts, workspace
-                )
-                evidence_bundle = build_turn_evidence_bundle(
-                    store=store,
-                    root_frame_id=root_frame_id,
-                    workspace=workspace,
-                    cell_count_before=round_cell_cursor,
-                    step_count_before=round_step_cursor,
-                    produced_artifacts=changed_arts,
-                    delta_only=True,
-                    branch_id=branch_id,
-                    user_request=user_request,
-                )
-                current_document_texts = _snapshot_review_documents(
-                    workspace, list(dict.fromkeys([*artifact_names, *baseline_document_paths]))
-                )
-                document_diffs = _document_diffs(prev_document_texts, current_document_texts)
-                diff_info = build_candidate_diff(prev_candidate_text, candidate_text)
-                if document_diffs and prev_candidate_text == candidate_text:
-                    diff_info["mode"] = "unified_diff"
-                anchor_excerpts = extract_flagged_anchor_excerpts(
-                    candidate_text, prev_actionable, diff_info["candidate_diff"]
-                )
-                review_delta = {
-                    "round": repair_round + 1,
-                    "mode": diff_info["mode"],
-                    "prior_open_findings": prev_actionable,
-                    "candidate_diff": diff_info["candidate_diff"],
-                    "flagged_anchor_excerpts": anchor_excerpts,
-                    "changed_artifacts": list(dict.fromkeys([
-                        *_artifact_names_from(changed_arts),
-                        *(item["path"] for item in document_diffs),
-                    ])),
-                    "document_diffs": document_diffs,
-                    "session_user_constraints": session_user_constraints,
-                }
-            else:
-                evidence_bundle = build_turn_evidence_bundle(
-                    store=store,
-                    root_frame_id=root_frame_id,
-                    workspace=workspace,
-                    cell_count_before=cell_count_before,
-                    step_count_before=step_count_before,
-                    produced_artifacts=produced_artifacts,
-                    delta_only=False,
-                    branch_id=branch_id,
-                    user_request=user_request,
-                )
-                baseline_document_paths = [
-                    document["path"] for document in evidence_bundle.get("delivered_documents", ())
-                ]
-
-            doc_chars = sum(
-                int(doc.get("total_chars") or len(doc.get("content") or ""))
-                for doc in evidence_bundle.get("delivered_documents", ())
-                if isinstance(doc, Mapping)
-            )
-            author_tokens = max(
-                2048, int(author_tokens_fn() or 0), (len(candidate_text) + doc_chars) // 2
-            )
-            audit = run_fast_audit(
-                user_request,
-                candidate_text,
-                author_profile=author,
-                reviewer_profile=reviewer,
-                author_tokens=author_tokens,
-                gate_receipt=gate,
-                reviewer_fn=reviewer_fn,
-                project_redlines=prompt_cfg.get("project_redlines", ""),
-                workspace_dir=workspace,
-                artifacts=artifact_names or None,
-                review_mode="review_only",
-                reviewer_token_ratio_cap=slots.reviewer_token_ratio_cap,
-                domain_checklist=domain_checklist,
-                domain_rules=domain_rules,
-                rigor_profile=prompt_cfg.get("rigor_profile", "brutal_peer_review"),
-                custom_reviewer_prompt=prompt_cfg.get("custom_reviewer_prompt", ""),
-                short_turn_min_tokens=slots.short_turn_min_tokens,
-                evidence_bundle=evidence_bundle or None,
-                review_delta=review_delta,
-            )
-            merged = [dict(f) for f in audit.get("findings") or ()]
-            for item in findings:
-                if item not in merged:
-                    merged.append(item)
-            findings = merged
-            verdict = str(audit.get("verdict") or "unavailable")
-            audit_usage = {
-                "reviewer_calls": audit.get("reviewer_calls", 0),
-                "probe_calls": audit.get("probe_calls", 0),
-                "reviewer_tokens_reserved": audit.get("reviewer_tokens_reserved", 0),
-                "review_scope": "diff" if review_delta else "baseline",
-                **({"diff_mode": diff_info["mode"], "diff_stats": diff_info["stats"]} if diff_info else {}),
-            }
-
-        reviewed_artifacts = list(
-            dict.fromkeys([*reviewed_artifacts, *collect_reviewed_artifacts(gate, evidence_bundle)])
-        )
-        actionable, needs_user_input = partition_review_findings(findings)
-        artifact_signature = _artifact_signature(produced_artifacts)
-        if actionable and max_rounds:
-            if current_document_texts is None:
-                current_document_texts = _snapshot_review_documents(
-                    workspace, list(dict.fromkeys([*artifact_names, *baseline_document_paths]))
-                )
-            document_signature = tuple(
-                sorted(
-                    (f"document:{path}", hashlib.sha256(text.encode("utf-8")).hexdigest())
-                    for path, text in current_document_texts.items()
-                )
-            )
-            artifact_signature += document_signature
-        answer_sha = hashlib.sha256(candidate_text.encode("utf-8")).hexdigest()
-        activity_cursor = (
-            int(store.step_count(root_frame_id) or 0),
-            int(store.cell_count(root_frame_id) or 0),
-        )
-        decision = tracker.evaluate(
-            round_index=repair_round,
-            verdict=verdict,
-            actionable=actionable,
-            needs_user_input=needs_user_input,
-            answer_sha256=answer_sha,
-            artifact_signature=artifact_signature,
-            activity_cursor=activity_cursor,
-            l0_passed=l0_passed,
-        )
-
-        step_summary = decision.detail_en if is_en else decision.detail_zh
-        if decision.stop_reason == "verified" and repair_round > 0:
-            step_summary = (
-                f"Verified after {repair_round} repair round(s)."
-                if is_en
-                else f"经第 {repair_round} 轮自动修正后审阅通过。"
-            )
-        if decision.stop_reason == "verified" and reviewed_artifacts:
-            first = reviewed_artifacts[0]
-            count = len(reviewed_artifacts)
-            label = "deliverable" if count == 1 else "deliverables"
-            step_summary = (
-                f"{step_summary.rstrip('.')} (checked {count} {label}, including {first})."
-                if is_en
-                else f"{step_summary.rstrip('。')}（已核查 {first} 等 {count} 份成果）。"
-            )
-        step_verdict = (
-            "pass"
-            if decision.stop_reason == "verified"
-            else ("unavailable" if decision.stop_reason == "reviewer_unavailable" else "issues")
-        )
-        step_status = "error" if step_verdict == "unavailable" else "done"
-        step_output = {
-            "verdict": step_verdict,
-            "summary": step_summary,
-            "issues": _normalize_step_issues(findings),
-            "findings": findings,
-            "reviewed_artifacts": reviewed_artifacts,
-            "round": repair_round + 1,
-            "max_rounds": max_rounds,
-            "scope": "diff" if is_diff_round else "baseline",
-            "stop_reason": decision.stop_reason,
-            "resolved_count": decision.resolved_count,
-            "remaining_count": decision.remaining_count,
-            "model": reviewer_model_name,
-            **({"usage": audit_usage} if audit_usage else {}),
-        }
-        try:
-            store.update_step(
-                step_id,
-                status=step_status,
-                output=step_output,
-                summary=step_summary,
-            )
-            emit(
-                {
-                    "type": "step_update",
-                    "frame_id": root_frame_id,
-                    "step_id": step_id,
-                    "status": step_status,
-                    "output": step_output,
-                    "summary": step_summary,
-                }
-            )
-        except Exception:  # noqa: BLE001
-            logger.debug("failed to emit review step update", exc_info=True)
-
-        if not decision.should_continue:
-            final_status = (
-                "verified"
-                if decision.stop_reason == "verified"
-                else (
-                    "l0_only"
-                    if decision.stop_reason == "reviewer_unavailable"
-                    else "completed_with_issues"
-                )
-            )
-            if repair_round > 0 and final_status == "verified":
-                notice = (
-                    f"Verified automatically after {repair_round} converging repair round(s)."
-                    if is_en
-                    else f"经 {repair_round} 轮自动审阅与工具修正后已通过验证。"
-                )
-            elif repair_round > 0:
-                notice = (
-                    f"Completed {repair_round} repair round(s); stopped: {decision.detail_en}"
-                    if is_en
-                    else f"已完成 {repair_round} 轮自动修正，随后停止：{decision.detail_zh}"
-                )
-            elif final_status == "completed_with_issues":
-                notice = decision.detail_en if is_en else decision.detail_zh
-            else:
-                notice = ""
-
-            return {
-                "handled": True,
-                "skipped": False,
-                "status": final_status,
-                "tier": tier.tier,
-                "version": "v2" if repair_round > 0 else "v1",
-                "revision_round": repair_round,
-                "gate_receipt": gate,
-                "audit_verdict": verdict,
-                "reviewed_artifacts": reviewed_artifacts,
-                "findings": findings,
-                "actionable": actionable,
-                "needs_user_input": needs_user_input,
-                "stop_reason": decision.stop_reason,
-                "revision_notice": notice,
-                "reviewed_candidate_sha256": (
-                    answer_sha if final_status in {"verified", "l0_only"} else None
-                ),
-                "at": int(time.time() * 1000),
-            }
-
-        # Converging repair justified: snapshot baseline for next round's diff & delta evidence.
-        prev_candidate_text = candidate_text
-        prev_actionable = [dict(f) for f in actionable]
-        prev_artifact_map = _artifact_version_map(produced_artifacts, workspace)
-        prev_document_texts = current_document_texts or {}
-        round_cell_cursor = int(store.cell_count(root_frame_id) or 0)
-        round_step_cursor = int(store.step_count(root_frame_id) or 0)
-
-        next_round = repair_round + 1
-        try:
-            emit(
-                {
-                    "type": "review_status",
-                    "frame_id": root_frame_id,
-                    "root_frame_id": root_frame_id,
-                    "turn_id": turn_id,
-                    "version": "v1" if repair_round == 0 else "v2",
+    try:
+        while True:
+            if cancel_check():
+                return {
+                    "handled": True,
+                    "cancelled": True,
+                    "status": "cancelled",
                     "tier": tier.tier,
-                    "status": "revising",
+                    "version": "v2" if repair_round > 0 else "v1",
+                    "revision_round": repair_round,
+                    "reviewed_artifacts": reviewed_artifacts,
+                    "findings": [],
+                    "actionable": [],
+                    "needs_user_input": [],
+                    "stop_reason": "cancelled",
+                    "revision_notice": "",
+                    "reviewed_candidate_sha256": None,
+                }
+
+            is_diff_round = (
+                baseline_l2_done and repair_round > 0 and prev_candidate_text is not None
+            )
+            step_id = f"review-{uuid.uuid4().hex[:12]}"
+            active_step_id = step_id
+            if is_diff_round:
+                step_title = (
+                    f"Reviewer · Round {repair_round + 1} (Diff)"
+                    if is_en
+                    else f"审阅 · 第 {repair_round + 1} 轮（增量核验）"
+                )
+            else:
+                step_title = (
+                    f"Reviewer · Round {repair_round + 1}"
+                    if is_en
+                    else f"审阅 · 第 {repair_round + 1} 轮"
+                )
+            step_input = {
+                "mode": slots.review_mode,
+                "scope": "diff" if is_diff_round else "baseline",
+                "round": repair_round + 1,
+                "max_rounds": max_rounds,
+                "model": reviewer_model_name,
+            }
+            try:
+                store.add_step(
+                    step_id=step_id,
+                    frame_id=root_frame_id,
+                    kind="review",
+                    title=step_title,
+                    input=step_input,
+                    status="running",
+                )
+                emit(
+                    {
+                        "type": "step",
+                        "frame_id": root_frame_id,
+                        "step_id": step_id,
+                        "kind": "review",
+                        "title": step_title,
+                        "input": step_input,
+                        "status": "running",
+                    }
+                )
+            except Exception:  # noqa: BLE001
+                logger.debug("failed to emit review step start", exc_info=True)
+
+            artifact_names = _artifact_names_from(produced_artifacts)
+            from .bridge import _resolve_active_pack
+
+            active_pack = _resolve_active_pack(
+                {"session_id": root_frame_id, "frame_id": root_frame_id},
+                store=store,
+                data_dir=data_dir,
+            )
+            active_pack_id = str((active_pack or {}).get("id") or "general_science")
+            domain_checklist = (active_pack or {}).get("review_checklist", ())
+            domain_rules = (active_pack or {}).get("system_rules", ())
+            gate = run_deterministic_gates(
+                candidate_text,
+                workspace,
+                artifact_names,
+                domain_pack=active_pack_id,
+            )
+            l0_passed = bool(gate.get("passed", True))
+            findings = [dict(f) for f in gate.get("findings") or ()]
+            verdict = "pass"
+            audit_usage: dict[str, Any] = {}
+            diff_info: dict[str, Any] | None = None
+            evidence_bundle: dict[str, Any] = {}
+            current_document_texts: dict[str, str] | None = None
+            truncated_doc_paths: list[str] = []
+
+            if blocks_review(gate):
+                verdict = "fail"
+            elif author is None or reviewer is None:
+                verdict = "unavailable"
+            else:
+                review_delta: dict[str, Any] | None = None
+                if is_diff_round and prev_candidate_text is not None:
+                    changed_arts = _changed_artifacts_since(
+                        prev_artifact_map, produced_artifacts, workspace
+                    )
+                    evidence_bundle = build_turn_evidence_bundle(
+                        store=store,
+                        root_frame_id=root_frame_id,
+                        workspace=workspace,
+                        cell_count_before=round_cell_cursor,
+                        step_count_before=round_step_cursor,
+                        produced_artifacts=changed_arts,
+                        delta_only=True,
+                        branch_id=branch_id,
+                        user_request=user_request,
+                    )
+                    current_document_texts = _snapshot_review_documents(
+                        workspace, list(dict.fromkeys([*artifact_names, *baseline_document_paths]))
+                    )
+                    document_diffs = _document_diffs(prev_document_texts, current_document_texts)
+                    truncated_doc_paths = [
+                        item["path"] for item in document_diffs if item.get("truncated")
+                    ]
+                    diff_info = build_candidate_diff(prev_candidate_text, candidate_text)
+                    diff_truncated = bool(
+                        diff_info["stats"]["truncated"] or truncated_doc_paths
+                    )
+                    if (
+                        not diff_truncated
+                        and document_diffs
+                        and prev_candidate_text == candidate_text
+                    ):
+                        diff_info["mode"] = "unified_diff"
+                    elif diff_truncated:
+                        diff_info["mode"] = "full_rewrite"
+                    anchor_excerpts = extract_flagged_anchor_excerpts(
+                        candidate_text, prev_actionable, diff_info["candidate_diff"]
+                    )
+                    review_delta = {
+                        "round": repair_round + 1,
+                        "mode": diff_info["mode"],
+                        "diff_truncated": diff_truncated,
+                        "prior_open_findings": prev_actionable,
+                        "candidate_diff": diff_info["candidate_diff"],
+                        "flagged_anchor_excerpts": anchor_excerpts,
+                        "changed_artifacts": list(dict.fromkeys([
+                            *_artifact_names_from(changed_arts),
+                            *(item["path"] for item in document_diffs),
+                        ])),
+                        "document_diffs": document_diffs,
+                        "session_user_constraints": session_user_constraints,
+                    }
+                else:
+                    evidence_bundle = build_turn_evidence_bundle(
+                        store=store,
+                        root_frame_id=root_frame_id,
+                        workspace=workspace,
+                        cell_count_before=cell_count_before,
+                        step_count_before=step_count_before,
+                        produced_artifacts=produced_artifacts,
+                        delta_only=False,
+                        branch_id=branch_id,
+                        user_request=user_request,
+                    )
+                    baseline_document_paths = [
+                        document["path"] for document in evidence_bundle.get("delivered_documents", ())
+                    ]
+
+                doc_chars = sum(
+                    int(doc.get("total_chars") or len(doc.get("content") or ""))
+                    for doc in evidence_bundle.get("delivered_documents", ())
+                    if isinstance(doc, Mapping)
+                )
+                author_tokens = max(
+                    2048, int(author_tokens_fn() or 0), (len(candidate_text) + doc_chars) // 2
+                )
+                audit = run_fast_audit(
+                    user_request,
+                    candidate_text,
+                    author_profile=author,
+                    reviewer_profile=reviewer,
+                    author_tokens=author_tokens,
+                    gate_receipt=gate,
+                    reviewer_fn=reviewer_fn,
+                    project_redlines=prompt_cfg.get("project_redlines", ""),
+                    workspace_dir=workspace,
+                    artifacts=artifact_names or None,
+                    review_mode="review_only",
+                    reviewer_token_ratio_cap=slots.reviewer_token_ratio_cap,
+                    domain_checklist=domain_checklist,
+                    domain_rules=domain_rules,
+                    rigor_profile=prompt_cfg.get("rigor_profile", "brutal_peer_review"),
+                    custom_reviewer_prompt=prompt_cfg.get("custom_reviewer_prompt", ""),
+                    short_turn_min_tokens=slots.short_turn_min_tokens,
+                    evidence_bundle=evidence_bundle or None,
+                    review_delta=review_delta,
+                )
+                merged = [dict(f) for f in audit.get("findings") or ()]
+                for item in findings:
+                    if item not in merged:
+                        merged.append(item)
+                findings = merged
+                verdict = str(audit.get("verdict") or "unavailable")
+                if verdict in {"pass", "fail"}:
+                    baseline_l2_done = True
+                audit_usage = {
+                    "reviewer_calls": audit.get("reviewer_calls", 0),
+                    "probe_calls": audit.get("probe_calls", 0),
+                    "reviewer_tokens_reserved": audit.get("reviewer_tokens_reserved", 0),
+                    "review_scope": "diff" if review_delta else "baseline",
+                    **({"diff_mode": diff_info["mode"], "diff_stats": diff_info["stats"]} if diff_info else {}),
+                }
+
+            lost_reviewer_with_open_findings = (
+                verdict == "unavailable" and repair_round > 0 and bool(prev_actionable)
+            )
+            if lost_reviewer_with_open_findings:
+                for prior in prev_actionable:
+                    if prior not in findings:
+                        findings.append(dict(prior))
+
+            reviewed_artifacts = list(
+                dict.fromkeys([*reviewed_artifacts, *collect_reviewed_artifacts(gate, evidence_bundle)])
+            )
+            actionable, needs_user_input = partition_review_findings(findings)
+            artifact_signature = _artifact_signature(produced_artifacts)
+            if actionable and max_rounds:
+                if current_document_texts is None:
+                    current_document_texts = _snapshot_review_documents(
+                        workspace, list(dict.fromkeys([*artifact_names, *baseline_document_paths]))
+                    )
+                document_signature = tuple(
+                    sorted(
+                        (f"document:{path}", _safe_sha256(text))
+                        for path, text in current_document_texts.items()
+                    )
+                )
+                artifact_signature += document_signature
+            answer_sha = _safe_sha256(candidate_text)
+            activity_cursor = (
+                int(store.step_count(root_frame_id) or 0),
+                int(store.cell_count(root_frame_id) or 0),
+            )
+            if lost_reviewer_with_open_findings:
+                from .convergence import ConvergenceDecision
+
+                decision = ConvergenceDecision(
+                    should_continue=False,
+                    stop_reason="reviewer_unavailable",
+                    remaining_count=len(actionable),
+                    detail_zh="独立审阅模型本轮不可用，已保留上一轮待修问题。",
+                    detail_en="Reviewer model unavailable mid-loop; retaining prior open findings.",
+                )
+            else:
+                decision = tracker.evaluate(
+                    round_index=repair_round,
+                    verdict=verdict,
+                    actionable=actionable,
+                    needs_user_input=needs_user_input,
+                    answer_sha256=answer_sha,
+                    artifact_signature=artifact_signature,
+                    activity_cursor=activity_cursor,
+                    l0_passed=l0_passed,
+                )
+            if decision.stop_reason == "verified" and truncated_doc_paths:
+                from .convergence import ConvergenceDecision
+
+                decision = ConvergenceDecision(
+                    should_continue=False,
+                    stop_reason="diff_truncated",
+                    remaining_count=0,
+                    detail_zh="文档增量 diff 被截断，未完成全量复核，暂不标记为已验证。",
+                    detail_en="Document diff was truncated before full review; cannot mark verified.",
+                )
+
+            step_summary = decision.detail_en if is_en else decision.detail_zh
+            if decision.stop_reason == "verified" and repair_round > 0:
+                step_summary = (
+                    f"Verified after {repair_round} repair round(s)."
+                    if is_en
+                    else f"经第 {repair_round} 轮自动修正后审阅通过。"
+                )
+            if decision.stop_reason == "verified" and reviewed_artifacts:
+                first = reviewed_artifacts[0]
+                count = len(reviewed_artifacts)
+                label = "deliverable" if count == 1 else "deliverables"
+                step_summary = (
+                    f"{step_summary.rstrip('.')} (checked {count} {label}, including {first})."
+                    if is_en
+                    else f"{step_summary.rstrip('。')}（已核查 {first} 等 {count} 份成果）。"
+                )
+            step_verdict = (
+                "pass"
+                if decision.stop_reason == "verified"
+                else ("unavailable" if decision.stop_reason == "reviewer_unavailable" else "issues")
+            )
+            step_status = "error" if step_verdict == "unavailable" else "done"
+            step_output = {
+                "verdict": step_verdict,
+                "summary": step_summary,
+                "issues": _normalize_step_issues(findings),
+                "findings": findings,
+                "reviewed_artifacts": reviewed_artifacts,
+                "round": repair_round + 1,
+                "max_rounds": max_rounds,
+                "scope": "diff" if is_diff_round else "baseline",
+                "stop_reason": decision.stop_reason,
+                "resolved_count": decision.resolved_count,
+                "remaining_count": decision.remaining_count,
+                "model": reviewer_model_name,
+                **({"usage": audit_usage} if audit_usage else {}),
+            }
+            try:
+                store.update_step(
+                    step_id,
+                    status=step_status,
+                    output=step_output,
+                    summary=step_summary,
+                )
+                emit(
+                    {
+                        "type": "step_update",
+                        "frame_id": root_frame_id,
+                        "step_id": step_id,
+                        "status": step_status,
+                        "output": step_output,
+                        "summary": step_summary,
+                    }
+                )
+            except Exception:  # noqa: BLE001
+                logger.debug("failed to emit review step update", exc_info=True)
+            active_step_id = None
+
+            if not decision.should_continue:
+                final_status = (
+                    "verified"
+                    if decision.stop_reason == "verified"
+                    else (
+                        "l0_only"
+                        if decision.stop_reason == "reviewer_unavailable"
+                        and not lost_reviewer_with_open_findings
+                        else "completed_with_issues"
+                    )
+                )
+                if repair_round > 0 and final_status == "verified":
+                    notice = (
+                        f"Verified automatically after {repair_round} converging repair round(s)."
+                        if is_en
+                        else f"经 {repair_round} 轮自动审阅与工具修正后已通过验证。"
+                    )
+                elif repair_round > 0:
+                    notice = (
+                        f"Completed {repair_round} repair round(s); stopped: {decision.detail_en}"
+                        if is_en
+                        else f"已完成 {repair_round} 轮自动修正，随后停止：{decision.detail_zh}"
+                    )
+                elif final_status == "completed_with_issues":
+                    notice = decision.detail_en if is_en else decision.detail_zh
+                else:
+                    notice = ""
+
+                return {
+                    "handled": True,
+                    "skipped": False,
+                    "status": final_status,
+                    "tier": tier.tier,
+                    "version": "v2" if repair_round > 0 else "v1",
+                    "revision_round": repair_round,
+                    "gate_receipt": gate,
+                    "audit_verdict": verdict,
+                    "reviewed_artifacts": reviewed_artifacts,
                     "findings": findings,
                     "actionable": actionable,
                     "needs_user_input": needs_user_input,
-                    "revision_round": next_round,
-                    "stop_reason": "continue",
-                    "gates_completion": False,
+                    "stop_reason": decision.stop_reason,
+                    "revision_notice": notice,
+                    "reviewed_candidate_sha256": (
+                        answer_sha if final_status in {"verified", "l0_only"} else None
+                    ),
                     "at": int(time.time() * 1000),
                 }
-            )
-        except Exception:  # noqa: BLE001
-            pass
 
-        repair_prompt = build_tool_repair_prompt(
-            round_index=next_round,
-            max_rounds=max_rounds,
-            actionable=actionable,
-            needs_user_input=needs_user_input,
-            language=language,
-            enable_pushback_protocol=bool(
-                prompt_cfg.get("enable_pushback_protocol", True)
-            ),
-        )
-        repair_outcome = run_repair_round(next_round, max_rounds, repair_prompt, actionable)
-        if repair_outcome.get("cancelled") or cancel_check():
-            return {
-                "handled": True,
-                "cancelled": True,
-                "status": "cancelled",
-                "tier": tier.tier,
-                "version": "v2" if repair_round > 0 else "v1",
-                "revision_round": repair_round,
-                "reviewed_artifacts": reviewed_artifacts,
-                "findings": findings,
-                "actionable": actionable,
-                "needs_user_input": needs_user_input,
-                "stop_reason": "cancelled",
-                "revision_notice": "",
-                "reviewed_candidate_sha256": None,
-            }
-        if repair_outcome.get("blocked"):
-            return {
-                "handled": True,
-                "blocked": True,
-                "status": "blocked_by_guardian",
-                "tier": tier.tier,
-                "version": "v2" if repair_round > 0 else "v1",
-                "revision_round": repair_round,
-                "reviewed_artifacts": reviewed_artifacts,
-                "findings": findings,
-                "actionable": actionable,
-                "needs_user_input": needs_user_input,
-                "stop_reason": "blocked_by_guardian",
-                "revision_notice": "",
-                "reviewed_candidate_sha256": None,
-            }
-        if not repair_outcome.get("ok"):
-            stop = str(repair_outcome.get("stop_reason") or "repair_failed")
-            return {
-                "handled": True,
-                "skipped": False,
-                "status": "completed_with_issues",
-                "tier": tier.tier,
-                "version": "v2" if repair_round > 0 else "v1",
-                "revision_round": repair_round,
-                "gate_receipt": gate,
-                "audit_verdict": verdict,
-                "reviewed_artifacts": reviewed_artifacts,
-                "findings": findings,
-                "actionable": actionable,
-                "needs_user_input": needs_user_input,
-                "stop_reason": stop,
-                "revision_notice": (
-                    f"Repair round {next_round} did not complete ({stop}); preserving previous candidate."
-                    if is_en
-                    else f"第 {next_round} 轮修正未能完成（{stop}），已保留上一轮结果。"
+            # Converging repair justified: snapshot baseline for next round's diff & delta evidence.
+            prev_candidate_text = candidate_text
+            prev_actionable = [dict(f) for f in actionable]
+            prev_artifact_map = _artifact_version_map(produced_artifacts, workspace)
+            prev_document_texts = current_document_texts or {}
+            round_cell_cursor = int(store.cell_count(root_frame_id) or 0)
+            round_step_cursor = int(store.step_count(root_frame_id) or 0)
+
+            next_round = repair_round + 1
+            try:
+                emit(
+                    {
+                        "type": "review_status",
+                        "frame_id": root_frame_id,
+                        "root_frame_id": root_frame_id,
+                        "turn_id": turn_id,
+                        "version": "v1" if repair_round == 0 else "v2",
+                        "tier": tier.tier,
+                        "status": "revising",
+                        "findings": findings,
+                        "actionable": actionable,
+                        "needs_user_input": needs_user_input,
+                        "revision_round": next_round,
+                        "stop_reason": "continue",
+                        "gates_completion": False,
+                        "at": int(time.time() * 1000),
+                    }
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+            repair_prompt = build_tool_repair_prompt(
+                round_index=next_round,
+                max_rounds=max_rounds,
+                actionable=actionable,
+                needs_user_input=needs_user_input,
+                language=language,
+                enable_pushback_protocol=bool(
+                    prompt_cfg.get("enable_pushback_protocol", True)
                 ),
-                "reviewed_candidate_sha256": None,
-            }
+            )
+            repair_outcome = run_repair_round(next_round, max_rounds, repair_prompt, actionable)
+            if repair_outcome.get("cancelled") or cancel_check():
+                return {
+                    "handled": True,
+                    "cancelled": True,
+                    "status": "cancelled",
+                    "tier": tier.tier,
+                    "version": "v2" if repair_round > 0 else "v1",
+                    "revision_round": repair_round,
+                    "reviewed_artifacts": reviewed_artifacts,
+                    "findings": findings,
+                    "actionable": actionable,
+                    "needs_user_input": needs_user_input,
+                    "stop_reason": "cancelled",
+                    "revision_notice": "",
+                    "reviewed_candidate_sha256": None,
+                }
+            if repair_outcome.get("blocked"):
+                return {
+                    "handled": True,
+                    "blocked": True,
+                    "status": "blocked_by_guardian",
+                    "tier": tier.tier,
+                    "version": "v2" if repair_round > 0 else "v1",
+                    "revision_round": repair_round,
+                    "reviewed_artifacts": reviewed_artifacts,
+                    "findings": findings,
+                    "actionable": actionable,
+                    "needs_user_input": needs_user_input,
+                    "stop_reason": "blocked_by_guardian",
+                    "revision_notice": "",
+                    "reviewed_candidate_sha256": None,
+                }
+            if not repair_outcome.get("ok"):
+                stop = str(repair_outcome.get("stop_reason") or "repair_failed")
+                return {
+                    "handled": True,
+                    "skipped": False,
+                    "status": "completed_with_issues",
+                    "tier": tier.tier,
+                    "version": "v2" if repair_round > 0 else "v1",
+                    "revision_round": repair_round,
+                    "gate_receipt": gate,
+                    "audit_verdict": verdict,
+                    "reviewed_artifacts": reviewed_artifacts,
+                    "findings": findings,
+                    "actionable": actionable,
+                    "needs_user_input": needs_user_input,
+                    "stop_reason": stop,
+                    "revision_notice": (
+                        f"Repair round {next_round} did not complete ({stop}); preserving previous candidate."
+                        if is_en
+                        else f"第 {next_round} 轮修正未能完成（{stop}），已保留上一轮结果。"
+                    ),
+                    "reviewed_candidate_sha256": None,
+                }
 
-        repair_round = next_round
-        candidate_text, produced_artifacts, executed_cells = get_candidate()
+            repair_round = next_round
+            candidate_text, produced_artifacts, executed_cells = get_candidate()
+    except Exception:  # noqa: BLE001 - never turn a finished answer into a failed turn
+        logger.exception("converging turn review failed unexpectedly")
+        summary = (
+            "Review encountered an internal error; preserving the current answer."
+            if is_en
+            else "独立审阅发生内部异常，已保留当前答复。"
+        )
+        if active_step_id is not None:
+            error_output = {
+                "verdict": "unavailable",
+                "summary": summary,
+                "stop_reason": "review_error",
+                "findings": [],
+                "issues": [],
+                "reviewed_artifacts": reviewed_artifacts,
+            }
+            try:
+                store.update_step(
+                    active_step_id,
+                    status="error",
+                    output=error_output,
+                    summary=summary,
+                )
+                emit(
+                    {
+                        "type": "step_update",
+                        "frame_id": root_frame_id,
+                        "step_id": active_step_id,
+                        "status": "error",
+                        "output": error_output,
+                        "summary": summary,
+                    }
+                )
+            except Exception:  # noqa: BLE001
+                logger.debug("failed to close errored review step", exc_info=True)
+        return {
+            "handled": True,
+            "skipped": False,
+            "status": "completed_with_issues",
+            "tier": tier.tier,
+            "version": "v2" if repair_round > 0 else "v1",
+            "revision_round": repair_round,
+            "audit_verdict": "unavailable",
+            "reviewed_artifacts": reviewed_artifacts,
+            "findings": [],
+            "actionable": [],
+            "needs_user_input": [],
+            "stop_reason": "review_error",
+            "revision_notice": summary,
+            "reviewed_candidate_sha256": None,
+            "at": int(time.time() * 1000),
+        }

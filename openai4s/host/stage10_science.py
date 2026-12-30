@@ -27,6 +27,7 @@ from openai4s.host.science import (
     ScienceDatabase,
     _record,
     _string,
+    redact_api_key,
 )
 
 STAGE10_DATABASES: tuple[ScienceDatabase, ...] = (
@@ -250,8 +251,8 @@ def _is_rate_limit_error(error: BaseException) -> bool:
     if code is None:
         resp = getattr(error, "response", None)
         code = getattr(resp, "status_code", None)
-    if code in (429, 503):
-        return True
+    if code is not None:
+        return code in (429, 503)
     message = str(error).lower()
     return (
         "429" in message
@@ -289,6 +290,30 @@ def _normalize_doi(value: Any) -> str:
         text = text[:-1].rstrip(".,;: \t\r\n")
         balance += 1
     return text.lower()
+
+
+def _clinvar_genes(row: Mapping[str, Any]) -> str:
+    """Format ClinVar gene symbols without leaking Python list reprs."""
+
+    raw_genes = row.get("genes")
+    if isinstance(raw_genes, list):
+        symbols: list[str] = []
+        seen: set[str] = set()
+        for item in raw_genes:
+            if isinstance(item, Mapping):
+                sym = _string(
+                    item.get("symbol") or item.get("gene_name") or item.get("name")
+                )
+            else:
+                sym = _string(item)
+            if sym and sym not in seen:
+                seen.add(sym)
+                symbols.append(sym)
+        if symbols:
+            return ", ".join(symbols)
+    elif isinstance(raw_genes, str) and raw_genes.strip():
+        return _string(raw_genes)
+    return _string(row.get("gene_sort"))
 
 
 def _clinvar_classification(row: Mapping[str, Any]) -> tuple[str, str]:
@@ -354,7 +379,7 @@ def search_clinvar(
     records = []
     for uid in ids:
         row = payload.get(uid)
-        if not isinstance(row, dict):
+        if not isinstance(row, dict) or "error" in row:
             continue
         accession = _string(row.get("accession") or row.get("accession_version") or uid)
         if not accession:
@@ -370,7 +395,7 @@ def search_clinvar(
                 {
                     "uid": uid,
                     "accession": accession,
-                    "gene": _string(row.get("genes") or row.get("gene_sort")),
+                    "gene": _clinvar_genes(row),
                     "clinical_significance": clinical_significance,
                     "review_status": review_status,
                 },
@@ -432,7 +457,7 @@ def search_pubmed(
     records = []
     for pmid in ids:
         row = payload.get(pmid)
-        if not isinstance(row, dict):
+        if not isinstance(row, dict) or "error" in row:
             continue
         title = _string(row.get("title") or pmid)
         pub_types = row.get("pubtype")
@@ -554,7 +579,8 @@ def _json(service: Any, url: str, timeout: float) -> Any:
     from openai4s.host.science import ScienceConnectorService
 
     api_key = _ncbi_api_key()
-    if api_key and url.startswith(_NCBI):
+    has_api_key = bool(api_key and url.startswith(_NCBI))
+    if has_api_key:
         url += "&" + urllib.parse.urlencode({"api_key": api_key})
     is_live = getattr(service, "_fetch", None) == ScienceConnectorService._default_fetch
     delays = _NCBI_RETRY_DELAYS if is_live else ()
@@ -570,7 +596,14 @@ def _json(service: Any, url: str, timeout: float) -> Any:
                     continue
                 raise ScienceConnectorError(
                     "upstream rate limited (429); retry later"
-                ) from error
+                ) from None
+            if has_api_key or "api_key=" in str(error).lower():
+                sanitized = redact_api_key(str(error))
+                if api_key:
+                    sanitized = sanitized.replace(api_key, "[REDACTED]")
+                raise ScienceConnectorError(
+                    f"{type(error).__name__}: {sanitized}"
+                ) from None
             raise
 
 

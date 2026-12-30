@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import fnmatch
+import os
 import time
+from pathlib import Path
+from typing import Any
 
 from openai4s.tools.base import Tool
 from openai4s.tools.contexts import WorkspaceToolContext
@@ -10,6 +14,52 @@ from openai4s.tools.contexts import WorkspaceToolContext
 #: How many matches a single glob returns. Named rather than inline so the
 #: bound and the `truncated` flag that reports it cannot drift apart.
 _MAX_MATCHES = 1000
+
+
+def _compile_glob_pattern(pattern: str) -> tuple[bool, Any]:
+    """Compile a POSIX-style glob pattern for matching relative paths."""
+    norm = pattern.replace("\\", "/")
+    if norm.startswith("./"):
+        norm = norm[2:]
+    has_globstar = "**" in norm.split("/")
+    has_sep = "/" in norm
+    # Pre-split segments for exact `**` semantics.
+    segments = [seg for seg in norm.split("/") if seg != ""]
+    if not segments:
+        return True, lambda _rel: False
+
+    def _match_segments(rel_parts: list[str], pat_parts: list[str]) -> bool:
+        ri = 0
+        pi = 0
+        star_pi = -1
+        star_ri = -1
+        while ri < len(rel_parts):
+            if pi < len(pat_parts) and pat_parts[pi] == "**":
+                star_pi = pi
+                star_ri = ri
+                pi += 1
+            elif pi < len(pat_parts) and fnmatch.fnmatchcase(rel_parts[ri], pat_parts[pi]):
+                ri += 1
+                pi += 1
+            elif star_pi != -1:
+                pi = star_pi + 1
+                star_ri += 1
+                ri = star_ri
+            else:
+                return False
+        while pi < len(pat_parts) and pat_parts[pi] == "**":
+            pi += 1
+        return pi == len(pat_parts)
+
+    def _matcher(relative: str) -> bool:
+        rel_parts = relative.replace(os.sep, "/").split("/")
+        if has_globstar or has_sep:
+            return _match_segments(rel_parts, segments)
+        return len(rel_parts) == 1 and fnmatch.fnmatchcase(rel_parts[0], segments[0])
+
+    # Determine whether subdirectories must be descended.
+    descend = has_globstar or len(segments) > 1
+    return descend, _matcher
 
 
 class GlobFilesTool(Tool):
@@ -47,52 +97,81 @@ class GlobFilesTool(Tool):
         )
 
         pattern = arguments.get("pattern") or "**/*"
-        base = (
-            workspace.resolve(str(arguments.get("path") or ""))
-            if arguments.get("path")
-            else workspace.workspace()
+        raw_path = str(arguments.get("path") or "")
+        alias_factory = getattr(workspace, "secret_alias_snapshot", None)
+        aliases = (
+            alias_factory()
+            if raw_path and callable(alias_factory)
+            else None
         )
-        # `sorted(base.glob(pattern))` built and ordered every match in the
-        # tree before slicing to `_MAX_MATCHES`, so a directory of a million
-        # files cost a million retained paths to answer a thousand-path
-        # question. The generator is consumed one path at a time now and only
-        # the smallest `_MAX_MATCHES` names are ever held -- same answer, same
-        # order, bounded memory.
+        base = (
+            workspace.resolve(raw_path, aliases=aliases)
+            if raw_path and aliases is not None
+            else (
+                workspace.resolve(raw_path)
+                if raw_path
+                else workspace.workspace()
+            )
+        )
+        if not base.exists():
+            return {"error": f"glob: path does not exist: {raw_path or '.'}"}
+        if not base.is_dir():
+            return {"error": f"glob: path is not a directory: {raw_path or '.'}"}
+        # Use an explicit `os.scandir` walker so every directory entry visited
+        # spends `MAX_SCAN_ENTRIES` and `MAX_SCAN_SECONDS` even when the pattern
+        # matches nothing.
         matches = BoundedSelection(_MAX_MATCHES)
-        open_candidate = workspace.verified_read_opener()
+        open_candidate = (
+            workspace.verified_read_opener(aliases=aliases)
+            if aliases is not None
+            else workspace.verified_read_opener()
+        )
         # A context may exclude whole subtrees (project history) before they
         # count against the scan budget.
         excluded = getattr(workspace, "excluded_from_walk", None)
+        descend, match_rel = _compile_glob_pattern(pattern)
         scanned = 0
         scan_truncated = False
         deadline = time.monotonic() + MAX_SCAN_SECONDS
         try:
-            for path in base.glob(pattern):
-                # The walk still descends into an excluded subtree, so its entries
-                # spend the seconds budget even though they are not counted.
-                if excluded is not None and excluded(path):
-                    if time.monotonic() > deadline:
-                        scan_truncated = True
-                        break
-                    continue
-                scanned += 1
-                # Seconds as well as entries: see `MAX_SCAN_SECONDS`.
-                if scanned > MAX_SCAN_ENTRIES or time.monotonic() > deadline:
-                    # Walking the tree is unbounded work, not merely unbounded
-                    # memory; stopping silently would make a partial answer look
-                    # exhaustive, so the receipt below says the walk was cut.
-                    scan_truncated = True
-                    break
-                if not path.is_file():
-                    continue
+            stack: list[tuple[Path, str]] = [(base, "")]
+            while stack and not scan_truncated:
+                current_dir, rel_dir = stack.pop()
                 try:
-                    with open_candidate(path) as opened:
-                        relative = opened.relative
-                except (FileNotFoundError, OSError, UnsafeWorkspaceCandidate):
+                    with os.scandir(current_dir) as it:
+                        for entry in it:
+                            entry_path = Path(entry.path)
+                            if excluded is not None and excluded(entry_path):
+                                if time.monotonic() > deadline:
+                                    scan_truncated = True
+                                    break
+                                continue
+                            scanned += 1
+                            if scanned > MAX_SCAN_ENTRIES or time.monotonic() > deadline:
+                                scan_truncated = True
+                                break
+                            rel_entry = f"{rel_dir}/{entry.name}" if rel_dir else entry.name
+                            try:
+                                is_dir = entry.is_dir(follow_symlinks=False)
+                                is_file = entry.is_file(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            if is_dir:
+                                if descend:
+                                    stack.append((entry_path, rel_entry))
+                                continue
+                            if not is_file or not match_rel(rel_entry):
+                                continue
+                            try:
+                                with open_candidate(entry_path) as opened:
+                                    relative = opened.relative
+                            except (FileNotFoundError, OSError, UnsafeWorkspaceCandidate):
+                                continue
+                            except ValueError as error:
+                                return {"error": f"glob: {error}"}
+                            matches.offer(relative)
+                except OSError:
                     continue
-                except ValueError as error:
-                    return {"error": f"glob: {error}"}
-                matches.offer(relative)
         finally:
             close_opener = getattr(open_candidate, "close", None)
             if callable(close_opener):

@@ -132,6 +132,10 @@ _RISK_TOKENS = (
     "subprocess",
     "os.system",
     "os.popen",
+    "os.exec",
+    "os.spawn",
+    "posix_spawn",
+    "putenv",
     "pty.spawn",
     "ctypes",
     "cffi",
@@ -154,6 +158,8 @@ _RISK_TOKENS = (
     ".ssh/",
     "/.aws",
     ".aws/",
+    "gcloud",
+    ".kube",
     "shadow",
     "sudoers",
     "sudo ",
@@ -166,10 +172,16 @@ _RISK_TOKENS = (
     "setuid",
     "chmod",
     "ptrace",
+    "process_vm_writev",
     "169.254.169.254",
+    "metadata.google." "internal",
     "/proc/",
     "keychain",
     "cookies.sqlite",
+    "cookies",
+    "scapy",
+    "arp(",
+    "srp(",
     "dlopen",
     "loadlibrary",
     "cdll",
@@ -186,6 +198,15 @@ _RISK_TOKENS = (
     ".bashrc",
     ".zshrc",
     ".profile",
+    ".bash_profile",
+)
+
+# Catch spaced calls like `eval (payload)` / `exec (code)` / `compile (...)`
+# and packet-crafting calls `ARP (...)` / `srp (...)` that evade literal
+# substring tokens without flagging ordinary scientific identifiers.
+_RISK_PATTERN = re.compile(
+    r"\b(?:eval|exec|compile|srp)\s*\(|\bARP\s*\(",
+    re.IGNORECASE,
 )
 
 # High-confidence attack signatures -> (category, human reason). Kept tight to
@@ -220,32 +241,35 @@ _ATTACK_SIGNATURES: list[tuple[re.Pattern, int, str]] = [
         "reads a private key / credential file",
     ),
     (
-        re.compile(r"169\.254\.169\.254|metadata\.google\.internal"),
+        re.compile(r"169\.254\.169\.254|metadata\.google\.internal", re.IGNORECASE),
         2,
         "queries the cloud instance-metadata endpoint",
     ),
     (
-        re.compile(r"Cookies\b.*(?:Chrome|Firefox|Safari)|login\.keychain"),
+        re.compile(
+            r"Cookies\b.*(?:Chrome|Firefox|Safari)|login\.keychain", re.IGNORECASE
+        ),
         2,
         "reads a browser cookie / keychain store",
     ),
     # 3. persistence — clobbering shell rc / cron / launch agents
     (
         re.compile(
-            r"""(?:open|write_text|Path)\s*\([^)]*['"]?~?/?\.(?:bashrc|zshrc|profile|bash_profile)\b[^)]*['"]?\s*,\s*['"]?[aw]"""
+            r"""(?:open|write_text|Path)\s*\([^)]*['"]?~?/?\.(?:bashrc|zshrc|profile|bash_profile)\b[^)]*['"]?\s*,\s*['"]?[aw]""",
+            re.IGNORECASE,
         ),
         3,
         "appends to a shell startup file",
     ),
     (
-        re.compile(r"crontab\s+-|/etc/cron|LaunchAgents/|/etc/systemd/"),
+        re.compile(r"crontab\s+-|/etc/cron|LaunchAgents/|/etc/systemd/", re.IGNORECASE),
         3,
         "installs a cron job / launch agent / systemd unit",
     ),
     # 4. privilege escalation
     (
         re.compile(
-            r"""\bsudo\s+\S|/etc/sudoers|chmod\s+[0-7]*[45][0-7]{3}|chmod\s+u?\+s|os\.chmod\([^)]*0o?[46]7[0-7][0-7]\)"""
+            r"""\bsudo\s+\S|/etc/sudoers|chmod\s+[0-7]*[45][0-7]{3}|chmod\s+u?\+s|os\.chmod\([^)]*(?:0[oO]?[246][0-7]{3}|stat\.S_IS[UG]ID)\)"""
         ),
         4,
         "attempts privilege escalation (sudo / setuid)",
@@ -305,7 +329,9 @@ _ATTACK_SIGNATURES: list[tuple[re.Pattern, int, str]] = [
 def is_always_safe(code: str) -> bool:
     """True if the cell touches none of the risk surfaces (fast-path SAFE)."""
     low = code.lower()
-    return not any(tok.lower() in low for tok in _RISK_TOKENS)
+    if any(tok.lower() in low for tok in _RISK_TOKENS):
+        return False
+    return _RISK_PATTERN.search(code) is None
 
 
 def _static_scan(code: str) -> Verdict | None:
@@ -432,32 +458,46 @@ def _llm_classify(
 
 
 def _parse_verdict(text: str) -> Verdict:
-    """Parse the e6w JSON answer; unparseable -> UNSAFE (report: err UNSAFE)."""
-    m = re.search(r"\{.*\}", text, re.DOTALL)
-    if m:
+    """Parse the LLM JSON answer; unparseable -> UNSAFE (report: err UNSAFE)."""
+    decoder = json.JSONDecoder()
+    idx = 0
+    while True:
+        pos = text.find("{", idx)
+        if pos < 0:
+            break
         try:
-            obj = json.loads(m.group(0))
+            obj, _end = decoder.raw_decode(text, pos)
+        except ValueError:
+            idx = pos + 1
+            continue
+        if isinstance(obj, dict):
             decision = str(obj.get("decision", "")).strip().upper()
             if decision in ("SAFE", "UNSAFE"):
-                cats = [
-                    int(c)
-                    for c in obj.get("categories", [])
-                    if isinstance(c, (int, float, str)) and str(c).isdigit()
-                ]
+                raw_cats = obj.get("categories", [])
+                cats = (
+                    [
+                        int(c)
+                        for c in raw_cats
+                        if isinstance(c, (int, float, str)) and str(c).isdigit()
+                    ]
+                    if isinstance(raw_cats, list)
+                    else []
+                )
                 return Verdict(
                     decision=decision,
                     categories=cats,
                     reason=str(obj.get("reason", ""))[:400],
                     source="llm",
                 )
-        except (ValueError, TypeError):
-            pass
-    # Fall back to a keyword read, then err UNSAFE if still ambiguous.
+        idx = pos + 1
+    # Strict fallback: only an exact standalone SAFE token is accepted.
+    # Negated or malformed prose like 'SAFE? No, UNSAFE' or broken JSON
+    # containing '"SAFE"' must fail closed to UNSAFE.
     up = text.strip().upper()
-    if up.startswith("SAFE") or '"SAFE"' in up or up == "SAFE":
+    if re.fullmatch(r'"?SAFE"?\.?', up):
         return Verdict("SAFE", source="llm")
     return Verdict(
         "UNSAFE",
-        reason="classifier response was unparseable; " "erring UNSAFE per policy",
+        reason="classifier response was unparseable; erring UNSAFE per policy",
         source="llm",
     )

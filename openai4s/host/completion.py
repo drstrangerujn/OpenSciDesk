@@ -372,27 +372,36 @@ def _add_known_name(names: set[str], value: Any) -> None:
 
 
 def _looks_like_file(text: str) -> bool:
-    if not (1 <= len(text) <= 240) or any(ch.isspace() for ch in text):
+    if not (1 <= len(text) <= 240):
         return False
-    if "://" in text:
+    if "://" in text or any(ch in text for ch in "\r\n\t"):
         return False
     match = _FILE_EXT.search(text)
-    return bool(match) and any(ch.isalpha() for ch in match.group(1))
+    if not (bool(match) and any(ch.isalpha() for ch in match.group(1))):
+        return False
+    # Allow ordinary spaces inside filenames with extensions (e.g. "final
+    # figure.png"), while rejecting multi-sentence prose that happens to end
+    # with an extension-like token.
+    return len(text.split()) <= 8 and not text.startswith(("http", "www."))
 
 
 def _looks_like_identifier(text: str) -> bool:
     return 1 <= len(text) <= 120 and not any(ch.isspace() for ch in text)
 
 
-def _claim_strings(value: Any) -> Iterator[str]:
-    """Candidate claim strings directly under one produce-shaped key."""
+def _claim_strings(value: Any, *, _depth: int = 0) -> Iterator[str]:
+    """Candidate claim strings under one produce-shaped key (recursive)."""
 
+    if _depth > _CLAIM_WALK_MAX_DEPTH:
+        return
     if isinstance(value, str):
         yield value.strip()
     elif isinstance(value, (list, tuple)):
         for item in value:
             if isinstance(item, str):
                 yield item.strip()
+            elif isinstance(item, (dict, list, tuple)):
+                yield from _claim_strings(item, _depth=_depth + 1)
     elif isinstance(value, dict):
         # Both shapes occur in the wild: {"report": "report.md"} and
         # {"report.md": "the report"}.  Keys are claims only when they are
@@ -405,6 +414,8 @@ def _claim_strings(value: Any) -> Iterator[str]:
                 yield key.strip()
             if isinstance(item, str):
                 yield item.strip()
+            elif isinstance(item, (dict, list, tuple)):
+                yield from _claim_strings(item, _depth=_depth + 1)
 
 
 def _walk_file_claims(output: Any) -> tuple[list[tuple[str, str]], bool]:

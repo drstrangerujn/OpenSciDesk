@@ -58,13 +58,26 @@ class ProgressService:
 
     def todo_write(self, spec: dict) -> dict:
         todos = spec.get("todos") or []
+        used_ids = {
+            str(todo["id"])
+            for todo in todos
+            if isinstance(todo, dict) and todo.get("id")
+        }
         clean = []
+        next_auto = 1
         for todo in todos:
             if not isinstance(todo, dict):
                 continue
+            item_id = todo.get("id")
+            if not item_id:
+                while f"t{next_auto}" in used_ids:
+                    next_auto += 1
+                item_id = f"t{next_auto}"
+                used_ids.add(item_id)
+                next_auto += 1
             clean.append(
                 {
-                    "id": todo.get("id") or f"t{len(clean) + 1}",
+                    "id": item_id,
                     "content": todo.get("content", ""),
                     "status": todo.get("status", "pending"),
                     "priority": todo.get("priority", "medium"),
@@ -151,7 +164,13 @@ class ProgressService:
         if reviewer_model in (None, ""):
             reviewer_model = self.store.get_setting("reviewer_model")
         reviews: list[dict] = []
-        for step in self.store.list_steps(frame_id, limit=800):
+        try:
+            steps = list(
+                reversed(self.store.list_steps(frame_id, limit=800, newest_first=True))
+            )
+        except TypeError:
+            steps = self.store.list_steps(frame_id, limit=800)
+        for step in steps:
             if str(step.get("kind") or "").casefold() != "review":
                 continue
             output = step.get("output")

@@ -30,6 +30,7 @@ import {
   openArtifact,
   openArtifactInSplitPane,
   renderViewer,
+  resetViewerSessionUi,
   showVersions,
   toggleFollowLatest,
   toggleSplitCanvas,
@@ -66,6 +67,7 @@ export {
   openArtifact,
   openArtifactInSplitPane,
   renderViewer,
+  resetViewerSessionUi,
   showVersions,
   toggleFollowLatest,
   toggleSplitCanvas,
@@ -111,6 +113,7 @@ export function installIslands(target?: Target): void {
   host.toggleSplitCanvas = toggleSplitCanvas;
   host.showVersions = showVersions;
   host.isTextEditable = isTextEditable;
+  host.resetViewerSessionUi = resetViewerSessionUi;
   host.renderViewer = renderViewer;
 }
 

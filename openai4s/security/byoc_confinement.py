@@ -113,14 +113,21 @@ mentions is a boundary people assume.
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 from pathlib import Path
 
-from openai4s.security.sandbox import _PROCESS_INFO_DENIES
+from openai4s.security import wsl
+from openai4s.security.sandbox import (
+    _PROCESS_INFO_DENIES,
+    _instance_data_dirs,
+    _path_is_or_under,
+)
 
 #: Where the sandbox binary lives on macOS. Probed rather than assumed so a
 #: stripped system reports unavailable instead of failing at exec time.
@@ -159,6 +166,48 @@ def _canonical(path: str | os.PathLike[str]) -> str:
     return os.path.realpath(str(path))
 
 
+def _safe_is_dir(path: str) -> bool:
+    """Return True iff ``path`` is a real directory, immune to os.stat mocks."""
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _safe_lexists(path: str) -> bool:
+    try:
+        os.lstat(path)
+        return True
+    except OSError:
+        return False
+
+
+def _external_data_dirs(
+    home_dir: str,
+    stage_dir: str,
+    *,
+    require_existing: bool = True,
+) -> list[str]:
+    """Instance data directories located outside ``$HOME`` (e.g. ``/var/lib/openai4s``).
+
+    On server deployments ``OPENAI4S_DATA_DIR`` commonly lives outside ``$HOME``.
+    Masking only ``$HOME`` would leave ``openai4s.db``, ``access-token``, and
+    ``worker-bootstrap-secret`` readable to the network-enabled provider shim.
+    """
+    dirs: list[str] = []
+    for candidate in _instance_data_dirs():
+        resolved = _canonical(candidate)
+        if require_existing and not _safe_is_dir(resolved):
+            continue
+        if resolved == "/" or resolved == stage_dir:
+            continue
+        if _path_is_or_under(resolved, home_dir):
+            continue
+        if _path_is_or_under(home_dir, resolved):
+            continue
+        if resolved not in dirs:
+            dirs.append(resolved)
+    return dirs
 def helper_package_dir() -> str:
     """The confined helper's own package directory — that directory alone.
 
@@ -422,20 +471,26 @@ def build_profile(
         '    (subpath "/Network/Library/Keychains")',
         '    (subpath "/private/var/db/SystemKey"))',
     ]
+    for ext_data_dir in _external_data_dirs(
+        home_dir, stage_dir, require_existing=False
+    ):
+        lines.append(f"(deny file-read* (subpath {_quote(ext_data_dir)}))")
+        lines.append(f"(deny file-read-xattr (subpath {_quote(ext_data_dir)}))")
     allowed = list(read_paths) or runtime_read_paths()
     # The route to those trees, as distinct from the trees themselves. `literal`
     # and not `subpath`: metadata on `$HOME` must not become metadata on
     # everything under it, which is the disclosure the deny above exists to end.
-    traversal = traversal_metadata_paths(tuple(allowed), home=home_dir)
+    traversal = traversal_metadata_paths(
+        tuple([*allowed, stage_dir]), home=home_dir
+    )
     if traversal:
         entries = [f"    (literal {_quote(path)})" for path in traversal]
         entries[-1] += ")"
         lines.append("(allow file-read-metadata")
         lines.extend(entries)
-    if allowed:
-        lines.append("(allow file-read*")
-        lines.extend(f"    (subpath {_quote(path)})" for path in allowed)
-        lines.append(f"    (subpath {_quote(stage_dir)}))")
+    lines.append("(allow file-read*")
+    lines.extend(f"    (subpath {_quote(path)})" for path in allowed)
+    lines.append(f"    (subpath {_quote(stage_dir)}))")
     # Other processes' argument and environment blocks. `allow default` let the
     # helper call `sysctl(KERN_PROCARGS2, <daemon pid>)` and read the daemon's
     # exec-time environment -- where an LLM key configured by environment
@@ -459,14 +514,16 @@ def build_bwrap_argv(
     executable: str,
     home: str | os.PathLike[str] | None = None,
     read_paths: tuple[str, ...] = (),
+    seccomp_fd: int | None = None,
 ) -> list[str]:
     """The Linux form of the same filesystem invariant.
 
     `--tmpfs $HOME` replaces the user's home with an empty filesystem, then the
     interpreter's own paths are bound back on top — bwrap applies mounts in
-    order, so a later bind wins over the tmpfs beneath it. The result is the
-    macOS profile's shape: the helper's stage is writable, the user's files are
-    not there at all, and everything the interpreter needs to run is.
+    order, so a later bind wins over the tmpfs beneath it. Every tmpfs mask
+    (``$HOME``, ``/run``, host ``/tmp``/``/var/tmp``, external data dirs, and
+    WSL host surfaces) is remounted read-only so writes stay confined to
+    ``stage`` alone.
 
     **No `--unshare-net`.** Network isolation is a separate capability with its
     own decision behind it (a helper whose job is calling a provider API cannot
@@ -477,6 +534,7 @@ def build_bwrap_argv(
     """
     home_dir = _canonical(home if home is not None else Path.home())
     stage_dir = _canonical(stage)
+    wsl_host = wsl.is_wsl()
     wrapped = [
         str(executable),
         "--die-with-parent",
@@ -489,37 +547,93 @@ def build_bwrap_argv(
         "--unshare-pid",
         "--unshare-ipc",
         "--unshare-uts",
-        "--ro-bind",
-        "/",
-        "/",
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-        # The invariant: the user's home is not the user's home in here.
-        "--tmpfs",
-        home_dir,
-        # The whole-root read-only bind exposes host control sockets — Docker,
-        # Podman (rootful and rootless), the credential/runtime services — under
-        # /run, and a read-only mount does not stop `connect(2)`. The shim could
-        # otherwise ask a container service to mount the host home and bypass the
-        # tmpfs. An empty tmpfs over /run hides every one of them; a compute
-        # helper needs nothing under /run (DNS and CA certs live under /etc).
-        # Kept after the $HOME tmpfs so the first `--tmpfs` stays the home mask.
-        "--tmpfs",
-        "/run",
     ]
+    if seccomp_fd is not None:
+        wrapped.extend(["--seccomp", str(int(seccomp_fd))])
+    wrapped.extend(
+        [
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            # The invariant: the user's home is not the user's home in here.
+            # Kept first so the first `--tmpfs` stays the home mask.
+            "--tmpfs",
+            home_dir,
+            # The whole-root read-only bind exposes host control sockets — Docker,
+            # Podman (rootful and rootless), the credential/runtime services — under
+            # /run, and a read-only mount does not stop `connect(2)`. The shim could
+            # otherwise ask a container service to mount the host home and bypass the
+            # tmpfs. An empty tmpfs over /run hides every one of them; a compute
+            # helper needs nothing under /run (DNS and CA certs live under /etc).
+            "--tmpfs",
+            "/run",
+        ]
+    )
+    masked_tmpfs: list[str] = [home_dir, "/run"]
+
+    def _add_tmpfs(target: str) -> None:
+        if target not in masked_tmpfs:
+            masked_tmpfs.append(target)
+        wrapped.extend(["--tmpfs", target])
+
+    # Isolate host /tmp and /var/tmp so a network-enabled provider shim cannot
+    # read host temp files or connect(2) to host Unix sockets (ssh-agent,
+    # gpg-agent, tmux) living there. `stage_dir` is bound back afterwards.
+    for scratch in ("/tmp", "/var/tmp"):
+        if scratch == home_dir or _path_is_or_under(scratch, home_dir):
+            continue
+        if scratch == "/var/tmp" and not _safe_is_dir(scratch):
+            continue
+        _add_tmpfs(scratch)
+        # If a test places a synthetic $HOME under /tmp, mounting --tmpfs /tmp
+        # replaced the earlier $HOME tmpfs; re-mount $HOME so it stays an
+        # isolated tmpfs directory distinct from the host's device.
+        if _path_is_or_under(home_dir, scratch):
+            wrapped.extend(["--tmpfs", home_dir])
+
+    # Mask external OPENAI4S_DATA_DIR / instance data directories outside $HOME
+    # (when not already hidden under an existing tmpfs mask like /tmp).
+    for ext_data_dir in _external_data_dirs(home_dir, stage_dir):
+        if any(_path_is_or_under(ext_data_dir, root) for root in masked_tmpfs):
+            continue
+        _add_tmpfs(ext_data_dir)
+
+    # On WSL2, hide Windows DrvFs mounts, /mnt/wsl*, and the /init interop
+    # launcher from the network-enabled provider shim.
+    if wsl_host:
+        for _kind, path in wsl.read_denials():
+            if path in masked_tmpfs or any(
+                _path_is_or_under(path, root) for root in masked_tmpfs
+            ):
+                continue
+            if _safe_is_dir(path):
+                _add_tmpfs(path)
+            elif _safe_lexists(path):
+                wrapped.extend(["--ro-bind", "/dev/null", path])
+
     for path in list(read_paths) or runtime_read_paths():
         # Bound back *after* the tmpfs so the interpreter can still start; a
         # read-only bind, because nothing here needs to write to them.
         wrapped.extend(["--ro-bind", path, path])
-    # Masking /run also hid the DNS resolver config: on systemd-resolved and
-    # NetworkManager hosts /etc/resolv.conf symlinks to a file under /run, and
-    # the helper's entire job is to reach a provider API. Rebind the resolved
-    # target back over the tmpfs so name resolution still works, without
-    # re-exposing the control sockets. After the /run tmpfs so it wins.
-    wrapped.extend(_runtime_dns_rebinds())
-    wrapped.extend(["--bind", stage_dir, stage_dir, "--chdir", stage_dir, "--"])
+    # Masking /run (and /mnt/wsl on WSL2) also hid the DNS resolver config: on
+    # systemd-resolved, NetworkManager, and WSL2 hosts /etc/resolv.conf symlinks
+    # under a masked root, and the helper's entire job is to reach a provider API.
+    # Rebind the resolved target back over the tmpfs before remounting ro.
+    if wsl_host:
+        wrapped.extend(wsl.resolver_rebinds(tuple(masked_tmpfs)))
+    else:
+        wrapped.extend(_runtime_dns_rebinds())
+    wrapped.extend(["--bind", stage_dir, stage_dir])
+    # Remount every tmpfs read-only (deepest paths first). In bwrap,
+    # --remount-ro is non-recursive, so nested --bind stage_dir stays rw while
+    # $HOME, /run, /tmp, /var/tmp, external data dirs, and WSL masks are ro.
+    for target in sorted(masked_tmpfs, key=lambda p: (p.count("/"), p), reverse=True):
+        wrapped.extend(["--remount-ro", target])
+    wrapped.extend(["--chdir", stage_dir, "--"])
     wrapped.extend(str(part) for part in argv)
     return wrapped
 
@@ -595,7 +709,13 @@ def _self_test_key(executable: str) -> tuple:
     return (sys.platform, executable, stamp, _canonical(Path.home()))
 
 
-def _probe_argv(executable: str, stage: str, home: str) -> list[str]:
+def _probe_argv(
+    executable: str,
+    stage: str,
+    home: str,
+    *,
+    seccomp_fd: int | None = None,
+) -> list[str]:
     """A bounded command that only passes if the boundary really applied.
 
     Not "did the backend exit 0" — a bwrap that cannot unshare, or a Seatbelt
@@ -619,12 +739,18 @@ def _probe_argv(executable: str, stage: str, home: str) -> list[str]:
         except OSError:
             host_dev = ""
         # A non-empty inside device that differs from the host's is the tmpfs.
+        # Always quote with shlex.quote (never repr()) so paths containing
+        # apostrophes and `$()`/backticks cannot expand in `/bin/sh`.
         script = (
-            f'd="$(stat -c %d {home!r} 2>/dev/null)"; '
-            f'[ -n "$d" ] && [ "$d" != {host_dev!r} ]'
+            f'd="$(stat -c %d {shlex.quote(home)} 2>/dev/null)"; '
+            f'[ -n "$d" ] && [ "$d" != {shlex.quote(host_dev)} ]'
         )
         return build_bwrap_argv(
-            ["/bin/sh", "-c", script], stage, executable=executable, home=home
+            ["/bin/sh", "-c", script],
+            stage,
+            executable=executable,
+            home=home,
+            seccomp_fd=seccomp_fd,
         )
     # Two invariants on macOS, because the home denial only covers one of them.
     # `security list-keychains` succeeding means securityd is reachable, and a
@@ -706,11 +832,24 @@ def self_test(*, force: bool = False) -> tuple[bool, str]:
     backend = (
         "Linux bubblewrap" if sys.platform.startswith("linux") else "macOS Seatbelt"
     )
+    seccomp_file = None
     try:
         with tempfile.TemporaryDirectory(prefix="openai4s-confine-selftest-") as stage:
-            argv = _probe_argv(executable, stage, _canonical(Path.home()))
+            if sys.platform.startswith("linux") and wsl.is_wsl():
+                seccomp_file = tempfile.TemporaryFile()
+                seccomp_file.write(wsl.socket_filter())
+                seccomp_file.seek(0)
+            argv = _probe_argv(
+                executable,
+                stage,
+                _canonical(Path.home()),
+                seccomp_fd=seccomp_file.fileno() if seccomp_file else None,
+            )
             completed = subprocess.run(
-                argv, capture_output=True, timeout=SELF_TEST_TIMEOUT_S
+                argv,
+                capture_output=True,
+                timeout=SELF_TEST_TIMEOUT_S,
+                **({"pass_fds": (seccomp_file.fileno(),)} if seccomp_file else {}),
             )
         if completed.returncode == 0:
             verdict = (True, backend)
@@ -766,6 +905,9 @@ def self_test(*, force: bool = False) -> tuple[bool, str]:
         # answer rather than fail the caller's work — "I could not establish a
         # boundary" is exactly what an unrunnable probe means.
         verdict = (False, f"{backend} could not be started: {type(e).__name__}: {e}")
+    finally:
+        if seccomp_file is not None:
+            seccomp_file.close()
 
     with _SELF_TEST_LOCK:
         _SELF_TEST[key] = verdict

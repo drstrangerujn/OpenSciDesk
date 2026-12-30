@@ -66,6 +66,37 @@ class ArtifactDeliveryReferenceError(RuntimeError):
     """A durable completion message still addresses this Artifact's bytes."""
 
 
+class ArtifactNameConflictError(ValueError):
+    """Another artifact in the same scope already owns the target filename."""
+
+
+@contextmanager
+def _write_transaction(
+    connection: sqlite3.Connection, *, immediate: bool = False
+) -> Iterator[None]:
+    """Run a write with rollback on ``BaseException`` (savepoint-safe when nested)."""
+    if connection.in_transaction:
+        savepoint = f"_osd_sp_{uuid.uuid4().hex[:8]}"
+        connection.execute(f"SAVEPOINT {savepoint}")
+        try:
+            yield
+        except BaseException:
+            connection.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+            connection.execute(f"RELEASE SAVEPOINT {savepoint}")
+            raise
+        connection.execute(f"RELEASE SAVEPOINT {savepoint}")
+        return
+    if immediate:
+        connection.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        connection.commit()
+    except BaseException:
+        if connection.in_transaction:
+            connection.rollback()
+        raise
+
+
 #: Kernel protocol modes (``Kernel.mode``) that supervisors up to openai4s
 #: 0.2.x persisted as a Python generation's ``runtime``. They name the worker's
 #: host facade, not a language: an R kernel recorded ``r``.
@@ -436,9 +467,11 @@ class ArtifactRepository:
                     )
                 self._connection.execute("RELEASE SAVEPOINT artifact_delete")
                 self._connection.commit()
-            except Exception:
+            except BaseException:
                 self._connection.execute("ROLLBACK TO SAVEPOINT artifact_delete")
                 self._connection.execute("RELEASE SAVEPOINT artifact_delete")
+                if self._connection.in_transaction:
+                    self._connection.rollback()
                 raise
             surviving_rows = self._connection.execute(
                 "SELECT path,snapshot_path FROM artifact_versions"
@@ -540,7 +573,32 @@ class ArtifactRepository:
 
     def rename_artifact(self, artifact_id: str, filename: str) -> None:
         now = self._clock_ms()
-        with self._lock:
+        with self._lock, _write_transaction(self._connection, immediate=True):
+            current = self._connection.execute(
+                "SELECT project_id, root_frame_id, filename FROM artifacts "
+                "WHERE artifact_id=?",
+                (artifact_id,),
+            ).fetchone()
+            if current is not None and current["filename"] != filename:
+                root_clause = (
+                    "root_frame_id=?"
+                    if current["root_frame_id"] is not None
+                    else "root_frame_id IS NULL"
+                )
+                root_args = (
+                    (current["root_frame_id"],)
+                    if current["root_frame_id"] is not None
+                    else ()
+                )
+                conflict = self._connection.execute(
+                    "SELECT artifact_id FROM artifacts WHERE filename=? AND "
+                    f"project_id=? AND {root_clause} AND artifact_id!=? LIMIT 1",
+                    (filename, current["project_id"], *root_args, artifact_id),
+                ).fetchone()
+                if conflict is not None:
+                    raise ArtifactNameConflictError(
+                        f"an artifact named {filename!r} already exists in this scope"
+                    )
             self._connection.execute(
                 "UPDATE artifacts SET filename=?, updated_at=? WHERE artifact_id=?",
                 (filename, now, artifact_id),
@@ -549,7 +607,6 @@ class ArtifactRepository:
                 "UPDATE artifact_versions SET filename=? WHERE artifact_id=?",
                 (filename, artifact_id),
             )
-            self._connection.commit()
 
     def artifact_by_filename(
         self,
@@ -690,7 +747,7 @@ class ArtifactRepository:
         new_artifact = artifact_id is None
         if new_artifact:
             artifact_id = f"a-{uuid.uuid4().hex[:12]}"
-        with self._lock:
+        with self._lock, _write_transaction(self._connection, immediate=True):
             if not new_artifact:
                 current = self._connection.execute(
                     "SELECT project_id,root_frame_id FROM artifacts "
@@ -759,7 +816,6 @@ class ArtifactRepository:
                     "WHERE artifact_id=?",
                     (version_id, now, artifact_id),
                 )
-            self._connection.commit()
         return {
             "artifact_id": artifact_id,
             "version_id": version_id,
@@ -1768,7 +1824,7 @@ class ArtifactRepository:
             packages_json=packages_json,
             remote_json=remote_json,
         )
-        with self._lock:
+        with self._lock, _write_transaction(self._connection, immediate=True):
             exists = self._connection.execute(
                 "SELECT 1 FROM env_snapshots WHERE snapshot_id=?", (snapshot_id,)
             ).fetchone()
@@ -1811,7 +1867,6 @@ class ArtifactRepository:
                         snapshot.get("provenance"),
                     ),
                 )
-                self._connection.commit()
         return snapshot_id
 
     def delete_env_snapshots_if_unreferenced(self, snapshot_ids) -> int:
@@ -1823,7 +1878,7 @@ class ArtifactRepository:
         if not identifiers:
             return 0
         marks = "(" + ",".join("?" for _ in identifiers) + ")"
-        with self._lock:
+        with self._lock, _write_transaction(self._connection):
             cursor = self._connection.execute(
                 "DELETE FROM env_snapshots WHERE snapshot_id IN "
                 f"{marks} AND NOT EXISTS (SELECT 1 FROM artifact_versions "
@@ -1834,7 +1889,6 @@ class ArtifactRepository:
                 "env_snapshots.snapshot_id)",
                 identifiers,
             )
-            self._connection.commit()
         return max(0, int(cursor.rowcount or 0))
 
     def get_env_snapshot(self, snapshot_id: str) -> dict | None:
@@ -2235,7 +2289,7 @@ class ArtifactRepository:
     def _ensure_path_rev_triggers_locked(self) -> bool:
         if self._path_rev_installed:
             return self._path_rev_available
-        self._path_rev_installed = True
+        was_in_tx = self._connection.in_transaction
         try:
             self._connection.execute(
                 "CREATE TEMP TABLE IF NOT EXISTS _osd_artifact_path_rev "
@@ -2271,8 +2325,13 @@ class ArtifactRepository:
                 "AFTER DELETE ON artifacts "
                 "BEGIN UPDATE _osd_artifact_path_rev SET rev = rev + 1; END"
             )
+            if not was_in_tx and self._connection.in_transaction:
+                self._connection.commit()
             self._path_rev_available = True
+            self._path_rev_installed = True
         except sqlite3.Error:
+            if not was_in_tx and self._connection.in_transaction:
+                self._connection.rollback()
             self._path_rev_available = False
         return self._path_rev_available
 
@@ -2315,9 +2374,10 @@ class ArtifactRepository:
                 (project_id, *root_args),
             ).fetchall()
             index = _SessionPathIndex(rows)
-            if len(self._path_index_cache) >= _PATH_INDEX_CACHE_MAX:
-                self._path_index_cache.clear()
-            self._path_index_cache[key] = (token[0], token[1], index)
+            if not self._connection.in_transaction:
+                if len(self._path_index_cache) >= _PATH_INDEX_CACHE_MAX:
+                    self._path_index_cache.clear()
+                self._path_index_cache[key] = (token[0], token[1], index)
             return index
 
     def version_for_path(
@@ -2658,12 +2718,11 @@ class ArtifactRepository:
         """Bind harvest/retrieval provenance onto an existing version."""
 
         encoded = _encode_source(source)
-        with self._lock:
+        with self._lock, _write_transaction(self._connection):
             self._connection.execute(
                 "UPDATE artifact_versions SET source=? WHERE version_id=?",
                 (encoded, version_id),
             )
-            self._connection.commit()
 
     def list_capture_observations(
         self,
@@ -2840,28 +2899,23 @@ class ArtifactRepository:
         if not edges:
             return
         now = self._clock_ms()
-        with self._lock:
-            try:
-                self._connection.executemany(
-                    "INSERT INTO lineage_edges(edge_id,input_version_id,"
-                    "output_version_id,producing_cell_id,frame_id,created_at) "
-                    "VALUES(?,?,?,?,?,?)",
-                    [
-                        (
-                            f"e-{uuid.uuid4().hex[:12]}",
-                            input_version_id,
-                            output_version_id,
-                            producing_cell_id,
-                            frame_id,
-                            now,
-                        )
-                        for input_version_id, output_version_id in edges
-                    ],
-                )
-                self._connection.commit()
-            except Exception:
-                self._connection.rollback()
-                raise
+        with self._lock, _write_transaction(self._connection):
+            self._connection.executemany(
+                "INSERT INTO lineage_edges(edge_id,input_version_id,"
+                "output_version_id,producing_cell_id,frame_id,created_at) "
+                "VALUES(?,?,?,?,?,?)",
+                [
+                    (
+                        f"e-{uuid.uuid4().hex[:12]}",
+                        input_version_id,
+                        output_version_id,
+                        producing_cell_id,
+                        frame_id,
+                        now,
+                    )
+                    for input_version_id, output_version_id in edges
+                ],
+            )
 
     def lineage_inputs(
         self,
@@ -2921,12 +2975,13 @@ class ArtifactRepository:
         if self._execute_callback is not None:
             self._execute_callback(sql, params)
             return
-        with self._lock:
+        with self._lock, _write_transaction(self._connection):
             self._connection.execute(sql, params)
-            self._connection.commit()
 
 
 __all__ = [
+    "ArtifactDeliveryReferenceError",
+    "ArtifactNameConflictError",
     "ArtifactRepository",
     "env_snapshot_id",
     "file_identity",

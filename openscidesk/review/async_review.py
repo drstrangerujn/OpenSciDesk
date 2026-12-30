@@ -254,6 +254,59 @@ def _needs_artifact_revision(
     return False
 
 
+def _safe_sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
+def _message_belongs_to_session(
+    store: Any,
+    message_id: str,
+    root_frame_id: str,
+    *,
+    branch_id: str | None = None,
+    expected_text: str | None = None,
+) -> bool:
+    """Verify ``message_id`` belongs to ``root_frame_id`` (and branch/text if given)."""
+    if store is None or not message_id:
+        return False
+    rows: list[Any] | None = None
+    list_branch = getattr(store, "list_branch_message_boundaries", None)
+    list_plain = getattr(store, "list_message_boundaries", None)
+    try:
+        if branch_id is not None and callable(list_branch):
+            rows = list(
+                list_branch(root_frame_id, branch_id=branch_id, limit=None) or ()
+            )
+        elif callable(list_plain):
+            rows = list(
+                list_plain(root_frame_id, branch_id=branch_id, limit=None) or ()
+            )
+        elif callable(list_branch):
+            rows = list(
+                list_branch(root_frame_id, branch_id=branch_id, limit=None) or ()
+            )
+    except TypeError:
+        try:
+            if callable(list_plain):
+                rows = list(list_plain(root_frame_id) or ())
+        except Exception:  # noqa: BLE001
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    if rows is None:
+        # Lightweight mock stores without boundary listing methods.
+        return True
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        if (row.get("message_id") or row.get("id")) != message_id:
+            continue
+        if expected_text is not None:
+            return str(row.get("content") or "").strip() == str(expected_text).strip()
+        return True
+    return False
+
+
 def _format_v2_message(notice: str, revised_text: str) -> str:
     clean_notice = str(notice or "").strip()
     clean_body = str(revised_text or "").strip()
@@ -291,6 +344,7 @@ class AsyncReviewCoordinator:
             thread_name_prefix="osd-async-review",
         )
         self._lock = threading.Lock()
+        self._receipt_lock = threading.Lock()
         self._active_futures: set[Future[Any]] = set()
         self._closed = False
 
@@ -322,12 +376,16 @@ class AsyncReviewCoordinator:
         gate_receipt: GateReceipt | None = None,
         reviewed_artifacts: list[str] | None = None,
         audit_verdict: str = "skipped",
+        expected_generation: int | None = None,
+        generation_fn: Callable[[], int] | None = None,
+        branch_id: str | None = None,
+        branch_fn: Callable[[], str | None] | None = None,
     ) -> dict[str, Any]:
         reviewed_sha256 = (
-            hashlib.sha256(updated_text.encode("utf-8")).hexdigest()
+            _safe_sha256(updated_text)
             if isinstance(updated_text, str)
             else (
-                hashlib.sha256(reviewed_text.encode("utf-8")).hexdigest()
+                _safe_sha256(reviewed_text)
                 if isinstance(reviewed_text, str)
                 else None
             )
@@ -386,16 +444,71 @@ class AsyncReviewCoordinator:
                 "revision_notice": revision_notice,
                 "gates_completion": False,
                 "reviewed_candidate_sha256": reviewed_sha256,
+                **(
+                    {"generation": int(expected_generation)}
+                    if expected_generation is not None
+                    else {}
+                ),
             }
-            try:
-                self.store.set_setting(
-                    f"osd.review.latest:{root_frame_id}",
-                    json.dumps(receipt, ensure_ascii=False),
-                )
-            except Exception:  # noqa: BLE001 - best-effort async projection
-                logger.debug("failed to persist async review receipt", exc_info=True)
+            is_stale = (status == "cancelled_superseded") or self._is_superseded(
+                expected_generation, generation_fn, branch_id, branch_fn
+            )
+            receipt_key = f"osd.review.latest:{root_frame_id}"
+            with self._receipt_lock:
+                should_write_latest = True
+                try:
+                    raw_existing = (
+                        self.store.get_setting(receipt_key)
+                        if callable(getattr(self.store, "get_setting", None))
+                        else None
+                    )
+                    existing = (
+                        json.loads(raw_existing)
+                        if isinstance(raw_existing, str) and raw_existing.strip()
+                        else (raw_existing if isinstance(raw_existing, Mapping) else None)
+                    )
+                except (TypeError, ValueError):
+                    existing = None
+                if isinstance(existing, Mapping):
+                    existing_gen = existing.get("generation")
+                    if (
+                        type(existing_gen) is int
+                        and expected_generation is not None
+                        and int(expected_generation) < existing_gen
+                    ):
+                        should_write_latest = False
+                    elif is_stale and (
+                        (existing.get("turn_id") and existing.get("turn_id") != turn_id)
+                        or (
+                            type(existing_gen) is int
+                            and (
+                                expected_generation is None
+                                or existing_gen > int(expected_generation)
+                            )
+                        )
+                    ):
+                        should_write_latest = False
+                if should_write_latest:
+                    try:
+                        self.store.set_setting(
+                            receipt_key,
+                            json.dumps(receipt, ensure_ascii=False),
+                        )
+                    except Exception:  # noqa: BLE001 - best-effort async projection
+                        logger.debug("failed to persist async review receipt", exc_info=True)
             target_msg = updated_message_id or message_id
-            if target_msg and callable(getattr(self.store, "update_message_metadata", None)):
+            meta_expected_text = updated_text if updated_message_id else reviewed_text
+            if (
+                target_msg
+                and callable(getattr(self.store, "update_message_metadata", None))
+                and _message_belongs_to_session(
+                    self.store,
+                    target_msg,
+                    root_frame_id,
+                    branch_id=branch_id,
+                    expected_text=meta_expected_text,
+                )
+            ):
                 try:
                     self.store.update_message_metadata(
                         target_msg,
@@ -517,6 +630,10 @@ class AsyncReviewCoordinator:
                 findings=[],
                 actionable=[],
                 needs_user_input=[],
+                expected_generation=expected_generation,
+                generation_fn=generation_fn,
+                branch_id=branch_id,
+                branch_fn=branch_fn,
             )
             future = self._executor.submit(self._run_worker, **kwargs)
             self._active_futures.add(future)
@@ -832,6 +949,12 @@ class AsyncReviewCoordinator:
             executed_cells=executed_cells,
             force_tier=force_tier,
         )
+        gen_ctx = dict(
+            expected_generation=expected_generation,
+            generation_fn=generation_fn,
+            branch_id=branch_id,
+            branch_fn=branch_fn,
+        )
         if not bypass_enabled_check and not get_async_review_config(self.store)["enabled"]:
             return self._emit_and_record(
                 root_frame_id=root_frame_id,
@@ -844,6 +967,7 @@ class AsyncReviewCoordinator:
                 actionable=[],
                 needs_user_input=[],
                 stop_reason="async_review_disabled",
+                **gen_ctx,
             )
         if self._is_superseded(expected_generation, generation_fn, branch_id, branch_fn):
             return self._emit_and_record(
@@ -857,6 +981,7 @@ class AsyncReviewCoordinator:
                 actionable=[],
                 needs_user_input=[],
                 stop_reason="superseded_by_newer_turn",
+                **gen_ctx,
             )
 
         self._emit_and_record(
@@ -869,6 +994,7 @@ class AsyncReviewCoordinator:
             findings=[],
             actionable=[],
             needs_user_input=[],
+            **gen_ctx,
         )
 
         raw_ws = self.workspace_for(root_frame_id)
@@ -902,6 +1028,7 @@ class AsyncReviewCoordinator:
                 needs_user_input=needs_user_input,
                 **review_details,
                 stop_reason="superseded_by_newer_turn",
+                **gen_ctx,
             )
 
         # Clean pass, T0, unavailable reviewer, or only user-input items: do not revise.
@@ -919,6 +1046,7 @@ class AsyncReviewCoordinator:
                 **review_details,
                 stop_reason=stop_reason,
                 reviewed_text=candidate_answer if status in {"verified", "l0_only"} else None,
+                **gen_ctx,
             )
 
         # Guardrail 4: never feed binary/file artifact issues into text-only repair_fn.
@@ -937,6 +1065,7 @@ class AsyncReviewCoordinator:
                 needs_user_input=needs_user_input,
                 **review_details,
                 stop_reason="artifact_revision_unavailable",
+                **gen_ctx,
             )
 
         self._emit_and_record(
@@ -951,6 +1080,7 @@ class AsyncReviewCoordinator:
             needs_user_input=needs_user_input,
             **review_details,
             revision_round=MAX_REVISION_ROUNDS,
+            **gen_ctx,
         )
 
         notice = build_revision_notice(actionable, needs_user_input, language=language)
@@ -1013,6 +1143,7 @@ class AsyncReviewCoordinator:
                 needs_user_input=needs_user_input,
                 **review_details,
                 stop_reason="superseded_by_newer_turn",
+                **gen_ctx,
             )
 
         if not revised_text and not updated_artifacts and not committed_v2_message_id:
@@ -1028,6 +1159,7 @@ class AsyncReviewCoordinator:
                 needs_user_input=needs_user_input,
                 **review_details,
                 stop_reason="revision_failed",
+                **gen_ctx,
             )
 
         v2_body = committed_v2_body or _format_v2_message(notice, revised_text or candidate_answer)
@@ -1066,6 +1198,7 @@ class AsyncReviewCoordinator:
                         needs_user_input=needs_user_input,
                         **review_details,
                         stop_reason="superseded_by_newer_turn",
+                        **gen_ctx,
                     )
                 v2_message_id = committed.get("message_id") if isinstance(committed, Mapping) else None
             elif self.store is not None and callable(getattr(self.store, "add_message", None)):
@@ -1121,6 +1254,7 @@ class AsyncReviewCoordinator:
             stop_reason=v2_stop,
             artifacts=updated_artifacts,
             **v2_review_details,
+            **gen_ctx,
         )
 
     def _revise_prose(

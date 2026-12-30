@@ -1,6 +1,7 @@
 /** Session title, menus, import/export, cancel. app.js:7411-7793 (share dialog: share.ts). */
 
 import { t } from "../../i18n";
+import { fetchWithTimeout } from "../../lib/http";
 import { validateSessionArtifacts } from "../artifacts/validation";
 import { openCustomize } from "../customize";
 import { nestedEditor, type SkillSeed } from "../customize/state";
@@ -178,14 +179,7 @@ export async function requestReview(): Promise<void> {
 export async function sessionOptionsMenu(anchor: Element): Promise<void> {
   if (consumeMenuToggle(anchor)) return;
   const frameId = currentId.value;
-  const openGen = _openGen.value;
   if (!frameId) return;
-  try {
-    await api(`/frames/${frameId}/review-settings`);
-  } catch {
-    /* keep compact menu even when offline */
-  }
-  if (currentId.value !== frameId || _openGen.value !== openGen) return;
   const checked = (on: boolean) => (on ? "✓  " : "");
   openMenu(anchor, [
     {
@@ -328,11 +322,15 @@ export async function importSessionPackage(file: File | null | undefined): Promi
     return;
   }
   try {
-    const checked = await fetch(API + "/sessions/verify", {
-      method: "POST",
-      headers: { "Content-Type": "application/vnd.openai4s.session+zip" },
-      body: file,
-    });
+    const checked = await fetchWithTimeout(
+      API + "/sessions/verify",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/vnd.openai4s.session+zip" },
+        body: file,
+      },
+      120_000,
+    );
     const verdict = (await checked.json().catch(() => ({}))) as {
       ok?: boolean;
       problems?: string[];
@@ -345,11 +343,15 @@ export async function importSessionPackage(file: File | null | undefined): Promi
       return;
     }
     hint(t("sessionPackage.verified", (verdict.files_verified || []).length));
-    const response = await fetch(API + "/sessions/import", {
-      method: "POST",
-      headers: { "Content-Type": "application/vnd.openai4s.session+zip" },
-      body: file,
-    });
+    const response = await fetchWithTimeout(
+      API + "/sessions/import",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/vnd.openai4s.session+zip" },
+        body: file,
+      },
+      120_000,
+    );
     const result = (await response.json().catch(() => ({}))) as {
       root_frame_id?: string;
       project_id?: string;

@@ -11,14 +11,51 @@ import zlib
 from collections import OrderedDict
 from pathlib import Path
 
-_OBJECT = re.compile(rb"(?m)^\s*(\d+)\s+(\d+)\s+obj\b(.*?)\bendobj\b", re.DOTALL)
+_OBJECT_START = re.compile(rb"(?m)^[ \t]*(\d+)[ \t]+(\d+)[ \t]+obj\b")
 _REF = re.compile(rb"(\d+)\s+(\d+)\s+R\b")
 _TYPE = re.compile(rb"/Type\s*/(Catalog|Pages|Page)\b")
 _STREAM = re.compile(rb"\bstream(?:\r\n|\n|\r)")
 _CONTENTS = re.compile(rb"/Contents\s*(\[[^\]]*\]|\d+\s+\d+\s+R)")
 _TOKEN = re.compile(rb"\s+|%[^\r\n]*|<([\da-fA-F\s]*)>|[^\s()\[\]<>%]+|.", re.DOTALL)
-_MAX_FALLBACK_BYTES = 64 * 1024 * 1024
+_MAX_FALLBACK_BYTES = 8 * 1024 * 1024
 _MAX_TEXT_STREAM = 16 * 1024 * 1024
+
+
+def _is_pdf_word_byte(byte: int) -> bool:
+    return (
+        48 <= byte <= 57
+        or 65 <= byte <= 90
+        or 97 <= byte <= 122
+        or byte == 95
+    )
+
+
+def _iter_pdf_objects(data: bytes):
+    """Scan indirect PDF objects in linear time using a forward-only cursor."""
+    pos = 0
+    length = len(data)
+    while pos < length:
+        match = _OBJECT_START.search(data, pos)
+        if match is None:
+            break
+        body_start = match.end()
+        search_from = body_start
+        end_idx = -1
+        while True:
+            candidate = data.find(b"endobj", search_from)
+            if candidate < 0:
+                break
+            before_ok = candidate == 0 or not _is_pdf_word_byte(data[candidate - 1])
+            after_pos = candidate + 6
+            after_ok = after_pos >= length or not _is_pdf_word_byte(data[after_pos])
+            if before_ok and after_ok:
+                end_idx = candidate
+                break
+            search_from = candidate + 6
+        if end_idx < 0:
+            break
+        yield match.group(1), match.group(2), data[body_start:end_idx]
+        pos = end_idx + 6
 
 #: Page text of the PDFs read last. A reader checks one quote after another
 #: against the same paper, and extracting its pages takes seconds each time.
@@ -155,7 +192,7 @@ def _stream_pages(path: Path) -> list[str]:
         raise ValueError("PDF is invalid or exceeds the fallback size limit")
     if re.search(rb"/Encrypt\b", data):
         raise ValueError("Encrypted PDF requires an external PDF reader")
-    objects = {(m[1], m[2]): m[3] for m in _OBJECT.finditer(data)}
+    objects = {(obj_num, gen_num): body for obj_num, gen_num, body in _iter_pdf_objects(data)}
     try:
         catalog = next(
             obj for obj in objects.values() if re.search(rb"/Type\s*/Catalog\b", obj)

@@ -225,7 +225,7 @@ def is_secret_path(path: str) -> bool:
     segments = _path_segments(path)
     if not segments:
         return False
-    if any(fnmatch.fnmatchcase(segments[-1], pattern) for pattern in _SECRET_BASENAMES):
+    if _SECRET_BASENAME.match(segments[-1]):
         return True
     return _has_secret_directory(segments)
 
@@ -348,6 +348,105 @@ def _traverses_secret_symlink_path(workspace: Path, path: Path) -> bool:
     return False
 
 
+def _instance_secret_entries_for_workspace(
+    workspace: Path, *, extra_data_dir: Path | None = None
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Resolved instance credential entries strictly inside ``workspace``.
+
+    Shares the canonical denial list from ``openai4s.security.sandbox`` so the
+    host file tools and the kernel OS sandbox cannot drift. Returns an empty
+    tuple for ordinary project workspaces that do not contain an instance data
+    directory, keeping the common path free of extra filesystem lookups.
+    """
+    from openai4s.security.sandbox import (
+        _instance_data_dirs,
+        _instance_secret_entries,
+    )
+
+    try:
+        resolved_ws = workspace.resolve()
+    except (OSError, RuntimeError):
+        resolved_ws = workspace
+    ws_segments = _path_segments(str(resolved_ws))
+    if not ws_segments:
+        return ()
+
+    candidate_roots: list[Path] = list(_instance_data_dirs())
+    if extra_data_dir is not None:
+        try:
+            resolved_extra = extra_data_dir.expanduser().resolve()
+        except (OSError, RuntimeError):
+            resolved_extra = extra_data_dir.expanduser()
+        if resolved_extra != resolved_ws:
+            candidate_roots.append(resolved_extra)
+
+    seen_roots: set[str] = set()
+    entries: list[tuple[str, tuple[str, ...]]] = []
+    seen_entries: set[tuple[str, tuple[str, ...]]] = set()
+
+    def _add(kind: str, path_text: str) -> None:
+        segs = _path_segments(path_text)
+        if (
+            len(segs) > len(ws_segments)
+            and segs[: len(ws_segments)] == ws_segments
+        ):
+            item = (kind, segs)
+            if item not in seen_entries:
+                seen_entries.add(item)
+                entries.append(item)
+
+    for root in candidate_roots:
+        for spelling in (root, root.resolve() if root.exists() else root):
+            key = str(spelling)
+            if key in seen_roots:
+                continue
+            seen_roots.add(key)
+            root_segs = _path_segments(key)
+            if not (
+                len(root_segs) > len(ws_segments)
+                and root_segs[: len(ws_segments)] == ws_segments
+            ):
+                continue
+            raw_entries = list(_instance_secret_entries(spelling))
+            raw_entries.append(("literal", str(spelling / ".env")))
+            for name in _INSTANCE_SECRET_DIRS:
+                raw_entries.append(("subpath", str(spelling / name)))
+            for kind, raw_path in raw_entries:
+                _add(kind, raw_path)
+                try:
+                    resolved = str(Path(raw_path).resolve())
+                except (OSError, RuntimeError):
+                    resolved = raw_path
+                if resolved != raw_path:
+                    _add(kind, resolved)
+    return tuple(entries)
+
+
+def _segments_match_instance_secret(
+    segments: tuple[str, ...],
+    entries: tuple[tuple[str, tuple[str, ...]], ...],
+) -> bool:
+    """Whether normalized absolute ``segments`` match an instance secret rule."""
+    if not entries or not segments:
+        return False
+    for kind, entry_segs in entries:
+        n = len(entry_segs)
+        if kind == "literal":
+            if segments == entry_segs:
+                return True
+        elif kind == "subpath":
+            if len(segments) >= n and segments[:n] == entry_segs:
+                return True
+        elif kind == "prefix":
+            if (
+                len(segments) >= n
+                and segments[: n - 1] == entry_segs[:-1]
+                and segments[n - 1].startswith(entry_segs[-1])
+            ):
+                return True
+    return False
+
+
 class _SecretAliasSnapshot:
     """One bounded tool-call inventory of credential-bearing aliases.
 
@@ -367,10 +466,18 @@ class _SecretAliasSnapshot:
     """
 
     def __init__(
-        self, workspace: Path, *, include_unattended_basenames: bool = False
+        self,
+        workspace: Path,
+        *,
+        include_unattended_basenames: bool = False,
+        extra_data_dir: Path | None = None,
     ) -> None:
         self.workspace = workspace
         self._include_unattended_basenames = include_unattended_basenames
+        self._workspace_segments = _path_segments(str(workspace))
+        self._instance_entries = _instance_secret_entries_for_workspace(
+            workspace, extra_data_dir=extra_data_dir
+        )
         self._deadline = time.monotonic() + MAX_SCAN_SECONDS
         self._remaining_entries = MAX_SCAN_ENTRIES
         self._prepared = False
@@ -383,14 +490,41 @@ class _SecretAliasSnapshot:
             tuple[Path, tuple[str, ...], tuple[int, int] | None], ...
         ] = ()
 
+    def is_instance_secret(self, target: Path) -> bool:
+        """Whether resolved ``target`` hits an instance credential entry."""
+        if not self._instance_entries:
+            return False
+        return _segments_match_instance_secret(
+            _path_segments(str(target)), self._instance_entries
+        )
+
+    def is_instance_secret_relative(self, relative: str) -> bool:
+        """Whether workspace-relative ``relative`` hits an instance secret."""
+        if not self._instance_entries:
+            return False
+        rel_segs = _path_segments(relative)
+        if not rel_segs:
+            return False
+        return _segments_match_instance_secret(
+            self._workspace_segments + rel_segs, self._instance_entries
+        )
+
     def _check_time(self) -> None:
+        if self._prepared:
+            return
         if time.monotonic() > self._deadline:
-            raise _UnsafeAliasInspection("secret alias inspection timed out")
+            raise _UnsafeAliasInspection(
+                f"secret alias inspection timed out after {MAX_SCAN_SECONDS}s "
+                "(narrow the workspace directory if it is very large)"
+            )
 
     def _consume_entry(self) -> None:
         self._check_time()
         if self._remaining_entries <= 0:
-            raise _UnsafeAliasInspection("secret alias inspection exceeded its budget")
+            raise _UnsafeAliasInspection(
+                f"secret alias inspection exceeded its {MAX_SCAN_ENTRIES:,}-entry "
+                "budget (narrow the workspace directory to a smaller project folder)"
+            )
         self._remaining_entries -= 1
 
     def _signature(
@@ -827,10 +961,28 @@ class _SecretAliasSnapshot:
         resolved_exact: set[Path] = set(descendant_exact)
         exact_identities: set[tuple[int, int]] = set(descendant_identities)
         for path in exact_candidates:
-            resolved_exact.add(self._resolve_inside_candidate(path, kind="file"))
-            identity = self._identity(path, missing_ok=True)
-            if identity is not None:
-                exact_identities.add(identity)
+            self._check_time()
+            try:
+                resolved = path.resolve()
+            except (OSError, RuntimeError):
+                # A self-looping or broken exact-file alias (e.g. `.env -> .env`)
+                # cannot resolve to an in-workspace regular file; direct access
+                # is still refused by the escape/loop/basename checks.
+                continue
+            try:
+                resolved.relative_to(self.workspace)
+            except ValueError:
+                # An exact-file alias pointing outside the workspace (e.g. a
+                # `.env` or `*.pem` symlink to `/etc/...`) cannot alias an
+                # in-workspace file; access through it is refused by the
+                # workspace escape check. Ignore it so unrelated reads work.
+                continue
+            resolved_exact.add(resolved)
+            try:
+                identity = path.stat()
+            except OSError:
+                continue
+            exact_identities.add((int(identity.st_dev), int(identity.st_ino)))
         self._secret_exact = frozenset(resolved_exact)
         self._secret_exact_identities = frozenset(exact_identities)
         self._sequence_parents = tuple(
@@ -851,6 +1003,8 @@ class _SecretAliasSnapshot:
         case-insensitive ``.ssh -> vault`` alias names the same canonical tree.
         """
 
+        if self.is_instance_secret(target):
+            return True
         try:
             target.relative_to(self.workspace)
         except ValueError:
@@ -1022,7 +1176,9 @@ class SecureWorkspaceDirectory:
         if not name or name in (".", "..") or os.sep in name:
             raise UnsafeWorkspaceCandidate("invalid workspace directory entry")
         relative = str(Path(self.relative) / name) if self.relative != "." else name
-        if self._predicate(relative):
+        if self._predicate(relative) or self._aliases.is_instance_secret_relative(
+            relative
+        ):
             raise UnsafeWorkspaceCandidate(
                 "access to secret files (.env / keys / credential directories) "
                 f"is blocked: {relative}"
@@ -1507,14 +1663,19 @@ class _PinnedReadOpener:
         parent_parts = parts[:-1]
         leaf = parts[-1]
         lexical = os.path.join(*parts)
-        if is_secret_path(lexical):
+        if is_secret_path(lexical) or self._aliases.is_instance_secret_relative(
+            lexical
+        ):
             raise UnsafeWorkspaceCandidate(
                 "access to secret files (.env / keys / credential directories) "
                 f"is blocked: {relative}"
             )
         dir_fd, parent_rel = self._pin_parent(parent_parts)
         resolved_inside = os.path.join(parent_rel, leaf) if parent_rel else leaf
-        if resolved_inside != lexical and is_secret_path(resolved_inside):
+        if resolved_inside != lexical and (
+            is_secret_path(resolved_inside)
+            or self._aliases.is_instance_secret_relative(resolved_inside)
+        ):
             raise UnsafeWorkspaceCandidate(
                 "access to secret files (.env / keys / credential directories) "
                 f"is blocked: {relative}"
@@ -1573,8 +1734,7 @@ class WorkspaceFileService:
         self._data_dir = data_dir
         self._frame_id = frame_id
         self._workspace = workspace
-        self._resolved_key: tuple[str | None, str | None] | None = None
-        self._resolved_path: Path | None = None
+        self._resolved_cache: tuple[tuple[str | None, str | None], Path] | None = None
 
     def workspace(self) -> Path:
         """Return the resolved workspace, creating it on first use.
@@ -1595,17 +1755,16 @@ class WorkspaceFileService:
             str(explicit) if explicit is not None else None,
             self._frame_id(),
         )
-        cached = self._resolved_path
-        if cached is not None and self._resolved_key == key:
-            return cached
+        cached = self._resolved_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
         workspace = (
             Path(explicit)
             if explicit is not None
             else self._data_dir / "agent-workspaces" / (key[1] or "default")
         ).resolve()
         workspace.mkdir(parents=True, exist_ok=True)
-        self._resolved_key = key
-        self._resolved_path = workspace
+        self._resolved_cache = (key, workspace)
         return workspace
 
     def relative(self, path: Path) -> str | None:
@@ -1673,6 +1832,7 @@ class WorkspaceFileService:
             traverses_secret
             or predicate(lexical)
             or predicate(str(inside))
+            or aliases.is_instance_secret_relative(lexical)
             or aliases.contains(target)
         ):
             raise UnsafeWorkspaceCandidate(
@@ -1785,6 +1945,15 @@ class WorkspaceFileService:
             predicate=predicate,
         )
 
+    def _new_alias_snapshot(
+        self, workspace: Path, *, include_unattended_basenames: bool = False
+    ) -> _SecretAliasSnapshot:
+        return _SecretAliasSnapshot(
+            workspace,
+            include_unattended_basenames=include_unattended_basenames,
+            extra_data_dir=self._data_dir,
+        )
+
     def secure_parent(
         self, relative: str | Path, *, create_parents: bool = False
     ) -> SecureWorkspaceParent:
@@ -1793,25 +1962,33 @@ class WorkspaceFileService:
         workspace = self.workspace()
         return self._secure_parent(
             relative,
-            aliases=_SecretAliasSnapshot(workspace),
+            aliases=self._new_alias_snapshot(workspace),
             predicate=is_secret_path,
             create_parents=create_parents,
         )
 
+    def secret_alias_snapshot(self) -> _SecretAliasSnapshot:
+        """Create one operation-scoped alias snapshot for multi-step tools."""
+        return self._new_alias_snapshot(self.workspace())
+
     def verified_read_opener(
         self,
+        *,
+        aliases: _SecretAliasSnapshot | None = None,
     ) -> Callable[[str | Path], VerifiedWorkspaceFile]:
         """Build an operation-scoped secure opener for one or many reads."""
 
         workspace = self.workspace()
-        aliases = _SecretAliasSnapshot(workspace)
+        snapshot = (
+            aliases if aliases is not None else self._new_alias_snapshot(workspace)
+        )
         if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"):
-            return _PinnedReadOpener(self, workspace, aliases)
+            return _PinnedReadOpener(self, workspace, snapshot)
 
         def open_file(relative: str | Path) -> VerifiedWorkspaceFile:
             with self._secure_parent(
                 relative,
-                aliases=aliases,
+                aliases=snapshot,
                 predicate=is_secret_path,
                 create_parents=False,
             ) as parent:
@@ -1828,7 +2005,7 @@ class WorkspaceFileService:
         """Pin a directory inside the workspace for no-follow enumeration."""
 
         workspace = self.workspace()
-        aliases = _SecretAliasSnapshot(workspace)
+        aliases = self._new_alias_snapshot(workspace)
         parts = self._validated_parts(
             relative,
             aliases=aliases,
@@ -1859,7 +2036,7 @@ class WorkspaceFileService:
         """
 
         workspace = self.workspace()
-        aliases = _SecretAliasSnapshot(
+        aliases = self._new_alias_snapshot(
             workspace,
             include_unattended_basenames=include_unattended_basenames,
         )
@@ -1906,7 +2083,13 @@ class WorkspaceFileService:
 
         return self._resolved_path_checker(include_unattended_basenames=True)
 
-    def resolve(self, relative: str, *, must_exist: bool = False) -> Path:
+    def resolve(
+        self,
+        relative: str,
+        *,
+        must_exist: bool = False,
+        aliases: _SecretAliasSnapshot | None = None,
+    ) -> Path:
         """Resolve a path and reject parent, absolute, and symlink escapes."""
         workspace = self.workspace()
         path = Path(relative)
@@ -1930,10 +2113,13 @@ class WorkspaceFileService:
         # `resolve` remains a compatibility/path-enumeration primitive. Concrete
         # file I/O uses the secure descriptor helpers above, so this static
         # classification is not its only defence against concurrent mutation.
+        snapshot = (
+            aliases if aliases is not None else self._new_alias_snapshot(workspace)
+        )
         if (
             traverses_secret
             or is_secret_path(str(inside))
-            or _SecretAliasSnapshot(workspace).contains(target)
+            or snapshot.contains(target)
         ):
             raise ValueError(
                 "access to secret files (.env / keys / credential directories) "

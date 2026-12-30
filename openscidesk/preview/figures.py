@@ -222,13 +222,60 @@ def _renderable_svg(root):
     return expanded(root, 0) <= 2_000_000
 
 
+def _iter_font_face_blocks(text: str):
+    """Yield CSS ``@font-face { ... }`` bodies in linear time."""
+    low = text.lower()
+    marker = "@font-face"
+    pos = 0
+    length = len(low)
+    while pos < length:
+        idx = low.find(marker, pos)
+        if idx < 0:
+            break
+        cursor = idx + len(marker)
+        while cursor < length and low[cursor].isspace():
+            cursor += 1
+        if cursor >= length or low[cursor] != "{":
+            pos = idx + len(marker)
+            continue
+        end = low.find("}", cursor + 1)
+        if end < 0:
+            break
+        body = text[cursor + 1 : end]
+        if body:
+            yield body
+        pos = end + 1
+
+
+def _iter_css_urls(text: str):
+    """Yield CSS ``url(...)`` argument substrings in linear time."""
+    low = text.lower()
+    pos = 0
+    length = len(low)
+    while pos < length:
+        idx = low.find("url", pos)
+        if idx < 0:
+            break
+        cursor = idx + 3
+        while cursor < length and low[cursor].isspace():
+            cursor += 1
+        if cursor >= length or low[cursor] != "(":
+            pos = idx + 3
+            continue
+        end = low.find(")", cursor + 1)
+        if end < 0:
+            break
+        yield text[cursor + 1 : end]
+        pos = end + 1
+
+
 def _svg(data):
     if len(data) > 2 * 1024 * 1024:
         raise ValueError("SVG exceeds preview byte limit")
     text = data.decode("utf-8-sig")
     # Scientific plotting programs commonly include a public SVG DTD. Discard
     # simple declarations entirely and reject internal subsets/entity definitions.
-    text = re.sub(r"<!DOCTYPE\s+svg\s+[^<>\[\]]*>", "", text, flags=re.I)
+    text = re.sub(r"<!DOCTYPE\s+svg\b[^<>\[\]]*>", "", text, flags=re.I)
     if re.search(r"<!\s*(DOCTYPE|ENTITY)\b", text, re.I):
         raise ValueError("SVG document declarations are unsupported")
     try:
@@ -258,8 +305,8 @@ def _svg(data):
         if tag == "image":
             images += 1
         if tag == "style":
-            for face in re.findall(r"@font-face\s*\{([^}]+)\}", node.text or "", re.I):
-                urls = re.findall(r"url\s*\(([^)]*)\)", face, re.I)
+            for face in _iter_font_face_blocks(node.text or ""):
+                urls = list(_iter_css_urls(face))
                 embedded_faces += any(
                     u.strip(" \"'").lower().startswith("data:") for u in urls
                 )

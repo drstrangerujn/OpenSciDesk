@@ -58,11 +58,13 @@ def test_the_same_profile_can_be_given_a_new_key_again_and_again(service):
     assert _keys(service) == ["", "first"]
 
 
-def test_a_single_profile_still_replaces_its_key_in_place(service):
+def test_a_single_profile_rotates_key_to_new_ref_and_forgets_old(service):
     (only,) = _batch(service, "m1")
     before = service.store.list_model_profiles()[0]["api_key"]
     service.edit(only, {"api_key": "second"})
-    assert service.store.list_model_profiles()[0]["api_key"] == before
+    after = service.store.list_model_profiles()[0]["api_key"]
+    assert after != before
+    assert service.store.secrets.get(before) in (None, "")
     assert _keys(service) == ["second"]
 
 

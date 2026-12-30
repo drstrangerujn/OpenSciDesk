@@ -4,7 +4,37 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any, Callable
+
+
+@contextmanager
+def _write_transaction(
+    connection: sqlite3.Connection, *, immediate: bool = False
+) -> Iterator[None]:
+    """Run a write with rollback on ``BaseException`` (savepoint-safe when nested)."""
+    if connection.in_transaction:
+        savepoint = f"_osd_sp_{uuid.uuid4().hex[:8]}"
+        connection.execute(f"SAVEPOINT {savepoint}")
+        try:
+            yield
+        except BaseException:
+            connection.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+            connection.execute(f"RELEASE SAVEPOINT {savepoint}")
+            raise
+        connection.execute(f"RELEASE SAVEPOINT {savepoint}")
+        return
+    if immediate:
+        connection.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        connection.commit()
+    except BaseException:
+        if connection.in_transaction:
+            connection.rollback()
+        raise
 
 
 class SettingsRepository:
@@ -43,12 +73,11 @@ class SettingsRepository:
     def delete_if_value(self, key: str, expected_value: str) -> bool:
         """Delete one exact setting generation without an ABA race."""
 
-        with self._lock:
+        with self._lock, _write_transaction(self._connection):
             cursor = self._connection.execute(
                 "DELETE FROM settings WHERE key=? AND value=?",
                 (key, expected_value),
             )
-            self._connection.commit()
             return cursor.rowcount == 1
 
     def list_model_profiles(self) -> list[dict]:
@@ -65,9 +94,27 @@ class SettingsRepository:
         self.set("model_profiles", json.dumps(profiles))
 
     def mutate_model_profiles(self, mutate: Callable[[list[dict]], Any]) -> Any:
-        """Atomically read, mutate, and write profiles under Store's RLock."""
-        with self._lock:
-            profiles = self.list_model_profiles()
+        """Atomically read, mutate, and write profiles under Store's RLock.
+
+        Fail closed if the stored ``model_profiles`` JSON is corrupt or not a
+        list so a subsequent mutation cannot silently wipe saved profiles.
+        """
+        with self._lock, _write_transaction(self._connection, immediate=True):
+            raw = self.get("model_profiles")
+            if not raw:
+                profiles: list[dict] = []
+            else:
+                try:
+                    value = json.loads(raw)
+                except (ValueError, TypeError) as error:
+                    raise ValueError(
+                        "model_profiles setting contains invalid JSON"
+                    ) from error
+                if not isinstance(value, list):
+                    raise ValueError(
+                        "model_profiles setting must be a JSON list"
+                    )
+                profiles = value
             result = mutate(profiles)
             self.set_model_profiles(profiles)
             return result
@@ -92,9 +139,8 @@ class SettingsRepository:
         return {row["key"][len(prefix) :]: row["value"] for row in rows}
 
     def _execute(self, sql: str, params: tuple = ()) -> None:
-        with self._lock:
+        with self._lock, _write_transaction(self._connection):
             self._connection.execute(sql, params)
-            self._connection.commit()
 
 
 __all__ = ["SettingsRepository"]

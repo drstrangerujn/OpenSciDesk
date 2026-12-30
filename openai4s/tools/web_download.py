@@ -55,12 +55,16 @@ class WebDownloadTool(Tool):
             },
             "max_bytes": {
                 "type": "integer",
+                "minimum": 1,
+                "maximum": 1073741824,
                 "description": (
                     f"Refuse a body larger than this (default {DEFAULT_MAX_BYTES})."
                 ),
             },
             "timeout": {
                 "type": "number",
+                "minimum": 1,
+                "maximum": 300,
                 "description": "Seconds to wait before giving up (default 60).",
             },
             "user_agent": {
@@ -108,9 +112,24 @@ class WebDownloadTool(Tool):
 
         return url_domain(arguments.get("url"))
 
+    def resource_keys(self, arguments: Any) -> tuple[str, ...]:
+        from openai4s.tools.taxonomy import resource_key, workspace_target
+        from openai4s.tools.web_fetch import url_domain
+
+        spec = arguments if isinstance(arguments, dict) else {}
+        return (
+            resource_key("network", url_domain(spec.get("url"))),
+            resource_key("workspace", workspace_target(spec.get("path"))),
+        )
+
     def execute(self, workspace: WorkspaceToolContext, arguments: dict) -> dict:
         from openai4s import egress, webtools
         from openai4s.host.download import download_into_workspace
+        from openai4s.tools.web_fetch import canonical_url
+
+        canonical = canonical_url(arguments.get("url"))
+        if not canonical:
+            return {"error": "web_download: invalid or empty URL"}
 
         # The owning execution's Stop, when the context carries one; the
         # WorkspaceFileService compatibility path does not.
@@ -118,7 +137,7 @@ class WebDownloadTool(Tool):
         try:
             return download_into_workspace(
                 workspace,
-                str(arguments.get("url") or ""),
+                canonical,
                 arguments.get("path", ""),
                 timeout=float(arguments.get("timeout") or 60),
                 max_bytes=int(arguments.get("max_bytes") or DEFAULT_MAX_BYTES),

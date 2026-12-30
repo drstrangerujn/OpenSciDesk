@@ -570,53 +570,42 @@ def _bwrap(monkeypatch, tmp_path, *, fake_proc=True):
 
 
 def test_the_daemon_environ_is_masked_on_linux(tmp_path, monkeypatch):
-    """The part of the PID-namespace gap that carries the credentials.
-
-    The sandbox keeps the host PID namespace on purpose so the manager can
-    validate bubblewrap's direct worker child before interrupting it. `/proc`
-    therefore still shows the daemon, and the daemon's environment is where
-    the API keys are, since the child's own environment is allowlisted clean.
+    """Single-user Linux bubblewrap isolates the PID namespace (`--unshare-pid`),
+    so host `/proc/<daemon>/environ`, `/proc/<daemon>/task/<tid>/environ`, and
+    `/proc/<daemon>/cmdline` are all completely absent inside the sandbox.
+    (Masking only `/proc/<pid>/environ` in a shared PID namespace was bypassed
+    via `/proc/<pid>/task/<tid>/environ`.)
     """
     argv = _bwrap(monkeypatch, tmp_path)
-    environ = f"/proc/{os.getpid()}/environ"
-    assert environ in argv, "the daemon's environment is readable from a cell"
-    assert argv[argv.index(environ) - 1] == "/dev/null"
-    assert argv[argv.index(environ) - 2] == "--ro-bind"
+    assert "--unshare-pid" in argv, "the daemon's /proc/task/environ is reachable"
 
 
 def test_the_mask_comes_after_the_proc_mount(tmp_path, monkeypatch):
-    """Order is the whole thing. `--proc /proc` mounts a fresh procfs, so a
-    bind placed before it is replaced and the mask silently does nothing."""
+    """Order is the whole thing. `--unshare-pid` must precede `--proc /proc`
+    so the mounted procfs reflects the private PID namespace."""
     argv = _bwrap(monkeypatch, tmp_path)
-    environ = f"/proc/{os.getpid()}/environ"
-    assert argv.index("--proc") < argv.index(environ)
+    assert argv.index("--unshare-pid") < argv.index("--proc")
 
 
 def test_the_mask_is_before_the_command_separator(tmp_path, monkeypatch):
     """Everything after `--` is the command, not bwrap's own arguments."""
     argv = _bwrap(monkeypatch, tmp_path)
-    environ = f"/proc/{os.getpid()}/environ"
-    assert argv.index(environ) < argv.index("--")
+    assert argv.index("--unshare-pid") < argv.index("--")
 
 
 def test_nothing_is_emitted_where_there_is_no_proc(tmp_path, monkeypatch):
-    """A bind to a path that does not exist makes bwrap refuse to start, which
-    would take the kernel down on any platform without /proc."""
+    """With `--unshare-pid`, no host `/proc/<pid>/environ` bind is emitted at
+    all, avoiding broken binds where `/proc` is absent."""
     argv = _bwrap(monkeypatch, tmp_path, fake_proc=False)
-    if not Path("/proc").exists():
-        assert not any("/environ" in str(arg) for arg in argv)
+    assert not any("/environ" in str(arg) for arg in argv)
 
 
 def test_the_pid_namespace_stays_shared_on_purpose(tmp_path, monkeypatch):
-    """Recorded as a decision rather than left implicit. `--unshare-pid` makes
-    bwrap interpose an additional init/reaper; the current interrupt resolver
-    instead validates the direct child in the shared procfs. Closing the rest
-    of this gap therefore needs an explicit child-pid channel. What is left
-    open is that a cell can see other processes exist; what is closed is the
-    one file that carries credentials.
-    """
+    """All Linux bubblewrap sandboxes now isolate PID, IPC, and UTS namespaces
+    uniformly (using `--info-fd` + `adopt_process()` for safe SIGINT delivery),
+    closing the `/proc/<daemon>/task/<tid>/environ` bypass."""
     argv = _bwrap(monkeypatch, tmp_path)
-    assert "--unshare-pid" not in argv
+    assert "--unshare-pid" in argv
     assert "--unshare-ipc" in argv and "--unshare-uts" in argv
 
 

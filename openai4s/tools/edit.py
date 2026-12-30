@@ -17,6 +17,32 @@ from openai4s.tools.contexts import WorkspaceToolContext
 _CHUNK_CHARS = 256 * 1024
 
 
+def _detect_crlf(handle: Any) -> bool:
+    """Best-effort check whether a seekable binary handle uses CRLF endings."""
+    try:
+        if not handle.seekable():
+            return False
+        pos = handle.tell()
+        sample = handle.read(65_536)
+        handle.seek(pos)
+    except (AttributeError, OSError):
+        return False
+    if not isinstance(sample, (bytes, bytearray)):
+        return False
+    crlf = sample.count(b"\r\n")
+    lf = sample.count(b"\n") - crlf
+    return crlf > 0 and crlf >= lf
+
+
+def _metadata_signature(meta: Any) -> tuple[int, int, int, int]:
+    return (
+        int(meta.st_ino),
+        int(meta.st_size),
+        int(meta.st_mtime_ns),
+        int(meta.st_ctime_ns),
+    )
+
+
 class EditFileTool(Tool):
     """Replace one exact string, or every match when explicitly requested."""
 
@@ -77,12 +103,16 @@ class EditFileTool(Tool):
         parent = workspace.secure_parent(relative)
         with parent:
             opened = parent.open_verified_read()
+            expected_sig = _metadata_signature(opened.metadata)
+            is_crlf = _detect_crlf(opened.handle)
             try:
                 descriptor, staged = parent.create_staged(suffix=".edit")
             except BaseException:
                 opened.close()
                 raise
             descriptor_open = True
+            effective_old = old
+            effective_new = new
             try:
                 with opened:
                     # Both text wrappers consume descriptors already acquired
@@ -102,7 +132,18 @@ class EditFileTool(Tool):
                             opened.handle, encoding="utf-8", newline=""
                         ) as source,
                     ):
-                        matches = _stream_replace(source, sink, old, new, replace_all)
+                        # If the file uses CRLF endings and a single-line match
+                        # carries a multi-line LF replacement, align replacement
+                        # endings so we don't produce mixed CRLF/LF files.
+                        if (
+                            is_crlf
+                            and "\n" in effective_new
+                            and "\r\n" not in effective_new
+                        ):
+                            effective_new = effective_new.replace("\n", "\r\n")
+                        matches = _stream_replace(
+                            source, sink, effective_old, effective_new, replace_all
+                        )
                         os.fchmod(sink.fileno(), stat.S_IMODE(opened.metadata.st_mode))
             except UnicodeDecodeError:
                 if descriptor_open:
@@ -130,6 +171,67 @@ class EditFileTool(Tool):
                         pass
                 parent.discard(staged)
                 raise
+            # CRLF retry: if the file uses CRLF and reading stripped CRs to LF,
+            # retry once with LF translated to CRLF before reporting not found.
+            if (
+                matches == 0
+                and is_crlf
+                and "\n" in old
+                and "\r\n" not in old
+            ):
+                parent.discard(staged)
+                retry_old = old.replace("\n", "\r\n")
+                retry_new = (
+                    new.replace("\n", "\r\n")
+                    if ("\n" in new and "\r\n" not in new)
+                    else new
+                )
+                opened_retry = parent.open_verified_read()
+                expected_sig = _metadata_signature(opened_retry.metadata)
+                try:
+                    descriptor, staged = parent.create_staged(suffix=".edit")
+                except BaseException:
+                    opened_retry.close()
+                    raise
+                descriptor_open = True
+                try:
+                    with opened_retry:
+                        sink = os.fdopen(
+                            descriptor,
+                            "w",
+                            encoding="utf-8",
+                            newline="",
+                            closefd=True,
+                        )
+                        descriptor_open = False
+                        with (
+                            sink,
+                            io.TextIOWrapper(
+                                opened_retry.handle, encoding="utf-8", newline=""
+                            ) as source,
+                        ):
+                            matches = _stream_replace(
+                                source, sink, retry_old, retry_new, replace_all
+                            )
+                            os.fchmod(
+                                sink.fileno(), stat.S_IMODE(opened_retry.metadata.st_mode)
+                            )
+                except OSError as error:
+                    if descriptor_open:
+                        try:
+                            os.close(descriptor)
+                        except OSError:
+                            pass
+                    parent.discard(staged)
+                    return {"error": f"edit_file: {error}"}
+                except BaseException:
+                    if descriptor_open:
+                        try:
+                            os.close(descriptor)
+                        except OSError:
+                            pass
+                    parent.discard(staged)
+                    raise
             # Discarded before anything is swapped in: the uniqueness rule is
             # only a rule if a refused edit leaves the original untouched.
             if matches == 0:
@@ -143,6 +245,14 @@ class EditFileTool(Tool):
                         "pass replace_all=True or add more context"
                     )
                 }
+            current_meta = parent.target_metadata()
+            if (
+                current_meta is None
+                or not stat.S_ISREG(current_meta.st_mode)
+                or _metadata_signature(current_meta) != expected_sig
+            ):
+                parent.discard(staged)
+                return {"error": "edit_file: file changed during edit; retry"}
             try:
                 parent.publish(staged)
             except OSError as error:

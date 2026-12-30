@@ -8,6 +8,7 @@
  */
 
 import { LANG } from "../../i18n";
+import { showToast } from "../chrome/toast";
 import { _menu } from "../../stores/ui";
 import { ws as wsSignal } from "../../stores/stream";
 import { apiErrorText } from "./api";
@@ -24,6 +25,8 @@ export function errorPrefix(lang: string = LANG): string {
 }
 
 export function hint(text?: string | null, err?: boolean, spin?: boolean): void {
+  const shown = text ? (err ? errorPrefix() + text : text) : "";
+  if (shown && err && !spin) showToast(shown, true);
   const h = $("#composer-hint");
   if (!h) return;
   h.setAttribute("role", "status");
@@ -34,7 +37,6 @@ export function hint(text?: string | null, err?: boolean, spin?: boolean): void 
     h.appendChild(iconEl("loader", 13, "spin"));
     h.appendChild(document.createTextNode(" "));
   }
-  const shown = err ? errorPrefix() + text : text;
   const s = el("span", null, shown);
   if (err) s.style.color = "var(--danger)";
   h.appendChild(s);

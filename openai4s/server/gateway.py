@@ -321,24 +321,39 @@ def _load_share_assets() -> dict[str, bytes]:
     return assets
 
 
+_MAX_SHARE_EXPIRES_IN_S = 10 * 365 * 86400
+_BINDING_UNSET = object()
+
+
 def _share_expires_at(body: dict) -> tuple[bool, int | None]:
     """Map a share request body's ``expires_in`` (seconds) to an epoch-ms expiry.
 
     Returns ``(present, expires_at)``: ``present`` is True when the caller sent an
     ``expires_in`` key at all (so an update can distinguish "clear it" from
-    "leave it"); a value of 0/null/negative means no expiry.
+    "leave it"); a value of 0 or null means no expiry. Any other non-integer or
+    out-of-range value raises a 400 ``GatewayError``.
     """
 
     if "expires_in" not in body:
         return False, None
     raw = body.get("expires_in")
-    try:
-        seconds = int(raw) if raw is not None else 0
-    except (TypeError, ValueError):
+    if raw is None:
         return True, None
-    if seconds <= 0:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise GatewayError(
+            400,
+            "expires_in must be a non-negative integer number of seconds",
+            "invalid_expires_in",
+        )
+    if raw < 0 or raw > _MAX_SHARE_EXPIRES_IN_S:
+        raise GatewayError(
+            400,
+            f"expires_in must be between 0 and {_MAX_SHARE_EXPIRES_IN_S} seconds",
+            "invalid_expires_in",
+        )
+    if raw == 0:
         return True, None
-    return True, int(time.time() * 1000) + seconds * 1000
+    return True, int(time.time() * 1000) + raw * 1000
 
 
 _WATCHDOG_INTERRUPT_GRACE_S = 10.0
@@ -448,6 +463,7 @@ _PROXY_FORWARDING_HEADERS = (
     "CF-Connecting-IP",
     "True-Client-IP",
     "Forwarded",
+    "Via",
 )
 
 
@@ -495,7 +511,15 @@ def _allow_direct_local_auto_signin(
         return False
     if client_ip not in ("127.0.0.1", "::1"):
         return False
-    if any(headers.get(name) for name in _PROXY_FORWARDING_HEADERS):
+    lower_headers = (
+        {str(k).lower(): v for k, v in headers.items()}
+        if hasattr(headers, "items")
+        else {}
+    )
+    if any(
+        (headers.get(name) or lower_headers.get(name.lower()))
+        for name in _PROXY_FORWARDING_HEADERS
+    ):
         return False
     if not _is_loopback_host_header(str(headers.get("Host", "") or "")):
         return False
@@ -3514,104 +3538,109 @@ class SessionRunner:
                 metadata=dict(message.get("metadata") or {}),
             )
 
-    def _recover_pending_review_publications(self) -> int:
-        """Complete live file renames for any committed but interrupted v2 publish."""
+    def _replay_review_publish_journal(self, key: str, raw: str) -> bool:
+        """Replay one committed review-publish journal entry; True when fully synced."""
         from openai4s.server.artifacts import _PinnedUploadFile
 
+        payload = json.loads(raw)
+        if not isinstance(payload, Mapping):
+            self.store.delete_setting(key)
+            return True
+        root_id = str(payload.get("root_frame_id") or "")
+        workspace_raw = str(payload.get("workspace") or "")
+        entries = payload.get("entries") or ()
+        if root_id and self.store.get_frame(root_id) is None:
+            self.store.delete_setting(key)
+            return True
+        if not workspace_raw or not isinstance(entries, (list, tuple)):
+            return False
+        workspace = Path(workspace_raw).resolve()
+        if not workspace.is_dir():
+            return False
+        all_synced = True
+        for item in entries:
+            if not isinstance(item, Mapping):
+                all_synced = False
+                break
+            target = Path(str(item.get("target") or "")).resolve(strict=False)
+            snap = Path(str(item.get("snapshot_path") or "")).resolve(strict=False)
+            checksum = str(item.get("checksum") or "")
+            size_bytes = int(item.get("size_bytes") or 0)
+            if not target.is_relative_to(workspace) or target == workspace:
+                all_synced = False
+                break
+            art_id = item.get("artifact_id")
+            ver_id = item.get("version_id")
+            if art_id is not None and ver_id is not None:
+                art_row = self.store.get_artifact(str(art_id))
+                if (
+                    art_row is None
+                    or str(art_row.get("latest_version_id") or "") != str(ver_id)
+                ):
+                    # Another writer already moved or deleted this head; skip replay.
+                    continue
+            already = False
+            if target.is_file():
+                try:
+                    with self.artifacts._open_upload_parent(
+                        workspace, target, create=False
+                    ) as existing_parent:
+                        with _PinnedUploadFile.open_existing(
+                            existing_parent, target
+                        ) as existing_file:
+                            if (
+                                os.fstat(existing_file.fd).st_size == size_bytes
+                            ):
+                                existing_file.verified_bytes(
+                                    size_bytes=size_bytes,
+                                    checksum=checksum,
+                                )
+                                already = True
+                except (OSError, ValueError):
+                    already = False
+            if already:
+                continue
+            if not snap.is_file():
+                all_synced = False
+                break
+            data = snap.read_bytes()
+            if len(data) != size_bytes or hashlib.sha256(data).hexdigest() != checksum:
+                all_synced = False
+                break
+            with self.artifacts._open_upload_parent(
+                workspace, target, create=True
+            ) as parent:
+                part = target.with_name(
+                    f".{target.name}.recover.{uuid.uuid4().hex[:6]}"
+                )
+                rf = _PinnedUploadFile.create(parent, part)
+                try:
+                    rf.write(data)
+                    rf.verified_bytes(size_bytes=size_bytes, checksum=checksum)
+                    self.artifacts._fsync_directory(target.parent, parent)
+                    parent.replace(part, target)
+                    parent.assert_current()
+                    self.artifacts._fsync_directory(target.parent, parent)
+                except BaseException:
+                    try:
+                        parent.unlink(part, missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
+                finally:
+                    rf.close()
+        if all_synced:
+            self.store.delete_setting(key)
+        return all_synced
+
+    def _recover_pending_review_publications(self) -> int:
+        """Complete live file renames for any committed but interrupted v2 publish."""
         recovered = 0
         for key, raw in self.store.list_settings_with_prefix(
             "osd.review.publish_journal:"
         ):
             try:
-                payload = json.loads(raw)
-                if not isinstance(payload, Mapping):
-                    self.store.delete_setting(key)
-                    continue
-                root_id = str(payload.get("root_frame_id") or "")
-                workspace_raw = str(payload.get("workspace") or "")
-                entries = payload.get("entries") or ()
-                if root_id and self.store.get_frame(root_id) is None:
-                    self.store.delete_setting(key)
-                    continue
-                if not workspace_raw or not isinstance(entries, (list, tuple)):
-                    continue
-                workspace = Path(workspace_raw).resolve()
-                if not workspace.is_dir():
-                    continue
-                all_synced = True
-                for item in entries:
-                    if not isinstance(item, Mapping):
-                        all_synced = False
-                        break
-                    target = Path(str(item.get("target") or "")).resolve(strict=False)
-                    snap = Path(str(item.get("snapshot_path") or "")).resolve(strict=False)
-                    checksum = str(item.get("checksum") or "")
-                    size_bytes = int(item.get("size_bytes") or 0)
-                    if not target.is_relative_to(workspace) or target == workspace:
-                        all_synced = False
-                        break
-                    art_id = item.get("artifact_id")
-                    ver_id = item.get("version_id")
-                    if art_id is not None and ver_id is not None:
-                        art_row = self.store.get_artifact(str(art_id))
-                        if (
-                            art_row is None
-                            or str(art_row.get("latest_version_id") or "") != str(ver_id)
-                        ):
-                            # Another writer already moved or deleted this head; skip replay.
-                            continue
-                    already = False
-                    if target.is_file():
-                        try:
-                            with self.artifacts._open_upload_parent(
-                                workspace, target, create=False
-                            ) as existing_parent:
-                                with _PinnedUploadFile.open_existing(
-                                    existing_parent, target
-                                ) as existing_file:
-                                    if (
-                                        os.fstat(existing_file.fd).st_size == size_bytes
-                                    ):
-                                        existing_file.verified_bytes(
-                                            size_bytes=size_bytes,
-                                            checksum=checksum,
-                                        )
-                                        already = True
-                        except (OSError, ValueError):
-                            already = False
-                    if already:
-                        continue
-                    if not snap.is_file():
-                        all_synced = False
-                        break
-                    data = snap.read_bytes()
-                    if len(data) != size_bytes or hashlib.sha256(data).hexdigest() != checksum:
-                        all_synced = False
-                        break
-                    with self.artifacts._open_upload_parent(
-                        workspace, target, create=True
-                    ) as parent:
-                        part = target.with_name(
-                            f".{target.name}.recover.{uuid.uuid4().hex[:6]}"
-                        )
-                        rf = _PinnedUploadFile.create(parent, part)
-                        try:
-                            rf.write(data)
-                            rf.verified_bytes(size_bytes=size_bytes, checksum=checksum)
-                            self.artifacts._fsync_directory(target.parent, parent)
-                            parent.replace(part, target)
-                            parent.assert_current()
-                            self.artifacts._fsync_directory(target.parent, parent)
-                        except BaseException:
-                            try:
-                                parent.unlink(part, missing_ok=True)
-                            except OSError:
-                                pass
-                            raise
-                        finally:
-                            rf.close()
-                if all_synced:
-                    self.store.delete_setting(key)
+                if self._replay_review_publish_journal(key, raw):
                     recovered += 1
             except Exception as error:  # noqa: BLE001
                 record_diagnostic(error, surface="review:publish_recovery")
@@ -4052,6 +4081,7 @@ class SessionRunner:
                             )
                             db_committed = True
 
+                            publish_pending = False
                             try:
                                 for ctx_entry in staged_entries:
                                     ctx_entry["live_parent"].replace(
@@ -4067,8 +4097,23 @@ class SessionRunner:
                                 record_diagnostic(
                                     err, surface="review:publish_live_files"
                                 )
-                                raise
-                            self.store.delete_setting(journal_key)
+                                if isinstance(err, (KeyboardInterrupt, SystemExit)):
+                                    raise
+                                # DB commit already succeeded; replay the journal
+                                # immediately before reporting publish pending.
+                                try:
+                                    replayed = self._replay_review_publish_journal(
+                                        journal_key, json.dumps(journal_payload)
+                                    )
+                                except Exception as replay_err:  # noqa: BLE001
+                                    record_diagnostic(
+                                        replay_err,
+                                        surface="review:publish_live_files_retry",
+                                    )
+                                    replayed = False
+                                publish_pending = not replayed
+                            if not publish_pending:
+                                self.store.delete_setting(journal_key)
 
                             updated = [
                                 {
@@ -4087,6 +4132,8 @@ class SessionRunner:
                                 "text": summary,
                                 "artifacts": updated,
                             }
+                            if publish_pending:
+                                out["publish_pending"] = True
                             if isinstance(msg_row, Mapping) and msg_row.get("message_id"):
                                 out["v2_message_id"] = msg_row["message_id"]
                                 out["v2_body"] = v2_body
@@ -5127,6 +5174,16 @@ class SessionRunner:
             except (ExecutionCancelled, TimeoutError):
                 return False
 
+    def _active_execution_ticket(self, root_frame_id: str) -> Any | None:
+        core = getattr(self.executions, "_coordinator", None)
+        cond = getattr(core, "_condition", None)
+        sessions = getattr(core, "_sessions", None)
+        if cond is None or sessions is None:
+            return None
+        with cond:
+            sess = sessions.get(root_frame_id)
+            return sess.active if sess is not None else None
+
     def drop_session(
         self, root_frame_id: str, *, reason: str = "session_closed"
     ) -> bool:
@@ -5136,6 +5193,12 @@ class SessionRunner:
             st = self._sessions.get(root_frame_id)
         if st is None:
             return False
+        current_ticket = (
+            self.executions.current(root_frame_id)
+            if hasattr(self.executions, "current")
+            else None
+        )
+        active_ticket = self._active_execution_ticket(root_frame_id)
         with st.stop_lock:
             st.stop_finished.clear()
             st.stop_requested.set()
@@ -5159,9 +5222,34 @@ class SessionRunner:
                     )
                     st.kernels.stop("python", manual=False, reason=reason)
                     st.kernels.stop("r", manual=False, reason=reason)
+                # Branch activation may have swapped a candidate SessionState
+                # with a fresh cancel event and turn_lock while holding the
+                # same execution ticket; signal it and wait for exit before
+                # returning so deletion cannot race recovery writes.
+                with self._lock:
+                    live = self._sessions.get(root_frame_id)
+                if live is not None and live is not st:
+                    live.cancel.set()
+                    live.kernels.interrupt_preparing()
+                if (
+                    active_ticket is not None
+                    and active_ticket is not current_ticket
+                ):
+                    active_ticket.wait_finished(timeout=10.0)
+                with self._lock:
+                    live = self._sessions.get(root_frame_id)
+                if live is not None and live is not st:
+                    live.kernels.stop("python", manual=False, reason=reason)
+                    live.kernels.stop("r", manual=False, reason=reason)
             finally:
                 st.stop_requested.clear()
                 st.stop_finished.set()
+                # Drop the closed coordinator queue entry so a later failure
+                # (e.g. a refused or locked delete_frame) never leaves the
+                # session permanently wedged with CoordinatorClosed.
+                cleanup = getattr(self.executions, "cleanup_session", None)
+                if callable(cleanup):
+                    cleanup(root_frame_id, reason=reason)
         with self._lock:
             self._sessions.pop(root_frame_id, None)
         try:
@@ -5333,6 +5421,20 @@ class SessionRunner:
             archived = self.project_history_autosave.flush_project_settings(project_id)
             if archived.get("state") == "error":
                 raise _history_save_refusal(archived, "the project was retained")
+            # Pre-probe every session before any runtime is dropped so a late
+            # history refusal leaves all earlier sessions intact.
+            for root_frame_id in roots:
+                workspace, branch_id = self._project_history_placement(root_frame_id)
+                probe = self.project_history_autosave.flush_session(
+                    root_frame_id, workspace=workspace, branch_id=branch_id
+                )
+                if (
+                    probe.get("state") == "error"
+                    and probe.get("code") != "project_history_session_changed"
+                ):
+                    raise _history_save_refusal(
+                        probe, "the project and its sessions were retained"
+                    )
             result = self.deletions.delete_project(project_id)
             self.project_history_autosave.forget_project(project_id, roots)
             return result
@@ -6266,7 +6368,12 @@ class SessionRunner:
                         for manifest in plan.manifests
                     )
                     plan = dataclasses.replace(plan, manifests=rebound)
-                    runtime = self._recovery_runtime(candidate, emit)
+                    runtime = self._recovery_runtime(
+                        candidate,
+                        emit,
+                        parent_cancelled=lambda: old.cancel.is_set()
+                        or bool(getattr(execution, "cancelled", False)),
+                    )
                     with self.recovery.recovery_scope(candidate):
                         recovery_result = runtime.run(plan)
                 except Exception as error:  # noqa: BLE001 - branch remains selected
@@ -6460,7 +6567,9 @@ class SessionRunner:
             )
             return result
 
-    def _recovery_runtime(self, st: SessionState, emit) -> SessionRecoveryRuntime:
+    def _recovery_runtime(
+        self, st: SessionState, emit, *, parent_cancelled=None
+    ) -> SessionRecoveryRuntime:
         from openai4s.kernel import environments as envmod
 
         def python_runtime():
@@ -6499,7 +6608,11 @@ class SessionRunner:
                     self.executions.bind_lease(candidate, interrupt)
                 ),
                 unbind_candidate=self.executions.unbind_lease,
-                cancelled=st.cancel.is_set,
+                cancelled=(
+                    (lambda: st.cancel.is_set() or bool(parent_cancelled()))
+                    if parent_cancelled is not None
+                    else st.cancel.is_set
+                ),
                 event_sink=emit,
             ),
             read_isolation=self._kernel_read_isolation(st, include_skill_sidecars=True),
@@ -9287,6 +9400,20 @@ class SessionRunner:
             )
             return res
 
+        if lang == "r":
+            return {
+                "ok": False,
+                "installed": [],
+                "restarted": False,
+                "mode": "isolated",
+                "language": "r",
+                "error": (
+                    "isolated R package installation is not supported yet; "
+                    "use mode='hot' or manage the R environment with "
+                    "`openai4s env apply r`"
+                ),
+            }
+
         from openscidesk.conda_isolation import install_isolated
 
         current_env = self._persisted_env(root_frame_id) if root_frame_id else None
@@ -9530,6 +9657,15 @@ class SessionRunner:
             )
             if previous is None or previous.kernel is not lease.kernel:
                 bootstrap_r_generation(st.kernels, st.workspace, lease)
+                if (Path(st.workspace) / ".osd_rlibs").is_dir():
+                    try:
+                        lease.kernel.execute(
+                            "_p <- normalizePath('.osd_rlibs', mustWork=FALSE); "
+                            "if (dir.exists(_p)) .libPaths(unique(c(_p, .libPaths())))",
+                            origin="system",
+                        )
+                    except Exception as err:  # noqa: BLE001
+                        record_diagnostic(err, surface="kernel:r_overlay_bootstrap")
         except Exception as e:  # noqa: BLE001 — soft-fail into the observation
             return f"R kernel unavailable: {e}"
         st.r_env_name = lease.key
@@ -9937,8 +10073,22 @@ class SessionRunner:
         # A bad level is a 400 before a ticket exists; an unsupported one is a
         # 409 for this configuration, never a silently dropped field. With no
         # explicit level the session's stored one applies if it still fits.
-        job.effort = self._approved_effort(st, effort)
-        job.service_tier = self._approved_service_tier(st, service_tier)
+        # Validate both against this message's frozen binding before persisting
+        # either so a bad speed cannot mutate the stored effort.
+        submit_binding = (job.model_profile_id, job.model_profile_revision)
+        job.effort = self._approved_effort(
+            st, effort, persist=False, binding=submit_binding
+        )
+        job.service_tier = self._approved_service_tier(
+            st, service_tier, persist=False, binding=submit_binding
+        )
+        updates: dict[str, Any] = {}
+        if effort is not None and job.effort:
+            updates["effort"] = job.effort
+        if service_tier is not None and job.service_tier:
+            updates["service_tier"] = job.service_tier
+        if updates:
+            self.store.update_frame(root_frame_id, **updates)
         ticket = self._queue_execution(
             st,
             owner="agent",
@@ -10660,7 +10810,11 @@ class SessionRunner:
         if not frame:
             raise GatewayError(404, "session not found", "not_found")
         st = self._state(root_frame_id, frame.get("project_id") or "default")
-        cfg = self._llm_cfg(st, apply_user_key=False)
+        frame_binding = (
+            str(frame.get("model_profile_id") or ""),
+            int(frame.get("model_profile_revision") or 0),
+        )
+        cfg = self._llm_cfg(st, apply_user_key=False, binding=frame_binding)
         return {
             "frame": frame,
             "provider": str(getattr(cfg, "provider", "") or ""),
@@ -10740,10 +10894,16 @@ class SessionRunner:
         }
 
     def _approved_effort(
-        self, st: "SessionState", value: Any, *, persist: bool = True
+        self,
+        st: "SessionState",
+        value: Any,
+        *,
+        persist: bool = True,
+        binding: Any = _BINDING_UNSET,
+        use_stored_fallback: bool = True,
     ) -> str | None:
         """Validate an explicit level, else fall back to the session's stored one."""
-        cfg = self._llm_cfg(st, apply_user_key=False)
+        cfg = self._llm_cfg(st, apply_user_key=False, binding=binding)
         offered_effort, _ = self._effort_and_speed_capabilities(
             getattr(cfg, "provider", ""),
             getattr(cfg, "model", ""),
@@ -10765,6 +10925,8 @@ class SessionRunner:
             if persist:
                 self.store.update_frame(st.root_frame_id, effort=level)
             return level
+        if not use_stored_fallback:
+            return None
         frame = self.store.get_frame(st.root_frame_id) or {}
         try:
             stored = llm_effort.normalize_level(frame.get("effort"), allowed=allowed)
@@ -10773,14 +10935,20 @@ class SessionRunner:
         return stored if (supported and stored in allowed) else None
 
     def _approved_service_tier(
-        self, st: "SessionState", value: Any, *, persist: bool = True
+        self,
+        st: "SessionState",
+        value: Any,
+        *,
+        persist: bool = True,
+        binding: Any = _BINDING_UNSET,
+        use_stored_fallback: bool = True,
     ) -> str | None:
         """Validate an explicit speed, else fall back to the session's stored one."""
         try:
             speed = llm_effort.normalize_speed(value)
         except ValueError as error:
             raise GatewayError(400, str(error), "invalid_service_tier") from error
-        cfg = self._llm_cfg(st, apply_user_key=False)
+        cfg = self._llm_cfg(st, apply_user_key=False, binding=binding)
         _, offered_speed = self._effort_and_speed_capabilities(
             getattr(cfg, "provider", ""),
             getattr(cfg, "model", ""),
@@ -10797,6 +10965,8 @@ class SessionRunner:
             if persist:
                 self.store.update_frame(st.root_frame_id, service_tier=speed)
             return speed
+        if not use_stored_fallback:
+            return None
         frame = self.store.get_frame(st.root_frame_id) or {}
         try:
             stored = llm_effort.normalize_speed(frame.get("service_tier"))
@@ -10805,7 +10975,11 @@ class SessionRunner:
         return stored if supported else None
 
     def _llm_cfg(
-        self, st: "SessionState | None" = None, *, apply_user_key: bool = True
+        self,
+        st: "SessionState | None" = None,
+        *,
+        apply_user_key: bool = True,
+        binding: Any = _BINDING_UNSET,
     ):
         """Effective LLM config = base cfg + runtime overrides (Customize→Models)
         + the session's chosen model. Makes the model selector real.
@@ -10833,7 +11007,7 @@ class SessionRunner:
         # session pinned to A and continued after B was activated ran on B and
         # said it ran on A. That is the whole thing D2 exists to prevent, and it
         # was recorded rather than enforced.
-        config = self._pinned_llm_config(st)
+        config = self._pinned_llm_config(st, binding=binding)
         if config is None:
             config = resolve_llm_config(
                 self.cfg.llm,
@@ -10983,7 +11157,9 @@ class SessionRunner:
 
         return replace(cfg, api_key=secret)
 
-    def _pinned_llm_config(self, st: "SessionState | None"):
+    def _pinned_llm_config(
+        self, st: "SessionState | None", *, binding: Any = _BINDING_UNSET
+    ):
         """The configuration this session named, or None when it named none.
 
         `None` now means exactly one thing: there is no pin, so the active
@@ -11002,16 +11178,21 @@ class SessionRunner:
         if st is None or not getattr(st, "root_frame_id", ""):
             return None
         try:
-            frozen = getattr(st, "frozen_model_binding", None)
-            if frozen:
-                # What this turn was accepted under. Read before the frame on
-                # purpose: an item that has been sitting in the queue must not
-                # adopt a pin the user changed after it was admitted.
-                profile_id, revision = str(frozen[0] or ""), int(frozen[1] or 0)
+            if binding is not _BINDING_UNSET:
+                if not binding:
+                    return None
+                profile_id, revision = str(binding[0] or ""), int(binding[1] or 0)
             else:
-                frame = self.store.get_frame(st.root_frame_id) or {}
-                profile_id = str(frame.get("model_profile_id") or "")
-                revision = int(frame.get("model_profile_revision") or 0)
+                frozen = getattr(st, "frozen_model_binding", None)
+                if frozen:
+                    # What this turn was accepted under. Read before the frame on
+                    # purpose: an item that has been sitting in the queue must not
+                    # adopt a pin the user changed after it was admitted.
+                    profile_id, revision = str(frozen[0] or ""), int(frozen[1] or 0)
+                else:
+                    frame = self.store.get_frame(st.root_frame_id) or {}
+                    profile_id = str(frame.get("model_profile_id") or "")
+                    revision = int(frame.get("model_profile_revision") or 0)
             if not profile_id or revision <= 0:
                 return None
             profile = self._profile_service().resolve_profile(
@@ -11505,15 +11686,30 @@ class SessionRunner:
             st.resolved_completion = None
             round_visible: list[dict] = []
             st.active_action_ledger = action_ledger
-            try:
-                round_reason = self._loop(st, turn_emit, round_visible)
-            except Exception as exc:  # noqa: BLE001 - preserve prior candidate
-                record_diagnostic(exc, surface="review:converging_repair")
+            def restore_candidate() -> None:
                 st.dispatcher.last_output = saved_last_output
                 st.last_engine_completion = saved_engine_completion
                 st.last_model_prose = saved_last_prose
                 st.resolved_completion = saved_resolved
                 assistant_visible[:] = saved_visible
+                emit({"type": "text_reset", "frame_id": root_frame_id})
+                for block in saved_visible:
+                    text = str(block.get("text") or "")
+                    if text:
+                        emit(
+                            {
+                                "type": "text_chunk",
+                                "frame_id": root_frame_id,
+                                "block_type": "text",
+                                "chunk": text,
+                            }
+                        )
+
+            try:
+                round_reason = self._loop(st, turn_emit, round_visible)
+            except Exception as exc:  # noqa: BLE001 - preserve prior candidate
+                record_diagnostic(exc, surface="review:converging_repair")
+                restore_candidate()
                 close_prompt()
                 return {"ok": False, "stop_reason": "repair_error"}
             if round_reason != "submitted" or st.cancel.is_set():
@@ -11527,11 +11723,7 @@ class SessionRunner:
                 return {"ok": True, "stop_reason": "submitted"}
             # Repair round stopped without submitting (e.g. max_turns / no_progress):
             # restore prior valid candidate so we never lose work.
-            st.dispatcher.last_output = saved_last_output
-            st.last_engine_completion = saved_engine_completion
-            st.last_model_prose = saved_last_prose
-            st.resolved_completion = saved_resolved
-            assistant_visible[:] = saved_visible
+            restore_candidate()
             return {"ok": False, "stop_reason": round_reason or "repair_stopped"}
 
         return run_converging_turn_review(
@@ -12454,23 +12646,48 @@ class SessionRunner:
         if model:
             st.model = model
         # The turn's effort follows the same freeze discipline as the model
-        # pair: a queued item carries the level it was accepted under, while a
-        # direct caller (a plan resume, the CLI) falls back to the session's
-        # stored level only when its configuration still accepts it.
-        try:
-            st.effort = self._approved_effort(st, effort, persist=False)
-        except GatewayError:
-            if effort is not None:
-                raise
-            st.effort = None
-        try:
-            st.service_tier = self._approved_service_tier(
-                st, service_tier, persist=False
+        # pair: a queued item carries the exact level/speed it was accepted
+        # under (including ``None``), while a direct caller (a plan resume,
+        # the CLI) falls back to the session's stored level only when its
+        # configuration still accepts it.
+        if frozen_binding is not None:
+            st.effort = (
+                self._approved_effort(
+                    st,
+                    effort,
+                    persist=False,
+                    binding=st.frozen_model_binding,
+                    use_stored_fallback=False,
+                )
+                if effort is not None
+                else None
             )
-        except GatewayError:
-            if service_tier is not None:
-                raise
-            st.service_tier = None
+            st.service_tier = (
+                self._approved_service_tier(
+                    st,
+                    service_tier,
+                    persist=False,
+                    binding=st.frozen_model_binding,
+                    use_stored_fallback=False,
+                )
+                if service_tier is not None
+                else None
+            )
+        else:
+            try:
+                st.effort = self._approved_effort(st, effort, persist=False)
+            except GatewayError:
+                if effort is not None:
+                    raise
+                st.effort = None
+            try:
+                st.service_tier = self._approved_service_tier(
+                    st, service_tier, persist=False
+                )
+            except GatewayError:
+                if service_tier is not None:
+                    raise
+                st.service_tier = None
         st.plan = bool(plan)
         st.plan_captured = False
         # plan mode wins: a plan turn never executes, so explore is meaningless
@@ -15157,6 +15374,17 @@ class SessionRunner:
     def _plan_exec_seed(self, plan: dict) -> str:
         return self.plans.execution_seed(plan)
 
+    def _settle_plan_result(
+        self, root_frame_id: str, result: dict, claimed_plan_id: str | None
+    ) -> dict:
+        if not isinstance(result, dict):
+            return result
+        plan_id = claimed_plan_id or result.get("plan_id")
+        if plan_id and result.get("status") == "blocked_by_guardian":
+            self._settle_claimed_plan(root_frame_id, str(plan_id), "paused")
+            result["plan_status"] = "paused"
+        return result
+
     def run_plan_execution(
         self,
         root_frame_id: str,
@@ -15170,9 +15398,10 @@ class SessionRunner:
         # structured submission. Refuse before a draft can be stranded in the
         # executing state.
         self.require_standard_profile_readiness()
-        return self.plans.run_execution(
+        result = self.plans.run_execution(
             root_frame_id, project_id, model, claimed_plan_id=claimed_plan_id
         )
+        return self._settle_plan_result(root_frame_id, result, claimed_plan_id)
 
     def run_plan_revision(
         self,
@@ -15230,9 +15459,10 @@ class SessionRunner:
         claimed_plan_id: str | None = None,
     ) -> dict:
         self.require_standard_profile_readiness()
-        return self.plans.resume_execution(
+        result = self.plans.resume_execution(
             root_frame_id, project_id, model, claimed_plan_id=claimed_plan_id
         )
+        return self._settle_plan_result(root_frame_id, result, claimed_plan_id)
 
     def submit_plan_resume(
         self,
@@ -15633,6 +15863,25 @@ class SessionRunner:
                 with self.executions.admitted(ticket, cancel_event=st.cancel):
                     try:
                         result = fn() or {}
+                        if claimed_plan_id:
+                            try:
+                                plan_row = self.store.get_plan(claimed_plan_id)
+                            except Exception:  # noqa: BLE001
+                                plan_row = None
+                            if (
+                                isinstance(plan_row, Mapping)
+                                and plan_row.get("status") == "executing"
+                            ):
+                                backstop_status = (
+                                    "paused"
+                                    if result.get("status")
+                                    in {"blocked_by_guardian", "cancelled"}
+                                    else "failed"
+                                )
+                                self._settle_claimed_plan(
+                                    root_frame_id, claimed_plan_id, backstop_status
+                                )
+                                result["plan_status"] = backstop_status
                         result.setdefault("job_id", job.job_id)
                         result.setdefault("execution_id", ticket.execution_id)
                         result.setdefault("owner", ticket.owner.as_dict())
@@ -24098,138 +24347,146 @@ def build_app_server(cfg: Config | None = None) -> ThreadingHTTPServer:
             traceback.print_exc()
     hub = WSHub()
     runner = SessionRunner(cfg, hub)
-    # Run-once startup migrations (B-1): the context-archive sweep scans every
-    # JSON artifact and the secret migrations re-read every settings row, and
-    # both are pure one-time repairs on an established database. A recorded
-    # clean completion skips the rescan; any failed or re-entry-required step
-    # records False and runs again on the next boot.
-    _boot_store = get_store(cfg.db_path)
-    _done_steps = _startup_migrations_state(_boot_store).get("steps") or {}
-    _archive_priority_done = bool(_done_steps.get("context_archive_priority"))
-    _secret_migration_done = bool(_done_steps.get("secret_migration"))
-    if not _archive_priority_done:
-        # The Files index applies its hidden-priority filter before pagination.
-        # Mark older archives too, retaining their artifact and version identities.
-        for artifact in runner.store.list_artifacts({"content_type": "application/json"}):
-            if not _is_context_archive(artifact) or (artifact.get("priority") or 0) < 0:
-                continue
-            version = runner.store.version_meta(artifact["latest_version_id"]) or {}
-            if Path(version.get("path") or "").parent.name == ".openai4s-context":
-                runner.store.set_priority(artifact["artifact_id"], -1)
-        _archive_priority_done = True
-    # Seed the security-first permission defaults once (idempotent).
+    # Guard EVERY startup step after runner creation so a failure in the
+    # migration marker, archive sweep, secret migration, seeds, or bind always
+    # closes the runner and its background threads.
     try:
-        get_store(cfg.db_path).seed_default_permission_rules()
-    except Exception:  # noqa: BLE001 - seeding must never block startup
-        traceback.print_exc()
-    # Load a UI-saved web-search (Tavily) key into the env webtools reads, unless
-    # an explicit env/.env value is already set (which wins).
-    # Move any plaintext credential out of the database and behind a broker
-    # reference. Ordered write -> verify -> replace, so an interruption leaves
-    # the old plaintext authoritative and the next start retries; a key that
-    # cannot be migrated keeps working as plaintext rather than being lost.
-    _secrets_clean = _secret_migration_done
-    if not _secret_migration_done:
+        # Run-once startup migrations (B-1): the context-archive sweep scans every
+        # JSON artifact and the secret migrations re-read every settings row, and
+        # both are pure one-time repairs on an established database. A recorded
+        # clean completion skips the rescan; any failed or re-entry-required step
+        # records False and runs again on the next boot.
+        _boot_store = get_store(cfg.db_path)
+        _raw_steps = _startup_migrations_state(_boot_store).get("steps")
+        _done_steps = _raw_steps if isinstance(_raw_steps, dict) else {}
+        _archive_priority_done = bool(_done_steps.get("context_archive_priority"))
+        _secret_migration_done = bool(_done_steps.get("secret_migration"))
+        if not _archive_priority_done:
+            # The Files index applies its hidden-priority filter before pagination.
+            # Mark older archives too, retaining their artifact and version identities.
+            try:
+                for artifact in runner.store.list_artifacts({"content_type": "application/json"}):
+                    if not _is_context_archive(artifact) or (artifact.get("priority") or 0) < 0:
+                        continue
+                    version = runner.store.version_meta(artifact["latest_version_id"]) or {}
+                    if Path(version.get("path") or "").parent.name == ".openai4s-context":
+                        runner.store.set_priority(artifact["artifact_id"], -1)
+                _archive_priority_done = True
+            except Exception as error:  # noqa: BLE001 - optional sweep never blocks boot
+                record_diagnostic(error, surface="startup:context_archive_priority")
+                _archive_priority_done = False
+        # Seed the security-first permission defaults once (idempotent).
         try:
-            from openai4s.security.secret_migration import (
-                migrate_connector_env,
-                migrate_settings_secrets,
-            )
-
-            _store = get_store(cfg.db_path)
-            _report = migrate_settings_secrets(_store, _store.secrets)
-            if _report.migrated:
-                print(
-                    f"[openai4s] moved {len(_report.migrated)} credential(s) into "
-                    f"{_store.secrets.posture()['backend']}: "
-                    f"{', '.join(_report.migrated)}",
-                    file=sys.stderr,
-                )
-            if _report.failed:
-                print(
-                    "[openai4s] one or more settings credentials could not be "
-                    "migrated — they remain stored in plaintext",
-                    file=sys.stderr,
-                )
-            if _report.reentry_required:
-                print(
-                    "[openai4s] one or more settings credentials must be saved "
-                    "again: their legacy system credentials have no Store namespace "
-                    "and were not read",
-                    file=sys.stderr,
-                )
-
-            # Each saved model profile carries its own key inside the
-            # model_profiles blob; the active one is only mirrored into
-            # llm_api_key, so migrating that alone would leave every other
-            # configured endpoint's key in the clear.
-            _profiles = ModelProfileService(_store, cfg, providers=lambda: PROVIDERS)
-            _pr = _profiles.migrate_profile_keys()
-            if _pr["migrated"]:
-                print(
-                    f"[openai4s] moved {len(_pr['migrated'])} model-profile key(s) "
-                    f"into {_store.secrets.posture()['backend']}",
-                    file=sys.stderr,
-                )
-            for _failure in _pr["failed"]:
-                print(
-                    f"[openai4s] could not migrate profile {_failure['id']}: "
-                    f"({_failure['error']}) — its key remains in plaintext",
-                    file=sys.stderr,
-                )
-            for _profile_id in _pr["reentry_required"]:
-                print(
-                    f"[openai4s] model profile {_profile_id} needs its credential "
-                    f"saved again; its prior reference was not read",
-                    file=sys.stderr,
-                )
-
-            _cr = migrate_connector_env(_store)
-            if _cr["migrated"]:
-                print(
-                    f"[openai4s] moved env for {len(_cr['migrated'])} connector(s) "
-                    f"into {_store.secrets.posture()['backend']}",
-                    file=sys.stderr,
-                )
-            for _failure in _cr["failed"]:
-                print(
-                    f"[openai4s] could not migrate connector {_failure['id']}: "
-                    f"({_failure['error']}) — its env remains in plaintext",
-                    file=sys.stderr,
-                )
-            for _connector_id in _cr["reentry_required"]:
-                print(
-                    f"[openai4s] connector {_connector_id} needs its credential "
-                    f"environment saved again; its prior reference was not read",
-                    file=sys.stderr,
-                )
-            _secrets_clean = not (
-                _report.failed
-                or _report.reentry_required
-                or _pr["failed"]
-                or _pr["reentry_required"]
-                or _cr["failed"]
-                or _cr["reentry_required"]
-            )
-        except Exception:  # noqa: BLE001 - never block startup on this
+            get_store(cfg.db_path).seed_default_permission_rules()
+        except Exception:  # noqa: BLE001 - seeding must never block startup
             traceback.print_exc()
-            _secrets_clean = False
-    _record_startup_migrations(
-        get_store(cfg.db_path),
-        {
-            "context_archive_priority": _archive_priority_done,
-            "secret_migration": _secrets_clean,
-        },
-    )
-    try:
-        from openai4s import search_settings
+        # Load a UI-saved web-search (Tavily) key into the env webtools reads, unless
+        # an explicit env/.env value is already set (which wins).
+        # Move any plaintext credential out of the database and behind a broker
+        # reference. Ordered write -> verify -> replace, so an interruption leaves
+        # the old plaintext authoritative and the next start retries; a key that
+        # cannot be migrated keeps working as plaintext rather than being lost.
+        _secrets_clean = _secret_migration_done
+        if not _secret_migration_done:
+            try:
+                from openai4s.security.secret_migration import (
+                    migrate_connector_env,
+                    migrate_settings_secrets,
+                )
 
-        # Always runs: this is a load, not a migration, and the UI can write
-        # a new key at any time between boots.
-        search_settings.load_keys_into_env(get_store(cfg.db_path))
-    except Exception:  # noqa: BLE001
-        pass
-    try:
+                _store = get_store(cfg.db_path)
+                _report = migrate_settings_secrets(_store, _store.secrets)
+                if _report.migrated:
+                    print(
+                        f"[openai4s] moved {len(_report.migrated)} credential(s) into "
+                        f"{_store.secrets.posture()['backend']}: "
+                        f"{', '.join(_report.migrated)}",
+                        file=sys.stderr,
+                    )
+                if _report.failed:
+                    print(
+                        "[openai4s] one or more settings credentials could not be "
+                        "migrated — they remain stored in plaintext",
+                        file=sys.stderr,
+                    )
+                if _report.reentry_required:
+                    print(
+                        "[openai4s] one or more settings credentials must be saved "
+                        "again: their legacy system credentials have no Store namespace "
+                        "and were not read",
+                        file=sys.stderr,
+                    )
+
+                # Each saved model profile carries its own key inside the
+                # model_profiles blob; the active one is only mirrored into
+                # llm_api_key, so migrating that alone would leave every other
+                # configured endpoint's key in the clear.
+                _profiles = ModelProfileService(_store, cfg, providers=lambda: PROVIDERS)
+                _pr = _profiles.migrate_profile_keys()
+                if _pr["migrated"]:
+                    print(
+                        f"[openai4s] moved {len(_pr['migrated'])} model-profile key(s) "
+                        f"into {_store.secrets.posture()['backend']}",
+                        file=sys.stderr,
+                    )
+                for _failure in _pr["failed"]:
+                    print(
+                        f"[openai4s] could not migrate profile {_failure['id']}: "
+                        f"({_failure['error']}) — its key remains in plaintext",
+                        file=sys.stderr,
+                    )
+                for _profile_id in _pr["reentry_required"]:
+                    print(
+                        f"[openai4s] model profile {_profile_id} needs its credential "
+                        f"saved again; its prior reference was not read",
+                        file=sys.stderr,
+                    )
+
+                _cr = migrate_connector_env(_store)
+                if _cr["migrated"]:
+                    print(
+                        f"[openai4s] moved env for {len(_cr['migrated'])} connector(s) "
+                        f"into {_store.secrets.posture()['backend']}",
+                        file=sys.stderr,
+                    )
+                for _failure in _cr["failed"]:
+                    print(
+                        f"[openai4s] could not migrate connector {_failure['id']}: "
+                        f"({_failure['error']}) — its env remains in plaintext",
+                        file=sys.stderr,
+                    )
+                for _connector_id in _cr["reentry_required"]:
+                    print(
+                        f"[openai4s] connector {_connector_id} needs its credential "
+                        f"environment saved again; its prior reference was not read",
+                        file=sys.stderr,
+                    )
+                _secrets_clean = not (
+                    _report.failed
+                    or _report.reentry_required
+                    or _pr["failed"]
+                    or _pr["reentry_required"]
+                    or _cr["failed"]
+                    or _cr["reentry_required"]
+                )
+            except Exception:  # noqa: BLE001 - never block startup on this
+                traceback.print_exc()
+                _secrets_clean = False
+        _record_startup_migrations(
+            get_store(cfg.db_path),
+            {
+                "context_archive_priority": _archive_priority_done,
+                "secret_migration": _secrets_clean,
+            },
+        )
+        try:
+            from openai4s import search_settings
+
+            # Always runs: this is a load, not a migration, and the UI can write
+            # a new key at any time between boots.
+            search_settings.load_keys_into_env(get_store(cfg.db_path))
+        except Exception:  # noqa: BLE001
+            pass
         _seed_example_project(cfg)
         _migrate_builtin_connector_commands(cfg)
         from openai4s.security.secret_broker import SecretBrokerError

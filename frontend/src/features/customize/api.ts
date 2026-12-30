@@ -178,11 +178,15 @@ export async function runDiagnosticsChecks(): Promise<DiagnosticsChecks> {
 }
 
 export async function downloadDiagnosticsBundle(): Promise<void> {
-  const r = await fetch(API + "/diagnostics/bundle", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: "{}",
-  });
+  const r = await fetchWithTimeout(
+    API + "/diagnostics/bundle",
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    },
+    120_000,
+  );
   if (!r.ok) {
     const text = await r.text();
     let j: unknown = null;

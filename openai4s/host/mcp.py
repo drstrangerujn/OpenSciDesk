@@ -229,8 +229,8 @@ class MCPService:
         if connector:
             return connector if self._permits(connector) else None
         for candidate in self.store.list_connectors():
-            if candidate.get("name") == server:
-                return candidate if self._permits(candidate) else None
+            if candidate.get("name") == server and self._permits(candidate):
+                return candidate
         return None
 
     def _config(self, connector: dict) -> dict:
@@ -273,8 +273,8 @@ class MCPService:
             return {"error": f"connector {server!r} not found"}
         if not connector.get("enabled"):
             return {"error": _disabled(server)}
-        config = self._config(connector)
         try:
+            config = self._config(connector)
             tools = manager_factory().list_tools(
                 connector["connector_id"],
                 config,
@@ -294,8 +294,8 @@ class MCPService:
             return {"error": f"connector {server!r} not found"}
         if not connector.get("enabled"):
             return {"error": f"connector {server!r} is disabled"}
-        config = self._config(connector)
         try:
+            config = self._config(connector)
             manager = manager_factory()
             result = manager.call_tool(
                 connector["connector_id"],

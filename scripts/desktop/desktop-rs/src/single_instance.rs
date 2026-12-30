@@ -12,6 +12,27 @@ use std::path::Path;
 
 /// Byte a secondary launch sends to wake the primary instance.
 pub const WAKE_BYTE: u8 = 1;
+/// Reply sent when the primary accepted the wake and is showing its window.
+pub const REPLY_SHOWN: u8 = b'S';
+/// Reply sent when the primary is already shutting down so the secondary can take over.
+pub const REPLY_QUITTING: u8 = b'Q';
+
+/// Outcome of notifying an existing primary instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotifyOutcome {
+    Shown,
+    Quitting,
+    Failed,
+}
+
+/// Interpret the optional single-byte reply from a primary instance.
+/// Missing/unknown reply keeps compatibility with older single-byte launchers.
+pub fn parse_wake_reply(reply: Option<u8>) -> NotifyOutcome {
+    match reply {
+        Some(REPLY_QUITTING) => NotifyOutcome::Quitting,
+        _ => NotifyOutcome::Shown,
+    }
+}
 
 /// Normalize a root directory for instance-key hashing: strip verbatim
 /// prefixes, unify separators, drop trailing separators and upper-case.
@@ -53,15 +74,18 @@ pub use windows_impl::*;
 
 #[cfg(target_os = "windows")]
 mod windows_impl {
-    use super::WAKE_BYTE;
+    use super::{parse_wake_reply, NotifyOutcome, REPLY_QUITTING, REPLY_SHOWN, WAKE_BYTE};
     use crate::win_util::wide;
     use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-        GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+        GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, ReadFile, WriteFile, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
+        CreateFileW, FlushFileBuffers, ReadFile, WriteFile, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
     };
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW,
@@ -83,6 +107,7 @@ mod windows_impl {
     pub struct InstanceGuard {
         mutex: HANDLE,
         key: String,
+        quitting: Arc<AtomicBool>,
     }
 
     impl Drop for InstanceGuard {
@@ -113,25 +138,45 @@ mod windows_impl {
             Ok(InstanceRole::Primary(InstanceGuard {
                 mutex: handle,
                 key: key.to_string(),
+                quitting: Arc::new(AtomicBool::new(false)),
             }))
         }
     }
 
+    /// Retry acquiring the instance mutex after a quitting primary released/is releasing it.
+    pub fn acquire_after_quitting(key: &str, timeout: Duration) -> Result<InstanceRole, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match acquire(key) {
+                Ok(InstanceRole::Secondary) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                other => return other,
+            }
+        }
+    }
+
     impl InstanceGuard {
+        pub fn quitting_flag(&self) -> Arc<AtomicBool> {
+            self.quitting.clone()
+        }
+
         /// Start a background thread that calls `on_wake` whenever another
-        /// launch writes the wake byte to the pipe.
+        /// launch writes the wake byte to the pipe, replying with `S` (shown)
+        /// or `Q` (quitting).
         pub fn start_wake_listener(&self, on_wake: impl Fn() + Send + 'static) {
             let name = wide(&pipe_name(&self.key));
+            let quitting = self.quitting.clone();
             std::thread::Builder::new()
                 .name("openscidesk-wake".into())
                 .spawn(move || loop {
                     unsafe {
                         let pipe = CreateNamedPipeW(
                             name.as_ptr(),
-                            PIPE_ACCESS_INBOUND,
+                            PIPE_ACCESS_DUPLEX,
                             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                             PIPE_UNLIMITED_INSTANCES,
-                            0,
+                            64,
                             64,
                             0,
                             null(),
@@ -147,7 +192,15 @@ mod windows_impl {
                             let mut read = 0u32;
                             let ok = ReadFile(pipe, byte.as_mut_ptr(), 1, &mut read, null_mut());
                             if ok != 0 && read == 1 && byte[0] == WAKE_BYTE {
-                                on_wake();
+                                let reply = if quitting.load(Ordering::SeqCst) {
+                                    [REPLY_QUITTING]
+                                } else {
+                                    on_wake();
+                                    [REPLY_SHOWN]
+                                };
+                                let mut written = 0u32;
+                                let _ = WriteFile(pipe, reply.as_ptr(), 1, &mut written, null_mut());
+                                let _ = FlushFileBuffers(pipe);
                             }
                             DisconnectNamedPipe(pipe);
                         }
@@ -158,8 +211,8 @@ mod windows_impl {
         }
     }
 
-    /// Ask the primary instance to show its window. Returns true on success.
-    pub fn notify_existing(key: &str) -> bool {
+    /// Ask the primary instance to show its window.
+    pub fn notify_existing(key: &str) -> NotifyOutcome {
         let name = wide(&pipe_name(key));
         unsafe {
             AllowSetForegroundWindow(ASFW_ANY);
@@ -167,7 +220,7 @@ mod windows_impl {
             for _ in 0..8 {
                 let handle = CreateFileW(
                     name.as_ptr(),
-                    GENERIC_WRITE,
+                    GENERIC_READ | GENERIC_WRITE,
                     0,
                     null(),
                     OPEN_EXISTING,
@@ -186,10 +239,17 @@ mod windows_impl {
                 let byte = [WAKE_BYTE];
                 let mut written = 0u32;
                 let ok = WriteFile(handle, byte.as_ptr(), 1, &mut written, null_mut());
+                if ok == 0 || written != 1 {
+                    CloseHandle(handle);
+                    return NotifyOutcome::Failed;
+                }
+                let mut reply = [0u8; 1];
+                let mut read = 0u32;
+                let got = ReadFile(handle, reply.as_mut_ptr(), 1, &mut read, null_mut());
                 CloseHandle(handle);
-                return ok != 0 && written == 1;
+                return parse_wake_reply((got != 0 && read == 1).then_some(reply[0]));
             }
-            false
+            NotifyOutcome::Failed
         }
     }
 }
@@ -199,13 +259,15 @@ pub use unix_impl::{UnixInstance, UnixRole};
 
 #[cfg(all(unix, any(target_os = "macos", test)))]
 mod unix_impl {
-    use super::WAKE_BYTE;
+    use super::{parse_wake_reply, NotifyOutcome, REPLY_QUITTING, REPLY_SHOWN, WAKE_BYTE};
     use std::fs::{File, OpenOptions, TryLockError};
     use std::io::{Read, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     pub const LOCK_NAME: &str = ".openscidesk.lock";
     pub const SOCKET_NAME: &str = ".openscidesk-wake.sock";
@@ -214,6 +276,7 @@ mod unix_impl {
     pub struct UnixInstance {
         _lock: File,
         socket_path: PathBuf,
+        quitting: Arc<AtomicBool>,
     }
 
     pub enum UnixRole {
@@ -237,6 +300,7 @@ mod unix_impl {
                 Ok(()) => Ok(UnixRole::Primary(UnixInstance {
                     _lock: lock,
                     socket_path: data_dir.join(SOCKET_NAME),
+                    quitting: Arc::new(AtomicBool::new(false)),
                 })),
                 Err(TryLockError::WouldBlock) => Ok(UnixRole::Secondary),
                 Err(TryLockError::Error(e)) => {
@@ -245,7 +309,24 @@ mod unix_impl {
             }
         }
 
-        /// Listen for wake bytes from later launches.
+        /// Retry acquiring the instance lock after a quitting primary replied `Q`.
+        pub fn acquire_after_quitting(data_dir: &Path, timeout: Duration) -> Result<UnixRole, String> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                match Self::acquire(data_dir) {
+                    Ok(UnixRole::Secondary) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    other => return other,
+                }
+            }
+        }
+
+        pub fn quitting_flag(&self) -> Arc<AtomicBool> {
+            self.quitting.clone()
+        }
+
+        /// Listen for wake bytes from later launches, replying `S` (shown) or `Q` (quitting).
         pub fn start_wake_listener(
             &self,
             on_wake: impl Fn() + Send + 'static,
@@ -257,15 +338,23 @@ mod unix_impl {
                 &self.socket_path,
                 std::fs::Permissions::from_mode(0o600),
             );
+            let quitting = self.quitting.clone();
             std::thread::Builder::new()
                 .name("openscidesk-wake".into())
                 .spawn(move || {
                     for stream in listener.incoming().flatten() {
                         let mut stream = stream;
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                         let mut byte = [0u8; 1];
                         if stream.read_exact(&mut byte).is_ok() && byte[0] == WAKE_BYTE {
-                            on_wake();
+                            let reply = if quitting.load(Ordering::SeqCst) {
+                                [REPLY_QUITTING]
+                            } else {
+                                on_wake();
+                                [REPLY_SHOWN]
+                            };
+                            let _ = stream.write_all(&reply);
                         }
                     }
                 })
@@ -274,17 +363,24 @@ mod unix_impl {
         }
 
         /// Ask the primary instance for `data_dir` to show its window.
-        pub fn notify_existing(data_dir: &Path) -> bool {
+        pub fn notify_existing(data_dir: &Path) -> NotifyOutcome {
             let path = data_dir.join(SOCKET_NAME);
             let mut sleep_ms = 10u64;
             for _ in 0..10 {
                 if let Ok(mut stream) = UnixStream::connect(&path) {
-                    return stream.write_all(&[WAKE_BYTE]).is_ok();
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    if stream.write_all(&[WAKE_BYTE]).is_err() {
+                        return NotifyOutcome::Failed;
+                    }
+                    let mut reply = [0u8; 1];
+                    let got = stream.read_exact(&mut reply).ok().map(|()| reply[0]);
+                    return parse_wake_reply(got);
                 }
                 std::thread::sleep(Duration::from_millis(sleep_ms));
                 sleep_ms = (sleep_ms * 2).min(200);
             }
-            false
+            NotifyOutcome::Failed
         }
     }
 
@@ -335,17 +431,31 @@ mod tests {
             UnixRole::Secondary
         ));
         let (tx, rx) = std::sync::mpsc::channel();
+        let quitting = primary.quitting_flag();
         primary
             .start_wake_listener(move || {
                 let _ = tx.send(());
             })
             .unwrap();
-        assert!(UnixInstance::notify_existing(tmp.path()));
+        assert_eq!(UnixInstance::notify_existing(tmp.path()), NotifyOutcome::Shown);
         rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+
+        quitting.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(UnixInstance::notify_existing(tmp.path()), NotifyOutcome::Quitting);
+        assert!(rx.try_recv().is_err());
+
         drop(primary);
         assert!(matches!(
-            UnixInstance::acquire(tmp.path()).unwrap(),
+            UnixInstance::acquire_after_quitting(tmp.path(), std::time::Duration::from_secs(1)).unwrap(),
             UnixRole::Primary(_)
         ));
+    }
+
+    #[test]
+    fn wake_reply_parser_handles_legacy_and_quitting() {
+        assert_eq!(parse_wake_reply(Some(REPLY_QUITTING)), NotifyOutcome::Quitting);
+        assert_eq!(parse_wake_reply(Some(REPLY_SHOWN)), NotifyOutcome::Shown);
+        assert_eq!(parse_wake_reply(None), NotifyOutcome::Shown);
+        assert_eq!(parse_wake_reply(Some(b'?')), NotifyOutcome::Shown);
     }
 }

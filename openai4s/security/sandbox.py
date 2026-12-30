@@ -376,7 +376,14 @@ def _instance_secret_entries(data_dir: Path) -> list[tuple[str, str]]:
     # OAuth credentials and local update/back-up state are daemon-private.
     # Team kernels already mask the entire data directory and selectively
     # reopen the owner's enabled Skill sidecars. Keep those grants separate.
-    for name in ("chatgpt-plan", "backups", "updates", "logs", ".ssh"):
+    for name in (
+        "chatgpt-plan",
+        "backups",
+        "updates",
+        "logs",
+        ".ssh",
+        "pii-mappings",
+    ):
         entries.append(("subpath", str(data_dir / name)))
     # The worker-bootstrap signing secret and its replay fence -- siblings of
     # the DB, exactly like `access-token` above, and missed for the same
@@ -451,7 +458,7 @@ def _masked_data_dir_isolation(
     for candidate in _instance_data_dirs():
         if not candidate.is_dir():
             continue
-        if candidate == ws or ws in candidate.parents:
+        if candidate == ws:
             continue
         if any(parent == candidate or parent in candidate.parents for parent in masked):
             continue
@@ -508,6 +515,7 @@ def _default_secret_read_denials(
     # the two passes de-duplicate when the configured dir *is* the default.
     for data_dir in _instance_data_dirs():
         entries.extend(_instance_secret_entries(data_dir))
+        entries.append(("literal", str(data_dir / ".env")))
     # The git-ignored daemon .env, discovered the same way config._load_dotenv
     # walks for it.
     try:
@@ -522,8 +530,14 @@ def _default_secret_read_denials(
     # Ambient user credentials that live outside the workspace.
     home = Path.home()
     entries.append(("subpath", str(home / ".ssh")))
+    entries.append(("subpath", str(home / ".aws")))
+    entries.append(("subpath", str(home / ".config" / "gcloud")))
+    entries.append(("subpath", str(home / ".kube")))
+    entries.append(("subpath", str(home / ".gnupg")))
     entries.append(("literal", str(home / ".netrc")))
     entries.append(("literal", str(home / ".pgpass")))
+    entries.append(("literal", str(home / ".docker" / "config.json")))
+    entries.append(("literal", str(home / ".git-credentials")))
     # Canonicalize (follow symlinks): the OS sandbox matches on the real path,
     # e.g. macOS resolves /var -> /private/var, so an unresolved prefix would
     # never match the file the cell actually opens.
@@ -590,8 +604,18 @@ def build_seatbelt_profile(
     for kind, path in deny_read:
         if kind not in _DENY_READ_KINDS:
             raise SandboxConfigurationError(f"unknown deny-read kind: {kind!r}")
-        lines.append(f"(deny file-read* ({kind} {_seatbelt_string(path)}))")
+        quoted = _seatbelt_string(path)
+        lines.append(f"(deny file-read* ({kind} {quoted}))")
+        lines.append(f"(deny file-write* ({kind} {quoted}))")
     lines.extend(_KEYCHAIN_DENIES)
+    try:
+        home_keychains = str((Path.home() / "Library" / "Keychains").resolve())
+    except OSError:
+        home_keychains = str(Path.home() / "Library" / "Keychains")
+    if not home_keychains.startswith("/Users/"):
+        lines.append(
+            f"(deny file-read* file-write* (subpath {_seatbelt_string(home_keychains)}))"
+        )
     lines.extend(_PROCESS_INFO_DENIES)
     return "\n".join(lines) + "\n"
 
@@ -618,9 +642,18 @@ def build_seatbelt_profile(
 #: through the paths denied here.
 _KEYCHAIN_DENIES: tuple[str, ...] = (
     '(deny mach-lookup (global-name "com.apple.SecurityServer"))',
+    '(deny mach-lookup (global-name "com.apple.securityd"))',
     '(deny mach-lookup (global-name "com.apple.securityd.xpc"))',
-    '(deny file-read* (subpath "/Library/Keychains"))',
-    '(deny file-read* (regex #"^/Users/[^/]+/Library/Keychains"))',
+    '(deny mach-lookup (global-name "com.apple.security.agent"))',
+    '(deny mach-lookup (global-name "com.apple.security.authhost"))',
+    '(deny mach-lookup (global-name "com.apple.security.XPCKeychainSandboxCheck"))',
+    '(deny mach-lookup (global-name "com.apple.CoreAuthentication.agent"))',
+    '(deny mach-lookup (global-name "com.apple.CoreAuthentication.daemon"))',
+    '(deny mach-lookup (global-name "com.apple.ctkd.token-client"))',
+    '(deny file-read* file-write* (subpath "/Library/Keychains"))',
+    '(deny file-read* file-write* (subpath "/Network/Library/Keychains"))',
+    '(deny file-read* file-write* (subpath "/private/var/db/SystemKey"))',
+    '(deny file-read* file-write* (regex #"^/Users/[^/]+/Library/Keychains"))',
 )
 
 
@@ -763,7 +796,7 @@ def wrap_bwrap_command(
     wsl_denials = wsl.read_denials() if wsl_host else ()
     isolation_roots = tuple(str(root) for root in isolation[1]) if isolation else ()
     allowed_roots = tuple(str(root) for root in isolation[2]) if isolation else ()
-    effective_masked_dirs = tuple(
+    all_masked_dirs = tuple(
         str(Path(root).expanduser().resolve(strict=False))
         for root in masked_data_dirs
         if os.path.isdir(root)
@@ -774,9 +807,20 @@ def wrap_bwrap_command(
             for iso_root in isolation_roots
         )
         and str(Path(root).expanduser().resolve(strict=False)) != workspace_resolved
-        and not _path_is_or_under(
-            str(Path(root).expanduser().resolve(strict=False)), workspace_resolved
-        )
+    )
+    effective_masked_dirs = tuple(
+        root
+        for root in all_masked_dirs
+        if not _path_is_or_under(root, workspace_resolved)
+    )
+    # Data directories strictly nested inside the workspace (for example when
+    # workspace == $HOME and data_dir == $HOME/.openai4s) must be masked AFTER
+    # `--bind workspace workspace` so the workspace bind does not overwrite the
+    # tmpfs mask.
+    nested_masked_dirs = tuple(
+        root
+        for root in all_masked_dirs
+        if _path_is_or_under(root, workspace_resolved)
     )
     wrapped = [
         str(executable),
@@ -787,10 +831,12 @@ def wrap_bwrap_command(
         # value-taking pairs, so a positional insert silently lands between a
         # flag and its value the moment anything is added above it.
         *(["--new-session"] if new_session else []),
-        # Single-user mode keeps the host PID namespace: KernelSandbox's pidfd
-        # path can then deliver SIGINT to bubblewrap's direct worker child.
-        # Team read isolation instead gets a private PID namespace below; that
-        # closes /proc/<sibling>/root aliases around the mount boundary.
+        # Always isolate the PID namespace on Linux so `/proc` exposes only
+        # sandbox processes, closing `/proc/<daemon>/environ`,
+        # `/proc/<daemon>/task/<tid>/environ`, `/proc/<daemon>/cmdline`, and
+        # `/proc/<sibling>/root` mount aliases uniformly across single-user,
+        # team, and WSL kernels.
+        "--unshare-pid",
         "--unshare-ipc",
         "--unshare-uts",
     ]
@@ -798,10 +844,6 @@ def wrap_bwrap_command(
         if int(info_fd) < 0:
             raise SandboxConfigurationError("bubblewrap info fd must be non-negative")
         wrapped.extend(["--info-fd", str(int(info_fd))])
-    if isolation_roots or wsl_host:
-        # A private PID namespace closes /proc/<sibling>/root, which would
-        # otherwise provide an alias around the mount hiding the shared root.
-        wrapped.append("--unshare-pid")
     if seccomp_fd is not None:
         wrapped.extend(["--seccomp", str(seccomp_fd)])
     if not allow_raw_network:
@@ -809,7 +851,9 @@ def wrap_bwrap_command(
     wrapped.extend(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"])
     if not wsl_host:
         # Hide host /run sockets (e.g., Docker, Podman, DBus) that --unshare-net
-        # does not block; rebind /etc/resolv.conf target if it lives under /run.
+        # does not block; rebind /etc/resolv.conf target if it lives under /run,
+        # then remount /run read-only so cells cannot drop files or .so objects
+        # into /run.
         wrapped.extend(["--tmpfs", "/run"])
         try:
             _resolv_target = os.path.realpath("/etc/resolv.conf")
@@ -817,6 +861,7 @@ def wrap_bwrap_command(
             _resolv_target = ""
         if _resolv_target.startswith("/run/"):
             wrapped.extend(["--ro-bind-try", _resolv_target, _resolv_target])
+        wrapped.extend(["--remount-ro", "/run"])
     # Restore only the workspace, the resolver and private temp below these
     # masks. Hiding the host PID namespace also closes /proc/<host>/root
     # mount aliases.
@@ -857,6 +902,27 @@ def wrap_bwrap_command(
         masked_allowed_rebinds.append(allowed_s)
         wrapped.extend(["--ro-bind", allowed_s, allowed_s])
     wrapped.extend(["--bind", temp_s, temp_s])
+    # Mask data directories nested inside the workspace (e.g. workspace == $HOME,
+    # data_dir == $HOME/.openai4s) after `--bind workspace`, re-exposing only
+    # trusted runtime/skill subdirs read-only before remounting ro.
+    for root in nested_masked_dirs:
+        wrapped.extend(["--tmpfs", root])
+    for raw_allowed in masked_dir_allowed:
+        allowed_s = str(Path(raw_allowed).expanduser().resolve(strict=False))
+        if not os.path.isdir(allowed_s):
+            continue
+        if not any(_path_is_or_under(allowed_s, m) for m in nested_masked_dirs):
+            continue
+        if (
+            allowed_s == workspace_resolved
+            or _path_is_or_under(allowed_s, temp_resolved)
+            or _path_is_or_under(temp_resolved, allowed_s)
+        ):
+            continue
+        if any(_path_is_or_under(allowed_s, iso) for iso in allowed_roots):
+            continue
+        masked_allowed_rebinds.append(allowed_s)
+        wrapped.extend(["--ro-bind", allowed_s, allowed_s])
     for _, path in wsl_denials:
         if path not in wsl.WRITABLE_MASKS and os.path.isdir(path):
             wrapped.extend(["--remount-ro", path])
@@ -868,17 +934,32 @@ def wrap_bwrap_command(
             wrapped.extend(["--remount-ro", root])
     for root in effective_masked_dirs:
         wrapped.extend(["--remount-ro", root])
+    for root in nested_masked_dirs:
+        wrapped.extend(["--remount-ro", root])
     filtered_deny_read = [
         (kind, path)
         for kind, path in deny_read
-        if not any(_path_is_or_under(path, m) for m in effective_masked_dirs)
-        or _path_is_or_under(path, workspace_resolved)
+        if (
+            not any(_path_is_or_under(path, m) for m in effective_masked_dirs)
+            and not any(_path_is_or_under(path, m) for m in nested_masked_dirs)
+        )
+        or (
+            _path_is_or_under(path, workspace_resolved)
+            and not any(_path_is_or_under(path, m) for m in nested_masked_dirs)
+        )
         or _path_is_or_under(path, temp_resolved)
         or any(_path_is_or_under(path, allowed) for allowed in masked_allowed_rebinds)
     ]
     # Mask secret paths after the workspace/temp binds (so a denial still wins
     # when the workspace nests a secret) and before --chdir/--.
-    wrapped.extend(_bwrap_read_masks(filtered_deny_read))
+    deny_masks = _bwrap_read_masks(filtered_deny_read)
+    wrapped.extend(deny_masks)
+    # Remount every tmpfs directory created by `_bwrap_read_masks` read-only so
+    # masked directories such as ~/.ssh, ~/.aws, or pii-mappings cannot be used
+    # as writable scratch space or dlopen staging directories.
+    for idx in range(0, len(deny_masks) - 1):
+        if deny_masks[idx] == "--tmpfs":
+            wrapped.extend(["--remount-ro", deny_masks[idx + 1]])
     # Mask volatile SQLite sidecar files for prefix rules using --ro-bind-try
     # so nested-workspace DB exposure is closed without crashing if a -wal/-shm
     # file disappears between mask construction and bwrap exec.
@@ -888,10 +969,6 @@ def wrap_bwrap_command(
                 sidecar = f"{path}{suffix}"
                 if os.path.exists(sidecar):
                     wrapped.extend(["--ro-bind-try", "/dev/null", sidecar])
-    # ...and after `--proc /proc` above, which is what makes this reachable:
-    # the mount would otherwise replace whatever was bound over it.
-    if not isolation_roots and not wsl_host:
-        wrapped.extend(_bwrap_daemon_environ_mask())
     wrapped.extend(
         [
             "--chdir",
@@ -1282,7 +1359,10 @@ class KernelSandbox:
         self._bwrap_info_write_fd: int | None = None
         self._bwrap_launcher_pid: int | None = None
         self._bwrap_worker_pidfd: int | None = None
-        self._private_pid = self._read_isolation is not None or wsl.is_wsl()
+        # All Linux bubblewrap kernels run in a private PID namespace so host
+        # `/proc/<daemon>/task/<tid>/environ` is never reachable. `--info-fd`
+        # + `adopt_process()` pins the worker pidfd uniformly.
+        self._private_pid = self.status.backend == "bubblewrap"
         self._seccomp_file = None
 
     def wrap_command(self, command: Sequence[str]) -> list[str]:
@@ -1325,11 +1405,18 @@ class KernelSandbox:
                 self._bwrap_info_write_fd = write_fd
                 info_fd = write_fd
             if wsl.is_wsl():
-                if self._seccomp_file is not None:
-                    self._seccomp_file.close()
-                self._seccomp_file = tempfile.TemporaryFile()
-                self._seccomp_file.write(wsl.socket_filter())
-                self._seccomp_file.seek(0)
+                try:
+                    if self._seccomp_file is not None:
+                        self._seccomp_file.close()
+                        self._seccomp_file = None
+                    bpf = wsl.socket_filter()
+                    seccomp_file = tempfile.TemporaryFile()
+                    seccomp_file.write(bpf)
+                    seccomp_file.seek(0)
+                    self._seccomp_file = seccomp_file
+                except (wsl.UnsupportedArchitecture, OSError) as exc:
+                    self._reset_bwrap_process_identity()
+                    raise SandboxUnavailableError(str(exc)) from exc
             return wrap_bwrap_command(
                 argv,
                 executable=self._executable,
@@ -1534,8 +1621,15 @@ class KernelSandbox:
             return
         read_fd = self._bwrap_info_read_fd
         write_fd = self._bwrap_info_write_fd
+        seccomp_file = self._seccomp_file
         self._bwrap_info_read_fd = None
         self._bwrap_info_write_fd = None
+        self._seccomp_file = None
+        if seccomp_file is not None:
+            try:
+                seccomp_file.close()
+            except OSError:
+                pass
         if write_fd is not None:
             try:
                 os.close(write_fd)
@@ -1990,41 +2084,42 @@ def _run_self_test(
         "1" if backend == "bubblewrap" and wsl.is_wsl() else "0",
     ]
     seccomp_file = None
-    if backend == "bubblewrap" and wsl.is_wsl():
-        seccomp_file = tempfile.TemporaryFile()
-        seccomp_file.write(wsl.socket_filter())
-        seccomp_file.seek(0)
-    if backend == "seatbelt":
-        command = wrap_seatbelt_command(
-            probe,
-            executable=executable,
-            workspace=workspace,
-            temp_dir=temp_dir,
-            allow_raw_network=allow_raw_network,
-            deny_read=deny_read,
-            read_isolation=read_isolation,
-        )
-    else:
-        command = wrap_bwrap_command(
-            probe,
-            executable=executable,
-            workspace=workspace,
-            temp_dir=temp_dir,
-            allow_raw_network=allow_raw_network,
-            deny_read=deny_read,
-            read_isolation=read_isolation,
-            masked_data_dirs=masked_data_dirs,
-            masked_dir_allowed=masked_dir_allowed,
-            # The argv the runtime actually launches, flag for flag. This is
-            # the gate that decides whether `auto` degrades visibly and whether
-            # `enforce` fails closed, and its whole claim is that it proves the
-            # boundary by establishing one and probing it -- so it has to
-            # establish the same one. Left at the default it attested to a
-            # configuration no kernel, dynamic tool or preinstall probe runs.
-            new_session=False,
-            seccomp_fd=seccomp_file.fileno() if seccomp_file else None,
-        )
     try:
+        if backend == "bubblewrap" and wsl.is_wsl():
+            bpf = wsl.socket_filter()
+            seccomp_file = tempfile.TemporaryFile()
+            seccomp_file.write(bpf)
+            seccomp_file.seek(0)
+        if backend == "seatbelt":
+            command = wrap_seatbelt_command(
+                probe,
+                executable=executable,
+                workspace=workspace,
+                temp_dir=temp_dir,
+                allow_raw_network=allow_raw_network,
+                deny_read=deny_read,
+                read_isolation=read_isolation,
+            )
+        else:
+            command = wrap_bwrap_command(
+                probe,
+                executable=executable,
+                workspace=workspace,
+                temp_dir=temp_dir,
+                allow_raw_network=allow_raw_network,
+                deny_read=deny_read,
+                read_isolation=read_isolation,
+                masked_data_dirs=masked_data_dirs,
+                masked_dir_allowed=masked_dir_allowed,
+                # The argv the runtime actually launches, flag for flag. This is
+                # the gate that decides whether `auto` degrades visibly and whether
+                # `enforce` fails closed, and its whole claim is that it proves the
+                # boundary by establishing one and probing it -- so it has to
+                # establish the same one. Left at the default it attested to a
+                # configuration no kernel, dynamic tool or preinstall probe runs.
+                new_session=False,
+                seccomp_fd=seccomp_file.fileno() if seccomp_file else None,
+            )
         completed = runner(
             command,
             cwd=str(workspace),
@@ -2041,6 +2136,8 @@ def _run_self_test(
             check=False,
             **({"pass_fds": (seccomp_file.fileno(),)} if seccomp_file else {}),
         )
+    except wsl.UnsupportedArchitecture as exc:
+        return False, f"self-test failed: {_bounded_diagnostic(exc)}"
     except (OSError, subprocess.SubprocessError) as exc:
         return False, f"self-test could not start: {_bounded_diagnostic(exc)}"
     finally:

@@ -8,6 +8,7 @@
  */
 
 import { LANG } from "../../i18n/runtime";
+import { fetchWithTimeout } from "../../lib/http";
 import { paintIcon } from "../icons/paths";
 import { API } from "./api";
 import { byId, el } from "./dom";
@@ -199,7 +200,7 @@ function applyIdentity(me: AuthMe | null): void {
     chip.classList.remove("hidden");
     chip.onclick = () => {
       if (!confirm("Sign out?")) return;
-      fetch(API + "/auth/logout", { method: "POST" })
+      fetchWithTimeout(API + "/auth/logout", { method: "POST" }, 10_000)
         .then(() => pageLocation().replace("/login"))
         .catch(() => pageLocation().replace("/login"));
     };
@@ -224,7 +225,7 @@ function applyGovernance(me: AuthMe | null): void {
 /** app.js:13456-13475 + 13596-13610, one /auth/me. */
 export async function probeTeamAuth(): Promise<void> {
   try {
-    const r = await fetch(API + "/auth/me");
+    const r = await fetchWithTimeout(API + "/auth/me");
     if (r.status === 401) {
       pageLocation().replace("/login");
       return;
@@ -248,7 +249,7 @@ export function openAdmin(): void {
 }
 
 function probeTeamFiles(): void {
-  fetch(API + "/files")
+  fetchWithTimeout(API + "/files")
     .then((r) => (r.ok ? r.json() : null))
     .then((d: { roots?: TeamFilesRoot[] } | null) => {
       if (!d || !d.roots || !d.roots.length) return;
@@ -273,7 +274,7 @@ function loadTeamFiles(path: string): void {
   const target = path || "";
   const seq = ++tfState.seq;
   const url = API + "/files" + (target ? "?path=" + encodeURIComponent(target) : "");
-  fetch(url)
+  fetchWithTimeout(url)
     .then((r) => r.json().then((b: TeamFilesBody) => ({ ok: r.ok, body: b })))
     .then((res) => {
       if (seq !== tfState.seq) return;
@@ -397,7 +398,7 @@ export function auditWhen(ts: unknown): string {
 }
 
 function jget(path: string): Promise<unknown> {
-  return fetch(API + path).then((r) => (r.ok ? r.json() : null));
+  return fetchWithTimeout(API + path).then((r) => (r.ok ? r.json() : null));
 }
 
 export async function loadAdmin(): Promise<void> {
@@ -482,7 +483,7 @@ function bindTeamChrome(): void {
         "&name=" +
         encodeURIComponent(file.name) +
         "&overwrite=1";
-      fetch(url, { method: "POST", body: file })
+      fetchWithTimeout(url, { method: "POST", body: file }, 120_000)
         .then((r) => {
           if (!r.ok) {
             return r.json().then((b: { error?: string }) => {

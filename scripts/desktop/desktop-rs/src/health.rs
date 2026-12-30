@@ -287,21 +287,43 @@ fn find_header_end(bytes: &[u8]) -> Option<usize> {
     }
 }
 
-fn fetch_health_body_with_timeout(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FetchError {
+    Refused,
+    TimedOut,
+}
+
+fn fetch_health_body_detailed(
     host: &str,
     port: u16,
     connect_timeout: Duration,
-) -> Option<String> {
+) -> Result<String, FetchError> {
     let host = host.trim().trim_start_matches('[').trim_end_matches(']');
-    let mut addrs: Vec<SocketAddr> = (host, port).to_socket_addrs().ok()?.collect();
+    let Ok(addrs) = (host, port).to_socket_addrs() else {
+        return Err(FetchError::Refused);
+    };
+    let mut addrs: Vec<SocketAddr> = addrs.collect();
+    if addrs.is_empty() {
+        return Err(FetchError::Refused);
+    }
     // Prefer IPv4 when host is a name like "localhost" so we don't stall on [::1]
     // against an IPv4-only server.
     if !host.contains(':') {
         addrs.sort_by_key(|a| !a.is_ipv4());
     }
+    let mut all_refused = true;
     for addr in addrs {
-        let Ok(mut stream) = TcpStream::connect_timeout(&addr, connect_timeout) else {
-            continue;
+        let mut stream = match TcpStream::connect_timeout(&addr, connect_timeout) {
+            Ok(s) => {
+                all_refused = false;
+                s
+            }
+            Err(err) => {
+                if err.kind() != std::io::ErrorKind::ConnectionRefused {
+                    all_refused = false;
+                }
+                continue;
+            }
         };
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
@@ -315,10 +337,71 @@ fn fetch_health_body_with_timeout(
             continue;
         }
         if let Some(body) = read_http_body(&mut stream) {
-            return Some(body);
+            return Ok(body);
         }
     }
-    None
+    if all_refused {
+        Err(FetchError::Refused)
+    } else {
+        Err(FetchError::TimedOut)
+    }
+}
+
+fn fetch_health_body_with_timeout(
+    host: &str,
+    port: u16,
+    connect_timeout: Duration,
+) -> Option<String> {
+    fetch_health_body_detailed(host, port, connect_timeout).ok()
+}
+
+/// Outcome of a single watchdog probe distinguishing a dead/refused port from
+/// a live server that is busy or timing out.
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchdogProbeOutcome {
+    Healthy,
+    Refused,
+    TimedOut,
+}
+
+/// Probe `/health` for the watchdog, distinguishing `Healthy`, `Refused` (dead
+/// or replaced by another server), and `TimedOut` (alive/busy/unreachable without
+/// explicit refusal).
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+pub fn probe_watchdog_with_timeout(
+    host: &str,
+    port: u16,
+    expected: &HealthIdentity,
+    connect_timeout: Duration,
+) -> WatchdogProbeOutcome {
+    let body = match fetch_health_body_detailed(host, port, connect_timeout) {
+        Ok(body) => body,
+        Err(FetchError::Refused) => return WatchdogProbeOutcome::Refused,
+        Err(FetchError::TimedOut) => return WatchdogProbeOutcome::TimedOut,
+    };
+    let Some(identity) = parse_health_identity(&body) else {
+        return WatchdogProbeOutcome::Refused;
+    };
+    if let Some(want) = &expected.app {
+        match &identity.app {
+            Some(actual) if actual.eq_ignore_ascii_case(want) => {}
+            _ => return WatchdogProbeOutcome::Refused,
+        }
+    }
+    if let Some(want) = &expected.version {
+        match &identity.version {
+            Some(actual) if actual == want => {}
+            _ => return WatchdogProbeOutcome::Refused,
+        }
+    }
+    if let Some(want) = &expected.nonce {
+        match &identity.nonce {
+            Some(actual) if actual == want => {}
+            _ => return WatchdogProbeOutcome::Refused,
+        }
+    }
+    WatchdogProbeOutcome::Healthy
 }
 
 /// Probe `/health` with an explicit connect timeout and classify the response against `expected`.
@@ -361,7 +444,7 @@ pub fn classify_identity(host: &str, port: u16, expected: &HealthIdentity) -> He
 }
 
 /// True when `/health` reports a matching OpenSciDesk identity within `connect_timeout`.
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[cfg(test)]
 pub fn probe_identity_with_timeout(
     host: &str,
     port: u16,
@@ -382,21 +465,29 @@ pub fn probe_identity(host: &str, port: u16, expected: &HealthIdentity) -> bool 
     )
 }
 
-/// Verdict returned by [`WatchdogTracker::observe`].
+/// Verdict returned by [`WatchdogTracker::observe`] / [`WatchdogTracker::observe_probe`].
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchdogVerdict {
     Ok,
     TransientFailure(u32),
+    /// Server appears alive but `/health` kept timing out; do not auto-kill.
+    Slow,
+    /// Server answered again after a `Slow` notification.
+    Recovered,
+    /// Child exited or connection refused repeatedly; safe to auto-restart.
     Lost,
 }
 
-/// Consecutive-failure tracker that resets across system sleep/wake or clock jumps.
+/// Consecutive-failure tracker that resets across system sleep/wake or clock jumps
+/// and never auto-restarts a live server that is merely timing out.
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 #[derive(Debug, Clone)]
 pub struct WatchdogTracker {
     threshold: u32,
     consecutive_failures: u32,
+    consecutive_timeouts: u32,
+    slow_reported: bool,
     last_monotonic: Instant,
     last_wall: SystemTime,
 }
@@ -412,12 +503,20 @@ impl WatchdogTracker {
         Self {
             threshold: threshold.max(1),
             consecutive_failures: 0,
+            consecutive_timeouts: 0,
+            slow_reported: false,
             last_monotonic: now_mono,
             last_wall: now_wall,
         }
     }
 
-    pub fn observe(&mut self, healthy: bool, now_mono: Instant, now_wall: SystemTime) -> WatchdogVerdict {
+    pub fn observe_probe(
+        &mut self,
+        outcome: WatchdogProbeOutcome,
+        child_alive: Option<bool>,
+        now_mono: Instant,
+        now_wall: SystemTime,
+    ) -> WatchdogVerdict {
         let mono_delta = now_mono.saturating_duration_since(self.last_monotonic);
         let sleep_tolerance = Duration::from_secs(15);
         let slept_or_jumped = if mono_delta > Duration::from_secs(20) {
@@ -433,22 +532,64 @@ impl WatchdogTracker {
 
         if slept_or_jumped {
             self.consecutive_failures = 0;
-            return if healthy {
-                WatchdogVerdict::Ok
+            self.consecutive_timeouts = 0;
+            return if outcome == WatchdogProbeOutcome::Healthy {
+                let was_slow = self.slow_reported;
+                self.slow_reported = false;
+                if was_slow {
+                    WatchdogVerdict::Recovered
+                } else {
+                    WatchdogVerdict::Ok
+                }
             } else {
                 WatchdogVerdict::TransientFailure(0)
             };
         }
-        if healthy {
-            self.consecutive_failures = 0;
-            return WatchdogVerdict::Ok;
+        if child_alive == Some(false) {
+            return WatchdogVerdict::Lost;
         }
-        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        if self.consecutive_failures >= self.threshold {
-            WatchdogVerdict::Lost
+        match outcome {
+            WatchdogProbeOutcome::Healthy => {
+                self.consecutive_failures = 0;
+                self.consecutive_timeouts = 0;
+                let was_slow = self.slow_reported;
+                self.slow_reported = false;
+                if was_slow {
+                    WatchdogVerdict::Recovered
+                } else {
+                    WatchdogVerdict::Ok
+                }
+            }
+            WatchdogProbeOutcome::Refused => {
+                self.consecutive_timeouts = 0;
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                if self.consecutive_failures >= self.threshold {
+                    WatchdogVerdict::Lost
+                } else {
+                    WatchdogVerdict::TransientFailure(self.consecutive_failures)
+                }
+            }
+            WatchdogProbeOutcome::TimedOut => {
+                self.consecutive_failures = 0;
+                self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+                if self.consecutive_timeouts >= self.threshold && !self.slow_reported {
+                    self.slow_reported = true;
+                    WatchdogVerdict::Slow
+                } else {
+                    WatchdogVerdict::TransientFailure(0)
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn observe(&mut self, healthy: bool, now_mono: Instant, now_wall: SystemTime) -> WatchdogVerdict {
+        let outcome = if healthy {
+            WatchdogProbeOutcome::Healthy
         } else {
-            WatchdogVerdict::TransientFailure(self.consecutive_failures)
-        }
+            WatchdogProbeOutcome::Refused
+        };
+        self.observe_probe(outcome, None, now_mono, now_wall)
     }
 }
 
@@ -772,6 +913,81 @@ mod tests {
         assert_eq!(
             tracker.observe(false, t0 + Duration::from_secs(80), w0 + Duration::from_secs(365)),
             WatchdogVerdict::Lost
+        );
+    }
+
+    #[test]
+    fn watchdog_tracker_distinguishes_timeout_slow_from_dead_child_or_refused() {
+        let t0 = Instant::now();
+        let w0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut tracker = WatchdogTracker::with_times(3, t0, w0);
+
+        // Live child timing out 3x emits Slow (not Lost), then stays quiet until recovered.
+        assert_eq!(
+            tracker.observe_probe(
+                WatchdogProbeOutcome::TimedOut,
+                Some(true),
+                t0 + Duration::from_secs(5),
+                w0 + Duration::from_secs(5)
+            ),
+            WatchdogVerdict::TransientFailure(0)
+        );
+        assert_eq!(
+            tracker.observe_probe(
+                WatchdogProbeOutcome::TimedOut,
+                Some(true),
+                t0 + Duration::from_secs(10),
+                w0 + Duration::from_secs(10)
+            ),
+            WatchdogVerdict::TransientFailure(0)
+        );
+        assert_eq!(
+            tracker.observe_probe(
+                WatchdogProbeOutcome::TimedOut,
+                Some(true),
+                t0 + Duration::from_secs(15),
+                w0 + Duration::from_secs(15)
+            ),
+            WatchdogVerdict::Slow
+        );
+        assert_eq!(
+            tracker.observe_probe(
+                WatchdogProbeOutcome::TimedOut,
+                Some(true),
+                t0 + Duration::from_secs(20),
+                w0 + Duration::from_secs(20)
+            ),
+            WatchdogVerdict::TransientFailure(0)
+        );
+        assert_eq!(
+            tracker.observe_probe(
+                WatchdogProbeOutcome::Healthy,
+                Some(true),
+                t0 + Duration::from_secs(25),
+                w0 + Duration::from_secs(25)
+            ),
+            WatchdogVerdict::Recovered
+        );
+        // Exited child triggers Lost immediately without waiting for threshold.
+        assert_eq!(
+            tracker.observe_probe(
+                WatchdogProbeOutcome::TimedOut,
+                Some(false),
+                t0 + Duration::from_secs(30),
+                w0 + Duration::from_secs(30)
+            ),
+            WatchdogVerdict::Lost
+        );
+    }
+
+    #[test]
+    fn probe_watchdog_classifies_refused_port() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        assert_eq!(
+            probe_watchdog_with_timeout("127.0.0.1", closed_port, &expected(), CONNECT_TIMEOUT),
+            WatchdogProbeOutcome::Refused
         );
     }
 

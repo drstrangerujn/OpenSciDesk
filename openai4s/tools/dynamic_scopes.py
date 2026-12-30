@@ -183,12 +183,25 @@ class DynamicScopeStore:
             if not history:
                 raise ValueError(f"dynamic tool {name!r} has no active {scope} version")
             current = str(history[-1]["manifest_id"])
+            # Reduce the append-only event log into an effective undo stack so
+            # consecutive rollbacks walk back through A -> B -> C as C -> B -> A
+            # instead of bouncing B -> C -> B.
+            stack: list[str] = []
+            for event in history:
+                mid = str(event.get("manifest_id") or "")
+                if event.get("operation") == "rollback":
+                    if mid in stack:
+                        while stack and stack[-1] != mid:
+                            stack.pop()
+                    elif not stack or stack[-1] != mid:
+                        stack.append(mid)
+                elif mid:
+                    stack.append(mid)
             target = next(
                 (
-                    str(event["manifest_id"])
-                    for event in reversed(history[:-1])
-                    if event.get("manifest_id") != current
-                    and event.get("manifest_id") in available_manifest_ids
+                    mid
+                    for mid in reversed(stack[:-1])
+                    if mid != current and mid in available_manifest_ids
                 ),
                 None,
             )

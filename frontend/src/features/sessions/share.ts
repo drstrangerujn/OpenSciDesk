@@ -1,6 +1,7 @@
 /** Share dialog: create, copy, update or revoke a session's read-only link. app.js:7560-7697. */
 
 import { t } from "../../i18n";
+import { fetchWithTimeout } from "../../lib/http";
 import { copyFailedText, copyText } from "../chrome/clipboard";
 import { API, ApiError, apiErrorText } from "./api";
 import { hint } from "./chrome";
@@ -8,13 +9,20 @@ import { shareCopy } from "./copy";
 import { icon } from "./icon";
 import type { SessionLike } from "./paging";
 
+async function fetchShareJson(url: string): Promise<unknown> {
+  const r = await fetchWithTimeout(url);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new ApiError(j, r.status);
+  return j;
+}
+
 export async function openShareDialog(fid: string, frame: SessionLike = {}): Promise<void> {
   let status: Record<string, unknown>;
   let shares: { shares?: Array<Record<string, unknown>> };
   try {
     const pair = await Promise.all([
-      fetch(`${API}/share/status`).then((r) => r.json()),
-      fetch(`${API}/frames/${encodeURIComponent(fid)}/shares`).then((r) => r.json()),
+      fetchShareJson(`${API}/share/status`),
+      fetchShareJson(`${API}/frames/${encodeURIComponent(fid)}/shares`),
     ]);
     status = pair[0] as Record<string, unknown>;
     shares = pair[1] as { shares?: Array<Record<string, unknown>> };
@@ -226,8 +234,9 @@ export async function openShareDialog(fid: string, frame: SessionLike = {}): Pro
         const body: { expires_in?: number } = {};
         if (expiresIn > 0) body.expires_in = expiresIn;
         const rec = await shareCall("POST", `${API}/frames/${encodeURIComponent(fid)}/shares`, body);
+        if (!rec) return;
         close();
-        if (rec && (rec as { url?: string }).url) void openShareDialog(fid, frame);
+        if ((rec as { url?: string }).url) void openShareDialog(fid, frame);
       },
       false,
       true,
@@ -287,7 +296,7 @@ export async function openShareDialog(fid: string, frame: SessionLike = {}): Pro
   }
   async function shareCall(method: string, path: string, body?: unknown): Promise<unknown> {
     try {
-      const r = await fetch(path, {
+      const r = await fetchWithTimeout(path, {
         method,
         headers: body ? { "Content-Type": "application/json" } : {},
         body: body ? JSON.stringify(body) : undefined,

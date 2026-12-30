@@ -99,6 +99,14 @@ _CAUSAL_MARKERS = (
     "证明因果",
     "证明了因果",
 )
+_CAUSAL_NEGATION_RE = re.compile(
+    r"(?:\b(?:not|never|no|without|neither|nor|cannot|can't|doesn't|does\s+not|"
+    r"did\s+not|didn't|unlikely\s+to|fail(?:s|ed)?\s+to|lack(?:s|ed)?|non-)\b"
+    r"|并非|不是|不构成|不能|无法|没有|未|非)",
+    re.IGNORECASE,
+)
+_CLAUSE_BREAK_RE = re.compile(r"[.!?;:\n,，。；：！？]")
+_MIN_OK_SCORE = 60
 
 _WIN_USER_PATH_RE = re.compile(r"(?<![A-Za-z])[A-Za-z]:[\\/]Users[\\/]", re.IGNORECASE)
 _POSIX_USER_PATH_RE = re.compile(r"(?<![\w.])/(?:Users|home|root)/")
@@ -199,7 +207,7 @@ def _build_result(
     if force_ok is not None:
         ok = force_ok
     else:
-        ok = high == 0 and not has_syntax
+        ok = high == 0 and not has_syntax and score >= _MIN_OK_SCORE
     return {
         "ok": ok,
         "language": language,
@@ -568,6 +576,15 @@ def _python_text_segments(
     return segments
 
 
+def _is_negated_causal(lowered: str, match_index: int) -> bool:
+    window_start = max(0, match_index - 40)
+    prefix = lowered[window_start:match_index]
+    breaks = list(_CLAUSE_BREAK_RE.finditer(prefix))
+    if breaks:
+        prefix = prefix[breaks[-1].end() :]
+    return _CAUSAL_NEGATION_RE.search(prefix) is not None
+
+
 def _causal_lines(segments: list[tuple[int, str]]) -> list[int]:
     lines: set[int] = set()
     for base_line, text in segments:
@@ -583,7 +600,8 @@ def _causal_lines(segments: list[tuple[int, str]]) -> list[int]:
                     break
                 line += lowered.count("\n", counted, index)
                 counted = index
-                lines.add(line)
+                if not _is_negated_causal(lowered, index):
+                    lines.add(line)
                 start = index + max(1, len(needle))
     return sorted(lines)
 
@@ -1088,15 +1106,11 @@ def audit_r_script(
         "cross-sectional" in lowered_source or "横截面" in source
     )
     if has_cross_sectional:
-        causal_lines: set[int] = set()
+        r_segments: list[tuple[int, str]] = []
         for record in records:
-            segments = list(record["strings"]) + list(record["comments"])
-            for text in segments:
-                lowered = text.lower()
-                if any(marker.lower() in lowered for marker in _CAUSAL_MARKERS):
-                    causal_lines.add(record["line"])
-                    break
-        for line_number in sorted(causal_lines):
+            for text in list(record["strings"]) + list(record["comments"]):
+                r_segments.append((record["line"], text))
+        for line_number in _causal_lines(r_segments):
             findings.append(
                 _make_finding(
                     "cross_sectional_causal_claim",

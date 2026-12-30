@@ -80,9 +80,24 @@ class ModelAdmissionLedger:
         """Admit only a parsed canary that reports the requested model bytes."""
 
         expected = requested_checkpoint_digest.lower()
-        if observed_checkpoint_digest != expected:
+        observed = (
+            observed_checkpoint_digest.lower()
+            if isinstance(observed_checkpoint_digest, str)
+            else observed_checkpoint_digest
+        )
+        if observed != expected:
             raise ModelAdmissionError(
                 "canary returned a checkpoint digest different from the requested digest"
+            )
+        expected_key = self.key(
+            operation=operation,
+            backend_revision=backend_revision,
+            checkpoint_digest=requested_checkpoint_digest,
+            execution_target=execution_target,
+        )
+        if expected_key is None or key != expected_key:
+            raise ModelAdmissionError(
+                "admission key does not match the provided model identity fields"
             )
         record = {
             "status": "verified",
@@ -90,7 +105,7 @@ class ModelAdmissionLedger:
             "canary_attempt_id": canary_attempt_id,
             "tool": operation,
             "backend_revision": backend_revision,
-            "checkpoint_digest": observed_checkpoint_digest,
+            "checkpoint_digest": observed,
             "execution_target": execution_target,
             "verified_at": verified_at,
         }

@@ -854,30 +854,35 @@ class UsageTracker:
 
         with self._lock:
             conn = self._require_conn()
-            cursor = conn.execute(
-                """
-                INSERT INTO osd_usage_events (
-                    ts_ms, session_id, project_id, provider, model, role,
-                    billing_mode, input_tokens, cached_tokens, output_tokens,
-                    total_tokens
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    event_ts,
-                    clean_session,
-                    clean_project,
-                    clean_provider,
-                    clean_model,
-                    clean_role,
-                    clean_billing,
-                    total_input,
-                    total_cached,
-                    total_output,
-                    total_tokens,
-                ),
-            )
-            conn.commit()
-            row_id = cursor.lastrowid
+            try:
+                cursor = conn.execute(
+                    """
+                    INSERT INTO osd_usage_events (
+                        ts_ms, session_id, project_id, provider, model, role,
+                        billing_mode, input_tokens, cached_tokens, output_tokens,
+                        total_tokens
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        event_ts,
+                        clean_session,
+                        clean_project,
+                        clean_provider,
+                        clean_model,
+                        clean_role,
+                        clean_billing,
+                        total_input,
+                        total_cached,
+                        total_output,
+                        total_tokens,
+                    ),
+                )
+                conn.commit()
+                row_id = cursor.lastrowid
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
         return {"recorded": True, "id": row_id, **event}
 
     def _load_custom_pricing_locked(self) -> dict[str, dict[str, float]]:
@@ -919,12 +924,17 @@ class UsageTracker:
         payload = json.dumps(dict(sorted(validated.items())), sort_keys=True)
         with self._lock:
             conn = self._require_conn()
-            conn.execute(
-                "INSERT OR REPLACE INTO osd_usage_settings (key, value_json) "
-                "VALUES (?, ?)",
-                (_CUSTOM_PRICING_KEY, payload),
-            )
-            conn.commit()
+            try:
+                conn.execute(
+                    "INSERT OR REPLACE INTO osd_usage_settings (key, value_json) "
+                    "VALUES (?, ?)",
+                    (_CUSTOM_PRICING_KEY, payload),
+                )
+                conn.commit()
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
         return dict(sorted(validated.items()))
 
     @staticmethod

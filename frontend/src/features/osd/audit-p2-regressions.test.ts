@@ -92,7 +92,8 @@ describe("2026-12-29 Wave 1 P1/P2 frontend audit regressions", () => {
 
   it("sameSnapshot compares review_status and non-string content", () => {
     const src = readSrc("features/messages/open.ts");
-    expect(src).toContain("a?.review_status !== b?.review_status");
-    expect(src).toContain("JSON.stringify(a?.content ?? null)");
+    expect(src).toContain("sameField(a?.review_status ?? null, b?.review_status ?? null)");
+    expect(src).toContain("sameField(a?.content ?? null, b?.content ?? null)");
+    expect(src).toContain("JSON.stringify(a) === JSON.stringify(b)");
   });
 });

@@ -36,38 +36,41 @@ def download_into_workspace(
         )
         if value is not None
     }
-    parent = workspace.secure_parent(relative, create_parents=True)
-    with parent:
-        download_checks = dict(checks)
-        if cancelled is not None:
-            download_checks["cancelled"] = cancelled
-        # Network staging is daemon-private and independent of the
-        # workspace namespace. Only a complete, hash-verified response
-        # is copied into a sibling opened through the pinned parent FD.
-        with tempfile.TemporaryDirectory(
-            prefix="openai4s-download-"
-        ) as private_directory:
-            private_path = Path(private_directory) / "response.bin"
-            result = webtools.web_download(
-                url,
-                private_path,
-                timeout=timeout,
-                max_bytes=max_bytes,
-                user_agent=user_agent,
-                **download_checks,
+    # Validate the target path before fetching without creating parent
+    # directories that would be left behind if the download fails.
+    workspace.resolve(relative, must_exist=False)
+    download_checks = dict(checks)
+    if cancelled is not None:
+        download_checks["cancelled"] = cancelled
+    # Network staging is daemon-private and independent of the
+    # workspace namespace. Only a complete, hash-verified response
+    # is copied into a sibling opened through the pinned parent FD.
+    with tempfile.TemporaryDirectory(
+        prefix="openai4s-download-"
+    ) as private_directory:
+        private_path = Path(private_directory) / "response.bin"
+        result = webtools.web_download(
+            url,
+            private_path,
+            timeout=timeout,
+            max_bytes=max_bytes,
+            user_agent=user_agent,
+            **download_checks,
+        )
+        if (
+            expected_size is not None
+            and expected_checksum is not None
+            and result.get("verified_expectation")
+            != {
+                "size_bytes": checks["expected_size"],
+                "checksum": checks["expected_checksum"].lower(),
+            }
+        ):
+            raise RuntimeError(
+                "dataset download has no matching verification receipt"
             )
-            if (
-                expected_size is not None
-                and expected_checksum is not None
-                and result.get("verified_expectation")
-                != {
-                    "size_bytes": checks["expected_size"],
-                    "checksum": checks["expected_checksum"].lower(),
-                }
-            ):
-                raise RuntimeError(
-                    "dataset download has no matching verification receipt"
-                )
+        parent = workspace.secure_parent(relative, create_parents=True)
+        with parent:
             source_descriptor = os.open(
                 private_path,
                 os.O_RDONLY

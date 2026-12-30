@@ -48,13 +48,13 @@ class EnvUseTool(Tool):
                     "error": f"'{name}' has neither a Python nor an R "
                     "interpreter — pick another environment (host.env.list())."
                 }
-            runtime.active_r_env = name
             note = f"subsequent ```r cells run in '{name}'"
             if runtime.on_env_switch is not None:
                 try:
                     runtime.on_env_switch(name)
                 except Exception as exc:  # noqa: BLE001
                     return {"error": f"env switch refused: {exc}"}
+            runtime.active_r_env = name
             return {
                 "ok": True,
                 "env": {

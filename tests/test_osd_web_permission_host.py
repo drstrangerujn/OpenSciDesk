@@ -47,7 +47,10 @@ from openai4s.tools.web_fetch import WebFetchTool, url_domain
         ("javascript:alert(1)", ""),
         ("data:text/html,<h1>hi</h1>", ""),
         ("gopher://example.com/1", ""),
-        ("example.com/no-scheme", ""),
+        # `web_fetch` defaults omitted schemes to https://, so schemeless hosts
+        # must resolve to their domain for permission denies (O13e-1 P1-2).
+        ("example.com/no-scheme", "example.com"),
+        ("https://%65vil.com/path", "evil.com"),
         ("//example.com/protocol-relative", ""),
         # Empty, missing host, whitespace, and malformed inputs rejected.
         ("", ""),

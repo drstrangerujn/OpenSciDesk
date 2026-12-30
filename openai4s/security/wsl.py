@@ -55,10 +55,20 @@ def windows_mounts() -> tuple[str, ...]:
         if "-" not in fields:
             continue
         separator = fields.index("-")
+        if separator < 5 or separator + 1 >= len(fields):
+            continue
         fs_type = fields[separator + 1]
         options = " ".join(fields[separator + 2 :])
         if fs_type == "drvfs" or (fs_type == "9p" and "aname=drvfs" in options):
-            path = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields[4])
+            # Kernel mountinfo encodes non-ASCII UTF-8 bytes as octal escapes;
+            # decode at the byte level so multi-byte mount paths do not turn
+            # into Latin-1 mojibake and get silently skipped by read masks.
+            raw_bytes = re.sub(
+                rb"\\([0-7]{3})",
+                lambda m: bytes([int(m[1], 8)]),
+                fields[4].encode("utf-8", "surrogateescape"),
+            )
+            path = raw_bytes.decode("utf-8", "surrogateescape")
             mounts.append(path)
     return tuple(sorted(set(mounts), key=lambda path: (path.count("/"), path)))
 

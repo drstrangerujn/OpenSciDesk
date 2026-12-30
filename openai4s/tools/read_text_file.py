@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from openai4s.tools.base import Tool
 from openai4s.tools.contexts import WorkspaceToolContext
 
@@ -9,6 +11,24 @@ from openai4s.tools.contexts import WorkspaceToolContext
 #: come back and says nothing about how long they are, so a thousand-line
 #: window over megabyte-long lines was a gigabyte of "bounded" reply.
 _MAX_CONTENT_CHARS = 400_000
+_NEWLINE_SAMPLE_BYTES = 65_536
+
+
+def _detect_crlf(handle: Any) -> bool:
+    """Best-effort check whether a seekable binary handle uses CRLF endings."""
+    try:
+        if not handle.seekable():
+            return False
+        pos = handle.tell()
+        sample = handle.read(_NEWLINE_SAMPLE_BYTES)
+        handle.seek(pos)
+    except (AttributeError, OSError):
+        return False
+    if not isinstance(sample, (bytes, bytearray)):
+        return False
+    crlf = sample.count(b"\r\n")
+    lf = sample.count(b"\n") - crlf
+    return crlf > 0 and crlf >= lf
 
 
 class ReadTextFileTool(Tool):
@@ -43,6 +63,50 @@ class ReadTextFileTool(Tool):
     resource_key_prefix = "workspace"
     resource_target_key = "path"
 
+    def render_observation(self, result: Any) -> str | None:
+        """Keep paging metadata before the body so truncation cannot erase it."""
+        if not isinstance(result, dict) or not isinstance(result.get("content"), str):
+            return None
+        from openai4s.tools.registry import _render_result_body
+
+        body = _render_result_body(result)
+        header_len = len(f"[Tool: {self.name}]\n")
+        if not result.get("truncated") and header_len + len(body) <= self.output_limit:
+            return None
+        content = result["content"]
+        offset = int(result.get("offset") or 0)
+        total = result.get("total_lines")
+        shown_lines = content.count("\n") + (1 if content else 0)
+        newline_style = result.get("newline")
+        meta = [
+            f"path={result.get('path', '')}",
+            f"offset={offset}",
+        ]
+        if isinstance(total, int) and not isinstance(total, bool):
+            meta.append(f"total_lines={total}")
+        if newline_style:
+            meta.append(f"newline={newline_style}")
+        header = f"[{', '.join(meta)}, truncated=true]\n"
+        # Account for the body potentially being clipped by format_tool_result.
+        budget = max(0, self.output_limit - header_len - len(header))
+        note = "\n… [truncated]"
+        if len(content) > budget:
+            keep = max(0, budget - len(note) - 80)
+            kept = content[:keep]
+            visible_lines = kept.count("\n") + (1 if kept else 0)
+            next_offset = offset + max(1, visible_lines)
+            meta.append(f"shown_lines={visible_lines}")
+            meta.append(f"next_offset={next_offset}")
+            header = f"[{', '.join(meta)}, truncated=true]\n"
+            room = max(0, self.output_limit - header_len - len(header) - len(note))
+            return header + content[:room] + note
+        next_offset = offset + max(1, shown_lines)
+        meta.append(f"shown_lines={shown_lines}")
+        meta.append(f"next_offset={next_offset}")
+        header = f"[{', '.join(meta)}, truncated=true]\n"
+        room = max(0, self.output_limit - header_len - len(header))
+        return header + content[:room]
+
     def execute(self, workspace: WorkspaceToolContext, arguments: dict) -> dict:
         # Deferred: `openai4s.host` is a ~40 ms package import and
         # `openai4s.tools` sits on the CLI's startup path, while by the time a
@@ -58,11 +122,12 @@ class ReadTextFileTool(Tool):
         # -> `splitlines()` -> slice. Measured before this: returning two lines
         # of a 256 MB output peaked at 768 MB in the daemon -- the bytes, the
         # decoded string and the line list -- for a ten-character reply.
-        reader = BoundedTextReader(opened.handle)
-        window: list[str] = []
-        retained_chars = 0
-        content_truncated = False
         with opened:
+            is_crlf = _detect_crlf(opened.handle)
+            reader = BoundedTextReader(opened.handle)
+            window: list[str] = []
+            retained_chars = 0
+            content_truncated = False
             try:
                 for index, line in enumerate(reader.lines()):
                     # Lines past the window are still counted, never kept: that is
@@ -100,6 +165,8 @@ class ReadTextFileTool(Tool):
                 or window_end < reader.lines_read
             ),
         }
+        if is_crlf:
+            result["newline"] = "crlf"
         if content_truncated or reader.budget_exhausted:
             # Only when a budget actually bit, so an ordinary read keeps the
             # shape callers already parse. The counters are `jobs.py`'s:

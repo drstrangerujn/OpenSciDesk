@@ -217,6 +217,8 @@ class CodeDraftStreamer:
 
     def _project(self) -> None:
         self.last_scan_at = len(self.acc)
+        if "```" not in self.acc:
+            return
         draft = _first_code_draft(self.acc)
         if draft is None:
             return

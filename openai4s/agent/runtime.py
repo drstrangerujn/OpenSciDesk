@@ -33,11 +33,14 @@ from openai4s.storage.governance import QuotaExceeded
 from openai4s.tools import (
     MAX_TOOL_CALLS_PER_TURN,
     execute_tool_call,
+    finalize_tool_batch,
     get_tool,
     parse_tool_calls,
     run_tool_calls,
     tool_validation_error,
 )
+
+_DEFAULT_RUN_TOOL_CALLS = run_tool_calls
 
 from .actions import (
     EXECUTE_CELL_NAME,
@@ -64,6 +67,7 @@ from .compaction import (
     safe_keep_recent,
 )
 from .control import (
+    _never_cancelled,
     call_reaches_dispatcher,
     execute_native_batch,
     tool_parallel_policy,
@@ -803,6 +807,12 @@ class CompactionPolicy:
     circuit_open_total: int = field(default=0, init=False)
     # Multiple of ``circuit_open_total`` at which compaction is retried.
     circuit_retry_growth: float = 1.5
+    # Cap retry growth below the context window so a tripped breaker can still
+    # recover before hitting a provider context-overflow error.
+    circuit_retry_window_cap_ratio: float = 0.90
+    # Turn-count cooldown before retrying even if growth has not crossed the cap.
+    circuit_retry_cooldown_turns: int = 8
+    circuit_open_turn: int = field(default=0, init=False)
     max_failure_attempts: int = 2
     failure_streak: int = field(default=0, init=False)
     # Which breaker tripped, as the skip log and metadata report it.  Both
@@ -829,9 +839,10 @@ class CompactionPolicy:
         state.metadata["context_estimate_sent"] = sent.total
         return prepared
 
-    def _trip(self, reason: str, before: ContextEstimate) -> None:
+    def _trip(self, reason: str, before: ContextEstimate, *, turn: int = 0) -> None:
         self.circuit_open = True
         self.circuit_open_total = before.total
+        self.circuit_open_turn = int(turn)
         self.circuit_reason = reason
 
     def _prepare(
@@ -880,19 +891,40 @@ class CompactionPolicy:
         if self.circuit_open:
             # The breaker prevents *repeated futile* compaction, not compaction
             # forever: once the context has grown materially past the size at
-            # which it tripped, there is new compactible material, so reset and
-            # retry.  Without this the breaker permanently disables compaction
-            # for the run and the context grows unbounded into a provider 4xx.
-            if before.total < self.circuit_open_total * self.circuit_retry_growth:
+            # which it tripped (capped below the context window so retry happens
+            # before a provider overflow) or enough turns have elapsed, reset
+            # and retry.
+            window = int(
+                context_budget
+                if context_budget is not None
+                else self.cfg.context_window_tokens
+            )
+            window_cap = int(window * float(self.circuit_retry_window_cap_ratio))
+            growth_target = int(self.circuit_open_total * self.circuit_retry_growth)
+            retry_target = (
+                min(growth_target, window_cap)
+                if window_cap > 0 and self.circuit_open_total < window_cap
+                else growth_target
+            )
+            turns_elapsed = max(0, int(state.turn) - int(self.circuit_open_turn))
+            cooldown_ready = (
+                self.circuit_retry_cooldown_turns > 0
+                and turns_elapsed >= self.circuit_retry_cooldown_turns
+            )
+            if before.total < retry_target and not cooldown_ready:
                 self.log(
                     "[compaction skipped] circuit breaker open after "
                     f"{self.circuit_reason}"
                 )
                 return messages, before
             self.log(
-                "[compaction retry] context grew "
-                f"{before.total} >= {self.circuit_retry_growth}x "
-                f"{self.circuit_open_total}; reopening compaction"
+                "[compaction retry] "
+                + (
+                    f"context {before.total} >= {retry_target}"
+                    if before.total >= retry_target
+                    else f"cooldown {turns_elapsed} >= {self.circuit_retry_cooldown_turns} turns"
+                )
+                + "; reopening compaction"
             )
             # A reopened breaker gets its full budget back on both counters;
             # the failure streak counts *consecutive* failures, and the trip
@@ -902,6 +934,7 @@ class CompactionPolicy:
             self.low_yield_streak = 0
             self.failure_streak = 0
             self.circuit_open_total = 0
+            self.circuit_open_turn = 0
 
         # compact() hands the durable record to the sink from inside its
         # archive step, before this policy has decided whether the projection
@@ -949,7 +982,11 @@ class CompactionPolicy:
         if ratio < self.minimum_yield_ratio:
             self.low_yield_streak += 1
             if self.low_yield_streak >= self.max_low_yield_attempts:
-                self._trip(f"{self.low_yield_streak} low-yield attempts", before)
+                self._trip(
+                    f"{self.low_yield_streak} low-yield attempts",
+                    before,
+                    turn=state.turn,
+                )
             self.log(
                 "[compaction low-yield] "
                 f"ratio={ratio:.3f} streak={self.low_yield_streak} "
@@ -995,7 +1032,11 @@ class CompactionPolicy:
         state.metadata["last_compaction_error"] = str(error)[:500]
         self.log(f"[compaction skipped] durable archive failed: {error}")
         if self.failure_streak >= self.max_failure_attempts:
-            self._trip(f"{self.failure_streak} consecutive failures", before)
+            self._trip(
+                f"{self.failure_streak} consecutive failures",
+                before,
+                turn=state.turn,
+            )
             self.log(
                 "[compaction circuit open] "
                 f"{self.failure_streak} consecutive failures: {error}"
@@ -1214,6 +1255,9 @@ class LocalActionExecutor:
     # Durable kernel-generation registration for Agent-owned workers; None
     # keeps the historical in-memory-only continuity metadata.
     generation_recorder: KernelGenerationRecorder | None = None
+    # Cooperative cancellation probe shared across native batches and legacy
+    # text-format tool calls so Stop halts remaining calls in a turn.
+    cancelled: Callable[[], bool] = _never_cancelled
 
     def policy_tools(self, messages: Sequence[Mapping[str, Any]]) -> tuple[Any, ...]:
         """Expose this executor's current native declarations to external callers."""
@@ -1386,6 +1430,7 @@ class LocalActionExecutor:
             outcome = execute_native_batch(
                 batch,
                 invoke,
+                cancelled=self.cancelled,
                 parallel_policy=lambda call: tool_parallel_policy(
                     call,
                     metadata_resolver=(
@@ -1397,6 +1442,7 @@ class LocalActionExecutor:
             outcome = execute_native_batch(
                 batch,
                 invoke,
+                cancelled=self.cancelled,
                 validate=lambda name, arguments: tool_validation_error(
                     name, arguments, self.tool_catalog
                 ),
@@ -1556,16 +1602,19 @@ class LocalActionExecutor:
                 + str(post_capture_error)
             )
         completion = getattr(self.dispatcher, "last_output", None)
+        is_error = bool(
+            result.get("error") or result.get("interrupted") or post_capture_error
+        )
         if tool_action is not None:
             return build_execute_cell_outcome(
                 tool_action,
                 observation=observation,
                 completion=completion,
-                is_error=bool(
-                    result.get("error") or result.get("interrupted") or post_capture_error
-                ),
+                is_error=is_error,
             )
-        return self._user_observation(observation, completion=completion)
+        return self._user_observation(
+            observation, completion=completion, is_error=is_error
+        )
 
     def _allocate_code_attempt(self) -> tuple[Any, str, str] | None:
         """Allocate a durable CLI Cell attempt before its worker can run."""
@@ -1669,18 +1718,35 @@ class LocalActionExecutor:
                 ):
                     executed.append(call)
 
-            if self.tool_catalog is None:
-                observation = run_tool_calls(
-                    self.dispatcher, calls, errors, on_result=count_executed
-                )
+            if run_tool_calls is not _DEFAULT_RUN_TOOL_CALLS:
+                if self.tool_catalog is None:
+                    observation = run_tool_calls(
+                        self.dispatcher, calls, errors, on_result=count_executed
+                    )
+                else:
+                    observation = run_tool_calls(
+                        self.dispatcher,
+                        calls,
+                        errors,
+                        self.tool_catalog,
+                        on_result=count_executed,
+                    )
             else:
-                observation = run_tool_calls(
-                    self.dispatcher,
-                    calls,
-                    errors,
-                    self.tool_catalog,
-                    on_result=count_executed,
-                )
+                parts: list[str] = []
+                for call in calls[:MAX_TOOL_CALLS_PER_TURN]:
+                    if self.cancelled():
+                        name = (call or {}).get("name") or "<unnamed>"
+                        parts.append(f"[Tool error] {name}: cancelled")
+                        continue
+                    if self.tool_catalog is None:
+                        text, ok = execute_tool_call(self.dispatcher, call)
+                    else:
+                        text, ok = execute_tool_call(
+                            self.dispatcher, call, self.tool_catalog
+                        )
+                    parts.append(text)
+                    count_executed(call, ok)
+                observation = finalize_tool_batch(parts, len(calls), errors)
             if executed:
                 note_execution_evidence(state.metadata, tool_calls=len(executed))
         elif has_incomplete_code_block(reply.content):
@@ -1717,12 +1783,13 @@ class LocalActionExecutor:
 
     @staticmethod
     def _user_observation(
-        observation: str, *, completion: Any = None
+        observation: str, *, completion: Any = None, is_error: bool = False
     ) -> ExecutionOutcome:
         return ExecutionOutcome(
             ({"role": "user", "content": observation},),
             observation=observation,
             completion=completion,
+            is_error=is_error,
         )
 
 
@@ -1752,8 +1819,13 @@ class TranscriptEventSink:
 # are not discarded — they spill to a file the agent can open, which is more
 # useful than a tail it cannot search.
 OBSERVATION_SECTION_BUDGET = 12_000
+# Total formatted observation ceiling strictly below compaction's
+# DEFAULT_LARGE_OUTPUT_CHARS (16,384) so a noisy failing cell is never reduced
+# to a head-only 768-char preview that hides its ERROR and spill references.
+OBSERVATION_TOTAL_BUDGET = 15_000
 _PREVIEW_HEAD = 6_000
 _PREVIEW_TAIL = 4_000
+_MARKER_OVERHEAD_RESERVE = 320
 # Inside the workspace so the agent can open it with the relative path it is
 # given (the kernel's cwd is the workspace), and under `.openai4s/` because
 # that directory is already excluded from workspace snapshots — an observation
@@ -1799,6 +1871,7 @@ def build_persisted_output_receipt(
     workspace: str | None = None,
     preview_head: int = _PREVIEW_HEAD,
     preview_tail: int = _PREVIEW_TAIL,
+    limit: int | None = None,
 ) -> dict:
     """A section trimmed to the budget, with the full bytes still reachable.
 
@@ -1806,8 +1879,9 @@ def build_persisted_output_receipt(
     missing, how much, and where the rest is. A silent truncation invites it to
     reason about a tail as though it were the whole.
     """
+    budget = OBSERVATION_SECTION_BUDGET if limit is None else max(0, int(limit))
     receipt = {
-        "truncated": len(text) > OBSERVATION_SECTION_BUDGET,
+        "truncated": len(text) > budget,
         "total_length": len(text),
         "sha256": hashlib.sha256(text.encode("utf-8", "replace")).hexdigest(),
         "ref": None,
@@ -1842,10 +1916,39 @@ def build_persisted_output_receipt(
     return receipt
 
 
-def _budgeted(text: str, kind: str, workspace: str | None) -> str:
-    if len(text) <= OBSERVATION_SECTION_BUDGET:
+def _budgeted(
+    text: str,
+    kind: str,
+    workspace: str | None,
+    *,
+    max_chars: int | None = None,
+) -> str:
+    limit = (
+        OBSERVATION_SECTION_BUDGET
+        if max_chars is None
+        else min(OBSERVATION_SECTION_BUDGET, max(0, int(max_chars)))
+    )
+    if len(text) <= limit:
         return text
-    return build_persisted_output_receipt(text, kind=kind, workspace=workspace)["preview"]
+    if max_chars is None:
+        return build_persisted_output_receipt(text, kind=kind, workspace=workspace)[
+            "preview"
+        ]
+    available = max(0, limit - _MARKER_OVERHEAD_RESERVE)
+    if kind == "error":
+        head = int(available * 0.40)
+        tail = available - head
+    else:
+        head = int(available * 0.60)
+        tail = available - head
+    return build_persisted_output_receipt(
+        text,
+        kind=kind,
+        workspace=workspace,
+        preview_head=head,
+        preview_tail=tail,
+        limit=limit,
+    )["preview"]
 
 
 def evidence_cell_id(dispatcher: Any, cell_id: Any) -> str | None:
@@ -1865,31 +1968,59 @@ def evidence_cell_id(dispatcher: Any, cell_id: Any) -> str | None:
     return str(cell_id)
 
 
-def format_observation(result: dict, *, cell_id: str | None = None) -> str:
-    """Format one kernel result as the stable observation protocol.
-
-    Oversized stdout/stderr are previewed and their full bytes spilled to a
-    workspace-relative content reference the agent can open. ``cell_id`` adds
-    a ``[cell id: …]`` line directly under the header; callers pass it only
-    when a completion contract needs the model to cite the cell.
-    """
+def _render_observation(
+    *,
+    cell_id: str | None,
+    out_text: str,
+    err_text: str,
+    error_text: str,
+    error_location: str,
+    error_hints: list[str],
+    usage_line: str | None,
+    error_first: bool,
+) -> str:
     parts = ["[Observation]"]
     if cell_id:
         parts.append(f"[cell id: {cell_id}]")
+    if error_first and error_text:
+        parts.append(f"ERROR{error_location}:\n{error_text.rstrip()}")
+        parts.extend(error_hints)
+    if out_text and not error_first:
+        parts.append(f"stdout:\n{out_text.rstrip()}")
+    if err_text:
+        parts.append(f"stderr:\n{err_text.rstrip()}")
+    if out_text and error_first:
+        parts.append(f"stdout:\n{out_text.rstrip()}")
+    if error_text and not error_first:
+        parts.append(f"ERROR{error_location}:\n{error_text.rstrip()}")
+        parts.extend(error_hints)
+    if not out_text and not err_text and not error_text:
+        parts.append("(no output)")
+    if usage_line:
+        parts.append(usage_line)
+    return "\n".join(parts)
+
+
+def format_observation(result: dict, *, cell_id: str | None = None) -> str:
+    """Format one kernel result as the stable observation protocol.
+
+    Oversized stdout/stderr/error are previewed and their full bytes spilled to
+    a workspace-relative content reference the agent can open. When the combined
+    rendered observation would exceed ``OBSERVATION_TOTAL_BUDGET`` (kept below
+    compaction's 16,384-char externalization limit), sections are re-budgeted
+    within one shared ceiling with ERROR placed first so its traceback and
+    spill references survive truncation.
+    """
     out = result.get("stdout") or ""
     err = result.get("stderr") or ""
-    error = result.get("error")
+    error = result.get("error") or ""
     workspace = result.get("cwd")
-    if out:
-        parts.append(f"stdout:\n{_budgeted(out, 'stdout', workspace).rstrip()}")
-    if err:
-        parts.append(f"stderr:\n{_budgeted(err, 'stderr', workspace).rstrip()}")
+    trace = result.get("trace") or {}
+    line = trace.get("error_lineno")
+    error_location = f" (cell line {line})" if line else ""
+    error_hints: list[str] = []
     if error:
-        trace = result.get("trace") or {}
-        line = trace.get("error_lineno")
-        location = f" (cell line {line})" if line else ""
-        parts.append(f"ERROR{location}:\n{error.rstrip()}")
-        parts.append(
+        error_hints.append(
             "[system] The cell stopped at the first exception. Statements "
             "after that line did not run, and their variables/files must not "
             "be assumed to exist. Repair with one complete cell beginning "
@@ -1899,19 +2030,103 @@ def format_observation(result: dict, *, cell_id: str | None = None) -> str:
         if "No module named 'host'" in str(error) or 'No module named "host"' in str(
             error
         ):
-            parts.append(
+            error_hints.append(
                 "[system] `host` is a pre-injected Python singleton. Use it "
                 "directly; never `import host` or `from host import ...`."
             )
-    if not out and not err and not error:
-        parts.append("(no output)")
     usage = result.get("usage") or {}
-    if usage:
-        parts.append(
-            f"[usage wall={usage.get('wall_s')}s "
-            f"cpu={usage.get('cpu_s')}s rss={usage.get('peak_rss_kb')}kb]"
+    usage_line = (
+        f"[usage wall={usage.get('wall_s')}s "
+        f"cpu={usage.get('cpu_s')}s rss={usage.get('peak_rss_kb')}kb]"
+        if usage
+        else None
+    )
+
+    out_text = _budgeted(out, "stdout", workspace) if out else ""
+    err_text = _budgeted(err, "stderr", workspace) if err else ""
+    error_text = _budgeted(error, "error", workspace) if error else ""
+    rendered = _render_observation(
+        cell_id=cell_id,
+        out_text=out_text,
+        err_text=err_text,
+        error_text=error_text,
+        error_location=error_location,
+        error_hints=error_hints,
+        usage_line=usage_line,
+        error_first=False,
+    )
+    if len(rendered) <= OBSERVATION_TOTAL_BUDGET:
+        return rendered
+
+    # Combined observation exceeded total ceiling: put ERROR first and
+    # distribute one shared budget (priority: error, then stderr, then stdout).
+    framing = _render_observation(
+        cell_id=cell_id,
+        out_text="x" if out else "",
+        err_text="x" if err else "",
+        error_text="x" if error else "",
+        error_location=error_location,
+        error_hints=error_hints,
+        usage_line=usage_line,
+        error_first=bool(error),
+    )
+    overhead = len(framing)
+    available = max(0, OBSERVATION_TOTAL_BUDGET - overhead)
+
+    error_limit = 0
+    if error:
+        if out or err:
+            error_limit = min(len(error), max(1_000, available // 2))
+        else:
+            error_limit = min(len(error), available)
+    error_text = (
+        _budgeted(error, "error", workspace, max_chars=error_limit) if error else ""
+    )
+    remaining = max(0, available - len(error_text))
+
+    err_limit = 0
+    if err:
+        err_limit = min(len(err), remaining // 2 if out else remaining)
+    err_text = _budgeted(err, "stderr", workspace, max_chars=err_limit) if err else ""
+    remaining = max(0, remaining - len(err_text))
+
+    out_limit = min(len(out), remaining) if out else 0
+    out_text = _budgeted(out, "stdout", workspace, max_chars=out_limit) if out else ""
+
+    rendered = _render_observation(
+        cell_id=cell_id,
+        out_text=out_text,
+        err_text=err_text,
+        error_text=error_text,
+        error_location=error_location,
+        error_hints=error_hints,
+        usage_line=usage_line,
+        error_first=bool(error),
+    )
+    if len(rendered) > OBSERVATION_TOTAL_BUDGET:
+        excess = len(rendered) - OBSERVATION_TOTAL_BUDGET
+        if len(out_text) > 0:
+            trim = min(len(out_text), excess)
+            out_text = out_text[: len(out_text) - trim]
+            excess -= trim
+        if excess > 0 and len(err_text) > 0:
+            trim = min(len(err_text), excess)
+            err_text = err_text[: len(err_text) - trim]
+            excess -= trim
+        if excess > 0 and len(error_text) > 0:
+            trim = min(len(error_text), excess)
+            error_text = error_text[: len(error_text) - trim]
+        rendered = _render_observation(
+            cell_id=cell_id,
+            out_text=out_text,
+            err_text=err_text,
+            error_text=error_text,
+            error_location=error_location,
+            error_hints=error_hints,
+            usage_line=usage_line,
+            error_first=bool(error),
         )
-    return "\n".join(parts)
+    return rendered
 
 
 __all__ = [

@@ -33,7 +33,10 @@ _MANUSCRIPT_OR_AUDIT_RE = re.compile(
     re.IGNORECASE,
 )
 _NUMERIC_OR_CITATION_RE = re.compile(
-    r"\b(?:doi\s*:|pmid\s*:|n\s*=|p\s*[<=>]\s*0?\.\d+|fdr|log2fc)\b|"
+    r"\b(?:doi\s*:\s*10\.|pmid\s*:\s*\d+|"
+    r"(?:n|p|p[- ]?val(?:ue)?|hr|or|rr|r)\s*[<=>]\s*-?(?:\d+(?:\.\d+)?|\.\d+)(?:e[-+]?\d+)?|"
+    r"(?:hr|or|rr)\s+(?:was|is|of)\s+\d+(?:\.\d+)?|"
+    r"fdr|log2fc)\b|"
     r"\d+(?:\.\d+)?%",
     re.IGNORECASE,
 )

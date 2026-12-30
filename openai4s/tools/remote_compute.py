@@ -26,7 +26,26 @@ def _provider_and_job_resources(arguments: Any) -> tuple[str, ...]:
     return tuple(keys)
 
 
-class SubmitRemoteComputeJobTool(Tool):
+class _RemoteComputeTool(Tool):
+    """Shared structured-failure contract for remote-compute control tools."""
+
+    def declared_failure(self, result: Any) -> str | None:
+        detail = super().declared_failure(result)
+        if detail is not None:
+            return detail
+        if isinstance(result, dict) and result.get("error"):
+            error = str(result["error"])
+            kind = result.get("error_kind")
+            if result.get("indeterminate"):
+                suffix = f" ({kind}, indeterminate)" if kind else " (indeterminate)"
+                return f"{error}{suffix}"
+            if kind:
+                return f"{error} ({kind})"
+            return error
+        return None
+
+
+class SubmitRemoteComputeJobTool(_RemoteComputeTool):
     """Create one approval-gated job on an existing compute provider."""
 
     name = "compute_submit"
@@ -82,7 +101,7 @@ class SubmitRemoteComputeJobTool(Tool):
         return runtime.invoke(self.host_method, dict(arguments))
 
 
-class RemoteComputeStatusTool(Tool):
+class RemoteComputeStatusTool(_RemoteComputeTool):
     """Read the session-wide compute capacity and live-job count."""
 
     name = "compute_status"
@@ -100,7 +119,7 @@ class RemoteComputeStatusTool(Tool):
         return runtime.invoke(self.host_method, {})
 
 
-class GetRemoteComputeJobResultTool(Tool):
+class GetRemoteComputeJobResultTool(_RemoteComputeTool):
     """Poll and, when ready, harvest one exact submitted job."""
 
     name = "compute_result"
@@ -169,7 +188,7 @@ class GetRemoteComputeJobResultTool(Tool):
         return runtime.invoke(self.host_method, payload)
 
 
-class CancelRemoteComputeJobTool(Tool):
+class CancelRemoteComputeJobTool(_RemoteComputeTool):
     """Stop one exact job without creating or widening authority."""
 
     name = "compute_cancel"
@@ -209,7 +228,7 @@ class CancelRemoteComputeJobTool(Tool):
         )
 
 
-class CloseRemoteComputeTool(Tool):
+class CloseRemoteComputeTool(_RemoteComputeTool):
     """Release one provider handle and its explicitly named job handles."""
 
     name = "compute_close"

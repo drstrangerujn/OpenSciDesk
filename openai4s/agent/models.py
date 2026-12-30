@@ -136,6 +136,7 @@ class ExecutionOutcome:
     observation: Any = None
     completion: Any = None
     stop_reason: str | None = None
+    is_error: bool = False
 
 
 @dataclass(frozen=True)

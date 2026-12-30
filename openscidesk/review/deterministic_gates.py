@@ -6,6 +6,7 @@ import csv
 import hashlib
 import re
 import time
+import zlib
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable
 from pathlib import Path
@@ -18,6 +19,7 @@ from openai4s.artifact_paths import (
 )
 
 from .readonly_probes import (
+    _word_namespace,
     docx_fields,
     docx_paragraph_texts,
     extract_pptx_slides,
@@ -57,7 +59,21 @@ _ARTIFACT_MARKER = re.compile(r"\{\{artifact:[^{}\n]*\}\}")
 # A language annotation such as `python` opens a fence; a bare ``` does not.
 _FENCE_OPEN = re.compile(r"(?m)^[ \t]*(?:```+|~~~+)[ \t]*[A-Za-z0-9_+-]+[ \t]*$")
 _ARRAY_SLICE = re.compile(
-    r"\[\s*(?:\d+|:\s*\d*|[A-Za-z_]\w*(?:\s*[,:]\s*[A-Za-z0-9_]*)*)\s*\]"
+    r"\[\s*(?:\d+|:\s*\d*|[A-Za-z_]\w*(?:\s*[,:](?:\s*[A-Za-z0-9_]+)?)*)\s*\]"
+)
+_TEXT_DOC_EXTS = frozenset({".md", ".markdown", ".tex", ".txt", ".rst"})
+_TEXT_DOC_READ_LIMIT = 2 * 1024 * 1024
+_INSPECTED_FORMATS = frozenset({".csv", ".tsv", ".docx", ".pptx", ".xlsx"}) | _TEXT_DOC_EXTS
+_NON_BLOCKING_L0_CATEGORIES = frozenset({"citation_unverified", "scientific_style"})
+_OOXML_ERRORS = (
+    BadZipFile,
+    ET.ParseError,
+    KeyError,
+    OSError,
+    RuntimeError,
+    ValueError,
+    LookupError,
+    zlib.error,
 )
 _PLACEHOLDER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     # Full-width brackets are unambiguous placeholders: ［奖项名称］.
@@ -109,13 +125,16 @@ _FAILED_LOOKUP_BUDGET = 45.0
 def blocks_review(receipt: GateReceipt) -> bool:
     """Whether L0 found a defect to repair before an independent review.
 
-    A reference that could not be looked up is no defect of the candidate. The
-    review still runs, and the reference stays listed as unverified.
+    A reference that could not be looked up and soft prose style suggestions
+    are not defects that should suppress independent scientific review.
     """
     findings = receipt.get("findings") or ()
     return not receipt.get("passed", True) and (
         not findings
-        or any(item.get("category") != "citation_unverified" for item in findings)
+        or any(
+            item.get("category") not in _NON_BLOCKING_L0_CATEGORIES
+            for item in findings
+        )
     )
 
 
@@ -189,15 +208,24 @@ def _doi_text(match: re.Match[str]) -> str:
 
 
 def _check_citations(
-    text: str, resolver: Callable | None, receipt: GateReceipt
+    text: str,
+    resolver: Callable | None,
+    receipt: GateReceipt,
+    extra_units: list[tuple[str, str, int, str]] | None = None,
 ) -> None:
-    references: dict[tuple[str, str], int] = {}
+    references: dict[tuple[str, str], tuple[str, str, int]] = {}
     for line_number, line in enumerate(text.splitlines(), start=1):
         for match in _DOI.finditer(line):
             identifier = _doi_text(match).rstrip(".。!?：；，）").lower()
-            references.setdefault(("doi", identifier), line_number)
+            references.setdefault(("doi", identifier), ("markdown_line", "candidate", line_number))
         for match in _PMID.finditer(line):
-            references.setdefault(("pmid", match.group(1)), line_number)
+            references.setdefault(("pmid", match.group(1)), ("markdown_line", "candidate", line_number))
+    for anchor_kind, target, index, unit_text in extra_units or ():
+        for match in _DOI.finditer(unit_text):
+            identifier = _doi_text(match).rstrip(".。!?：；，）").lower()
+            references.setdefault(("doi", identifier), (anchor_kind, target, index))
+        for match in _PMID.finditer(unit_text):
+            references.setdefault(("pmid", match.group(1)), (anchor_kind, target, index))
     if not references:
         return
     used_default = resolver is None
@@ -213,7 +241,7 @@ def _check_citations(
             except Exception:
                 pass
     failed_wait = 0.0
-    for (kind, identifier), line_number in references.items():
+    for (kind, identifier), (anchor_kind, anchor_target, anchor_index) in references.items():
         started = time.monotonic()
         try:
             result = (
@@ -267,16 +295,62 @@ def _check_citations(
                 category,
                 f"{kind}:{identifier}",
                 evidence,
-                kind="markdown_line",
-                target="candidate",
-                index=line_number,
+                kind=anchor_kind,
+                target=anchor_target,
+                index=anchor_index,
             )
+
+
+def _compact_pptx_summary(deck: dict[str, Any]) -> dict[str, Any]:
+    """Keep deck shape/counts without embedding full slide bodies in gate receipts."""
+    return {
+        "slide_count": deck.get("slide_count", 0),
+        "slides_read": deck.get("slides_read", 0),
+        "partial_check": bool(deck.get("partial_check")),
+        "truncated": bool(deck.get("truncated")),
+        "slides": [
+            {
+                "slide": slide["slide"],
+                "chars": len(slide.get("text") or ""),
+                "truncated": bool(slide.get("truncated")),
+            }
+            for slide in deck.get("slides") or ()
+        ],
+    }
+
+
+def _compact_xlsx_summary(workbook: dict[str, Any]) -> dict[str, Any]:
+    """Keep workbook shape/counts without embedding raw cell arrays in gate receipts."""
+    return {
+        "sheet_count": workbook.get("sheet_count", 0),
+        "sheets_read": workbook.get("sheets_read", 0),
+        "partial_check": bool(workbook.get("partial_check")),
+        "truncated": bool(workbook.get("truncated")),
+        "sheets": [
+            {
+                "name": sheet.get("name", ""),
+                "part": sheet.get("part", ""),
+                "rows": sheet.get("rows", 0),
+                "columns": sheet.get("columns", 0),
+                "populated_cells": sheet.get("populated_cells", 0),
+                "numeric_cells": sheet.get("numeric_cells", 0),
+                "cells_truncated": bool(sheet.get("cells_truncated")),
+                "partial_check": bool(sheet.get("partial_check")),
+            }
+            for sheet in workbook.get("sheets") or ()
+        ],
+    }
 
 
 def _check_artifacts(
     workspace: Path | None, artifacts: list[str], receipt: GateReceipt
-) -> None:
+) -> dict[str, list[tuple[str, str, int, str]]]:
+    """Hash and inspect artifacts once, returning extracted text units by role."""
     uninspected: set[str] = set()
+    uninspected_formats: set[str] = set()
+    citation_units: list[tuple[str, str, int, str]] = []
+    placeholder_units: list[tuple[str, str, int, str]] = []
+    count_units: list[tuple[str, str, int, str]] = []
     for path in dict.fromkeys(artifacts):
         if is_internal_plumbing_artifact(path):
             continue
@@ -334,16 +408,43 @@ def _check_artifacts(
                     _check_table(path, table, receipt)
                 elif suffix == ".docx":
                     stream.seek(0)
-                    if not _check_docx(path, stream, receipt):
+                    ok, docx_units = _check_docx(path, stream, receipt)
+                    if not ok:
                         uninspected.add(path)
+                    else:
+                        citation_units.extend(docx_units)
+                        placeholder_units.extend(docx_units)
+                        count_units.extend(docx_units)
                 elif suffix == ".pptx":
                     stream.seek(0)
-                    if not _check_pptx(path, stream, receipt):
+                    ok, pptx_units = _check_pptx(path, stream, receipt)
+                    if not ok:
                         uninspected.add(path)
+                    else:
+                        citation_units.extend(pptx_units)
+                        placeholder_units.extend(pptx_units)
+                        count_units.extend(pptx_units)
                 elif suffix == ".xlsx":
                     stream.seek(0)
-                    if not _check_xlsx(path, stream, receipt):
+                    ok, xlsx_units = _check_xlsx(path, stream, receipt)
+                    if not ok:
                         uninspected.add(path)
+                    else:
+                        citation_units.extend(xlsx_units)
+                        placeholder_units.extend(xlsx_units)
+                elif suffix in _TEXT_DOC_EXTS:
+                    stream.seek(0)
+                    raw = stream.read(_TEXT_DOC_READ_LIMIT + 1)
+                    if len(raw) > _TEXT_DOC_READ_LIMIT:
+                        raw = raw[:_TEXT_DOC_READ_LIMIT]
+                        receipt["coverage"]["partial_checks"].append(path)
+                    doc_text = raw.decode("utf-8", errors="replace")
+                    placeholder_units.append(("markdown_line", path, 1, doc_text))
+                    for line_no, line in enumerate(doc_text.splitlines(), start=1):
+                        citation_units.append(("markdown_line", path, line_no, line))
+                        count_units.append(("markdown_line", path, line_no, line))
+                else:
+                    uninspected_formats.add(path)
         except (OSError, RuntimeError, ValueError):
             uninspected.add(path)
             _finding(
@@ -363,16 +464,25 @@ def _check_artifacts(
     # Every declared file had its bytes and its content read, nothing was cut
     # short, and no office part failed to parse.
     receipt["coverage"]["file_integrity"] = not uninspected
-    receipt["coverage"]["content_inspected"] = not uninspected and not receipt[
-        "coverage"
-    ]["partial_checks"]
+    receipt["coverage"]["content_inspected"] = (
+        not uninspected
+        and not uninspected_formats
+        and not receipt["coverage"]["partial_checks"]
+    )
+    return {
+        "citations": citation_units,
+        "placeholders": placeholder_units,
+        "counts": count_units,
+    }
 
 
-def _check_pptx(path: str, stream, receipt: GateReceipt) -> bool:
-    """Inspect a deck; False when the presentation XML could not be read."""
+def _check_pptx(
+    path: str, stream, receipt: GateReceipt
+) -> tuple[bool, list[tuple[str, str, int, str]]]:
+    """Inspect a deck; return ``(ok, slide_units)``."""
     try:
         deck = extract_pptx_slides(stream)
-    except (BadZipFile, ET.ParseError, KeyError, OSError, RuntimeError, ValueError):
+    except _OOXML_ERRORS:
         _finding(
             receipt,
             "corrupt_presentation",
@@ -382,8 +492,8 @@ def _check_pptx(path: str, stream, receipt: GateReceipt) -> bool:
             target=path,
             index=1,
         )
-        return False
-    receipt["pptx_checks"].append({"path": path, **deck})
+        return False, []
+    receipt["pptx_checks"].append({"path": path, **_compact_pptx_summary(deck)})
     if deck["partial_check"]:
         receipt["coverage"]["partial_checks"].append(path)
     if not deck["slides"]:
@@ -396,14 +506,20 @@ def _check_pptx(path: str, stream, receipt: GateReceipt) -> bool:
             target=path,
             index=1,
         )
-    return True
+    units = [
+        ("pptx_slide", path, slide["slide"], slide["text"])
+        for slide in deck["slides"]
+    ]
+    return True, units
 
 
-def _check_xlsx(path: str, stream, receipt: GateReceipt) -> bool:
-    """Inspect a workbook; False when the workbook XML could not be read."""
+def _check_xlsx(
+    path: str, stream, receipt: GateReceipt
+) -> tuple[bool, list[tuple[str, str, int, str]]]:
+    """Inspect a workbook; return ``(ok, cell_units)``."""
     try:
         workbook = extract_xlsx_sheets(stream)
-    except (BadZipFile, ET.ParseError, KeyError, OSError, RuntimeError, ValueError):
+    except _OOXML_ERRORS:
         _finding(
             receipt,
             "corrupt_workbook",
@@ -413,8 +529,8 @@ def _check_xlsx(path: str, stream, receipt: GateReceipt) -> bool:
             target=path,
             index=1,
         )
-        return False
-    receipt["xlsx_checks"].append({"path": path, **workbook})
+        return False, []
+    receipt["xlsx_checks"].append({"path": path, **_compact_xlsx_summary(workbook)})
     if workbook["partial_check"]:
         receipt["coverage"]["partial_checks"].append(path)
     if not workbook["sheets"]:
@@ -427,7 +543,12 @@ def _check_xlsx(path: str, stream, receipt: GateReceipt) -> bool:
             target=path,
             index=1,
         )
-    return True
+    units = [
+        ("xlsx_cell", path, cell["row"], cell["text"])
+        for sheet in workbook["sheets"]
+        for cell in sheet["cells"]
+    ]
+    return True, units
 
 
 def _check_table(path: str, table: dict, receipt: GateReceipt) -> None:
@@ -463,9 +584,19 @@ def _check_table(path: str, table: dict, receipt: GateReceipt) -> None:
         )
 
 
-def _check_counts(text: str, receipt: GateReceipt) -> None:
+def _check_counts(
+    text: str,
+    receipt: GateReceipt,
+    extra_units: list[tuple[str, str, int, str]] | None = None,
+) -> None:
     tables = receipt["table_summaries"]
-    for line_number, line in enumerate(text.splitlines(), start=1):
+    sources: list[tuple[str, str, int, str]] = [
+        ("markdown_line", "candidate", line_number, line)
+        for line_number, line in enumerate(text.splitlines(), start=1)
+    ]
+    if extra_units:
+        sources.extend(extra_units)
+    for anchor_kind, anchor_target, line_number, line in sources:
         counts = {int(match.group(1).replace(",", "")) for match in _N.finditer(line)}
         if len(counts) != 1:
             continue
@@ -491,15 +622,18 @@ def _check_counts(text: str, receipt: GateReceipt) -> None:
                 f"{table['path']}:N",
                 f"Declared N={count}, but {table['path']} "
                 f"has {table['row_count']} rows",
-                kind="markdown_line",
-                target="candidate",
+                kind=anchor_kind,
+                target=anchor_target,
                 index=line_number,
             )
 
 
-def _check_docx(path: str, stream, receipt: GateReceipt) -> bool:
-    """Inspect Word citation fields; False only when the XML is unreadable."""
+def _check_docx(
+    path: str, stream, receipt: GateReceipt
+) -> tuple[bool, list[tuple[str, str, int, str]]]:
+    """Inspect Word citation fields; return ``(readable, paragraph_units)``."""
     parts = []
+    units: list[tuple[str, str, int, str]] = []
     error = None
     readable = True
     try:
@@ -512,7 +646,15 @@ def _check_docx(path: str, stream, receipt: GateReceipt) -> bool:
                     "errors": problems,
                 }
             )
-    except (BadZipFile, ET.ParseError, KeyError, OSError, RuntimeError, ValueError):
+            if name == "word/document.xml":
+                word = _word_namespace(root)
+                for paragraph_index, paragraph in enumerate(root.iter(word + "p")):
+                    p_text = "".join(
+                        node.text or "" for node in paragraph.iter(word + "t")
+                    )
+                    if p_text:
+                        units.append(("docx_paragraph", path, paragraph_index, p_text))
+    except _OOXML_ERRORS:
         error = "Word XML could not be read"
         readable = False
     if error is None and any(part["errors"] for part in parts):
@@ -530,7 +672,7 @@ def _check_docx(path: str, stream, receipt: GateReceipt) -> bool:
             target=path,
             index=0,
         )
-    return readable
+    return readable, units
 
 
 def _mask_prose(text: str) -> str:
@@ -612,7 +754,12 @@ def _excerpt(text: str, limit: int = _EXCERPT_LIMIT) -> str:
 
 
 def _check_placeholders(
-    text: str, workspace: Path | None, artifacts: list[str], receipt: GateReceipt
+    text: str,
+    workspace: Path | None,
+    artifacts: list[str],
+    receipt: GateReceipt,
+    *,
+    pre_extracted_units: list[tuple[str, str, int, str]] | None = None,
 ) -> None:
     """L0 proof scan: no delivered prose, slide, paragraph, or cell is a template."""
     seen: set[tuple[str, str, int, str]] = set()
@@ -647,6 +794,39 @@ def _check_placeholders(
             rule, span, kind="markdown_line", target="candidate", index=line_number, line=line
         )
 
+    if pre_extracted_units is not None:
+        doc_lines_cache: dict[str, _Lines] = {}
+        for kind, target, index, unit_text in pre_extracted_units:
+            hits = _placeholder_hits(unit_text)
+            if not hits:
+                continue
+            if kind == "markdown_line" and target != "candidate":
+                doc_lines = doc_lines_cache.get(target)
+                if doc_lines is None:
+                    doc_lines = _Lines(unit_text)
+                    doc_lines_cache[target] = doc_lines
+                for offset, rule, span in hits:
+                    line_number, line = doc_lines.at(offset)
+                    report(
+                        rule,
+                        span,
+                        kind=kind,
+                        target=target,
+                        index=line_number,
+                        line=line,
+                    )
+            else:
+                for _, rule, span in hits:
+                    report(
+                        rule,
+                        span,
+                        kind=kind,
+                        target=target,
+                        index=index,
+                        line=unit_text,
+                    )
+        return
+
     if workspace is None:
         return
     for path in dict.fromkeys(artifacts):
@@ -661,7 +841,7 @@ def _check_placeholders(
                     _scan_xlsx_placeholders(path, stream, report)
                 else:
                     _scan_docx_placeholders(path, stream, report)
-        except (BadZipFile, ET.ParseError, KeyError, OSError, RuntimeError, ValueError):
+        except _OOXML_ERRORS:
             # The artifact branch already reports an unreadable file once.
             continue
 
@@ -743,12 +923,18 @@ def run_deterministic_gates(
             candidate_text, domain_pack, custom_banned
         ),
     }
-    _check_citations(candidate_text, citation_resolver, receipt)
-    _check_artifacts(workspace_dir, declared_artifacts or [], receipt)
-    _check_placeholders(
-        candidate_text, workspace_dir, declared_artifacts or [], receipt
+    units = _check_artifacts(workspace_dir, declared_artifacts or [], receipt)
+    _check_citations(
+        candidate_text, citation_resolver, receipt, extra_units=units["citations"]
     )
-    _check_counts(candidate_text, receipt)
+    _check_placeholders(
+        candidate_text,
+        workspace_dir,
+        declared_artifacts or [],
+        receipt,
+        pre_extracted_units=units["placeholders"],
+    )
+    _check_counts(candidate_text, receipt, extra_units=units["counts"])
     for violation in receipt["style_violations"]:
         _finding(
             receipt,

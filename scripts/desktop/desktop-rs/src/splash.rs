@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::OnceLock;
 
 /// Maximum number of technical log lines retained for replay.
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
+#[cfg(any(target_os = "windows", test))]
 pub const LOG_RING_LIMIT: usize = 200;
 
 /// Splash UI language.
@@ -153,7 +153,7 @@ impl SplashState {
         self.error = None;
     }
 
-    #[cfg(any(target_os = "windows", target_os = "macos", test))]
+    #[cfg(any(target_os = "windows", test))]
     pub fn push_log(&mut self, line: impl Into<String>) {
         if self.log.len() >= LOG_RING_LIMIT {
             self.log.pop_front();

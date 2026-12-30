@@ -167,7 +167,39 @@ def _finished_request(folder: Path, *, locked: bool = False) -> bool:
         return False
 
 
-def _require_idle(data_dir: Path) -> None:
+_BASE_ACTIVE_STATES = (
+    'running',
+    'busy',
+    'in_progress',
+    'starting',
+    'queued',
+    'executing',
+    'streaming',
+    'reviewing',
+    'repairing',
+)
+
+
+def _table_active_states(table: str, *, check_frame_processing: bool = True) -> tuple[str, ...]:
+    states = set(_BASE_ACTIVE_STATES)
+    if table == 'frames' and check_frame_processing:
+        states.add('processing')
+    elif table == 'compute_jobs':
+        try:
+            from openai4s.compute.states import LIVE_STATES
+            states.update(str(s).lower() for s in LIVE_STATES)
+        except Exception:  # noqa: BLE001
+            states.update(('staging', 'submitted', 'unknown'))
+    elif table in ('review_runs', 'repair_runs'):
+        states.add('started')
+    return tuple(sorted(states))
+
+
+def _require_idle(data_dir: Path, runner: Any = None) -> None:
+    running_frames = getattr(runner, 'running_frames', None) if runner is not None else None
+    has_live_probe = callable(running_frames)
+    if has_live_probe and running_frames():
+        raise UpdateError('work_in_progress')
     database = data_dir / 'openai4s.db'
     if not database.exists():
         return
@@ -177,9 +209,11 @@ def _require_idle(data_dir: Path) -> None:
             for table in ('frames', 'execution_log', 'compute_jobs', 'review_runs', 'repair_runs', 'auto_mode_runs'):
                 if table not in tables:
                     continue
+                active = _table_active_states(table, check_frame_processing=not has_live_probe)
+                placeholders = ','.join('?' for _ in active)
                 busy = conn.execute(
-                    "SELECT 1 FROM " + table + " WHERE lower(status) IN "
-                    "('running','busy','in_progress','starting','queued','executing','streaming','reviewing','repairing') LIMIT 1"
+                    f"SELECT 1 FROM {table} WHERE lower(status) IN ({placeholders}) LIMIT 1",
+                    active,
                 ).fetchone()
                 if busy:
                     raise UpdateError('work_in_progress')
@@ -187,7 +221,7 @@ def _require_idle(data_dir: Path) -> None:
         raise UpdateError('work_state_unavailable') from None
 
 
-def apply(cfg: Any) -> dict:
+def apply(cfg: Any, *, runner: Any = None) -> dict:
     if fcntl is None:
         # The whole apply flow is serialised by an flock; without POSIX locks
         # two concurrent applies could both pass the idle check. Refuse
@@ -204,10 +238,10 @@ def apply(cfg: Any) -> dict:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise UpdateError('update_in_progress') from None
-            return _apply_locked(cfg)
+            return _apply_locked(cfg, runner=runner)
 
 
-def _apply_locked(cfg: Any) -> dict:
+def _apply_locked(cfg: Any, *, runner: Any = None) -> dict:
     with _LOCK:
         folder = Path(cfg.data_dir) / 'updates'
         if _finished_request(folder, locked=True):
@@ -217,7 +251,7 @@ def _apply_locked(cfg: Any) -> dict:
             raise UpdateError(current.get('reason') or 'update_not_available')
         paths = _config(cfg)
         version, commit = _selection(paths)
-        _require_idle(paths['data_dir'])
+        _require_idle(paths['data_dir'], runner=runner)
         folder = paths['data_dir'] / 'updates'
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         if folder.is_symlink():
@@ -266,7 +300,7 @@ def handle(handler: Any, method: str, rest: str, query: dict, cfg: Any, store: A
         handler._json({'error': 'update request must be empty'}, 400)
         return True
     try:
-        handler._json(apply(cfg), 202)
+        handler._json(apply(cfg, runner=runner), 202)
     except UpdateError as exc:
         handler._json({'error': 'local update cannot start', 'update_status': 'failed', 'error_code': str(exc)}, 409)
     except (OSError, ValueError, subprocess.SubprocessError):

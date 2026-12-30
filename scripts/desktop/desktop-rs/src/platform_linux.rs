@@ -125,9 +125,16 @@ pub fn run() -> i32 {
     let _ = std::fs::create_dir_all(runtime.config.data_dir.join("pycache"));
 
     let version = config::app_version(&runtime.config.app_dir);
-    if let ReuseOutcome::Reused(url) = runtime.try_reuse_or_stop_stale(&version, &logger) {
-        present_url(&url, opts.no_browser, &logger);
-        return 0;
+    match runtime.try_reuse_or_stop_stale(&version, &logger) {
+        ReuseOutcome::Reused(url) => {
+            present_url(&url, opts.no_browser, &logger);
+            return 0;
+        }
+        ReuseOutcome::StopFailed(err) => {
+            eprintln!("OpenSciDesk: {err}");
+            return 1;
+        }
+        ReuseOutcome::NotRunning => {}
     }
 
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -205,6 +212,7 @@ pub fn run() -> i32 {
     }
 
     let mut term_sent_at: Option<Instant> = None;
+    let mut last_late_probe = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -216,6 +224,19 @@ pub fn run() -> i32 {
             Err(err) => {
                 eprintln!("OpenSciDesk: cannot wait for server: {err}");
                 return 1;
+            }
+        }
+        if !ready
+            && !shutdown.load(Ordering::SeqCst)
+            && last_late_probe.elapsed() >= Duration::from_secs(1)
+        {
+            last_late_probe = Instant::now();
+            if health::probe_identity(&runtime.config.client_host, port, &spawn_expected) {
+                ready = true;
+                config::save_last_port(&runtime.config.data_dir, port);
+                crate::startup_trace::mark("server_ready");
+                let url = runtime.resolve_url(port);
+                present_url(&url, opts.no_browser, &logger);
             }
         }
         if shutdown.load(Ordering::SeqCst) {

@@ -16,9 +16,10 @@ def _every_pattern(text: str) -> str:
     """The redaction without the shortcut."""
 
     redacted = package._REDACTED
-    text = package._PRIVATE_KEY_BLOCK.sub(redacted, text)
+    text = package._redact_private_keys(text)
     text = package._BEARER_SECRET.sub(f"Bearer {redacted}", text)
     text = package._TOKEN_SECRET.sub(package._redact_token, text)
+    text = package._NETRC_SECRET.sub(package._redact_netrc, text)
     text = package._ENV_SECRET.sub(package._redact_assignment, text)
     return package._JSON_SECRET.sub(lambda m: f'{m.group(1)}"{redacted}"', text)
 
@@ -111,20 +112,26 @@ def test_the_shortcut_covers_these_patterns():
     """Changing a pattern means updating the literals ``_may_hold_secret`` uses."""
 
     assert [
-        package._PRIVATE_KEY_BLOCK.pattern,
+        package._PRIVATE_KEY_BEGIN.pattern,
+        package._PRIVATE_KEY_END.pattern,
         package._BEARER_SECRET.pattern,
         package._TOKEN_SECRET.pattern,
+        package._NETRC_SECRET.pattern,
         package._ENV_SECRET.pattern,
         package._JSON_SECRET.pattern,
     ] == [
-        r"-----BEGIN [^-\r\n]*PRIVATE KEY-----.*?-----END [^-\r\n]*PRIVATE KEY-----",
+        r"-----BEGIN [^-\r\n]*PRIVATE KEY-----",
+        r"-----END [^-\r\n]*PRIVATE KEY-----",
         r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}",
-        r"(?i)\b(?:sk|ark|ghp|gho|github_pat|hf|xox[baprs])[-_][A-Za-z0-9._-]{8,}\b",
-        r"(?im)\b([A-Za-z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|"
-        r"PRIVATE_KEY)[A-Za-z0-9_]*)\s*=\s*(\"[^\"\n]*\"|'[^'\n]*'|[^\s#;]+)",
-        r"(?i)([\"']?(?:api[_-]?key|access[_-]?token|auth[_-]?token|password|"
-        r"passwd|secret|credential|private[_-]?key)[\"']?\s*:\s*)"
-        r"(\"[^\"\n]*\"|'[^'\n]*'|[^,}\]\s]+)",
+        r"(?i)\b(?:(?:sk|ark|ghp|gho|ghs|github_pat|hf|xox[baprs]|glpat|npm)[-_]"
+        r"[A-Za-z0-9._-]{8,}|(?-i:AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{16,}))\b",
+        r"(?im)(\b(?:machine\s+\S+|default\b)[^\n]*?\bpassword\s+)(\S+)",
+        r"(?im)\b([A-Za-z0-9_]+)\s*=\s*"
+        r"(\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|[^\s#;]+)",
+        r"(?i)([\"']?(?:(?:aws[_-]?secret[_-]?)?access[_-]?key|api[_-]?key|"
+        r"access[_-]?token|auth[_-]?token|password|passwd|secret|credential|"
+        r"private[_-]?key)[\"']?\s*:\s*)"
+        r"(\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|[^,}\]\s]+)",
     ]
 
 

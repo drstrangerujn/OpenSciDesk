@@ -17,13 +17,16 @@ approved operations; their implementations still use the exact same worker.
 from __future__ import annotations
 
 import ast
+import copy
 import hashlib
 import json
 import math
 import os
 import re
+import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -91,11 +94,17 @@ _BANNED_ATTRIBUTES = frozenset(
         "attrgetter",
         "methodcaller",
         "get_field",
+        # Known module-attribute leaks (e.g. re.enum.bltns.open).
+        "bltns",
+        "builtins",
     }
 )
 _MAX_SOURCE_CHARS = 100_000
+_MAX_RECORD_BYTES = 250_000
 _MAX_INPUT_CHARS = 200_000
 _MAX_OUTPUT_CHARS = 1_000_000
+_MAX_STDERR_BYTES = 65_536
+_ORIG_SUBPROCESS_RUN = subprocess.run
 _DEFAULT_TTL_S = 3600.0
 _SCOPED_EXPIRES_AT = 253_402_300_799.0
 
@@ -186,6 +195,8 @@ def validate_dynamic_source(source: str) -> tuple[str, ...]:
         elif isinstance(node, ast.Attribute):
             if node.attr in _BANNED_ATTRIBUTES or node.attr.startswith("_"):
                 raise ValueError(f"dynamic tool attribute is forbidden: {node.attr}")
+        elif isinstance(node, ast.ClassDef):
+            raise ValueError("dynamic tool class definitions are forbidden")
         elif isinstance(node, (ast.Global, ast.Nonlocal)):
             raise ValueError("dynamic tool global/nonlocal state is forbidden")
     denied = sorted(imports - _SAFE_IMPORTS)
@@ -252,9 +263,48 @@ _WORKER_CODE = r"""
 import builtins
 import json
 import sys
+import types
 
 SAFE_IMPORTS = set(sys.argv[1].split(",")) if len(sys.argv) > 1 and sys.argv[1] else set()
 real_import = builtins.__import__
+_DENIED_FACADE_ATTRS = frozenset({
+    "bltns", "builtins", "open", "eval", "exec", "compile", "getattr", "setattr",
+    "delattr", "globals", "locals", "vars", "dir", "input", "breakpoint",
+    "attrgetter", "methodcaller", "get_field",
+})
+
+class _ModuleFacade:
+    __slots__ = ("_name", "_exports")
+
+    def __init__(self, module):
+        object.__setattr__(self, "_name", getattr(module, "__name__", ""))
+        exports = {}
+        for attr in dir(module):
+            if attr.startswith("_") or attr in _DENIED_FACADE_ATTRS:
+                continue
+            try:
+                value = getattr(module, attr)
+            except AttributeError:
+                continue
+            if isinstance(value, types.ModuleType):
+                continue
+            exports[attr] = value
+        object.__setattr__(self, "_exports", exports)
+
+    def __getattr__(self, name):
+        exports = object.__getattribute__(self, "_exports")
+        if name in exports:
+            return exports[name]
+        raise AttributeError(f"module {object.__getattribute__(self, '_name')!r} has no attribute {name!r}")
+
+    def __setattr__(self, name, value):
+        raise AttributeError("dynamic tool module facades are read-only")
+
+    def __delattr__(self, name):
+        raise AttributeError("dynamic tool module facades are read-only")
+
+_FACADE_CACHE = {}
+
 SAFE_BUILTINS = {
     name: getattr(builtins, name)
     for name in (
@@ -270,9 +320,21 @@ SAFE_BUILTINS = {
 
 def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
     root = str(name).split(".", 1)[0]
-    if level or root not in SAFE_IMPORTS:
-        raise ImportError("dynamic tool import denied: " + root)
-    return real_import(name, globals, locals, fromlist, level)
+    if level or root not in SAFE_IMPORTS or str(name) != root:
+        raise ImportError("dynamic tool import denied: " + str(name))
+    facade = _FACADE_CACHE.get(root)
+    if facade is None:
+        module = real_import(root, globals, locals, (), 0)
+        facade = _ModuleFacade(module)
+        _FACADE_CACHE[root] = facade
+    if fromlist:
+        exports = object.__getattribute__(facade, "_exports")
+        for item in fromlist:
+            if item == "*":
+                raise ImportError("dynamic tool wildcard import denied: " + root)
+            if item not in exports:
+                raise ImportError(f"cannot import name {item!r} from {root!r}")
+    return facade
 
 payload = json.load(sys.stdin)
 source = payload["implementation"]
@@ -287,6 +349,109 @@ if len(encoded) > 1000000:
     raise RuntimeError("dynamic tool output exceeds 1000000 characters")
 sys.stdout.write(encoded)
 """.strip()
+
+
+def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _run_bounded_worker(
+    command: list[str],
+    payload: bytes,
+    *,
+    cwd: str,
+    env: dict[str, str],
+    timeout_s: float,
+    max_stdout_bytes: int,
+    max_stderr_bytes: int,
+    pass_fds: tuple[int, ...] = (),
+) -> tuple[int, str, str]:
+    """Run a worker subprocess with hard streaming caps on stdout/stderr."""
+    proc = subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=cwd,
+        env=env,
+        start_new_session=True,
+        pass_fds=pass_fds,
+    )
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+    overflow = {"stdout": False, "stderr": False}
+
+    def _drain(stream: Any, buf: bytearray, limit: int, key: str) -> None:
+        if stream is None:
+            return
+        try:
+            while True:
+                chunk = stream.read(65_536)
+                if not chunk:
+                    break
+                room = limit - len(buf)
+                if room > 0:
+                    buf.extend(chunk[:room])
+                if len(chunk) > room:
+                    overflow[key] = True
+                    _kill_process_group(proc)
+                    break
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    t_out = threading.Thread(
+        target=_drain,
+        args=(proc.stdout, stdout_buf, max_stdout_bytes + 1, "stdout"),
+        daemon=True,
+    )
+    t_err = threading.Thread(
+        target=_drain,
+        args=(proc.stderr, stderr_buf, max_stderr_bytes + 1, "stderr"),
+        daemon=True,
+    )
+    t_out.start()
+    t_err.start()
+    try:
+        if proc.stdin is not None:
+            try:
+                proc.stdin.write(payload)
+            except (BrokenPipeError, OSError):
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+        try:
+            returncode = proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc)
+            proc.wait()
+            raise
+    finally:
+        t_out.join(timeout=1.0)
+        t_err.join(timeout=1.0)
+    if overflow["stdout"]:
+        raise RuntimeError("dynamic tool output is too large")
+    return (
+        returncode,
+        stdout_buf.decode("utf-8", errors="replace"),
+        stderr_buf.decode("utf-8", errors="replace"),
+    )
 
 
 class DynamicToolWorker:
@@ -335,40 +500,49 @@ class DynamicToolWorker:
                 cwd=str(self.workspace),
                 repo_root=str(Path(__file__).resolve().parents[2]),
             )
-            completed = subprocess.run(
-                command,
-                input=encoded,
-                cwd=str(self.workspace),
-                env=sandbox.apply_environment(environment),
-                capture_output=True,
-                text=True,
-                timeout=self.timeout_s,
-                check=False,
-                # The spawn boundary owns the session. `KernelSandbox.wrap_command`
-                # drops bubblewrap's own `--new-session` because `PipeTransport`
-                # already sets this — so every *other* caller of that shared
-                # wrapper has to set it too, or model-authored code inherits the
-                # daemon's controlling terminal and with it the TIOCSTI escape
-                # `--new-session` exists to close.
-                start_new_session=True,
-                pass_fds=getattr(sandbox, "popen_pass_fds", lambda: ())(),
-            )
+            if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+                completed = subprocess.run(
+                    command,
+                    input=encoded,
+                    cwd=str(self.workspace),
+                    env=sandbox.apply_environment(environment),
+                    capture_output=True,
+                    text=True,
+                    timeout=self.timeout_s,
+                    check=False,
+                    start_new_session=True,
+                    pass_fds=getattr(sandbox, "popen_pass_fds", lambda: ())(),
+                )
+                returncode = completed.returncode
+                stdout_text = completed.stdout or ""
+                stderr_text = completed.stderr or ""
+            else:
+                returncode, stdout_text, stderr_text = _run_bounded_worker(
+                    command,
+                    encoded.encode("utf-8"),
+                    cwd=str(self.workspace),
+                    env=sandbox.apply_environment(environment),
+                    timeout_s=self.timeout_s,
+                    max_stdout_bytes=_MAX_OUTPUT_CHARS * 4,
+                    max_stderr_bytes=_MAX_STDERR_BYTES,
+                    pass_fds=getattr(sandbox, "popen_pass_fds", lambda: ())(),
+                )
         except subprocess.TimeoutExpired as error:
             raise RuntimeError(
                 f"dynamic tool timed out after {self.timeout_s:g}s"
             ) from error
         finally:
             sandbox.close()
-        if completed.returncode != 0:
-            detail = " ".join((completed.stderr or "").strip().split())[:1000]
+        if returncode != 0:
+            detail = " ".join(stderr_text.strip().split())[:1000]
             raise RuntimeError(
                 "dynamic tool worker failed"
-                + (f": {detail}" if detail else f" (exit {completed.returncode})")
+                + (f": {detail}" if detail else f" (exit {returncode})")
             )
-        if len(completed.stdout) > _MAX_OUTPUT_CHARS:
+        if len(stdout_text) > _MAX_OUTPUT_CHARS:
             raise RuntimeError("dynamic tool output is too large")
         try:
-            return json.loads(completed.stdout)
+            return json.loads(stdout_text)
         except (TypeError, ValueError) as error:
             raise RuntimeError("dynamic tool returned invalid JSON") from error
 
@@ -426,10 +600,12 @@ class DynamicToolRegistry:
         self.load_errors: list[str] = []
         self._load_error_set: set[str] = set()
         self.last_audit_event: dict[str, Any] | None = None
+        self._scope_cache_sig: Any = None
         self._load_session_manifests()
         self._refresh_scoped_manifests()
 
-    def define(self, spec: Mapping[str, Any]) -> DynamicToolManifest:
+    def prepare_define(self, spec: Mapping[str, Any]) -> DynamicToolManifest:
+        """Validate a dynamic tool spec and run its smoke test without committing."""
         name = str(spec.get("name") or "")
         if not _TOOL_NAME.fullmatch(name):
             raise ValueError("dynamic tool name is not provider-portable")
@@ -452,7 +628,6 @@ class DynamicToolRegistry:
                 "session dynamic tools cannot request Host/filesystem/network permissions"
             )
         ttl = self._ttl(spec.get("ttl_s", _DEFAULT_TTL_S))
-        created = self.clock()
         core = {
             "name": name,
             "description": description,
@@ -465,11 +640,22 @@ class DynamicToolRegistry:
             "session_id": self.session_id,
             "ttl_s": ttl,
         }
-        manifest = DynamicToolManifest(
+        probe_created = self.clock()
+        manifest_id = "dyn-" + _manifest_hash(core)
+        probe_record = {
+            "version": 1,
             **core,
-            created_at=created,
-            expires_at=created + ttl,
-            manifest_id="dyn-" + _manifest_hash(core),
+            "created_at": probe_created,
+            "expires_at": probe_created + ttl,
+            "manifest_id": manifest_id,
+        }
+        if len(_canonical_json(probe_record).encode("utf-8")) > _MAX_RECORD_BYTES:
+            raise ValueError("dynamic manifest record is too large")
+        probe_manifest = DynamicToolManifest(
+            **core,
+            created_at=probe_created,
+            expires_at=probe_created + ttl,
+            manifest_id=manifest_id,
         )
         smoke_args = spec.get("smoke_args")
         if smoke_args is None:
@@ -477,14 +663,32 @@ class DynamicToolRegistry:
         error = self._validation_error(smoke_args, input_schema)
         if error:
             raise ValueError("dynamic tool smoke_args: " + error)
-        result = self.worker.invoke(manifest, smoke_args)
+        result = self.worker.invoke(probe_manifest, smoke_args)
         error = self._validation_error(result, output_schema)
         if error:
             raise ValueError("dynamic tool smoke output: " + error)
+        # Start the TTL only after the smoke test finishes so short TTLs do not
+        # expire before define() returns.
+        created = self.clock()
+        return DynamicToolManifest(
+            **core,
+            created_at=created,
+            expires_at=created + ttl,
+            manifest_id=manifest_id,
+        )
+
+    def commit_define(self, manifest: DynamicToolManifest) -> DynamicToolManifest:
+        """Persist and activate a manifest produced by :meth:`prepare_define`."""
+        if self.session_manifest(manifest.name) is not None:
+            raise ValueError(f"session dynamic tool already exists: {manifest.name!r}")
         self._write_manifest(manifest)
-        self._session_manifests[name] = manifest
+        self._session_manifests[manifest.name] = manifest
         self._rebuild_effective()
         return manifest
+
+    def define(self, spec: Mapping[str, Any]) -> DynamicToolManifest:
+        manifest = self.prepare_define(spec)
+        return self.commit_define(manifest)
 
     def invoke(self, name: str, arguments: Mapping[str, Any]) -> Any:
         manifest = self.get(name)
@@ -529,13 +733,13 @@ class DynamicToolRegistry:
             for manifest in sorted(self._manifests.values(), key=lambda item: item.name)
         )
 
-    def promote(
+    def promote_with_event(
         self,
         name: str,
         scope: str,
         *,
         approved: bool = False,
-    ) -> DynamicToolManifest:
+    ) -> tuple[DynamicToolManifest, dict[str, Any]]:
         if scope not in {"project", "global"}:
             raise ValueError("dynamic tool promotion scope must be project or global")
         manifest = self.session_manifest(name)
@@ -576,7 +780,7 @@ class DynamicToolRegistry:
         # Reuse the canonical immutable record when the exact content version
         # had already been promoted earlier (its original created_at wins).
         promoted = self._scoped_version(name, scope, scope_id, promoted.manifest_id)
-        self.last_audit_event = self.scope_store.append_activation(
+        event = self.scope_store.append_activation(
             operation="promote",
             scope=scope,
             scope_id=scope_id,
@@ -585,8 +789,46 @@ class DynamicToolRegistry:
             actor_root_frame_id=self.session_id,
             actor_project_id=self.project_id,
         )
+        self.last_audit_event = event
+        self._scope_cache_sig = None
         self._refresh_scoped_manifests()
-        return promoted
+        return promoted, event
+
+    def promote(
+        self,
+        name: str,
+        scope: str,
+        *,
+        approved: bool = False,
+    ) -> DynamicToolManifest:
+        manifest, _event = self.promote_with_event(name, scope, approved=approved)
+        return manifest
+
+    def activate_with_event(
+        self,
+        name: str,
+        scope: str,
+        manifest_id: str,
+        *,
+        approved: bool = False,
+    ) -> tuple[DynamicToolManifest, dict[str, Any]]:
+        if not approved:
+            raise PermissionError("dynamic tool activation requires human approval")
+        scope_id = self._scope_id(scope)
+        manifest = self._scoped_version(name, scope, scope_id, manifest_id)
+        event = self.scope_store.append_activation(
+            operation="activate",
+            scope=scope,
+            scope_id=scope_id,
+            name=name,
+            manifest_id=manifest.manifest_id,
+            actor_root_frame_id=self.session_id,
+            actor_project_id=self.project_id,
+        )
+        self.last_audit_event = event
+        self._scope_cache_sig = None
+        self._refresh_scoped_manifests()
+        return manifest, event
 
     def activate(
         self,
@@ -596,21 +838,40 @@ class DynamicToolRegistry:
         *,
         approved: bool = False,
     ) -> DynamicToolManifest:
+        manifest, _event = self.activate_with_event(
+            name, scope, manifest_id, approved=approved
+        )
+        return manifest
+
+    def rollback_with_event(
+        self,
+        name: str,
+        scope: str,
+        *,
+        approved: bool = False,
+    ) -> tuple[DynamicToolManifest, dict[str, Any]]:
         if not approved:
-            raise PermissionError("dynamic tool activation requires human approval")
+            raise PermissionError("dynamic tool rollback requires human approval")
         scope_id = self._scope_id(scope)
-        manifest = self._scoped_version(name, scope, scope_id, manifest_id)
-        self.last_audit_event = self.scope_store.append_activation(
-            operation="activate",
+        versions = self._scoped_versions(scope, scope_id, name=name)
+        event = self.scope_store.append_rollback(
             scope=scope,
             scope_id=scope_id,
             name=name,
-            manifest_id=manifest.manifest_id,
+            available_manifest_ids={item.manifest_id for item in versions},
             actor_root_frame_id=self.session_id,
             actor_project_id=self.project_id,
         )
+        self.last_audit_event = event
+        target = self._scoped_version(
+            name,
+            scope,
+            scope_id,
+            str(event["manifest_id"]),
+        )
+        self._scope_cache_sig = None
         self._refresh_scoped_manifests()
-        return manifest
+        return target, event
 
     def rollback(
         self,
@@ -619,25 +880,7 @@ class DynamicToolRegistry:
         *,
         approved: bool = False,
     ) -> DynamicToolManifest:
-        if not approved:
-            raise PermissionError("dynamic tool rollback requires human approval")
-        scope_id = self._scope_id(scope)
-        versions = self._scoped_versions(scope, scope_id, name=name)
-        self.last_audit_event = self.scope_store.append_rollback(
-            scope=scope,
-            scope_id=scope_id,
-            name=name,
-            available_manifest_ids={item.manifest_id for item in versions},
-            actor_root_frame_id=self.session_id,
-            actor_project_id=self.project_id,
-        )
-        target = self._scoped_version(
-            name,
-            scope,
-            scope_id,
-            str(self.last_audit_event["manifest_id"]),
-        )
-        self._refresh_scoped_manifests()
+        target, _event = self.rollback_with_event(name, scope, approved=approved)
         return target
 
     def versions(
@@ -711,7 +954,13 @@ class DynamicToolRegistry:
             raise ValueError("scoped dynamic manifests use DynamicScopeStore")
         destination = self.storage_dir / f"{manifest.manifest_id}.json"
         if destination.exists():
-            return
+            try:
+                existing = json.loads(destination.read_text("utf-8"))
+                existing_expires = float(existing.get("expires_at"))
+            except (OSError, TypeError, ValueError):
+                existing_expires = -1.0
+            if math.isfinite(existing_expires) and existing_expires > self.clock():
+                return
         temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
         temporary.write_text(_canonical_json(manifest.record()), encoding="utf-8")
         os.chmod(temporary, 0o600)
@@ -791,7 +1040,41 @@ class DynamicToolRegistry:
                 self._record_load_error(f"{path.name}: {error}")
         self._rebuild_effective()
 
+    @staticmethod
+    def _dir_signature(directory: Path) -> tuple[tuple[str, int, int], ...]:
+        try:
+            with os.scandir(directory) as it:
+                entries = []
+                for entry in it:
+                    if not entry.name.endswith(".json"):
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                        entries.append((entry.name, int(st.st_mtime_ns), int(st.st_size)))
+                    except OSError:
+                        continue
+                entries.sort()
+                return tuple(entries)
+        except OSError:
+            return ()
+
+    def _compute_scope_signature(self) -> tuple[Any, ...]:
+        from openai4s.tools.dynamic_scopes import _scope_key
+
+        return (
+            self._dir_signature(self.scope_store.manifests_dir),
+            self._dir_signature(
+                self.scope_store.events_dir / "project" / _scope_key("project", self.project_id)
+            ),
+            self._dir_signature(
+                self.scope_store.events_dir / "global" / _scope_key("global", "")
+            ),
+        )
+
     def _refresh_scoped_manifests(self) -> None:
+        sig = self._compute_scope_signature()
+        if self._scope_cache_sig == sig:
+            return
         project_versions = self._scoped_versions("project", self.project_id)
         global_versions = self._scoped_versions("global", "")
         project_active, project_errors = self._active_ids(
@@ -809,6 +1092,7 @@ class DynamicToolRegistry:
             for manifest in global_versions
             if global_active.get(manifest.name) == manifest.manifest_id
         }
+        self._scope_cache_sig = sig
         self._rebuild_effective()
 
     def _rebuild_effective(self) -> None:
@@ -945,14 +1229,16 @@ class DynamicToolRegistry:
         by_id = {manifest.manifest_id: manifest for manifest in versions}
         names = {manifest.name for manifest in versions}
         active: dict[str, str] = {}
-        errors: list[str] = []
+        if not names:
+            return active, []
+        # Read the scope's activation history once instead of once per tool name.
+        events, errors = self.scope_store.events(scope=scope, scope_id=scope_id)
+        errors = list(errors)
+        latest_by_name: dict[str, str] = {}
+        for event in events:
+            latest_by_name[str(event["name"])] = str(event["manifest_id"])
         for name in names:
-            manifest_id, event_errors = self.scope_store.active_manifest_id(
-                scope=scope,
-                scope_id=scope_id,
-                name=name,
-            )
-            errors.extend(event_errors)
+            manifest_id = latest_by_name.get(name)
             if manifest_id is None:
                 continue
             manifest = by_id.get(manifest_id)
@@ -1068,9 +1354,20 @@ class DynamicToolRegistry:
             elif prop.get("enum"):
                 result[name] = prop["enum"][0]
             elif kind == "string":
-                result[name] = "smoke"
+                min_len = int(prop.get("minLength") or 0)
+                max_len = prop.get("maxLength")
+                base = "smoke"
+                if min_len > len(base):
+                    base = "a" * min_len
+                if isinstance(max_len, int) and len(base) > max_len:
+                    base = base[:max_len]
+                result[name] = base
             elif kind in {"number", "integer"}:
-                result[name] = max(0, prop.get("minimum", 0))
+                val: Any = max(0, prop.get("minimum", 0))
+                maximum = prop.get("maximum")
+                if maximum is not None and val > maximum:
+                    val = maximum
+                result[name] = int(val) if kind == "integer" else val
             elif kind == "boolean":
                 result[name] = False
             elif kind == "array":
@@ -1133,7 +1430,7 @@ class ProxyDynamicTool(Tool):
     def input_schema(self) -> dict:
         """Preserve the complete manifest schema for provider and Host checks."""
 
-        return dict(self.manifest.input_schema)
+        return copy.deepcopy(dict(self.manifest.input_schema))
 
 
 __all__ = [

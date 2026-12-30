@@ -497,6 +497,40 @@ def _run_on_demand_review(
                 )
     if not target["candidate_answer"] and not target["artifacts"]:
         raise ValueError("candidate_answer or target artifact is required")
+    expected_branch = expected_active_branch or target["branch_id"]
+    explicit_message_id = _text(body, "message_id", "").strip()
+    if explicit_message_id and store is not None:
+        list_branch_b = getattr(store, "list_branch_message_boundaries", None)
+        list_plain_b = getattr(store, "list_message_boundaries", None)
+        msg_rows = None
+        if expected_branch is not None and callable(list_branch_b):
+            msg_rows = list_branch_b(session_id, branch_id=expected_branch, limit=None)
+        elif callable(list_plain_b):
+            try:
+                msg_rows = list_plain_b(session_id, branch_id=expected_branch, limit=None)
+            except TypeError:
+                msg_rows = list_plain_b(session_id)
+        elif callable(list_branch_b):
+            msg_rows = list_branch_b(session_id, branch_id=expected_branch, limit=None)
+        if msg_rows is not None:
+            matched_row = next(
+                (
+                    row
+                    for row in msg_rows
+                    if (row.get("message_id") or row.get("id")) == explicit_message_id
+                ),
+                None,
+            )
+            if matched_row is None:
+                raise GatewayError(404, "message not found in this session")
+            if (
+                candidate_answer.strip()
+                and str(matched_row.get("content") or "").strip()
+                != candidate_answer.strip()
+            ):
+                raise GatewayError(
+                    409, "message content does not match candidate_answer"
+                )
     coordinator = getattr(runner, "async_review", None)
     temp_coordinator = None
     if coordinator is None:
@@ -516,7 +550,6 @@ def _run_on_demand_review(
         )
         coordinator = temp_coordinator
     try:
-        expected_branch = expected_active_branch or target["branch_id"]
         has_guarded_commit = runner is not None and callable(
             getattr(runner, "_commit_async_prose_v2", None)
         )
@@ -528,7 +561,7 @@ def _run_on_demand_review(
             project_id=effective_project,
             branch_id=expected_branch,
             turn_id=_text(body, "turn_id", "").strip() or target["turn_id"],
-            message_id=_text(body, "message_id", "").strip() or target["message_id"],
+            message_id=explicit_message_id or target["message_id"],
             user_request=target["user_request"],
             candidate_answer=target["candidate_answer"],
             artifacts=target["artifacts"],

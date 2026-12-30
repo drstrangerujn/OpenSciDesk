@@ -403,7 +403,7 @@ def _check_entry_points(
             # compile(), never exec(): verifying an entry point must not be a
             # way to run agent-authored code inside the daemon process.
             compile(data, str(resolved), "exec", dont_inherit=True)
-        except (SyntaxError, ValueError) as error:
+        except (SyntaxError, ValueError, MemoryError, RecursionError) as error:
             problems.append(f"entry point {claim!r} does not compile: {error}")
             continue
         if verified_files is not None:

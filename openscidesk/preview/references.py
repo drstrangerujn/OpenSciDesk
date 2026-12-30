@@ -99,7 +99,7 @@ def _bib_records(text):
         yield _entry(
             key,
             values.get("title", ""),
-            re.split(r"\s+and\s+", values["author"], flags=re.I)
+            re.split(r" and ", re.sub(r"\s+", " ", values["author"]), flags=re.I)
             if values.get("author")
             else [],
             values.get("year", values.get("date", "")),

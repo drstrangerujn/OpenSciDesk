@@ -341,16 +341,16 @@ def test_children_failing_on_the_llm_transport_are_not_no_progress():
 
 def test_children_failing_on_their_own_error_still_trip():
     engine, model, executor = _engine(
-        _distinct_delegations(4),
+        _distinct_delegations(5),
         DelegatingExecutor("KeyError: 'sample_id'"),
-        max_turns=4,
+        max_turns=5,
     )
 
     result = engine.run([{"role": "user", "content": "delegate the analyses"}])
 
     assert result.stop_reason == NO_PROGRESS_STOP_REASON
     assert result.progress_reason == PROGRESS_REASON_TOOL_ERROR
-    assert len(executor.dispatched) == 2
+    assert len(executor.dispatched) == 4
 
 
 def test_long_text_three_times_trips():

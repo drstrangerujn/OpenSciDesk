@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import re
 import threading
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -459,19 +460,30 @@ class SessionToolCatalog:
         methods = [tool.host_method for tool in self._builtins]
         if len(set(names)) != len(names) or len(set(methods)) != len(methods):
             raise ValueError("session tool catalog contains duplicate built-ins")
+        self._builtin_names = frozenset(names)
+        self._builtin_methods = frozenset(methods)
+        self.load_errors: list[str] = []
         if dynamic_registry is not None:
             dynamic_names = {tool.name for tool in dynamic_registry.tools()}
-            collisions = sorted(dynamic_names & set(names))
-            if collisions:
-                raise ValueError(
-                    "dynamic manifests collide with built-in tools: "
-                    + ", ".join(collisions)
+            collisions = sorted(dynamic_names & self._builtin_names)
+            for name in collisions:
+                message = (
+                    f"dynamic tool {name!r} ignored because it collides with a built-in"
                 )
+                self.load_errors.append(message)
+                recorder = getattr(dynamic_registry, "_record_load_error", None)
+                if callable(recorder):
+                    recorder(message)
 
     def tools(self) -> tuple[Tool, ...]:
         with self._lock:
             dynamic = (
-                self.dynamic_registry.tools()
+                tuple(
+                    tool
+                    for tool in self.dynamic_registry.tools()
+                    if tool.name not in self._builtin_names
+                    and tool.host_method not in self._builtin_methods
+                )
                 if self.dynamic_registry is not None
                 else ()
             )
@@ -482,6 +494,17 @@ class SessionToolCatalog:
 
     def specs(self) -> tuple[ToolSpec, ...]:
         return control_tool_specs(self.tools())
+
+    @staticmethod
+    def _keyword_matches(keyword: str, text: str) -> bool:
+        kw = str(keyword).casefold()
+        if not kw:
+            return False
+        # Pure ASCII single words use word boundaries so "state" does not
+        # activate "stat" and "minimum" does not activate "nim".
+        if kw.isascii() and re.fullmatch(r"[a-z0-9_-]+", kw):
+            return re.search(rf"(?<![a-z0-9_]){re.escape(kw)}(?![a-z0-9_])", text) is not None
+        return kw in text
 
     def specs_for(
         self,
@@ -494,7 +517,10 @@ class SessionToolCatalog:
             for group in _GROUPS:
                 if group["always"]:
                     continue
-                if any(keyword in text for keyword in group["keywords"]):
+                if any(
+                    self._keyword_matches(keyword, text)
+                    for keyword in group["keywords"]
+                ):
                     self._active_groups.add(str(group["id"]))
             selected = tuple(
                 tool
@@ -635,9 +661,21 @@ class SessionToolCatalog:
         return result
 
     def get(self, name: str) -> Tool | None:
+        with self._lock:
+            for tool in self._builtins:
+                if tool.name == name:
+                    if self._tool_filter is None or self._tool_filter(tool):
+                        return tool
+                    return None
         return next((tool for tool in self.tools() if tool.name == name), None)
 
     def get_by_host_method(self, host_method: str) -> Tool | None:
+        with self._lock:
+            for tool in self._builtins:
+                if tool.host_method == host_method:
+                    if self._tool_filter is None or self._tool_filter(tool):
+                        return tool
+                    return None
         return next(
             (tool for tool in self.tools() if tool.host_method == host_method),
             None,
@@ -653,18 +691,41 @@ class SessionToolCatalog:
         if not approved:
             raise PermissionError("dynamic tool definition requires Host approval")
         name = str(spec.get("name") or "")
-        if any(tool.name == name for tool in self._builtins):
-            raise ValueError(f"tool name conflicts with a built-in: {name!r}")
-        if registry.session_manifest(name) is not None:
-            raise ValueError(f"session dynamic tool already exists: {name!r}")
         with self._lock:
-            manifest = registry.define(spec)
+            if name in self._builtin_names:
+                raise ValueError(f"tool name conflicts with a built-in: {name!r}")
+            if registry.session_manifest(name) is not None:
+                raise ValueError(f"session dynamic tool already exists: {name!r}")
+        prepare = getattr(registry, "prepare_define", None)
+        commit = getattr(registry, "commit_define", None)
+        if callable(prepare) and callable(commit):
+            # Run validation and the worker smoke test outside the catalog lock
+            # so unrelated tool lookups do not block for up to timeout_s.
+            manifest = prepare(spec)
+            with self._lock:
+                if manifest.name in self._builtin_names:
+                    raise ValueError(
+                        f"tool name conflicts with a built-in: {manifest.name!r}"
+                    )
+                if registry.session_manifest(manifest.name) is not None:
+                    raise ValueError(
+                        f"session dynamic tool already exists: {manifest.name!r}"
+                    )
+                manifest = commit(manifest)
+        else:
+            with self._lock:
+                manifest = registry.define(spec)
         return self._public_manifest(manifest)
 
     def list_dynamic(self) -> list[dict[str, Any]]:
         registry = self._required_dynamic_registry()
         with self._lock:
-            manifests = [tool.manifest for tool in registry.tools()]
+            manifests = [
+                tool.manifest
+                for tool in registry.tools()
+                if tool.name not in self._builtin_names
+                and tool.host_method not in self._builtin_methods
+            ]
         return [self._public_manifest(manifest) for manifest in manifests]
 
     def promote(
@@ -678,10 +739,15 @@ class SessionToolCatalog:
         if not approved:
             raise PermissionError("dynamic tool promotion requires Host approval")
         with self._lock:
-            manifest = registry.promote(name, scope, approved=True)
+            promote_with_event = getattr(registry, "promote_with_event", None)
+            if callable(promote_with_event):
+                manifest, event = promote_with_event(name, scope, approved=True)
+            else:
+                manifest = registry.promote(name, scope, approved=True)
+                event = registry.last_audit_event
         return {
             **self._public_manifest(manifest),
-            "audit": registry.last_audit_event,
+            "audit": event,
         }
 
     def list_dynamic_versions(
@@ -711,15 +777,25 @@ class SessionToolCatalog:
         if not approved:
             raise PermissionError("dynamic tool activation requires Host approval")
         with self._lock:
-            manifest = registry.activate(
-                name,
-                scope,
-                manifest_id,
-                approved=True,
-            )
+            activate_with_event = getattr(registry, "activate_with_event", None)
+            if callable(activate_with_event):
+                manifest, event = activate_with_event(
+                    name,
+                    scope,
+                    manifest_id,
+                    approved=True,
+                )
+            else:
+                manifest = registry.activate(
+                    name,
+                    scope,
+                    manifest_id,
+                    approved=True,
+                )
+                event = registry.last_audit_event
         return {
             **self._public_manifest(manifest),
-            "audit": registry.last_audit_event,
+            "audit": event,
         }
 
     def rollback_dynamic_version(
@@ -733,10 +809,15 @@ class SessionToolCatalog:
         if not approved:
             raise PermissionError("dynamic tool rollback requires Host approval")
         with self._lock:
-            manifest = registry.rollback(name, scope, approved=True)
+            rollback_with_event = getattr(registry, "rollback_with_event", None)
+            if callable(rollback_with_event):
+                manifest, event = rollback_with_event(name, scope, approved=True)
+            else:
+                manifest = registry.rollback(name, scope, approved=True)
+                event = registry.last_audit_event
         return {
             **self._public_manifest(manifest),
-            "audit": registry.last_audit_event,
+            "audit": event,
         }
 
     def execute(self, name: str, context: Any, arguments: Mapping[str, Any]) -> Any:
@@ -785,8 +866,8 @@ class SessionToolCatalog:
         return {
             "name": manifest.name,
             "description": manifest.description,
-            "input_schema": dict(manifest.input_schema),
-            "output_schema": dict(manifest.output_schema),
+            "input_schema": copy.deepcopy(dict(manifest.input_schema)),
+            "output_schema": copy.deepcopy(dict(manifest.output_schema)),
             "imports": list(manifest.imports),
             "scope": manifest.scope,
             "scope_id": manifest.scope_id,

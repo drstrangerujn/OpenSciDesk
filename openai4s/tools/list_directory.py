@@ -56,6 +56,18 @@ class ListDirectoryTool(Tool):
             directory = workspace.open_verified_directory(relative)
         except FileNotFoundError:
             return {"error": f"list_dir: no such directory: {relative}"}
+        except UnsafeWorkspaceCandidate:
+            # `open_verified_directory` reports non-directory targets (like a
+            # regular file) as UnsafeWorkspaceCandidate when O_DIRECTORY fails.
+            try:
+                resolved = workspace.resolve(relative)
+                if resolved.exists() and not resolved.is_symlink() and not resolved.is_dir():
+                    return {"error": f"list_dir: not a directory: {relative}"}
+            except (OSError, ValueError):
+                pass
+            raise
+        except NotADirectoryError:
+            return {"error": f"list_dir: not a directory: {relative}"}
         selection = BoundedSelection(_MAX_ENTRIES)
         scan_truncated = False
         scanned = 0

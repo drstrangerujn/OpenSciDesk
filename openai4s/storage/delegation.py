@@ -5,8 +5,37 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Mapping, Sequence
+import uuid
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from typing import Any, Callable
+
+
+@contextmanager
+def _write_transaction(
+    connection: sqlite3.Connection, *, immediate: bool = False
+) -> Iterator[None]:
+    """Run a write with rollback on ``BaseException`` (savepoint-safe when nested)."""
+    if connection.in_transaction:
+        savepoint = f"_osd_sp_{uuid.uuid4().hex[:8]}"
+        connection.execute(f"SAVEPOINT {savepoint}")
+        try:
+            yield
+        except BaseException:
+            connection.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+            connection.execute(f"RELEASE SAVEPOINT {savepoint}")
+            raise
+        connection.execute(f"RELEASE SAVEPOINT {savepoint}")
+        return
+    if immediate:
+        connection.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        connection.commit()
+    except BaseException:
+        if connection.in_transaction:
+            connection.rollback()
+        raise
 
 from openai4s.storage.delegation_attempts import (
     DelegationAttemptRepository,
@@ -84,10 +113,10 @@ _SECRET_KEY = re.compile(
 )
 _BEARER = re.compile(r"\bBearer\s+[^\s,;]+", re.IGNORECASE)
 _TOKEN = re.compile(r"\b(?:sk|ark)[-_][A-Za-z0-9._-]{8,}\b", re.IGNORECASE)
-_ASSIGNMENT = re.compile(
-    r"(?i)\b([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)"
-    r"[A-Z0-9_]*)\s*[:=]\s*([^\s,;]+)"
+_ASSIGNMENT_KEY = re.compile(
+    r"(?i)(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)"
 )
+_ASSIGNMENT = re.compile(r"(?i)\b([A-Z0-9_]+)\s*[:=]\s*([^\s,;]+)")
 
 
 class DelegationProjectionRepository:
@@ -470,7 +499,7 @@ class DelegationProjectionRepository:
         count: int = 1,
     ) -> dict[str, Any]:
         root = _required("root_frame_id", root_frame_id)
-        with self._lock:
+        with self._lock, _write_transaction(self._connection, immediate=True):
             session = self._connection.execute(
                 "SELECT * FROM delegation_sessions WHERE root_frame_id=?",
                 (root,),
@@ -487,7 +516,6 @@ class DelegationProjectionRepository:
                 "updated_at=? WHERE root_frame_id=?",
                 (max(0, int(count)), self._clock_ms(), root),
             )
-            self._connection.commit()
             return self._budget_locked(root)
 
     def persist_child(
@@ -504,7 +532,7 @@ class DelegationProjectionRepository:
         state = str(child.get("status") or "pending")
         if state not in _STATES:
             raise ValueError(f"unknown delegation child state: {state!r}")
-        with self._lock:
+        with self._lock, _write_transaction(self._connection, immediate=True):
             row = self._connection.execute(
                 "SELECT * FROM delegation_children WHERE root_frame_id=? "
                 "AND child_id=?",
@@ -566,7 +594,6 @@ class DelegationProjectionRepository:
             except sqlite3.OperationalError as error:
                 if "no such table" not in str(error).lower():
                     raise
-            self._connection.commit()
             return self._child_locked(root, child_id, include_text=True)
 
     def project(self, root_frame_id: str) -> dict[str, Any]:
@@ -793,12 +820,18 @@ def _required(name: str, value: str) -> str:
     return value.strip()
 
 
+def _redact_assignment(match: re.Match[str]) -> str:
+    if _ASSIGNMENT_KEY.search(match.group(1)):
+        return f"{match.group(1)}=<redacted>"
+    return match.group(0)
+
+
 def _text(value: Any, limit: int) -> str | None:
     if value is None:
         return None
     text = _BEARER.sub("Bearer <redacted>", str(value))
     text = _TOKEN.sub("<redacted-token>", text)
-    text = _ASSIGNMENT.sub(lambda match: f"{match.group(1)}=<redacted>", text)
+    text = _ASSIGNMENT.sub(_redact_assignment, text)
     return (
         text
         if len(text) <= limit

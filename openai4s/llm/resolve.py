@@ -87,11 +87,51 @@ def store_overrides(store: Any, *, include_secret: bool = True) -> dict[str, str
     """The Customize → Models settings, read defensively.
 
     A store that cannot be read yields no overrides rather than an exception:
-    both callers are on paths that must still produce an answer.
+    both callers are on paths that must still produce an answer. When backed by
+    a SQLite connection, read the active profile fields in one snapshot query so
+    a concurrent switch cannot pair a new endpoint with an old API key.
     """
     if store is None:
         return {}
     values: dict[str, str] = {}
+    conn = getattr(store, "_conn", None)
+    lock = getattr(store, "_lock", None)
+    if conn is not None and lock is not None:
+        keys = (*_PLAIN_SETTINGS, "llm_api_key") if include_secret else _PLAIN_SETTINGS
+        try:
+            placeholders = ",".join("?" for _ in keys)
+            with lock:
+                rows = conn.execute(
+                    f"SELECT key, value FROM settings WHERE key IN ({placeholders})",
+                    keys,
+                ).fetchall()
+            raw = {row["key"]: row["value"] for row in rows}
+        except Exception:  # noqa: BLE001 - an unreadable store means no overrides
+            return {}
+        for key in _PLAIN_SETTINGS:
+            value = raw.get(key)
+            if value:
+                values[key] = str(value)
+        if include_secret:
+            raw_secret = raw.get("llm_api_key")
+            if raw_secret:
+                try:
+                    from openai4s.security.secret_broker import is_ref
+
+                    text = str(raw_secret)
+                    if is_ref(text):
+                        resolved = str(store.secrets.get(text) or "")
+                    else:
+                        resolved = text
+                    if resolved:
+                        values["llm_api_key"] = resolved
+                except Exception:  # noqa: BLE001 - diagnostics may lack secret backend
+                    pass
+            else:
+                secret = _store_api_key(store)
+                if secret:
+                    values["llm_api_key"] = secret
+        return values
     try:
         for key in _PLAIN_SETTINGS:
             value = store.get_setting(key)

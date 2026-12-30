@@ -179,10 +179,11 @@ def test_sdk_bash_handles_non_utf8_bytes_without_dropping_stdout(tmp_path: Path)
     assert audit_calls
 
 
-def test_biosecurity_keeps_current_code_separate_from_long_history():
+def test_biosecurity_keeps_current_code_at_tail_of_long_history():
     history = [{"role": "assistant", "content": "x" * 15000}]
     user_text, actions = biosecurity.gather_trajectory(history, "MARKER_CODE()")
-    assert "MARKER_CODE()" not in actions
+    assert "MARKER_CODE()" in actions
+    assert "MARKER_CODE()" in actions[-12000:]
     assert user_text == ""
 
 

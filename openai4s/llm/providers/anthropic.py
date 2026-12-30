@@ -172,6 +172,45 @@ def _cache_control_refused(exc: TransportError) -> bool:
     return "cache_control" in detail
 
 
+def _thinking_binding_refused(exc: TransportError) -> bool:
+    if exc.status != 400 or exc.output_committed:
+        return False
+    detail = f"{getattr(exc, 'body', '') or ''} {exc}".lower()
+    return "bound to a different conversation" in detail
+
+
+def _strip_anthropic_thinking_blocks(payload: dict[str, Any]) -> bool:
+    """Drop replayed thinking blocks from assistant turns without mutating caller lists."""
+    conv = payload.get("messages")
+    if not isinstance(conv, list):
+        return False
+    changed = False
+    new_conv: list[dict[str, Any]] = []
+    for msg in conv:
+        if (
+            isinstance(msg, dict)
+            and msg.get("role") == "assistant"
+            and isinstance(msg.get("content"), list)
+        ):
+            filtered = [
+                blk
+                for blk in msg["content"]
+                if not (
+                    isinstance(blk, dict)
+                    and blk.get("type") in _UNCACHEABLE_BLOCK_TYPES
+                )
+            ]
+            if len(filtered) != len(msg["content"]):
+                changed = True
+                if filtered:
+                    new_conv.append({**msg, "content": filtered})
+                continue
+        new_conv.append(msg)
+    if changed:
+        payload["messages"] = new_conv
+    return changed
+
+
 def _chat_anthropic(
     messages,
     cfg,
@@ -215,46 +254,55 @@ def _chat_anthropic(
     want_stream = on_delta is not None and os.environ.get(
         "OPENAI4S_LLM_STREAM", "1"
     ) not in ("0", "false", "no", "off")
+    thinking_stripped = False
+    retried_stream = False
     if want_stream:
+        while True:
+            try:
+                stream_post = (
+                    bind_call_context(post_sse, max_attempts=1)
+                    if retried_stream
+                    else post_sse
+                )
+                return _chat_anthropic_stream(
+                    url,
+                    dict(payload),
+                    headers,
+                    cfg,
+                    on_delta,
+                    on_reasoning=on_reasoning,
+                    post_sse=stream_post,
+                )
+            except TransportError as exc:
+                if cache_applied and _cache_control_refused(exc):
+                    _strip_anthropic_prompt_cache(payload)
+                    cache_applied = False
+                    retried_stream = True
+                    continue
+                if not thinking_stripped and _thinking_binding_refused(exc):
+                    if _strip_anthropic_thinking_blocks(payload):
+                        thinking_stripped = True
+                        retried_stream = True
+                        continue
+                raise
+            except _StreamStartError:
+                post_json = bind_call_context(post_json, max_attempts=1)
+                break
+    while True:
         try:
-            return _chat_anthropic_stream(
-                url,
-                dict(payload),
-                headers,
-                cfg,
-                on_delta,
-                on_reasoning=on_reasoning,
-                post_sse=post_sse,
-            )
+            body = post_json(url, payload, headers, cfg.timeout_s)
+            break
         except TransportError as exc:
             if cache_applied and _cache_control_refused(exc):
                 _strip_anthropic_prompt_cache(payload)
                 cache_applied = False
-                try:
-                    return _chat_anthropic_stream(
-                        url,
-                        dict(payload),
-                        headers,
-                        cfg,
-                        on_delta,
-                        on_reasoning=on_reasoning,
-                        post_sse=bind_call_context(post_sse, max_attempts=1),
-                    )
-                except _StreamStartError:
+                post_json = bind_call_context(post_json, max_attempts=1)
+                continue
+            if not thinking_stripped and _thinking_binding_refused(exc):
+                if _strip_anthropic_thinking_blocks(payload):
+                    thinking_stripped = True
                     post_json = bind_call_context(post_json, max_attempts=1)
-            else:
-                raise
-        except _StreamStartError:
-            post_json = bind_call_context(post_json, max_attempts=1)
-    try:
-        body = post_json(url, payload, headers, cfg.timeout_s)
-    except TransportError as exc:
-        if cache_applied and _cache_control_refused(exc):
-            _strip_anthropic_prompt_cache(payload)
-            cache_applied = False
-            post_json = bind_call_context(post_json, max_attempts=1)
-            body = post_json(url, payload, headers, cfg.timeout_s)
-        else:
+                    continue
             raise
     try:
         blocks = body["content"]

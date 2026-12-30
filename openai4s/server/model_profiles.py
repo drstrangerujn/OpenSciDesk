@@ -759,29 +759,156 @@ class ModelProfileService:
     def _keyless_endpoint(provider: str, model: str, base_url: str) -> bool:
         return keyless_endpoint(provider, model, base_url)
 
-    def _store_key(self, profile_id: str, key: str) -> str:
+    def _store_key(self, profile_id: str, key: str, *, avoid_ref: str = "") -> str:
         """Put a profile's key behind a reference. Returns what to persist."""
         if not key:
             return ""
         name = profile_id
-        for other in self.store.list_model_profiles():
-            raw = str(other.get("api_key") or "")
-            if (
-                str(other.get("id") or "") != profile_id
-                and not other.get("deleted_at")
-                and is_ref(raw)
-                and raw.rsplit("/", 1)[-1] == profile_id
-            ):
-                # A batch shares the reference named after its first profile.
-                # Writing under that name would replace its siblings' key too.
-                name = f"{profile_id}-{uuid.uuid4().hex[:8]}"
-                break
+        avoid_collision = bool(
+            avoid_ref
+            and is_ref(avoid_ref)
+            and avoid_ref.rsplit("/", 1)[-1] == profile_id
+        )
+        if avoid_collision:
+            name = f"{profile_id}-{uuid.uuid4().hex[:8]}"
+        else:
+            for other in self.store.list_model_profiles():
+                raw = str(other.get("api_key") or "")
+                if (
+                    str(other.get("id") or "") != profile_id
+                    and not other.get("deleted_at")
+                    and is_ref(raw)
+                    and raw.rsplit("/", 1)[-1] == profile_id
+                ):
+                    # A batch shares the reference named after its first profile.
+                    # Writing under that name would replace its siblings' key too.
+                    name = f"{profile_id}-{uuid.uuid4().hex[:8]}"
+                    break
         ref = self.store.secrets.put(self.PROFILE_SCOPE, name, key)
         if self.store.secrets.get(ref) != key:
             raise ModelProfileError(
                 "could not store the API key securely; it was not saved", 500
             )
         return ref
+
+    def _write_active_llm_settings(
+        self,
+        profile: Mapping[str, Any],
+        *,
+        expected_active_id: str | None = None,
+        check_not_deleted: bool = False,
+        move_to_front: bool = False,
+    ) -> bool:
+        """Write active LLM settings atomically in a single SQLite transaction.
+
+        Prevents concurrent readers from observing a new provider/base_url paired
+        with the previous profile's API key, and re-checks ``deleted_at`` under
+        the store lock so a concurrent delete cannot leave a tombstoned profile
+        active with its key live.
+        """
+        profile_id = str(profile.get("id") or "")
+        conn = getattr(self.store, "_conn", None)
+        lock = getattr(self.store, "_lock", None)
+        secrets = getattr(self.store, "secrets", None)
+        if conn is None or lock is None or secrets is None:
+            # Minimal stub store fallback (non-SQLite test doubles).
+            if (
+                expected_active_id is not None
+                and self.store.get_setting("active_model_profile") != expected_active_id
+            ):
+                return False
+            for field, setting in (
+                ("provider", "llm_provider"),
+                ("base_url", "llm_base_url"),
+                ("model", "llm_model"),
+            ):
+                self.store.set_setting(setting, str(profile.get(field) or "").strip())
+            self.store.set_secret_setting(
+                "llm_api_key", self.resolve_key(profile), scope="llm"
+            )
+            self.store.set_setting("active_model_profile", profile_id)
+            if move_to_front and not profile.get("managed_by_plan"):
+                def to_front(profiles: list[dict[str, Any]]) -> None:
+                    index = next(
+                        (i for i, item in enumerate(profiles) if item.get("id") == profile_id),
+                        -1,
+                    )
+                    if index > 0:
+                        profiles.insert(0, profiles.pop(index))
+                self.store.mutate_model_profiles(to_front)
+            return True
+
+        now_ms = self._clock_ms()
+        previous_key_ref: str | None = None
+        should_delete_previous_key = False
+        with lock:
+            if expected_active_id is not None:
+                row = conn.execute(
+                    "SELECT value FROM settings WHERE key=?",
+                    ("active_model_profile",),
+                ).fetchone()
+                current_active = row["value"] if row else None
+                if current_active != expected_active_id:
+                    return False
+
+            profiles_to_save: list[dict[str, Any]] | None = None
+            if (check_not_deleted or move_to_front) and not profile.get("managed_by_plan"):
+                profiles = self.store.list_model_profiles()
+                index = next(
+                    (i for i, item in enumerate(profiles) if item.get("id") == profile_id),
+                    -1,
+                )
+                if check_not_deleted and (index < 0 or profiles[index].get("deleted_at")):
+                    raise ModelProfileError("profile not found", 404)
+                if move_to_front and index > 0:
+                    profiles.insert(0, profiles.pop(index))
+                    profiles_to_save = profiles
+
+            prev_row = conn.execute(
+                "SELECT value FROM settings WHERE key=?",
+                ("llm_api_key",),
+            ).fetchone()
+            previous_key_ref = str(prev_row["value"] or "") if prev_row else ""
+
+            active_key = self.resolve_key(profile)
+            if active_key:
+                key_value = secrets.put("llm", "llm_api_key", active_key)
+                if secrets.get(key_value) != active_key:
+                    raise RuntimeError(
+                        "refusing to record 'llm_api_key': wrote secret but could not read it back"
+                    )
+            else:
+                key_value = ""
+                should_delete_previous_key = is_ref(previous_key_ref)
+
+            pairs = [
+                ("llm_provider", str(profile.get("provider") or "").strip()),
+                ("llm_base_url", str(profile.get("base_url") or "").strip()),
+                ("llm_model", str(profile.get("model") or "").strip()),
+                ("llm_api_key", key_value),
+                ("active_model_profile", profile_id),
+            ]
+            if profiles_to_save is not None:
+                pairs.append(("model_profiles", json.dumps(profiles_to_save)))
+            try:
+                for setting_key, setting_val in pairs:
+                    conn.execute(
+                        "INSERT INTO settings(key,value,updated_at) VALUES(?,?,?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, "
+                        "updated_at=excluded.updated_at",
+                        (setting_key, setting_val, now_ms),
+                    )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
+        if should_delete_previous_key and previous_key_ref:
+            try:
+                secrets.delete(previous_key_ref)
+            except Exception:  # noqa: BLE001 - row is already cleared
+                pass
+        return True
 
     def _forget_key(self, profile: Mapping[str, Any]) -> None:
         """Destroy the profile's credential -- unless a live sibling still holds it.
@@ -2042,27 +2169,11 @@ class ModelProfileService:
             profile = dict(profile, provider=PLAN_PROVIDER, base_url=PLAN_BASE)
         else:
             self._protocol(provider)
-        for field, setting in (
-            ("provider", "llm_provider"),
-            ("base_url", "llm_base_url"),
-            ("model", "llm_model"),
-        ):
-            self.store.set_setting(setting, str(profile.get(field) or "").strip())
-        self.store.set_secret_setting(
-            "llm_api_key", self.resolve_key(profile), scope="llm"
+        self._write_active_llm_settings(
+            profile,
+            check_not_deleted=True,
+            move_to_front=True,
         )
-        self.store.set_setting("active_model_profile", profile["id"])
-
-        def to_front(profiles: list[dict[str, Any]]) -> None:
-            index = next(
-                (i for i, item in enumerate(profiles) if item.get("id") == profile_id),
-                -1,
-            )
-            if index > 0:
-                profiles.insert(0, profiles.pop(index))
-
-        if not profile.get("managed_by_plan"):
-            self.store.mutate_model_profiles(to_front)
         return (
             {"ok": True, "active_id": profile["id"]},
             self.effective_model_id(profile.get("provider"), profile.get("model")),
@@ -2077,18 +2188,32 @@ class ModelProfileService:
         revision_moved: list[bool] = []
 
         current = self._current_profile(profile_id)
+        if current and current.get("deleted_at"):
+            raise ModelProfileError("profile not found", 404)
         if (current and current.get("provider") in PLAN_PROVIDERS) or body.get("provider") in PLAN_PROVIDERS:
             raise ModelProfileError("Select ChatGPT plan models in Continue with ChatGPT settings")
 
+        old_key_owner: list[dict[str, Any]] = []
+        stored_new_ref: list[str] = []
+
         def mutate(profiles: list[dict[str, Any]]) -> dict[str, Any] | None:
+            old_key_owner.clear()
+            stored_new_ref.clear()
             profile = next(
                 (item for item in profiles if item.get("id") == profile_id), None
             )
-            if profile is None:
+            if profile is None or profile.get("deleted_at"):
                 return None
+            before = dict(profile)
+            old_ref = str(before.get("api_key") or "")
             provider_changed = bool(
                 protocol is not None
                 and protocol != str(profile.get("provider") or "").strip().lower()
+            )
+            origin_changed = bool(
+                "base_url" in body
+                and body["base_url"] is not None
+                and _origin(body["base_url"]) != _origin(str(profile.get("base_url") or ""))
             )
             replacement_key = (
                 clean_api_key(body.get("api_key")) if body.get("api_key") else ""
@@ -2102,19 +2227,24 @@ class ModelProfileService:
                     )
             if protocol is not None:
                 profile["provider"] = protocol
-            # Credentials are provider-bound.  Keeping a Claude/OpenAI key
-            # while changing only the protocol would send the old key to
-            # a different provider. A real replacement is the sole case where a
-            # cross-provider edit may retain a configured credential.
-            if provider_changed and not replacement_key:
-                self._forget_key(profile)
+            # Credentials are bound to both provider and endpoint origin.
+            # Changing either without supplying a replacement key clears the
+            # saved credential instead of forwarding it to a different server.
+            clear_requested = bool(body.get("clear_api_key"))
+            if clear_requested:
                 profile["api_key"] = ""
-            if body.get("api_key"):
-                self._forget_key(profile)
-                profile["api_key"] = self._store_key(profile_id, replacement_key)
-            if body.get("clear_api_key"):
-                self._forget_key(profile)
+            elif body.get("api_key") and replacement_key:
+                # Store and verify under a new reference BEFORE mutating/forgetting
+                # the old key so a keystore failure leaves the old key intact.
+                new_ref = self._store_key(
+                    profile_id, replacement_key, avoid_ref=old_ref
+                )
+                stored_new_ref.append(new_ref)
+                profile["api_key"] = new_ref
+            elif provider_changed or origin_changed:
                 profile["api_key"] = ""
+            if old_ref and str(profile.get("api_key") or "") != old_ref:
+                old_key_owner.append(before)
             # After the field writes, before the copy is returned: a no-op for
             # a rename or a key rotation, a new revision when the configuration
             # actually moved. Also backfills revision 1 for a profile written
@@ -2124,9 +2254,22 @@ class ModelProfileService:
             revision_moved.append(int(profile.get("revision") or 0) != revision_before)
             return dict(profile)
 
-        profile = self.store.mutate_model_profiles(mutate)
+        try:
+            profile = self.store.mutate_model_profiles(mutate)
+        except Exception:
+            if stored_new_ref:
+                new_ref = stored_new_ref[-1]
+                old_ref = str(old_key_owner[0].get("api_key") or "") if old_key_owner else ""
+                if is_ref(new_ref) and new_ref != old_ref:
+                    try:
+                        self.store.secrets.delete(new_ref)
+                    except Exception:  # noqa: BLE001 - preserve original error
+                        pass
+            raise
         if profile is None:
             raise ModelProfileError("profile not found", 404)
+        for old_row in old_key_owner:
+            self._forget_key(old_row)
         # A configuration change invalidates this profile's earlier receipts;
         # another configuration sharing the endpoint may still own valid
         # evidence for the same key.  Re-select each affected key from the
@@ -2135,16 +2278,12 @@ class ModelProfileService:
         if not revision_moved or revision_moved[-1]:
             self._recompute_receipt_evidence(self._receipt_keys_for_profile(profile_id))
         selected_model: str | None = None
-        if self.store.get_setting("active_model_profile") == profile["id"]:
-            for field, setting in (
-                ("provider", "llm_provider"),
-                ("base_url", "llm_base_url"),
-                ("model", "llm_model"),
-            ):
-                self.store.set_setting(setting, str(profile.get(field) or ""))
-            self.store.set_secret_setting(
-                "llm_api_key", self.resolve_key(profile), scope="llm"
-            )
+        if self._write_active_llm_settings(
+            profile,
+            expected_active_id=profile["id"],
+            check_not_deleted=True,
+            move_to_front=False,
+        ):
             selected_model = self.effective_model_id(
                 profile.get("provider"), profile.get("model")
             )

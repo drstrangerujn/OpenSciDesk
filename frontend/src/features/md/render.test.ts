@@ -275,4 +275,39 @@ describe("mdInline nested token attribute breakout neutralization (P1)", () => {
     const btHtml = mdInline(nestedBacktickAttr);
     expect(btHtml).not.toContain('onclick="x');
   });
+
+  it("never unwraps nested image/math HTML tokens inside src or href attributes", () => {
+    const dataImgBreakout = "![y](https://a.invalid/![x onerror=alert(1) ](data:image/png;base64,AA))";
+    const dataImgHtml = mdInline(dataImgBreakout);
+    expect(dataImgHtml).not.toMatch(/onerror\s*=/i);
+    expect(dataImgHtml).not.toContain("&lt;img");
+    expect(dataImgHtml.match(/<img\b/g)).toHaveLength(1);
+
+    const linkBreakout =
+      "[click](https://a.com/![x onmouseover=alert(1) style=position:fixed;inset:0 data-artifact-ref=evil](https://b.com/y))";
+    const linkHtml = mdInline(linkBreakout);
+    expect(linkHtml).not.toMatch(/onmouseover\s*=/i);
+    expect(linkHtml).not.toMatch(/style\s*=/i);
+    expect(linkHtml).not.toMatch(/data-artifact-ref\s*=/i);
+    expect(linkHtml).not.toContain("&lt;img");
+    expect(linkHtml).toContain('<a href="https://a.com/" target="_blank" rel="noopener">click</a>');
+
+    const unbalancedMath = "![x](https://a.com/$($)";
+    const mathHtml = mdInline(unbalancedMath);
+    expect(mathHtml).not.toContain("md-math");
+    expect(mathHtml).not.toContain("osd-math-pending");
+    expect(mathHtml.match(/<img\b/g)).toHaveLength(1);
+
+    // Spoofed private-use sentinel characters are sanitized before tokenization.
+    const spoofed = mdInline("a\uE0000\uE001b\uE0030\uE004c");
+    expect(spoofed).toBe("a\uFFFD0\uFFFDb\uFFFD0\uFFFDc");
+
+    // Legitimate inline code inside alt and image nested inside link text still work.
+    expect(mdInline("![`plot_1`](https://example.com/p.png)")).toBe(
+      '<img alt="plot_1" src="https://example.com/p.png">',
+    );
+    expect(mdInline("[![a](https://example.com/a.png)](https://example.com)")).toBe(
+      '<a href="https://example.com" target="_blank" rel="noopener"><img alt="a" src="https://example.com/a.png"></a>',
+    );
+  });
 });

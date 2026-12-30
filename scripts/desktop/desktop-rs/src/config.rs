@@ -1,6 +1,7 @@
 //! Launcher configuration shared by every platform: directories, host/port
 //! resolution, loopback port allocation and a dependency-free `/health` probe.
 
+use std::ffi::OsString;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -132,21 +133,95 @@ pub fn env_first_with(names: &[&str], lookup: impl Fn(&str) -> Option<String>) -
         .find(|value| !value.is_empty())
 }
 
-/// Resolve the per-user data directory.
-pub fn resolve_data_dir() -> PathBuf {
-    resolve_data_dir_with(|name| std::env::var(name).ok(), cfg!(windows))
+/// First non-empty (after trimming) OS string value among the given environment variables.
+/// Preserves non-UTF-8 values instead of dropping them.
+pub fn env_first_os_with(
+    names: &[&str],
+    lookup: impl Fn(&str) -> Option<OsString>,
+) -> Option<OsString> {
+    for name in names {
+        let Some(raw) = lookup(name) else {
+            continue;
+        };
+        if let Some(text) = raw.to_str() {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Some(OsString::from(trimmed));
+            }
+        } else if !raw.is_empty() {
+            return Some(raw);
+        }
+    }
+    None
 }
 
-/// Testable variant of [`resolve_data_dir`].
-pub fn resolve_data_dir_with(lookup: impl Fn(&str) -> Option<String>, windows: bool) -> PathBuf {
-    if let Some(dir) = env_first_with(DATA_DIR_ENV, &lookup) {
-        return PathBuf::from(dir);
+/// Expand a leading `~` (or `~/...` / `~\...`) against `home`, and make relative
+/// paths absolute against `cwd`.
+pub fn expand_home_and_abs_with(
+    path: &Path,
+    home: Option<&Path>,
+    cwd: Option<&Path>,
+) -> PathBuf {
+    let expanded = if let Some(home) = home {
+        if path == Path::new("~") {
+            home.to_path_buf()
+        } else if let Some(raw) = path.to_str() {
+            if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+                home.join(rest)
+            } else {
+                path.to_path_buf()
+            }
+        } else {
+            path.to_path_buf()
+        }
+    } else {
+        path.to_path_buf()
+    };
+    if expanded.is_absolute() {
+        expanded
+    } else if let Some(cwd) = cwd {
+        cwd.join(expanded)
+    } else {
+        expanded
+    }
+}
+
+/// Normalize a data directory path from the environment: expand `~` and make absolute.
+#[cfg(any(unix, test))]
+pub fn ensure_data_dir_path(path: &Path) -> PathBuf {
+    let home = env_first_os_with(&["HOME", "USERPROFILE"], |name| std::env::var_os(name))
+        .map(PathBuf::from);
+    let cwd = std::env::current_dir().ok();
+    expand_home_and_abs_with(path, home.as_deref(), cwd.as_deref())
+}
+
+/// Resolve the per-user data directory, preserving non-UTF-8 `HOME`, expanding `~`
+/// and making relative paths absolute once.
+pub fn resolve_data_dir() -> PathBuf {
+    let cwd = std::env::current_dir().ok();
+    resolve_data_dir_os_with(|name| std::env::var_os(name), cwd.as_deref(), cfg!(windows))
+}
+
+/// Testable OS-string variant of [`resolve_data_dir`].
+pub fn resolve_data_dir_os_with(
+    lookup: impl Fn(&str) -> Option<OsString>,
+    cwd: Option<&Path>,
+    windows: bool,
+) -> PathBuf {
+    let home_vars: &[&str] = if windows {
+        &["USERPROFILE", "HOME"]
+    } else {
+        &["HOME", "USERPROFILE"]
+    };
+    let home = env_first_os_with(home_vars, &lookup).map(PathBuf::from);
+    if let Some(dir) = env_first_os_with(DATA_DIR_ENV, &lookup) {
+        return expand_home_and_abs_with(Path::new(&dir), home.as_deref(), cwd);
     }
     if windows {
-        if let Some(local) = env_first_with(&["LOCALAPPDATA"], &lookup) {
+        if let Some(local) = env_first_os_with(&["LOCALAPPDATA"], &lookup) {
             return PathBuf::from(local).join("OpenSciDesk");
         }
-        if let Some(profile) = env_first_with(&["USERPROFILE"], &lookup) {
+        if let Some(profile) = env_first_os_with(&["USERPROFILE"], &lookup) {
             return PathBuf::from(profile)
                 .join("AppData")
                 .join("Local")
@@ -154,10 +229,16 @@ pub fn resolve_data_dir_with(lookup: impl Fn(&str) -> Option<String>, windows: b
         }
         return std::env::temp_dir().join("OpenSciDesk");
     }
-    match env_first_with(&["HOME"], &lookup) {
+    match env_first_os_with(&["HOME"], &lookup) {
         Some(home) => PathBuf::from(home).join(".openscidesk"),
         None => std::env::temp_dir().join(".openscidesk"),
     }
+}
+
+/// Testable variant of [`resolve_data_dir`].
+#[cfg(test)]
+pub fn resolve_data_dir_with(lookup: impl Fn(&str) -> Option<String>, windows: bool) -> PathBuf {
+    resolve_data_dir_os_with(|name| lookup(name).map(OsString::from), None, windows)
 }
 
 /// Map a bind host to the host a local client should connect to.
@@ -416,6 +497,57 @@ mod tests {
             resolve_data_dir_with(&env, true),
             PathBuf::from("C:\\Users\\u\\AppData\\Local").join("OpenSciDesk")
         );
+    }
+
+    #[test]
+    fn data_dir_expands_tilde_and_makes_relative_absolute() {
+        let cwd = Path::new("/work/project");
+        let got = resolve_data_dir_os_with(
+            |k| match k {
+                "OPENSCIDESK_DATA_DIR" => Some(OsString::from("./data")),
+                "HOME" => Some(OsString::from("/home/u")),
+                _ => None,
+            },
+            Some(cwd),
+            false,
+        );
+        assert_eq!(got, PathBuf::from("/work/project/./data"));
+
+        let tilde = resolve_data_dir_os_with(
+            |k| match k {
+                "OPENSCIDESK_DATA_DIR" => Some(OsString::from("~/custom-osd")),
+                "HOME" => Some(OsString::from("/home/u")),
+                _ => None,
+            },
+            Some(cwd),
+            false,
+        );
+        assert_eq!(tilde, PathBuf::from("/home/u/custom-osd"));
+
+        let bare_tilde = resolve_data_dir_os_with(
+            |k| match k {
+                "OPENSCIDESK_DATA_DIR" => Some(OsString::from("~")),
+                "HOME" => Some(OsString::from("/home/u")),
+                _ => None,
+            },
+            Some(cwd),
+            false,
+        );
+        assert_eq!(bare_tilde, PathBuf::from("/home/u"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn data_dir_preserves_non_utf8_home() {
+        use std::os::unix::ffi::OsStringExt;
+        let raw_home = OsString::from_vec(b"/home/u-\xff".to_vec());
+        let expected = PathBuf::from(&raw_home).join(".openscidesk");
+        let got = resolve_data_dir_os_with(
+            |k| (k == "HOME").then(|| raw_home.clone()),
+            None,
+            false,
+        );
+        assert_eq!(got, expected);
     }
 
     #[test]

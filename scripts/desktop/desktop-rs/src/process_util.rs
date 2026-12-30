@@ -89,6 +89,8 @@ pub fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> io::Result<CmdO
         cmd.process_group(0);
     }
     let mut child = cmd.spawn()?;
+    #[cfg(unix)]
+    let pgid = child.id() as i32;
     #[cfg(target_os = "windows")]
     let _job = crate::win_util::JobHandle::new_kill_on_close().and_then(|job| {
         job.assign_child(&child).ok()?;
@@ -102,7 +104,7 @@ pub fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> io::Result<CmdO
         None => {
             #[cfg(unix)]
             {
-                let _ = send_sigkill(child.id());
+                let _ = killpg_signal(pgid, libc::SIGKILL);
             }
             let _ = child.kill();
             let _ = child.wait();
@@ -161,6 +163,8 @@ pub fn wait_timeout(child: &mut Child, timeout: Duration) -> Option<ExitStatus> 
 pub struct ManagedChild {
     pub child: Child,
     lifeline: Option<ChildStdin>,
+    #[cfg(unix)]
+    pgid: Option<i32>,
     #[cfg(target_os = "windows")]
     _job: Option<crate::win_util::JobHandle>,
 }
@@ -197,16 +201,29 @@ impl ManagedChild {
     }
 
     /// Close the lifeline, SIGTERM the process group, wait `grace`, then
-    /// SIGKILL the group.
+    /// SIGKILL the saved process group (including survivors after the leader exits).
     pub fn terminate(&mut self, grace: Duration) -> Option<ExitStatus> {
+        #[cfg(unix)]
+        let saved_pgid = self.pgid.take();
         if let Ok(Some(status)) = self.child.try_wait() {
+            #[cfg(unix)]
+            if let Some(pgid) = saved_pgid {
+                let _ = killpg_signal(pgid, libc::SIGKILL);
+            }
             return Some(status);
         }
         self.close_lifeline();
         #[cfg(unix)]
         {
-            if send_sigterm(self.child.id()) {
+            let term_sent = match saved_pgid {
+                Some(pgid) => killpg_signal(pgid, libc::SIGTERM),
+                None => send_sigterm(self.child.id()),
+            };
+            if term_sent {
                 if let Some(status) = wait_timeout(&mut self.child, grace) {
+                    if let Some(pgid) = saved_pgid {
+                        let _ = killpg_signal(pgid, libc::SIGKILL);
+                    }
                     return Some(status);
                 }
             }
@@ -219,7 +236,14 @@ impl ManagedChild {
         }
         #[cfg(unix)]
         {
-            let _ = send_sigkill(self.child.id());
+            match saved_pgid {
+                Some(pgid) => {
+                    let _ = killpg_signal(pgid, libc::SIGKILL);
+                }
+                None => {
+                    let _ = send_sigkill(self.child.id());
+                }
+            }
         }
         let _ = self.child.kill();
         self.child.wait().ok()
@@ -246,6 +270,8 @@ pub fn spawn_managed(cmd: &mut Command) -> io::Result<ManagedChild> {
     }
     let mut child = cmd.spawn()?;
     let lifeline = child.stdin.take();
+    #[cfg(unix)]
+    let pgid = Some(child.id() as i32);
     #[cfg(target_os = "windows")]
     let job = crate::win_util::JobHandle::new_kill_on_close().and_then(|job| {
         job.assign_child(&child).ok()?;
@@ -254,6 +280,8 @@ pub fn spawn_managed(cmd: &mut Command) -> io::Result<ManagedChild> {
     Ok(ManagedChild {
         child,
         lifeline,
+        #[cfg(unix)]
+        pgid,
         #[cfg(target_os = "windows")]
         _job: job,
     })
@@ -267,6 +295,14 @@ pub fn spawn_if_running<T>(shutting_down: &AtomicBool, spawn: impl FnOnce() -> T
     } else {
         Some(spawn())
     }
+}
+
+#[cfg(unix)]
+fn killpg_signal(pgid: i32, signal: i32) -> bool {
+    if pgid <= 0 {
+        return false;
+    }
+    unsafe { libc::kill(-pgid, signal) == 0 }
 }
 
 #[cfg(unix)]
@@ -293,6 +329,7 @@ pub fn send_sigterm(pid: u32) -> bool {
 
 /// Send SIGKILL to a process (or its process group when it leads one).
 #[cfg(unix)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn send_sigkill(pid: u32) -> bool {
     signal_pid_or_group(pid, libc::SIGKILL)
 }
@@ -398,6 +435,34 @@ mod tests {
                 panic!("grandchild {grandchild} survived group termination");
             }
             thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn terminate_kills_sigterm_ignoring_group_members_after_leader_exits() {
+        use std::io::BufRead;
+        use std::io::BufReader;
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "sh -c 'trap \"\" TERM; sleep 30' & echo $!; trap 'exit 0' TERM; while :; do sleep 0.05; done",
+        ])
+        .stdout(Stdio::piped());
+        let mut child = spawn_managed(&mut cmd).unwrap();
+        let stdout = child.child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let grandchild: i32 = line.trim().parse().unwrap();
+        assert!(grandchild > 0);
+        let status = child.terminate(Duration::from_secs(2)).unwrap();
+        assert_eq!(status.code(), Some(0));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while unsafe { libc::kill(grandchild, 0) == 0 } {
+            if Instant::now() >= deadline {
+                panic!("grandchild {grandchild} ignoring SIGTERM survived leader exit");
+            }
+            thread::sleep(Duration::from_millis(25));
         }
     }
 

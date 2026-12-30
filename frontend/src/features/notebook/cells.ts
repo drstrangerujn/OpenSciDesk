@@ -7,6 +7,7 @@
  */
 
 import { signal, type Signal } from "@preact/signals";
+import { fetchWithTimeout } from "../../lib/http";
 import { artUrl } from "../artifacts/cache";
 import { dockArtifact } from "../../stores/artifacts";
 import {
@@ -549,15 +550,20 @@ export function setShowProvenance(fn: ((a: unknown) => void) | null): void {
 export async function notebookFetch(
   path: string,
   init?: RequestInit,
+  timeoutMs?: number,
 ): Promise<Record<string, unknown> | null> {
   if (notebookApi) return notebookApi(path, init);
   if (typeof path !== "string" || path[0] !== "/" || path[1] === "/") {
     throw new Error("invalid api path");
   }
-  const r = await fetch(API + path, {
-    headers: { "content-type": "application/json" },
-    ...init,
-  });
+  const r = await fetchWithTimeout(
+    API + path,
+    {
+      headers: { "content-type": "application/json" },
+      ...init,
+    },
+    timeoutMs,
+  );
   const text = await r.text();
   let j: unknown = null;
   try {
@@ -566,8 +572,14 @@ export async function notebookFetch(
     j = text;
   }
   if (!r.ok) {
-    const body = j && typeof j === "object" ? (j as { error?: string }) : null;
-    throw new Error((body && body.error) || "HTTP " + r.status);
+    const body = j && typeof j === "object" ? (j as { error?: string; request_id?: string }) : null;
+    const err = new Error((body && body.error) || "HTTP " + r.status) as Error & {
+      status?: number;
+      requestId?: string;
+    };
+    err.status = r.status;
+    if (body?.request_id) err.requestId = String(body.request_id);
+    throw err;
   }
   return j && typeof j === "object" ? (j as Record<string, unknown>) : null;
 }

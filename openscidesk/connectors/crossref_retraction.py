@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import urllib.parse
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from . import ConnectorError, ConnectorHTTPError, Transport, request_json
 
@@ -211,17 +211,36 @@ def _text_field(value: Any) -> str:
     return _LATEX_SPECIAL.sub(r"\\\g<0>", _clean_field(value)).replace("^", r"\^{}")
 
 
-def _author_field(authors: Any) -> str:
+_COLLECTIVE_AND_RE = re.compile(r"\s+and\s+", re.IGNORECASE)
+
+
+def _author_field(authors: Any, collective: Iterable[str] = ()) -> str:
+    collective_set = {_clean_field(c).casefold() for c in (collective or ()) if c}
     values: list[str] = []
     for author in authors or []:
+        is_collective = False
         if isinstance(author, Mapping):
             family = str(author.get("family") or "").strip()
             given = str(author.get("given") or "").strip()
-            name = f"{family}, {given}" if family else str(author.get("name") or given)
+            if family:
+                name = f"{family}, {given}".strip(", ")
+            else:
+                name = str(author.get("name") or given).strip()
+                is_collective = bool(author.get("collective")) or bool(
+                    name and not given and _COLLECTIVE_AND_RE.search(name)
+                )
         else:
-            name = str(author or "")
-        if name.strip():
-            values.append(_text_field(name))
+            name = str(author or "").strip()
+            cleaned_key = _clean_field(name).casefold()
+            if cleaned_key in collective_set or (
+                "," not in name and _COLLECTIVE_AND_RE.search(name)
+            ):
+                is_collective = True
+        if name:
+            rendered = _text_field(name)
+            if is_collective:
+                rendered = f"{{{rendered}}}"
+            values.append(rendered)
     return " and ".join(values)
 
 
@@ -247,7 +266,7 @@ def bibtex_from_record(record: Mapping[str, Any], *, key: str = "") -> str:
     entry_type = "article" if kind in {"article", "journal-article", "work"} else "misc"
     fields: list[tuple[str, str]] = [
         ("title", _text_field(record.get("title"))),
-        ("author", _author_field(record.get("authors"))),
+        ("author", _author_field(record.get("authors"), record.get("collective_authors") or ())),
         (
             "journal",
             _text_field(record.get("container_title") or record.get("journal") or record.get("venue")),

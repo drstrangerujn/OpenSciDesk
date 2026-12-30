@@ -200,12 +200,13 @@ def test_checkpoint_state_and_protect_latest_match_exact_semantics(tmp_path: Pat
             project_id=pid,
             snapshot_path=str(snap_done),
         )
+        legacy_checksum = hashlib.sha256(f_unprotected.read_bytes()).hexdigest()
         rec_unprot = store.save_artifact(
             filename="legacy_unprotected.txt",
             path=str(f_unprotected),
             content_type="text/plain",
             size_bytes=7,
-            checksum="chk-legacy",
+            checksum=legacy_checksum,
             frame_id=rfid,
             root_frame_id=rfid,
             project_id=pid,
@@ -220,7 +221,7 @@ def test_checkpoint_state_and_protect_latest_match_exact_semantics(tmp_path: Pat
         hashes = state["recovery_recipe"]["artifact_hashes"]
         assert hashes["nested/table.csv"] == "chk-normal"
         assert hashes["ext.csv"] == "chk-outside"
-        assert hashes["legacy_unprotected.txt"] == "chk-legacy"
+        assert hashes["legacy_unprotected.txt"] == legacy_checksum
 
         # protect_latest backfills ONLY the unprotected legacy version
         mgr = ArtifactManager(

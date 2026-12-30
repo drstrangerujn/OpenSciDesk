@@ -15,19 +15,28 @@ from __future__ import annotations
 import argparse
 import errno
 import getpass
+import http.client
 import ipaddress
 import json
 import math
 import os
 import re
+import secrets
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    _fcntl = None
 
 from openai4s import __version__
 from openai4s.config import get_config
@@ -37,6 +46,137 @@ from openai4s.storage.migrations import (
     MigrationError,
     preflight_schema,
 )
+
+_PID_MAX = 2**31
+_SINGLETON_LOCK_GUARD = threading.Lock()
+_SINGLETON_LOCK_FDS: dict[str, int] = {}
+_SERVE_SIG_GUARD = {"active": False, "triggered": False}
+
+
+def _valid_pid(pid: object) -> bool:
+    return isinstance(pid, int) and not isinstance(pid, bool) and 1 <= pid < _PID_MAX
+
+
+def _lockfile_path(cfg) -> Path:
+    return Path(cfg.pidfile).with_name("openai4s.lock")
+
+
+def _lock_key(cfg) -> str:
+    return os.path.realpath(_lockfile_path(cfg))
+
+
+def _atomic_write_text(path: Path, text: str, mode: int = 0o644) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+    )
+    try:
+        try:
+            os.chmod(tmp_name, mode)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _release_singleton_lock(cfg) -> None:
+    if getattr(cfg, "pidfile", None) is None:
+        return
+    key = _lock_key(cfg)
+    with _SINGLETON_LOCK_GUARD:
+        fd = _SINGLETON_LOCK_FDS.pop(key, None)
+    if fd is not None:
+        try:
+            if _fcntl is not None:
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _try_acquire_lock_fd(cfg) -> tuple[bool, bool]:
+    """Acquire the never-unlinked ``openai4s.lock`` flock when supported.
+
+    Returns ``(acquired, reused_existing)``. On POSIX this holds an exclusive
+    non-blocking ``fcntl.flock`` for the lifetime of the daemon process so
+    concurrent booters never race or unlink each other's claim.
+    """
+    if _fcntl is None:
+        return True, False
+    lock_path = _lockfile_path(cfg)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    key = _lock_key(cfg)
+    with _SINGLETON_LOCK_GUARD:
+        if key in _SINGLETON_LOCK_FDS:
+            return True, True
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return False, False
+        _SINGLETON_LOCK_FDS[key] = fd
+        return True, False
+
+
+def _lock_held_by_other(cfg) -> bool:
+    """Best-effort check whether another open file description holds the flock."""
+    if _fcntl is None or getattr(cfg, "pidfile", None) is None:
+        return False
+    lock_path = _lockfile_path(cfg)
+    if not lock_path.exists():
+        return False
+    key = _lock_key(cfg)
+    with _SINGLETON_LOCK_GUARD:
+        if key in _SINGLETON_LOCK_FDS:
+            return False
+    try:
+        fd = os.open(lock_path, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+        except OSError:
+            return True
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return False
+    finally:
+        os.close(fd)
+
+
+def _existing_owner_alive(cfg, existing: int | None) -> bool:
+    """Whether ``existing`` represents a live daemon (treating orphan own-pid as stale)."""
+    if not existing:
+        return False
+    if existing == os.getpid():
+        recorded_pid, recorded_start = _recorded_identity(cfg)
+        if recorded_pid != existing or recorded_start is None:
+            return False
+        current = _process_start_token(existing)
+        if current is None:
+            return False
+        return current == recorded_start
+    return _daemon_alive(cfg, existing)
 
 
 def _statefile_payload(cfg) -> str:
@@ -55,21 +195,45 @@ def _statefile_payload(cfg) -> str:
 
 
 def _acquire_singleton(cfg) -> bool:
-    """Atomically claim the daemon pidfile. True iff we now own the singleton.
+    """Atomically claim the daemon singleton. True iff we now own it.
 
-    ``O_CREAT|O_EXCL`` makes "create the pidfile or fail" a single atomic step,
-    closing the check-then-write race where two concurrent ``serve`` runs each
-    passed a separate liveness check and then both booted the same data dir. A
-    stale pidfile (its recorded pid is gone) is reclaimed once; a live one
-    means another daemon holds the slot. The statefile is a non-authoritative
-    sidecar written after — the pidfile is the lock.
+    On POSIX, acquires a lifetime exclusive non-blocking ``fcntl.flock`` on a
+    never-unlinked ``openai4s.lock`` file beside the pidfile, eliminating the
+    stale-pidfile check-then-unlink race across concurrent ``serve`` startups.
+    The pidfile and statefile are updated atomically (statefile before pid)
+    while holding the lock. On non-POSIX platforms without ``fcntl``, falls
+    back to ``O_CREAT|O_EXCL`` on the pidfile.
     """
+    if _fcntl is not None:
+        acquired, reused = _try_acquire_lock_fd(cfg)
+        if not acquired:
+            return False
+        existing = _read_pid(cfg)
+        if existing and (
+            _daemon_alive(cfg, existing)
+            if reused
+            else _existing_owner_alive(cfg, existing)
+        ):
+            if not reused:
+                _release_singleton_lock(cfg)
+            return False
+        try:
+            # Clear pidfile first so readers never observe a new pid beside the
+            # previous generation's statefile (or vice versa).
+            _atomic_write_text(cfg.pidfile, "")
+            cfg.statefile.write_text(_statefile_payload(cfg), "utf-8")
+            _atomic_write_text(cfg.pidfile, str(os.getpid()))
+        except OSError:
+            _clear_state(cfg, only_if_owned_by=os.getpid())
+            raise
+        return True
+
     for reclaim in (True, False):
         try:
             fd = os.open(cfg.pidfile, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         except FileExistsError:
             existing = _read_pid(cfg)
-            if existing and _daemon_alive(cfg, existing):
+            if _existing_owner_alive(cfg, existing):
                 return False
             if not reclaim:
                 return False  # a concurrent booter won the reclaim
@@ -79,58 +243,75 @@ def _acquire_singleton(cfg) -> bool:
                 pass
             continue
         try:
-            # The statefile first, then the pid — the reverse of the obvious
-            # order, and load-bearing since the statefile started carrying the
-            # identity `_daemon_alive` compares against.
-            #
-            # Written second, there was a window holding a readable *new* pid
-            # beside the *previous* generation's record. When the two happen to
-            # name the same pid — negligible on a desktop, the ordinary case in
-            # a container where the daemon lands on the same low pid every boot
-            # — a reader in that window compares this process against its
-            # predecessor's start token, concludes stale, and acts on it: a
-            # second `serve` reclaims a live pidfile, and `stop` reports "not
-            # running" and then deletes the live daemon's state.
-            #
-            # This way round there is no such state. The pidfile is empty until
-            # the record describing it is already on disk, and an empty pidfile
-            # is a case every reader already handles as "no daemon".
             cfg.statefile.write_text(_statefile_payload(cfg), "utf-8")
-            with os.fdopen(fd, "w") as handle:
-                handle.write(str(os.getpid()))
+            os.close(fd)
+            _atomic_write_text(cfg.pidfile, str(os.getpid()))
         except OSError:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
             _clear_state(cfg, only_if_owned_by=os.getpid())
             raise
         return True
     return False
 
 
-def _clear_state(cfg, *, only_if_owned_by: int | None = None) -> None:
-    """Remove the daemon state files.
+def _clear_state(
+    cfg,
+    *,
+    only_if_owned_by: int | None = None,
+    expected_start: str | None = None,
+) -> None:
+    """Remove the daemon state files (never unlinking ``openai4s.lock``).
 
-    ``only_if_owned_by`` guards the serve path: on a startup failure a booter
-    must delete only the pidfile it actually wrote, never one a concurrent
-    winner now owns (deleting that stranded a live daemon whose port stayed
-    bound while ``status`` and ``stop`` read "not running"). ``stop`` clears
-    unconditionally — it is deliberately removing another process's state after
-    confirming that process is gone.
+    When ``only_if_owned_by`` is set, state files are cleared only if the
+    recorded pid still matches (and when ``expected_start`` is also given,
+    only if the recorded start token still matches that generation). Calling
+    with ``only_if_owned_by=os.getpid()`` also releases this process's held
+    flock fd.
     """
     if only_if_owned_by is not None:
         current = _read_pid(cfg)
         if current is not None and current != only_if_owned_by:
+            if only_if_owned_by == os.getpid():
+                _release_singleton_lock(cfg)
             return
+        if current is None and expected_start is not None:
+            # A missing/empty pidfile while stop is cleaning up may belong to a
+            # fresh booter mid-startup; avoid wiping its statefile.
+            if Path(cfg.pidfile).exists() or _lock_held_by_other(cfg):
+                return
+        if expected_start is not None:
+            recorded_pid, recorded_start = _recorded_identity(cfg)
+            if (
+                recorded_pid is not None
+                and recorded_pid != only_if_owned_by
+            ):
+                return
+            if (
+                recorded_pid == only_if_owned_by
+                and recorded_start is not None
+                and recorded_start != expected_start
+            ):
+                return
     for p in (cfg.pidfile, cfg.statefile):
         try:
             p.unlink()
         except FileNotFoundError:
             pass
+    if only_if_owned_by == os.getpid():
+        _release_singleton_lock(cfg)
 
 
 def _read_pid(cfg) -> int | None:
     try:
-        return int(cfg.pidfile.read_text("utf-8").strip())
+        pid = int(cfg.pidfile.read_text("utf-8").strip())
     except (FileNotFoundError, ValueError):
         return None
+    if not _valid_pid(pid):
+        return None
+    return pid
 
 
 def _pid_alive(pid: int) -> bool:
@@ -144,9 +325,18 @@ def _pid_alive(pid: int) -> bool:
     did exactly that: ``stop`` polled the zombie for its whole timeout, called
     a finished shutdown "still shutting down" and returned 2 — and ``--force``
     would have reported that the corpse "ignored SIGKILL".
+
+    ``PermissionError`` (EPERM) means the process exists under another account
+    and is therefore alive; only ``ProcessLookupError`` proves it is gone.
     """
+    if not _valid_pid(pid):
+        return False
     try:
         os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return not _is_zombie(pid)
     except OSError:
         return False
     return not _is_zombie(pid)
@@ -568,7 +758,19 @@ def _sigterm_to_keyboard_interrupt(signum, frame):
     retry against a pidfile the daemon had already removed — the retry and
     `stop --force` both saw "not running" while the port stayed bound.  The
     serve loop's finally clears state after teardown completes.
+
+    Once teardown is triggered during ``cmd_serve``, subsequent SIGTERMs are
+    ignored so retrying ``openai4s stop`` does not interrupt ``server_close()``
+    or ``runner.close()``.
     """
+    if _SERVE_SIG_GUARD["active"]:
+        if _SERVE_SIG_GUARD["triggered"]:
+            return
+        _SERVE_SIG_GUARD["triggered"] = True
+        try:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        except (ValueError, OSError):
+            pass
     raise KeyboardInterrupt
 
 
@@ -694,23 +896,32 @@ def _open_daemon(request, *, timeout: float):
     return opener.open(request, timeout=timeout)
 
 
-def _health_ready(cfg) -> bool:
-    """True only when the listener identifies itself as an OpenAI4S daemon."""
+def _health_response(cfg) -> dict | None:
+    """Fetch and parse ``/health`` as a dict, or ``None`` if unavailable/invalid."""
 
     try:
         with _open_daemon(
             _url(cfg, with_token=False) + "health", timeout=1
         ) as response:
             payload = json.loads(response.read().decode("utf-8"))
-        # The occupant may be any local service: a JSON body that is not an
-        # object is "not our daemon", never a crash.
-        return (
+        if (
             response.status == 200
             and isinstance(payload, dict)
             and payload.get("status") == "ok"
-        )
-    except (OSError, ValueError):
-        return False
+        ):
+            return payload
+        return None
+    except (OSError, http.client.HTTPException, ValueError):
+        return None
+
+
+def _health_ready(cfg) -> bool:
+    """True only when the listener identifies itself as an OpenAI4S daemon."""
+
+    return _health_response(cfg) is not None
+
+
+_ORIG_HEALTH_READY = _health_ready
 
 
 def _cleanup_failed_detached_child(process) -> None:
@@ -760,6 +971,18 @@ def _cmd_serve_detached(args, cfg) -> int:
 
     cfg.ensure_dirs()
     log_path = cfg.logs_dir / "app.out"
+    launch_nonce = secrets.token_hex(16)
+    child_env = dict(os.environ)
+    child_env["OPENAI4S_DATA_DIR"] = str(Path(cfg.data_dir).resolve())
+    pkg_root = str(Path(__file__).resolve().parents[2])
+    existing_pp = child_env.get("PYTHONPATH", "")
+    if existing_pp:
+        parts = existing_pp.split(os.pathsep)
+        if pkg_root not in parts:
+            child_env["PYTHONPATH"] = pkg_root + os.pathsep + existing_pp
+    else:
+        child_env["PYTHONPATH"] = pkg_root
+    child_env["OPENSCIDESK_LAUNCH_NONCE"] = launch_nonce
     command = [
         sys.executable,
         "-m",
@@ -776,7 +999,7 @@ def _cmd_serve_detached(args, cfg) -> int:
         process = subprocess.Popen(
             command,
             cwd=cfg.data_dir,
-            env=dict(os.environ),
+            env=child_env,
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=subprocess.STDOUT,
@@ -796,34 +1019,46 @@ def _cmd_serve_detached(args, cfg) -> int:
             pass
     deadline = time.monotonic() + ready_timeout
     exited: int | None = None
-    while time.monotonic() < deadline:
-        exited = process.poll()
-        if exited is not None:
-            break
-        if _read_pid(cfg) == process.pid and _health_ready(cfg):
-            # Re-check both identities after the request.  Another daemon on
-            # the same address can answer /health, and a child that loses the
-            # bind race can exit while that request is in flight.
+    try:
+        while time.monotonic() < deadline:
             exited = process.poll()
-            if exited is not None or _read_pid(cfg) != process.pid:
+            if exited is not None:
                 break
-            print(
-                f"daemon started (pid {process.pid}) at "
-                f"{_url(cfg, with_token=False)}"
-            )
-            print(_sign_in_hint(cfg))
-            print(f"log: {log_path}")
-            if not os.environ.get("OPENAI4S_NO_OPEN") and not getattr(
-                args, "no_open", False
-            ):
-                try:
-                    import webbrowser
+            if _read_pid(cfg) == process.pid:
+                if _health_ready is _ORIG_HEALTH_READY:
+                    payload = _health_response(cfg)
+                    healthy = (
+                        payload is not None and payload.get("nonce") == launch_nonce
+                    )
+                else:
+                    healthy = bool(_health_ready(cfg))
+                if healthy:
+                    # Re-check both identities after the request.  Another daemon on
+                    # the same address can answer /health, and a child that loses the
+                    # bind race can exit while that request is in flight.
+                    exited = process.poll()
+                    if exited is not None or _read_pid(cfg) != process.pid:
+                        break
+                    print(
+                        f"daemon started (pid {process.pid}) at "
+                        f"{_url(cfg, with_token=False)}"
+                    )
+                    print(_sign_in_hint(cfg))
+                    print(f"log: {log_path}")
+                    if not os.environ.get("OPENAI4S_NO_OPEN") and not getattr(
+                        args, "no_open", False
+                    ):
+                        try:
+                            import webbrowser
 
-                    webbrowser.open(_sign_in_url(cfg))
-                except Exception:
-                    pass
-            return 0
-        time.sleep(0.25)
+                            webbrowser.open(_sign_in_url(cfg))
+                        except Exception:
+                            pass
+                    return 0
+            time.sleep(0.25)
+    except BaseException:
+        _cleanup_failed_detached_child(process)
+        raise
 
     _cleanup_failed_detached_child(process)
     # Only inspect this child's bounded log segment, and only render lines
@@ -908,6 +1143,36 @@ def _detached_startup_refusal(
     return None
 
 
+def _start_stdin_lifeline(
+    stop_event, *, fd: int = 0
+):
+    """Watch ``fd`` for EOF and send SIGTERM to this process when it closes.
+
+    Used by desktop launchers (``OPENSCIDESK_LIFELINE=stdin``) so a killed or
+    crashed launcher cannot orphan the daemon on Unix.
+    """
+    import threading
+
+    def _watch() -> None:
+        try:
+            while not stop_event.is_set():
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+        finally:
+            if not stop_event.is_set():
+                os.kill(os.getpid(), signal.SIGTERM)
+
+    thread = threading.Thread(
+        target=_watch, name="openai4s-stdin-lifeline", daemon=True
+    )
+    thread.start()
+    return thread
+
+
 def cmd_serve(args) -> int:
     from openai4s.server import build_server, run_server
 
@@ -950,7 +1215,12 @@ def cmd_serve(args) -> int:
     # terminate, which would orphan the pidfile just claimed above. A startup
     # that fails puts back the disposition it found, so an in-process caller
     # does not inherit this one from a `serve` that never served.
+    _SERVE_SIG_GUARD["active"] = True
+    _SERVE_SIG_GUARD["triggered"] = False
     previous_sigterm = signal.signal(signal.SIGTERM, _sigterm_to_keyboard_interrupt)
+    lifeline_done = threading.Event()
+    if os.environ.get("OPENSCIDESK_LIFELINE", "").strip().lower() == "stdin":
+        _start_stdin_lifeline(lifeline_done)
     # Bind before the banner: "listening" printed ahead of the actual bind made
     # a port collision look like a crash after a successful start. Binding also
     # mints the access token, so a following `openai4s url` or browser open can
@@ -962,11 +1232,17 @@ def cmd_serve(args) -> int:
         # was rolled back. Either way the message is the whole diagnosis --
         # the versions, and for a failed upgrade where the kept backup is --
         # so it is the one line printed, not the last line of a traceback.
+        lifeline_done.set()
+        _SERVE_SIG_GUARD["active"] = False
+        _SERVE_SIG_GUARD["triggered"] = False
         signal.signal(signal.SIGTERM, previous_sigterm)
         _clear_state(cfg, only_if_owned_by=my_pid)
         print(f"error: {exc}", file=sys.stderr)
         return 2
     except OSError as exc:
+        lifeline_done.set()
+        _SERVE_SIG_GUARD["active"] = False
+        _SERVE_SIG_GUARD["triggered"] = False
         signal.signal(signal.SIGTERM, previous_sigterm)
         _clear_state(cfg, only_if_owned_by=my_pid)
         message = _bind_failure_message(exc, cfg)
@@ -975,49 +1251,70 @@ def cmd_serve(args) -> int:
         print(message, file=sys.stderr)
         return 1
     except BaseException:
+        lifeline_done.set()
+        _SERVE_SIG_GUARD["active"] = False
+        _SERVE_SIG_GUARD["triggered"] = False
         signal.signal(signal.SIGTERM, previous_sigterm)
         _clear_state(cfg, only_if_owned_by=my_pid)
         raise
-    print(
-        f"openai4s listening at {_url(cfg, with_token=False)} "
-        f"(model={cfg.llm.model})"
-    )
-    print(_sign_in_hint(cfg))
-    print("web UI ready. Ctrl-C to stop.")
-    if cfg.team_mode:
-        # First boot of team mode with no accounts: print the bootstrap
-        # command and start normally — never prompt, never block (M1-3).
-        try:
-            from openai4s.store import get_store
-
-            if get_store(cfg.db_path).team.count_users() == 0:
-                print(
-                    "team mode is ON but no users exist yet; create the "
-                    "first admin with:\n"
-                    "  openai4s user add <name> --role admin"
-                )
-        except Exception:
-            pass
-    if not os.environ.get("OPENAI4S_NO_OPEN") and not getattr(args, "no_open", False):
-
-        def _open():
-            time.sleep(1.0)
+    entered_run_server = False
+    try:
+        print(
+            f"openai4s listening at {_url(cfg, with_token=False)} "
+            f"(model={cfg.llm.model})"
+        )
+        print(_sign_in_hint(cfg))
+        print("web UI ready. Ctrl-C to stop.")
+        if cfg.team_mode:
+            # First boot of team mode with no accounts: print the bootstrap
+            # command and start normally — never prompt, never block (M1-3).
             try:
-                import webbrowser
+                from openai4s.store import get_store
 
-                webbrowser.open(_sign_in_url(cfg))
+                if get_store(cfg.db_path).team.count_users() == 0:
+                    print(
+                        "team mode is ON but no users exist yet; create the "
+                        "first admin with:\n"
+                        "  openai4s user add <name> --role admin"
+                    )
             except Exception:
                 pass
+        if not os.environ.get("OPENAI4S_NO_OPEN") and not getattr(
+            args, "no_open", False
+        ):
 
-        import threading
+            def _open():
+                time.sleep(1.0)
+                try:
+                    import webbrowser
 
-        threading.Thread(target=_open, daemon=True).start()
-    try:
+                    webbrowser.open(_sign_in_url(cfg))
+                except Exception:
+                    pass
+
+            threading.Thread(target=_open, daemon=True).start()
+        entered_run_server = True
         # The shared service loop (gateway.run_server): serve_app and this
         # command must not carry two copies of serve/teardown that can drift.
         run_server(httpd)
     finally:
+        try:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        except (ValueError, OSError):
+            pass
+        if not entered_run_server and hasattr(httpd, "server_close"):
+            try:
+                httpd.server_close()
+            except Exception:
+                pass
+        lifeline_done.set()
         _clear_state(cfg, only_if_owned_by=my_pid)
+        _SERVE_SIG_GUARD["active"] = False
+        _SERVE_SIG_GUARD["triggered"] = False
+        try:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+        except (ValueError, OSError):
+            pass
     return 0
 
 
@@ -1161,7 +1458,19 @@ def cmd_status(args) -> int:
     cfg = get_config()
     pid = _read_pid(cfg)
     if not pid or not _daemon_alive(cfg, pid):
-        print("daemon: not running")
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "running": False,
+                        "pid": None,
+                        "version": None,
+                        "bundle_id": None,
+                    }
+                )
+            )
+        else:
+            print("daemon: not running")
         return 1
     endpoint = _recorded_endpoint(cfg, pid)
     # confirm via /health
@@ -1214,8 +1523,20 @@ def cmd_status(args) -> int:
         # over HTTP.
         print(f"  data_dir : {cfg.data_dir}")
         return 0
-    except urllib.error.URLError:
-        print(f"daemon: pid {pid} alive but /health unreachable")
+    except (OSError, http.client.HTTPException, ValueError):
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "running": True,
+                        "healthy": False,
+                        "pid": pid,
+                        "error": "health unreachable",
+                    }
+                )
+            )
+        else:
+            print(f"daemon: pid {pid} alive but /health unreachable")
         return 2
 
 
@@ -1272,14 +1593,34 @@ def cmd_stop(args) -> int:
     pid = _read_pid(cfg)
     if not pid or not _daemon_alive(cfg, pid):
         print("daemon: not running")
-        _clear_state(cfg)
+        if pid is not None:
+            recorded_pid, recorded_start = _recorded_identity(cfg)
+            expected_start = recorded_start if recorded_pid == pid else None
+            _clear_state(cfg, only_if_owned_by=pid, expected_start=expected_start)
+        elif not _lock_held_by_other(cfg):
+            try:
+                raw_pid = cfg.pidfile.read_text("utf-8").strip()
+            except FileNotFoundError:
+                raw_pid = None
+            if raw_pid != "":
+                _clear_state(cfg)
         return 1
+    recorded_pid, recorded_start = _recorded_identity(cfg)
+    expected_start = (
+        recorded_start if recorded_pid == pid else _process_start_token(pid)
+    )
     timeout = getattr(args, "timeout", None) or STOP_TIMEOUT_S
     force = getattr(args, "force", False)
     try:
         os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
         pass  # exited between the aliveness check and the signal
+    except PermissionError:
+        print(
+            f"error: permission denied signalling daemon (pid {pid})",
+            file=sys.stderr,
+        )
+        return 2
     grace = min(timeout, TERM_GRACE_S)
     stopped = _wait_pid_exit(
         pid, attempts=_poll_attempts(grace), interval=_STOP_POLL_INTERVAL_S
@@ -1303,6 +1644,12 @@ def cmd_stop(args) -> int:
             os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        except PermissionError:
+            print(
+                f"error: permission denied signalling daemon (pid {pid})",
+                file=sys.stderr,
+            )
+            return 2
         stopped = _wait_pid_exit(pid)
     if not stopped:
         # An in-flight cell can hold shutdown past the timeout. The state
@@ -1321,7 +1668,7 @@ def cmd_stop(args) -> int:
             file=sys.stderr,
         )
         return 2
-    _clear_state(cfg)
+    _clear_state(cfg, only_if_owned_by=pid, expected_start=expected_start)
     print(f"daemon stopped (pid {pid})")
     return 0
 
@@ -1754,6 +2101,33 @@ def _update_cmd(tool: str, prefix: Path, yml: Path) -> list[str]:
     return [tool, "env", "update", "-p", str(prefix), "-f", str(yml)]
 
 
+def _assert_setup_env_mutable(name: str, prefix: Path) -> None:
+    """Refuse in-place ``setup --update`` against an immutable generation."""
+    from openai4s.kernel.env_generations import EnvironmentStore
+
+    resolved = prefix.resolve()
+    # Managed layout is <envs_root>/<name>/generations/<generation_id>/prefix
+    if resolved.name == "prefix" and resolved.parent.parent.name == "generations":
+        generation_id = resolved.parent.name
+        env_dir_name = resolved.parent.parent.parent.name
+        envs_root = resolved.parent.parent.parent.parent
+        EnvironmentStore(envs_root).assert_mutable(env_dir_name, generation_id)
+        return
+    try:
+        from openai4s.kernel.environments import discover_environments
+
+        for env in discover_environments(force=True):
+            if env.name == name and env.generation_id and env.root.resolve() == resolved:
+                envs_root = resolved.parent.parent.parent.parent
+                EnvironmentStore(envs_root).assert_mutable(name, env.generation_id)
+                return
+    except Exception as exc:  # noqa: BLE001 - re-raise ImmutableGeneration only
+        from openai4s.kernel.env_generations import ImmutableGeneration
+
+        if isinstance(exc, ImmutableGeneration):
+            raise
+
+
 def cmd_setup(args) -> int:
     tool = _find_conda_tool()
     if not tool:
@@ -1805,6 +2179,19 @@ def cmd_setup(args) -> int:
             print(f"  [{name}] already exists — skipping (use --update to sync)")
             skipped += 1
             continue
+        if prefix is not None and update_existing:
+            from openai4s.kernel.env_generations import ImmutableGeneration
+
+            try:
+                _assert_setup_env_mutable(name, prefix)
+            except ImmutableGeneration as exc:
+                print(
+                    f"  [{name}] refused: {exc} "
+                    f"(use `openai4s env apply {name}` instead)",
+                    file=sys.stderr,
+                )
+                failed += 1
+                continue
         cmd = (
             _update_cmd(tool, prefix, yml)
             if prefix is not None
@@ -1832,7 +2219,7 @@ def cmd_setup(args) -> int:
             failed += 1
 
     if args.dry_run:
-        return 0
+        return 1 if failed else 0
     print(
         f"done: {created} created, {updated} updated, "
         f"{skipped} skipped, {failed} failed"
@@ -1877,24 +2264,32 @@ def _env_verify(prefix: Path, *, name: str | None = None) -> tuple[str, list[str
 
 
 def cmd_env_plan(args) -> int:
+    from openai4s.kernel.env_generations import EnvironmentError_
+
     cfg = get_config()
     tool = _find_conda_tool() or "conda"
     store = _env_store(cfg)
-    plans = [
-        store.plan(
-            name,
-            _env_spec(name),
-            tool=tool,
-            force_replace=bool(getattr(args, "repair", False)),
-        )
-        for name in args.names
-    ]
+    plans = []
+    failed = 0
+    for name in args.names:
+        try:
+            plans.append(
+                store.plan(
+                    name,
+                    _env_spec(name),
+                    tool=tool,
+                    force_replace=bool(getattr(args, "repair", False)),
+                )
+            )
+        except (EnvironmentError_, ValueError, OSError) as e:
+            failed += 1
+            print(f"  [{name}] error: {e}", file=sys.stderr)
     if args.json:
         print(json.dumps([p.public() for p in plans], indent=2, sort_keys=True))
     else:
         for plan in plans:
             print(f"  [{plan.name}] {plan.action}: {plan.reason}")
-    return 0
+    return 1 if failed else 0
 
 
 def cmd_env_apply(args) -> int:
@@ -1909,12 +2304,17 @@ def cmd_env_apply(args) -> int:
     failed = 0
     for name in args.names:
         spec = _env_spec(name)
-        plan = store.plan(
-            name,
-            spec,
-            tool=tool,
-            force_replace=bool(getattr(args, "repair", False)),
-        )
+        try:
+            plan = store.plan(
+                name,
+                spec,
+                tool=tool,
+                force_replace=bool(getattr(args, "repair", False)),
+            )
+        except (EnvironmentError_, ValueError, OSError) as e:
+            failed += 1
+            print(f"  [{name}] FAILED: {e}", file=sys.stderr)
+            continue
         if args.dry_run:
             if plan.changes:
                 print(f"  [{name}] would {plan.action}: {plan.reason}")
@@ -2139,19 +2539,30 @@ def _require_daemon(cfg) -> bool:
 
 
 def _parse_duration(text: str) -> int:
-    """Parse '30m' / '24h' / '7d' / '3600' into seconds. Raises SystemExit on error."""
+    """Parse '30m' / '24h' / '7d' / '3600' into seconds (>= 1). Raises SystemExit on error."""
 
     text = str(text).strip().lower()
     units = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
     try:
         if text and text[-1] in units:
-            return int(float(text[:-1]) * units[text[-1]])
-        return int(text)
-    except (ValueError, IndexError):
+            raw = float(text[:-1]) * units[text[-1]]
+            if not math.isfinite(raw):
+                raise ValueError("duration must be finite")
+            seconds = int(raw)
+        else:
+            seconds = int(text)
+    except (ValueError, IndexError, OverflowError):
         print(
             f"error: invalid duration {text!r} (use e.g. 30m, 24h, 7d)", file=sys.stderr
         )
         raise SystemExit(2) from None
+    if seconds < 1:
+        print(
+            f"error: invalid duration {text!r} (must be at least 1s; use --no-expiry to clear)",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+    return seconds
 
 
 def cmd_share(args) -> int:
@@ -2173,18 +2584,32 @@ def cmd_share(args) -> int:
         if action == "create":
             root = args.session
             if root == "latest":
-                _, frames = _daemon_request(cfg, "GET", "/frames")
-                items = frames.get("frames") if isinstance(frames, dict) else frames
-                if not items:
-                    print("error: no sessions found", file=sys.stderr)
-                    return 2
-                root = items[0].get("frame_id") or items[0].get("id")
-            body: dict = {}
-            if args.title:
-                body["title"] = args.title
-            if args.expires:
-                body["expires_in"] = _parse_duration(args.expires)
-            status, rec = _daemon_request(cfg, "POST", f"/frames/{root}/shares", body)
+                fstatus, frames = _daemon_request(cfg, "GET", "/frames")
+                if fstatus >= 400:
+                    status, rec = fstatus, frames
+                else:
+                    items = frames.get("frames") if isinstance(frames, dict) else frames
+                    if not items:
+                        print("error: no sessions found", file=sys.stderr)
+                        return 2
+                    root = items[0].get("frame_id") or items[0].get("id")
+                    body: dict = {}
+                    if args.title:
+                        body["title"] = args.title
+                    if args.expires:
+                        body["expires_in"] = _parse_duration(args.expires)
+                    status, rec = _daemon_request(
+                        cfg, "POST", f"/frames/{root}/shares", body
+                    )
+            else:
+                body = {}
+                if args.title:
+                    body["title"] = args.title
+                if args.expires:
+                    body["expires_in"] = _parse_duration(args.expires)
+                status, rec = _daemon_request(
+                    cfg, "POST", f"/frames/{root}/shares", body
+                )
         elif action == "update":
             ubody: dict = {}
             if getattr(args, "no_expiry", False):
@@ -2215,7 +2640,7 @@ def cmd_share(args) -> int:
         else:  # pragma: no cover
             print("error: unknown share action", file=sys.stderr)
             return 2
-    except urllib.error.URLError as error:
+    except (OSError, http.client.HTTPException, ValueError) as error:
         print(f"error: could not reach daemon: {error}", file=sys.stderr)
         return 1
 
@@ -2328,12 +2753,15 @@ def cmd_cluster(args) -> int:
             status, rec = _daemon_request(cfg, "GET", "/orchestration/profiles")
         else:  # pragma: no cover - argparse enforces choices
             return 2
-    except Exception as exc:  # noqa: BLE001
+    except (OSError, http.client.HTTPException, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
     if getattr(args, "json", False):
         print(json.dumps(rec, indent=2))
+    elif int(status) >= 400:
+        err = rec.get("error") if isinstance(rec, dict) else rec
+        print(f"error: {err or rec}", file=sys.stderr)
     elif action == "list":
         jobs = (rec or {}).get("jobs") or []
         for job in jobs:

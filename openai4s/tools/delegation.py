@@ -218,8 +218,11 @@ class StopChildTool(Tool):
     resource_key_prefix = "delegation"
     resource_target_key = "child_id"
 
-    def execute(self, runtime: ControlToolContext, arguments: dict) -> Any:
-        return runtime.invoke(self.host_method, arguments.get("child_id", ""))
+    def execute(self, runtime: ControlToolContext, arguments: dict | str) -> Any:
+        child_id = (
+            arguments if isinstance(arguments, str) else arguments.get("child_id", "")
+        )
+        return runtime.invoke(self.host_method, child_id)
 
 
 class SendChildMessageTool(Tool):

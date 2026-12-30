@@ -83,7 +83,7 @@ def test_bwrap_masks_knowledge_and_aside_dbs_and_skips_volatile_suffixes(
                         str(ws),
                     ]
                 )
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10, pass_fds=sb.popen_pass_fds())
                 if proc.returncode == 0 and proc.stdout.strip():
                     res = json.loads(proc.stdout.strip().splitlines()[-1])
                     assert res == {

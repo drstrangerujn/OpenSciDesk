@@ -189,6 +189,8 @@ def _sanitize(part: str, label: str) -> str:
 
 def _validate_secret(secret: str) -> str:
     text = str(secret)
+    if "\x00" in text:
+        raise SecretBrokerError("a secret must not contain a NUL byte")
     if "\n" in text or "\r" in text:
         # The keychain CLIs read one line from stdin. A multi-line secret would
         # be silently truncated — storing something that is not what the caller
@@ -228,23 +230,27 @@ def _run(
     *,
     detach_from_tty: bool = False,
 ) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        argv,
-        input=stdin.encode("utf-8") if stdin is not None else None,
-        capture_output=True,
-        timeout=_CLI_TIMEOUT_S,
-        # `security ... -w` reads the password with readpassphrase(3), which
-        # opens /dev/tty in preference to stdin whenever the process has a
-        # controlling terminal. A daemon started from a shell (`./start.sh`)
-        # inherits one, so the CLI prompts on the user's terminal, ignores the
-        # value we pipe in, and hangs until _CLI_TIMEOUT_S — the self-test then
-        # reports the keychain as "present but unusable". A fresh session has
-        # no controlling terminal, which is exactly the case readpassphrase
-        # handles by falling back to stdin. Only that write opts in: unrelated
-        # reads/deletes and secret-tool should keep normal foreground job
-        # control rather than outlive a suspended or stopped daemon.
-        start_new_session=detach_from_tty,
-    )
+    try:
+        return subprocess.run(
+            argv,
+            input=stdin.encode("utf-8") if stdin is not None else None,
+            capture_output=True,
+            timeout=_CLI_TIMEOUT_S,
+            # `security ... -w` reads the password with readpassphrase(3), which
+            # opens /dev/tty in preference to stdin whenever the process has a
+            # controlling terminal. A daemon started from a shell (`./start.sh`)
+            # inherits one, so the CLI prompts on the user's terminal, ignores the
+            # value we pipe in, and hangs until _CLI_TIMEOUT_S — the self-test then
+            # reports the keychain as "present but unusable". A fresh session has
+            # no controlling terminal, which is exactly the case readpassphrase
+            # handles by falling back to stdin. Only that write opts in: unrelated
+            # reads/deletes and secret-tool should keep normal foreground job
+            # control rather than outlive a suspended or stopped daemon.
+            start_new_session=detach_from_tty,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        cmd = argv[0] if argv else "secret-store"
+        raise SecretBrokerError(f"secret store command {cmd!r} failed: {exc}") from None
 
 
 class KeychainBackend(_Backend):
@@ -306,7 +312,7 @@ class KeychainBackend(_Backend):
         return proc.stdout.decode("utf-8", "replace").rstrip("\n")
 
     def delete(self, namespace: str, scope: str, name: str) -> None:
-        _run(
+        proc = _run(
             [
                 "security",
                 "delete-generic-password",
@@ -316,6 +322,12 @@ class KeychainBackend(_Backend):
                 _KEYCHAIN_SERVICE,
             ]
         )
+        # errSecItemNotFound (44) means the credential is already absent.
+        if proc.returncode not in (0, 44):
+            raise SecretBrokerError(
+                f"keychain delete failed: "
+                f"{proc.stderr.decode('utf-8', 'replace').strip() or f'exit {proc.returncode}'}"
+            )
 
 
 class SecretServiceBackend(_Backend):
@@ -383,13 +395,18 @@ class SecretServiceBackend(_Backend):
         return proc.stdout.decode("utf-8", "replace")
 
     def delete(self, namespace: str, scope: str, name: str) -> None:
-        _run(
+        proc = _run(
             [
                 "secret-tool",
                 "clear",
                 *self._attributes(namespace, scope, name),
             ]
         )
+        if proc.returncode != 0:
+            raise SecretBrokerError(
+                f"secret-service delete failed: "
+                f"{proc.stderr.decode('utf-8', 'replace').strip() or f'exit {proc.returncode}'}"
+            )
 
 
 class EnvInjectionBackend(_Backend):
@@ -442,15 +459,20 @@ class EnvInjectionBackend(_Backend):
         out = [ch if ch.isalnum() else "_" for ch in raw]
         return "_".join(part for part in "".join(out).split("_") if part).upper()
 
+    _CONTROL_ENV = frozenset({_STORE_ENV, ENABLE})
+    _TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
+    _FALSY_ENV = frozenset({"0", "false", "no", "off"})
+
     def available(self) -> bool:
-        if os.environ.get(self.ENABLE, "").strip().lower() in (
-            "1",
-            "true",
-            "yes",
-            "on",
-        ):
+        enable_val = os.environ.get(self.ENABLE, "").strip().lower()
+        if enable_val in self._TRUTHY_ENV:
             return True
-        return any(k.startswith(self.PREFIX) for k in os.environ)
+        if enable_val in self._FALSY_ENV:
+            return False
+        return any(
+            k.startswith(self.PREFIX) and k not in self._CONTROL_ENV and bool(v)
+            for k, v in os.environ.items()
+        )
 
     def put(self, namespace: str, scope: str, name: str, secret: str) -> None:
         raise SecretBrokerError(

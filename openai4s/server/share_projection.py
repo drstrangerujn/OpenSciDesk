@@ -198,6 +198,7 @@ class ShareProjectionBuilder:
         }
 
         # 3. Artifact transitive closure + version trimming + byte capture.
+        unshared_artifact_ids: set[str] = set()
         (
             artifacts,
             artifact_files,
@@ -209,6 +210,7 @@ class ShareProjectionBuilder:
             retained_cell_ids=retained_cell_ids,
             referenced_names=self._referenced_names(cells),
             workspace_names=workspace_names,
+            unshared_artifact_ids=unshared_artifact_ids,
         )
         _ck()
 
@@ -225,7 +227,13 @@ class ShareProjectionBuilder:
         )
 
         safe_artifact_ids = {str(item["artifact_id"]) for item in artifacts}
-        plans = self._project_plans(root_frame_id, safe_artifact_ids)
+        allowed_branch_ids = self._branch_lineage_ids(root_frame_id, active_branch)
+        plans = self._project_plans(
+            root_frame_id,
+            safe_artifact_ids,
+            unshared_artifact_ids=unshared_artifact_ids,
+            allowed_branch_ids=allowed_branch_ids,
+        )
         safe_version_ids = {
             str(version.get("version_id"))
             for artifact in artifacts
@@ -242,6 +250,12 @@ class ShareProjectionBuilder:
             if isinstance(raw_auto_mode, Mapping)
             else "local"
         )
+        allowed_action_group_ids = {
+            str(group.get("group_id")) for group in groups if group.get("group_id")
+        }
+        allowed_turn_ids = {
+            str(group.get("turn_id")) for group in groups if group.get("turn_id")
+        }
         try:
             auto_mode = portable_auto_mode_projection(
                 raw_auto_mode,
@@ -250,16 +264,8 @@ class ShareProjectionBuilder:
                 artifact_ids=safe_artifact_ids,
                 version_ids=safe_version_ids,
                 cell_ids=retained_cell_ids,
-                action_group_ids={
-                    str(group.get("group_id"))
-                    for group in groups
-                    if group.get("group_id")
-                },
-                turn_ids={
-                    str(group.get("turn_id"))
-                    for group in groups
-                    if group.get("turn_id")
-                },
+                action_group_ids=allowed_action_group_ids,
+                turn_ids=allowed_turn_ids,
                 action_group_scopes={
                     str(group["group_id"]): group
                     for group in groups
@@ -268,6 +274,11 @@ class ShareProjectionBuilder:
             )
         except AutoModePortabilityError as error:
             raise SessionPackageError(str(error)) from error
+        allowed_run_ids = {
+            str(record.get("run_id"))
+            for record in auto_mode.get("runs") or ()
+            if record.get("run_id")
+        }
         # A share flattens the projected active-branch history onto one
         # synthetic root. Preserve run/event identities but not source branch
         # topology, exactly as messages/actions/Cells above do.
@@ -283,7 +294,13 @@ class ShareProjectionBuilder:
                 record["root_frame_id"] = root_frame_id
                 record["branch_id"] = root_frame_id
         review = self._project_review(
-            root_frame_id, safe_artifact_ids, auto_mode=auto_mode
+            root_frame_id,
+            safe_artifact_ids,
+            auto_mode=auto_mode,
+            safe_version_ids=safe_version_ids,
+            allowed_branch_ids=allowed_branch_ids,
+            allowed_run_ids=allowed_run_ids,
+            allowed_turn_ids=allowed_turn_ids,
         )
         _ck()
 
@@ -470,6 +487,7 @@ class ShareProjectionBuilder:
         retained_cell_ids: set[str],
         referenced_names: set[str],
         workspace_names: set[str],
+        unshared_artifact_ids: set[str] | None = None,
     ) -> tuple[
         list[dict[str, Any]],
         dict[str, bytes],
@@ -477,16 +495,26 @@ class ShareProjectionBuilder:
         list[dict[str, Any]],
         dict[str, Any],
     ]:
+        def _version_allowed(version: Mapping[str, Any]) -> bool:
+            # A version with no producing cell (e.g. a user upload) belongs to
+            # the session root; a cell-produced version is allowed only when its
+            # producer cell is retained on the shared branch.
+            pid = str(version.get("producing_cell_id") or "")
+            return (not pid) or (pid in retained_cell_ids)
+
         all_artifacts = self.store.list_artifacts({"root_frame_id": root_frame_id})
         artifacts_by_id = {str(a["artifact_id"]): a for a in all_artifacts}
         versions_by_artifact: dict[str, list[dict[str, Any]]] = {}
+        versions_by_id: dict[str, dict[str, Any]] = {}
         version_owner: dict[str, str] = {}
         for a in all_artifacts:
             aid = str(a["artifact_id"])
             versions = self.store.list_versions(aid)
             versions_by_artifact[aid] = versions
             for v in versions:
-                version_owner[str(v["version_id"])] = aid
+                vid = str(v["version_id"])
+                versions_by_id[vid] = v
+                version_owner[vid] = aid
 
         # ---- retention set (rules 1-4) ----
         retained: set[str] = set()
@@ -508,21 +536,37 @@ class ShareProjectionBuilder:
             if keep:
                 retained.add(aid)
 
-        # ---- version selection ----
+        # ---- version selection (branch-isolated) ----
         kept_versions: set[str] = set()
         for aid in retained:
-            for v in versions_by_artifact.get(aid, ()):
+            allowed_versions = [
+                v for v in versions_by_artifact.get(aid, ()) if _version_allowed(v)
+            ]
+            if not allowed_versions:
+                if unshared_artifact_ids is not None and versions_by_artifact.get(aid):
+                    unshared_artifact_ids.add(aid)
+                continue
+            for v in allowed_versions:
                 vid = str(v["version_id"])
                 if (
                     v.get("is_latest")
                     or str(v.get("producing_cell_id") or "") in retained_cell_ids
                 ):
                     kept_versions.add(vid)
-            latest = artifacts_by_id[aid].get("latest_version_id")
-            if latest:
-                kept_versions.add(str(latest))
+            # If the artifact's session-wide latest came from an unshared branch
+            # (or no allowed version matched above), pick the newest allowed
+            # version on this branch instead of publishing the unshared head.
+            if not any(str(v["version_id"]) in kept_versions for v in allowed_versions):
+                newest_allowed = max(
+                    allowed_versions,
+                    key=lambda item: (
+                        int(item.get("created_at") or 0),
+                        str(item.get("version_id") or ""),
+                    ),
+                )
+                kept_versions.add(str(newest_allowed["version_id"]))
 
-        # ---- lineage ancestor closure (rule 5) ----
+        # ---- lineage ancestor closure (rule 5, branch-isolated) ----
         worklist = list(kept_versions)
         while worklist:
             vid = worklist.pop()
@@ -532,6 +576,9 @@ class ShareProjectionBuilder:
                     continue
                 owner = version_owner.get(inp)
                 if not owner:
+                    continue
+                inp_version = versions_by_id.get(inp)
+                if inp_version is None or not _version_allowed(inp_version):
                     continue
                 retained.add(owner)
                 kept_versions.add(inp)
@@ -618,6 +665,9 @@ class ShareProjectionBuilder:
                         record["env_snapshot_id"] = snapshot_id
                 records.append(record)
 
+            if unshared_artifact_ids is not None and aid in unshared_artifact_ids:
+                used_names.discard(filename.casefold())
+                continue
             available = [r for r in records if r.get("available")]
             if not available:
                 excluded.append({"artifact_id": aid, "reason": "no_importable_version"})
@@ -625,12 +675,16 @@ class ShareProjectionBuilder:
                 continue
             latest_version_id = source.get("latest_version_id")
             if not any(r.get("version_id") == latest_version_id for r in available):
-                # Shared all the same, as an older version. Say so: the newest one
-                # was withheld (too large, unreadable, or holding a secret).
+                # Prefer the newest available version on this branch. Only
+                # report ``latest_version_withheld`` if the session-wide head
+                # was actually on this branch (i.e. withheld for secret, size,
+                # or read error), not when it belongs to an unshared branch.
+                latest_in_branch = str(latest_version_id or "") in kept_versions
                 latest_version_id = available[-1].get("version_id")
-                excluded.append(
-                    {"artifact_id": aid, "reason": "latest_version_withheld"}
-                )
+                if latest_in_branch:
+                    excluded.append(
+                        {"artifact_id": aid, "reason": "latest_version_withheld"}
+                    )
             artifacts.append(
                 {
                     "artifact_id": aid,
@@ -683,21 +737,99 @@ class ShareProjectionBuilder:
         return edges
 
     # -------------------------------------------------------------- plan/review
+    def _branch_lineage_ids(self, root_frame_id: str, active_branch: str) -> set[str]:
+        """Collect ``active_branch`` and its ancestor branch IDs."""
+        allowed = {root_frame_id, active_branch}
+        get_branch = getattr(self.store, "get_session_branch", None)
+        if not callable(get_branch):
+            return allowed
+        cursor: str | None = active_branch
+        seen: set[str] = set()
+        while cursor and cursor not in seen:
+            seen.add(cursor)
+            allowed.add(cursor)
+            row = get_branch(cursor)
+            if not isinstance(row, Mapping):
+                break
+            parent = row.get("parent_branch_id")
+            cursor = str(parent) if parent else None
+        return allowed
+
     def _project_plans(
-        self, root_frame_id: str, safe_artifact_ids: set[str]
+        self,
+        root_frame_id: str,
+        safe_artifact_ids: set[str],
+        *,
+        unshared_artifact_ids: set[str] | None = None,
+        allowed_branch_ids: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         plans = self.store.list_plans(root_frame_id, limit=5000)
-        return [
-            {
-                **_sanitize(plan),
-                "artifact_id": (
-                    plan.get("artifact_id")
-                    if str(plan.get("artifact_id") or "") in safe_artifact_ids
-                    else None
-                ),
-            }
-            for plan in plans
-        ]
+        out: list[dict[str, Any]] = []
+        for plan in plans:
+            plan_branch = plan.get("branch_id")
+            if (
+                allowed_branch_ids is not None
+                and plan_branch
+                and str(plan_branch) not in allowed_branch_ids
+            ):
+                continue
+            plan_aid = str(plan.get("artifact_id") or "")
+            if unshared_artifact_ids and plan_aid in unshared_artifact_ids:
+                continue
+            out.append(
+                {
+                    **_sanitize(plan),
+                    "artifact_id": (
+                        plan.get("artifact_id")
+                        if plan_aid in safe_artifact_ids
+                        else None
+                    ),
+                }
+            )
+        return out
+
+    @staticmethod
+    def _step_belongs_to_branch(
+        step: Mapping[str, Any],
+        *,
+        allowed_branch_ids: set[str] | None,
+        allowed_run_ids: set[str] | None,
+        allowed_turn_ids: set[str] | None,
+    ) -> bool:
+        """Exclude review steps that explicitly reference an unshared branch."""
+        output = step.get("output")
+        payloads: list[Mapping[str, Any]] = []
+        if isinstance(output, Mapping):
+            payloads.append(output)
+            durable = output.get("durable_review")
+            if isinstance(durable, Mapping):
+                payloads.append(durable)
+        step_input = step.get("input")
+        if isinstance(step_input, Mapping):
+            payloads.append(step_input)
+        for payload in payloads:
+            branch_id = payload.get("branch_id")
+            if (
+                allowed_branch_ids is not None
+                and branch_id
+                and str(branch_id) not in allowed_branch_ids
+            ):
+                return False
+            run_id = payload.get("run_id")
+            if (
+                allowed_run_ids is not None
+                and run_id
+                and str(run_id) not in allowed_run_ids
+            ):
+                return False
+            turn_id = payload.get("turn_id")
+            if (
+                allowed_turn_ids is not None
+                and turn_id
+                and str(turn_id) not in allowed_turn_ids
+            ):
+                return False
+        return True
 
     def _project_review(
         self,
@@ -705,16 +837,31 @@ class ShareProjectionBuilder:
         safe_artifact_ids: set[str],
         *,
         auto_mode: Mapping[str, Any],
+        safe_version_ids: set[str] | None = None,
+        allowed_branch_ids: set[str] | None = None,
+        allowed_run_ids: set[str] | None = None,
+        allowed_turn_ids: set[str] | None = None,
     ) -> dict[str, Any]:
         annotations = [
             _sanitize(item)
             for item in self.store.list_annotations(root_frame_id)
             if str(item.get("artifact_id") or "") in safe_artifact_ids
+            and (
+                safe_version_ids is None
+                or not item.get("version_id")
+                or str(item.get("version_id")) in safe_version_ids
+            )
         ]
         steps = [
             _sanitize(item)
             for item in self.store.list_steps(root_frame_id, limit=25000)
             if str(item.get("kind") or "").casefold() in {"review", "review_settings"}
+            and self._step_belongs_to_branch(
+                item,
+                allowed_branch_ids=allowed_branch_ids,
+                allowed_run_ids=allowed_run_ids,
+                allowed_turn_ids=allowed_turn_ids,
+            )
         ]
         return {
             "annotations": annotations,
@@ -826,7 +973,7 @@ class ShareProjectionBuilder:
         # and byte-level on every file, mirroring the full exporter.
         import json as _json
 
-        for name in (
+        required_json = (
             "session.json",
             "ledger.json",
             "notebook.json",
@@ -839,11 +986,18 @@ class ShareProjectionBuilder:
             "memory.json",
             "permissions.json",
             "capabilities.json",
-        ):
+        )
+        for name in required_json:
             _assert_secret_free(_json.loads(files[name]), path=name)
+        required_json_set = set(required_json)
         known_secrets = self._secret_values()
         for name, payload in files.items():
-            if self._contains_secret(payload, known_secrets):
+            if name in required_json_set:
+                if self._pkg._contains_known_secret_bytes(payload, known_secrets):
+                    raise SessionPackageError(
+                        f"share snapshot still contains secret material: {name}"
+                    )
+            elif self._pkg._member_contains_secret(name, payload, known_secrets):
                 raise SessionPackageError(
                     f"share snapshot still contains secret material: {name}"
                 )
@@ -961,7 +1115,7 @@ class ShareProjectionBuilder:
         }
         _assert_secret_free(document, path="view.json")
         payload = _canonical_json(document)
-        if self._contains_secret(payload):
+        if self._pkg._contains_known_secret_bytes(payload, self._secret_values()):
             raise SessionPackageError("share view still contains secret material")
         return payload
 

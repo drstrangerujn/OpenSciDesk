@@ -2,35 +2,108 @@
 
 from __future__ import annotations
 
+import ipaddress
+import re
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from openai4s.tools.base import Tool
 from openai4s.tools.taxonomy import resource_key
 
+_NON_HTTP_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:(?!\d+(?:[/?#]|$))")
+_HTTP_SCHEME_RE = re.compile(r"^https?://", re.IGNORECASE)
+_FORBIDDEN_HOST_CHARS = frozenset("@\\/?#%")
 
-def url_domain(url: Any) -> str:
-    """Extract a normalized hostname from an http(s) URL, or empty string."""
+
+def _normalize_host(raw_host: str) -> str:
+    """Percent-decode and IDNA-normalize a URL hostname, or return empty string."""
+    if not raw_host:
+        return ""
+    host = unquote(raw_host)
+    if not host or any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() or ch in _FORBIDDEN_HOST_CHARS
+        for ch in host
+    ):
+        return ""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        stripped = host.rstrip(".")
+        if not stripped:
+            return ""
+        try:
+            ascii_host = stripped.encode("idna").decode("ascii").lower()
+        except UnicodeError:
+            return ""
+        if not ascii_host or any(
+            ord(ch) < 0x20
+            or ord(ch) == 0x7F
+            or ch.isspace()
+            or ch in _FORBIDDEN_HOST_CHARS
+            for ch in ascii_host
+        ):
+            return ""
+        return ascii_host
+    return str(ip).lower()
+
+
+def canonical_url(url: Any) -> str:
+    """Return a canonical http(s) URL (default ``https://``, decoded IDNA host).
+
+    Returns ``""`` for empty, malformed, backslash-confused, control-char,
+    protocol-relative, or non-http(s) inputs so the permission gate and request
+    path agree on the exact target host.
+    """
     if not isinstance(url, str):
         return ""
     raw = url.strip()
     if not raw or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
         return ""
+    if not _HTTP_SCHEME_RE.match(raw):
+        if raw.startswith("//") or "://" in raw or _NON_HTTP_SCHEME_RE.match(raw):
+            return ""
+        raw = "https://" + raw
     try:
         parts = urlsplit(raw)
     except ValueError:
         return ""
-    if parts.scheme.lower() not in ("http", "https"):
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
         return ""
     if "\\" in parts.netloc:
         return ""
-    host = parts.hostname
+    raw_host = parts.hostname
+    if not raw_host:
+        return ""
+    host = _normalize_host(raw_host)
+    if not host:
+        return ""
+    try:
+        port = parts.port
+    except ValueError:
+        return ""
+    host_netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        host_netloc = f"{host_netloc}:{port}"
+    userinfo = ""
+    if "@" in parts.netloc:
+        userinfo = parts.netloc.rsplit("@", 1)[0] + "@"
+    return urlunsplit((scheme, userinfo + host_netloc, parts.path, parts.query, parts.fragment))
+
+
+def url_domain(url: Any) -> str:
+    """Extract a normalized hostname from a canonicalized http(s) URL."""
+    canonical = canonical_url(url)
+    if not canonical:
+        return ""
+    try:
+        host = urlsplit(canonical).hostname
+    except ValueError:
+        return ""
     if not host:
         return ""
     host = host.lower().rstrip(".")
-    if not host or any(ch.isspace() or ch in ("@", "\\") for ch in host):
-        return ""
-    if host == "www":
+    if not host or host == "www":
         return ""
     if host.startswith("www."):
         host = host[4:]
@@ -127,9 +200,19 @@ class WebFetchTool(Tool):
 
         low_content = result["content"].lower()
         final_url = str(result.get("url") or "").lower()
-        if (
-            "checking your browser before accessing" in low_content
-            or ("just a moment" in low_content and "cloudflare" in low_content)
+        has_challenge_marker = any(
+            marker in low_content
+            for marker in (
+                "cf-browser-verification",
+                "cf_chl_",
+                "enable javascript and cookies to continue",
+                "ray id",
+            )
+        )
+        if "checking your browser before accessing" in low_content or (
+            "just a moment" in low_content
+            and "cloudflare" in low_content
+            and (len(result["content"]) < 4000 or has_challenge_marker)
         ):
             extra = (
                 " For PMC / EuropePMC articles, use `science_search(database=\"pmc\", query=\"PMC...\")` "
@@ -168,9 +251,12 @@ class WebFetchTool(Tool):
     def execute(self, runtime: Any, arguments: dict) -> dict:
         from openai4s import egress, webtools
 
+        canonical = canonical_url(arguments.get("url"))
+        if not canonical:
+            return {"error": "web_fetch: invalid or empty URL"}
         try:
             return runtime.fetch_web(
-                arguments.get("url", ""),
+                canonical,
                 fmt=arguments.get("format", "markdown"),
                 timeout=float(arguments.get("timeout") or 30),
                 max_chars=int(arguments.get("max_chars") or 20000),
@@ -186,7 +272,7 @@ class WebFetchTool(Tool):
             return {"error": str(error)}
         except Exception as error:  # noqa: BLE001
             msg = f"web_fetch: {error}"
-            raw_url = str(arguments.get("url") or "").lower()
+            raw_url = canonical.lower()
             if any(
                 host in raw_url
                 for host in ("europepmc.org", "ebi.ac.uk/europepmc", "pmc.ncbi.nlm.nih.gov")
@@ -200,4 +286,4 @@ class WebFetchTool(Tool):
             return {"error": msg}
 
 
-__all__ = ["WebFetchTool", "url_domain"]
+__all__ = ["WebFetchTool", "canonical_url", "url_domain"]

@@ -236,23 +236,45 @@ def _redistribute(old: list[str], new: str) -> list[str]:
 
 
 def _replacement(parts: list[_Piece], texts: tuple[str, ...], new: str) -> list[str]:
-    fixed = [part.text for part in parts if part.segment is None and part.text]
-    if not fixed:
+    protected_spans: list[tuple[int, int]] = []
+    offset = 0
+    for part in parts:
+        end = offset + len(part.text)
+        if part.segment is None and part.text:
+            protected_spans.append((offset, end))
+        offset = end
+    if not protected_spans:
         return _redistribute(list(texts), new)
 
-    # A frontend may submit the full visible paragraph or just its prose.
-    # When it includes all protected text, use those positions as anchors.
-    gaps = []
+    # Align old and new full visible text so numeric/superscript anchors like
+    # "1" or "2" cannot snap onto matching digits earlier in prose, and refuse
+    # edits that modify or delete any protected citation/field span.
+    old_full = "".join(part.text for part in parts)
+    opcodes = TextMatcher(old_full, new).get_opcodes()
+    new_spans: list[tuple[int, int]] = []
+    op_idx = 0
+    for start, end in protected_spans:
+        while op_idx < len(opcodes) and opcodes[op_idx][2] <= start:
+            op_idx += 1
+        if op_idx >= len(opcodes):
+            raise core.Refused(
+                "Protected citation or field text was modified or removed."
+            )
+        tag, i1, i2, j1, _j2 = opcodes[op_idx]
+        if tag != "equal" or not (i1 <= start and end <= i2):
+            raise core.Refused(
+                "Protected citation or field text was modified or removed."
+            )
+        new_spans.append((j1 + (start - i1), j1 + (end - i1)))
+
+    gaps: list[str] = []
     cursor = 0
-    for anchor in fixed:
-        position = new.find(anchor, cursor)
-        if position < 0:
-            return _redistribute(list(texts), new)
-        gaps.append(new[cursor:position])
-        cursor = position + len(anchor)
+    for new_start, new_end in new_spans:
+        gaps.append(new[cursor:new_start])
+        cursor = new_end
     gaps.append(new[cursor:])
 
-    edit_groups = [[]]
+    edit_groups: list[list[int]] = [[]]
     for part in parts:
         if part.segment is not None:
             edit_groups[-1].append(part.segment)

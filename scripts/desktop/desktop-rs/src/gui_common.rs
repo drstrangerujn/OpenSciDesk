@@ -26,6 +26,11 @@ pub use crate::shell_state::{MENU_BROWSER, MENU_LOGS, MENU_OPEN, MENU_QUIT, MENU
 pub use crate::shell_state::{MENU_ZOOM_IN, MENU_ZOOM_OUT, MENU_ZOOM_RESET};
 
 const SPLASH_FALLBACK: Duration = Duration::from_millis(400);
+const HARD_EXIT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Optional probe reporting whether the managed backend child is still alive.
+/// Returns `None` for reused/external servers where no child handle is owned.
+pub type ChildAliveProbe = Arc<dyn Fn() -> Option<bool> + Send + Sync>;
 
 /// Events delivered to the UI thread.
 #[derive(Debug)]
@@ -39,9 +44,10 @@ pub enum UserEvent {
     Menu(MenuId),
     TrayActivate,
     Ipc(String),
-    Navigate(String),
     RevealSplash,
     PageLoaded(String),
+    ServerSlow,
+    ServerRecovered,
     ServerLost,
     #[cfg(target_os = "windows")]
     SmokeIpc(String),
@@ -58,6 +64,9 @@ pub trait GuiHost: 'static {
     fn on_init(&mut self) -> Option<TrayIcon>;
     fn on_start_backend(&mut self, generation: u64, proxy: EventLoopProxy<UserEvent>);
     fn on_shutdown(&mut self);
+    fn child_alive_probe(&self) -> Option<ChildAliveProbe> {
+        None
+    }
     #[cfg(target_os = "windows")]
     fn on_open_browser_app(&mut self, url: &str);
     #[cfg(target_os = "windows")]
@@ -388,12 +397,14 @@ impl Drop for WatchdogHandle {
     }
 }
 
-/// Probe `/health` every 5 s after the app is ready; after three consecutive
-/// non-sleep failures emit [`UserEvent::ServerLost`].
+/// Probe `/health` every 5 s after the app is ready. Auto-restarts only when
+/// the managed child exits or `/health` refuses connections; if the server is
+/// alive and timing out, emits [`UserEvent::ServerSlow`] and keeps probing.
 pub fn start_health_watchdog(
     host: &str,
     port: u16,
     expected: HealthIdentity,
+    child_alive: Option<ChildAliveProbe>,
     proxy: EventLoopProxy<UserEvent>,
 ) -> WatchdogHandle {
     let stop = Arc::new(AtomicBool::new(false));
@@ -404,27 +415,46 @@ pub fn start_health_watchdog(
         .spawn(move || {
             let mut tracker = health::WatchdogTracker::new(3);
             loop {
-                for _ in 0..50 {
+                for step in 0..50 {
                     if thread_stop.load(Ordering::SeqCst) {
                         return;
+                    }
+                    if step % 10 == 0 {
+                        if let Some(false) = child_alive.as_ref().and_then(|f| f()) {
+                            if !thread_stop.load(Ordering::SeqCst) {
+                                let _ = proxy.send_event(UserEvent::ServerLost);
+                            }
+                            return;
+                        }
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 if thread_stop.load(Ordering::SeqCst) {
                     return;
                 }
-                let healthy = health::probe_identity_with_timeout(
+                let alive = child_alive.as_ref().and_then(|f| f());
+                let outcome = health::probe_watchdog_with_timeout(
                     &host,
                     port,
                     &expected,
                     health::WATCHDOG_CONNECT_TIMEOUT,
                 );
-                let verdict = tracker.observe(healthy, Instant::now(), SystemTime::now());
-                if matches!(verdict, health::WatchdogVerdict::Lost) {
-                    if !thread_stop.load(Ordering::SeqCst) {
-                        let _ = proxy.send_event(UserEvent::ServerLost);
-                    }
+                let verdict = tracker.observe_probe(outcome, alive, Instant::now(), SystemTime::now());
+                if thread_stop.load(Ordering::SeqCst) {
                     return;
+                }
+                match verdict {
+                    health::WatchdogVerdict::Lost => {
+                        let _ = proxy.send_event(UserEvent::ServerLost);
+                        return;
+                    }
+                    health::WatchdogVerdict::Slow => {
+                        let _ = proxy.send_event(UserEvent::ServerSlow);
+                    }
+                    health::WatchdogVerdict::Recovered => {
+                        let _ = proxy.send_event(UserEvent::ServerRecovered);
+                    }
+                    health::WatchdogVerdict::Ok | health::WatchdogVerdict::TransientFailure(_) => {}
                 }
             }
         });
@@ -439,6 +469,7 @@ pub struct ShellContext {
     pub logger: Logger,
     pub policy: NavPolicy,
     pub proxy: EventLoopProxy<UserEvent>,
+    pub quitting: Option<Arc<AtomicBool>>,
 }
 
 /// Unified event loop executing [`ShellEffect`]s emitted by [`ShellState`].
@@ -475,6 +506,9 @@ pub fn run_gui_shell<H: GuiHost, K: 'static>(
             Event::Reopen { .. } => show_window(&window),
             Event::LoopDestroyed => {
                 watchdog.take();
+                if let Some(q) = &ctx.quitting {
+                    q.store(true, Ordering::SeqCst);
+                }
                 if !shutdown_done {
                     shutdown_done = true;
                     host.on_shutdown();
@@ -492,11 +526,12 @@ pub fn run_gui_shell<H: GuiHost, K: 'static>(
                     effects.extend(shell.on_failed(generation, failure))
                 }
                 UserEvent::Wake | UserEvent::TrayActivate => effects.extend(shell.on_wake()),
-                UserEvent::Navigate(url) => effects.push(ShellEffect::LoadUrl(url)),
                 UserEvent::Menu(id) => effects.extend(shell.on_menu(id.as_ref())),
                 UserEvent::Ipc(msg) => effects.extend(shell.on_ipc(&msg)),
                 UserEvent::RevealSplash => effects.extend(shell.on_reveal_splash()),
                 UserEvent::PageLoaded(url) => effects.extend(shell.on_page_loaded(&url)),
+                UserEvent::ServerSlow => effects.extend(shell.on_server_slow()),
+                UserEvent::ServerRecovered => effects.extend(shell.on_server_recovered()),
                 UserEvent::ServerLost => effects.extend(shell.on_server_lost(now)),
                 #[cfg(target_os = "windows")]
                 UserEvent::EnableWslDone(res) => {
@@ -583,6 +618,7 @@ pub fn run_gui_shell<H: GuiHost, K: 'static>(
                         &wh,
                         port,
                         expected,
+                        host.child_alive_probe(),
                         ctx.proxy.clone(),
                     ));
                 }
@@ -604,6 +640,9 @@ pub fn run_gui_shell<H: GuiHost, K: 'static>(
                 ShellEffect::FlushStartupTrace => startup_trace::flush(&ctx.logger),
                 ShellEffect::Quit => {
                     watchdog.take();
+                    if let Some(q) = &ctx.quitting {
+                        q.store(true, Ordering::SeqCst);
+                    }
                     window.set_visible(false);
                     tray.take();
                     let state = capture_window_state(
@@ -615,7 +654,7 @@ pub fn run_gui_shell<H: GuiHost, K: 'static>(
                     if !shutdown_done {
                         shutdown_done = true;
                         std::thread::spawn(|| {
-                            std::thread::sleep(Duration::from_secs(8));
+                            std::thread::sleep(HARD_EXIT_TIMEOUT);
                             std::process::exit(0);
                         });
                         host.on_shutdown();

@@ -66,8 +66,10 @@ function renderStack(host: HTMLElement): void {
     const card = document.createElement("div");
     card.className = entry.error ? "osd-toast-card error" : "osd-toast-card";
     card.dataset.toastIdx = String(idx);
-    card.style.setProperty("--osd-toast-idx", String(idx));
-    card.style.setProperty("--osd-toast-ms", `${entry.durationMs}ms`);
+    if (typeof card.style?.setProperty === "function") {
+      card.style.setProperty("--osd-toast-idx", String(idx));
+      card.style.setProperty("--osd-toast-ms", `${entry.durationMs}ms`);
+    }
 
     const text = document.createElement("span");
     text.className = "osd-toast-msg";

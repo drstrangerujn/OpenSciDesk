@@ -216,12 +216,22 @@ class RemoteCapabilityService:
                     "register_remote_capability: verification timed out on " f"{alias}"
                 )
             }
+        except UnicodeDecodeError as exc:
+            return {
+                "error": (
+                    "register_remote_capability: verification output from "
+                    f"{alias} was not valid UTF-8: {exc}"
+                )
+            }
         except OSError as exc:
             return {
                 "error": f"register_remote_capability: ssh to {alias} failed: {exc}"
             }
         if process.returncode != 0:
-            tail = ((process.stderr or process.stdout or "")[-800:]).strip()
+            raw_tail = process.stderr or process.stdout or ""
+            if isinstance(raw_tail, (bytes, bytearray)):
+                raw_tail = raw_tail.decode("utf-8", errors="replace")
+            tail = (raw_tail[-800:]).strip()
             return {
                 "error": (
                     "register_remote_capability: verification failed on "

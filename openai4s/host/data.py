@@ -413,8 +413,8 @@ def rank_artifacts(items: list[dict], query: str) -> list[dict]:
         score += 1.5 * len(query_tokens & haystack_tokens)
         if query_tokens and query_tokens <= haystack_tokens:
             score += 1.0
-        score += 0.25 * (item.get("priority") or 0)
         if score > 0:
+            score += 0.25 * (item.get("priority") or 0)
             projected = dict(item)
             projected["_score"] = round(score, 3)
             scored.append(projected)
@@ -494,7 +494,10 @@ class HostDataService:
         target_descriptor: int | None = None
         try:
             source_descriptor = os.open(
-                source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                source,
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0),
             )
             before = os.fstat(source_descriptor)
             if not stat.S_ISREG(before.st_mode):
@@ -1331,10 +1334,10 @@ class HostDataService:
         with self._restore_lock:
             writer = self._artifact_writer
             materialise = self._materialise_artifact
-        if writer is None or materialise is None:
-            manager = self._default_artifact_manager()
-            writer = manager.writer_transaction
-            materialise = manager.materialise_version
+            if writer is None or materialise is None:
+                manager = self._default_artifact_manager()
+                writer = manager.writer_transaction
+                materialise = manager.materialise_version
         with writer():
             return self._materialise_artifact_locked(spec, materialise=materialise)
 
@@ -1474,6 +1477,9 @@ class HostDataService:
         return inputs
 
     def save_artifact(self, spec: dict) -> dict:
+        # Validate caller-supplied priority before any copy or DB write so a
+        # malformed value cannot leave behind an orphan artifact row/file.
+        priority = int(spec.get("priority", 0) or 0)
         # Before the copy: a refused lineage declaration must not leave a file in
         # the artifacts directory that no row will ever name.
         input_version_ids = self._scoped_lineage_inputs(spec.get("input_version_ids"))
@@ -1481,25 +1487,12 @@ class HostDataService:
         if not source.is_file():
             raise FileNotFoundError(f"save_artifact: no such file: {source}")
         filename = str(spec.get("filename") or source.name)
-        # Streamed, exactly like `provenance_record` below. This was
-        # `source.read_bytes()` purely to checksum: registering a 64 MB output
-        # measured a 64 MB peak in the daemon that also serves every other
-        # session, and a real trajectory or alignment is orders of magnitude
-        # past that -- the copy underneath never needed the bytes in Python at
-        # all. Two passes beat one pass that has to hold the file: `copy2`
-        # takes the kernel's copy fast path, so the second read costs I/O, not
-        # memory.
         version_stub = uuid.uuid4().hex[:12]
         safe_filename = snapshot_name(filename)
         config = self._config()
         destination = config.artifacts_dir / f"v-{version_stub}__{safe_filename}"
         trusted_delivery = self._trusted_delivery_enabled()
-        if trusted_delivery:
-            checksum, size_bytes = self._freeze_snapshot(source, destination)
-        else:
-            checksum, size_bytes = self._digest_file(source)
-            config.artifacts_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, destination)
+        checksum, size_bytes = self._freeze_snapshot(source, destination)
         store = self._store()
         try:
             execution_cell_id = spec.get("execution_cell_id") or spec.get(
@@ -1531,7 +1524,6 @@ class HostDataService:
             else:
                 store.set_version_snapshot(record["version_id"], str(destination))
                 bound_snapshot = str(destination)
-        priority = int(spec.get("priority", 0))
         if priority:
             store.set_priority(record["artifact_id"], priority)
         response = dict(record)
@@ -1568,7 +1560,7 @@ class HostDataService:
         return {"status": "ok", "rendered": True, "path": str(target)}
 
     def artifact_marker(self, version_id: str) -> str:
-        if not _VALID_MARKER_ID.match(str(version_id)):
+        if not _VALID_MARKER_ID.fullmatch(str(version_id)):
             raise ValueError(
                 f"artifact_marker: id {version_id!r} is not a valid version id"
             )
@@ -1751,7 +1743,10 @@ class HostDataService:
                 break
             seen.add(version_id)
             if depth >= max_depth:
-                if frontier or store.lineage_edges_for(version_id, direction):
+                if any(node not in seen for node, _ in frontier) or any(
+                    adjacent not in seen
+                    for adjacent in store.lineage_edges_for(version_id, direction)
+                ):
                     truncated = True
                 continue
             for adjacent in store.lineage_edges_for(version_id, direction):
@@ -1818,7 +1813,21 @@ class HostDataService:
         """
         digest = hashlib.sha256()
         size_bytes = 0
-        with open(path, "rb") as handle:
+        descriptor = os.open(
+            path,
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0),
+        )
+        try:
+            metadata = os.fstat(descriptor)
+            if not stat.S_ISREG(metadata.st_mode):
+                raise OSError("artifact source is not a regular file")
+            handle = os.fdopen(descriptor, "rb", closefd=True)
+        except BaseException:
+            os.close(descriptor)
+            raise
+        with handle:
             while True:
                 chunk = handle.read(HostDataService._DIGEST_CHUNK)
                 if not chunk:

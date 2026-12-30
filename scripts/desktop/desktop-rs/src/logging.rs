@@ -74,7 +74,6 @@ pub fn redact_url(url: &str) -> String {
 
 /// Prefixes of well-known API keys and the least number of characters that
 /// follows them. A long one keeps names such as `hf_hub_download` readable.
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
 const SECRET_PREFIXES: &[(&str, usize)] = &[
     ("sk-", 13),
     ("ghp_", 12),
@@ -85,11 +84,11 @@ const SECRET_PREFIXES: &[(&str, usize)] = &[
     ("github_pat_", 20),
     ("AIza", 30),
     ("hf_", 30),
+    ("nvapi-", 20),
 ];
 
 /// Replace every API key inside `token`, also one between quotes, after `=`
 /// or in an unspaced JSON line.
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
 fn redact_bare_secrets(token: &str) -> String {
     let in_key = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
     let mut out = String::with_capacity(token.len());
@@ -108,7 +107,6 @@ fn redact_bare_secrets(token: &str) -> String {
     out
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
 fn is_secret_key(key: &str) -> bool {
     let cleaned = key
         .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
@@ -128,47 +126,48 @@ fn is_secret_key(key: &str) -> bool {
     .any(|needle| cleaned.contains(needle))
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
-fn redact_json_secrets(line: &str) -> String {
+fn redact_quoted_kv_secrets(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
     while let Some(colon) = rest.find(':') {
         let before = &rest[..colon];
         let after_colon = &rest[colon + 1..];
         let trimmed_before = before.trim_end();
-        let matched_key = if let Some(stripped) = trimmed_before.strip_suffix('"') {
-            stripped
-                .rfind('"')
-                .map(|start| &stripped[start + 1..])
-                .filter(|k| is_secret_key(k))
-        } else {
-            None
-        };
+        let matched_key = ['"', '\''].into_iter().find_map(|quote| {
+            let stripped = trimmed_before.strip_suffix(quote)?;
+            let start = stripped.rfind(quote)?;
+            is_secret_key(&stripped[start + 1..]).then_some(())
+        });
         let ws_len = after_colon.len() - after_colon.trim_start().len();
         let val_part = &after_colon[ws_len..];
-        if matched_key.is_some() && val_part.starts_with('"') {
-            let inner = &val_part[1..];
-            let mut end_quote = None;
-            let mut escaped = false;
-            for (i, ch) in inner.char_indices() {
-                if escaped {
-                    escaped = false;
+        let val_quote = val_part.chars().next().filter(|c| *c == '"' || *c == '\'');
+        if matched_key.is_some() {
+            if let Some(q) = val_quote {
+                let inner = &val_part[q.len_utf8()..];
+                let mut end_quote = None;
+                let mut escaped = false;
+                for (i, ch) in inner.char_indices() {
+                    if escaped {
+                        escaped = false;
+                        continue;
+                    }
+                    if ch == '\\' {
+                        escaped = true;
+                    } else if ch == q {
+                        end_quote = Some(i);
+                        break;
+                    }
+                }
+                if let Some(end_idx) = end_quote {
+                    out.push_str(before);
+                    out.push(':');
+                    out.push_str(&after_colon[..ws_len]);
+                    out.push(q);
+                    out.push_str("***");
+                    out.push(q);
+                    rest = &inner[end_idx + q.len_utf8()..];
                     continue;
                 }
-                if ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    end_quote = Some(i);
-                    break;
-                }
-            }
-            if let Some(end_idx) = end_quote {
-                out.push_str(before);
-                out.push(':');
-                out.push_str(&after_colon[..ws_len]);
-                out.push_str("\"***\"");
-                rest = &inner[end_idx + 1..];
-                continue;
             }
         }
         out.push_str(before);
@@ -179,7 +178,13 @@ fn redact_json_secrets(line: &str) -> String {
     out
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
+fn is_header_name(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 fn redact_token(token: &str) -> String {
     let lower = token.to_ascii_lowercase();
     if lower.contains("://") || lower.starts_with("mailto:") {
@@ -191,24 +196,50 @@ fn redact_token(token: &str) -> String {
             return format!("{key}=***");
         }
     }
+    if let Some(colon) = token.find(':') {
+        let key = &token[..colon];
+        let val = &token[colon + 1..];
+        if !val.is_empty() && is_header_name(key) && is_secret_key(key) {
+            return format!("{key}:***");
+        }
+    }
     redact_bare_secrets(token)
 }
 
-/// Redact URLs, auth headers, JSON secret fields and common secret tokens in a log line.
-#[cfg(any(target_os = "windows", target_os = "macos", test))]
+/// Redact URLs, auth/token headers, JSON and Python-repr secret fields, and
+/// common secret tokens in a log line.
 pub fn redact_line(line: &str) -> String {
-    let json_redacted = redact_json_secrets(line);
+    let kv_redacted = redact_quoted_kv_secrets(line);
     let mut redact_next = false;
-    json_redacted
+    let mut expect_auth_scheme = false;
+    kv_redacted
         .split_whitespace()
         .map(|tok| {
             if redact_next {
                 redact_next = false;
                 return "***".to_string();
             }
+            if expect_auth_scheme {
+                expect_auth_scheme = false;
+                if tok.eq_ignore_ascii_case("bearer") || tok.eq_ignore_ascii_case("basic") {
+                    redact_next = true;
+                    return tok.to_string();
+                }
+                return "***".to_string();
+            }
             if tok.eq_ignore_ascii_case("bearer") || tok.eq_ignore_ascii_case("basic") {
                 redact_next = true;
                 return tok.to_string();
+            }
+            if let Some(key) = tok.strip_suffix(':') {
+                if is_header_name(key) && is_secret_key(key) {
+                    if key.eq_ignore_ascii_case("authorization") {
+                        expect_auth_scheme = true;
+                    } else {
+                        redact_next = true;
+                    }
+                    return tok.to_string();
+                }
             }
             redact_token(tok)
         })
@@ -282,7 +313,8 @@ impl Logger {
         };
         let ts = now_utc();
         for line in message.lines() {
-            if writeln!(file, "[{ts}] {line}").is_err() {
+            let redacted = redact_line(line);
+            if writeln!(file, "[{ts}] {redacted}").is_err() {
                 *guard = None;
                 return;
             }
@@ -415,12 +447,42 @@ mod tests {
     }
 
     #[test]
-    fn appends_lines() {
+    fn appends_lines_and_redacts_secrets() {
         let tmp = TempDir::new("log");
         let logger = Logger::new(&tmp.path().join("logs"), "desktop.log");
-        logger.log("one\ntwo");
+        let nv = key("nvapi-", 28);
+        logger.log(&format!("one\nX-OpenAI4S-Token: secret-abc {nv}"));
         let text = std::fs::read_to_string(logger.path()).unwrap();
         assert_eq!(text.lines().count(), 2);
-        assert!(text.contains("] two"));
+        assert!(text.contains("X-OpenAI4S-Token: ***"));
+        assert!(!text.contains("secret-abc"));
+        assert!(!text.contains(&nv));
+    }
+
+    #[test]
+    fn redacts_openai4s_header_python_repr_and_nvapi_keys() {
+        assert_eq!(
+            redact_line("X-OpenAI4S-Token: supersecret"),
+            "X-OpenAI4S-Token: ***"
+        );
+        assert_eq!(
+            redact_line("x-openai4s-token:supersecret"),
+            "x-openai4s-token:***"
+        );
+        assert_eq!(
+            redact_line("Authorization: raw-token-value"),
+            "Authorization: ***"
+        );
+        assert_eq!(
+            redact_line("{'api_key': 'secret-py-val', 'ok': True}"),
+            "{'api_key': '***', 'ok': True}"
+        );
+        assert_eq!(
+            redact_line(r#"{'token': "mixed-quote", "password": 'also-mixed'}"#),
+            r#"{'token': "***", "password": '***'}"#
+        );
+        let nv = key("nvapi-", 30);
+        assert_eq!(redact_line(&format!("key={nv}")), "key=***");
+        assert_eq!(redact_line(&format!("using {nv}")), "using ***");
     }
 }

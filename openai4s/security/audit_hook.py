@@ -60,24 +60,47 @@ def _writable_roots() -> list[str]:
     add(os.environ.get("OPENAI4S_WORKSPACE"))
     data = os.environ.get("OPENAI4S_DATA_DIR") or os.path.expanduser("~/.openai4s")
     add(os.path.join(data, "artifacts"))
-    for scratch in ("/tmp", "/private/tmp", os.environ.get("TMPDIR")):
+    for scratch in (
+        "/tmp",
+        "/private/tmp",
+        "/var/tmp",
+        "/private/var/tmp",
+        "/run",
+        "/dev/shm",
+        os.environ.get("TMPDIR"),
+    ):
         add(scratch)
     return roots
 
 
-def _allowed_prefixes() -> list[str]:
+def _allowed_prefixes(blocked_roots: tuple[str, ...] = ()) -> list[str]:
     """Trusted read-mostly prefixes where legit native libs live (never block)."""
     prefixes: list[str] = []
 
-    def add(p: str | None) -> None:
+    def _is_under(path: str, roots: tuple[str, ...]) -> bool:
+        for r in roots:
+            if path == r or path.startswith(r + "/"):
+                return True
+        return False
+
+    def add(p: str | None, *, skip_if_blocked: bool = False) -> None:
         if not p:
             return
+        candidates = []
+        norm = os.path.normpath(p)
+        if norm:
+            candidates.append(norm)
         try:
             rp = os.path.realpath(p)
         except OSError:
             rp = p
-        if rp and rp not in prefixes:
-            prefixes.append(rp)
+        if rp and rp not in candidates:
+            candidates.append(rp)
+        for item in candidates:
+            if skip_if_blocked and _is_under(item, blocked_roots):
+                continue
+            if item and item not in prefixes:
+                prefixes.append(item)
 
     for p in (
         sys.prefix,
@@ -91,7 +114,7 @@ def _allowed_prefixes() -> list[str]:
 
         for sp in site.getsitepackages():
             add(sp)
-        add(site.getusersitepackages())
+        add(site.getusersitepackages(), skip_if_blocked=True)
     except Exception:  # noqa: BLE001 - site may be restricted
         pass
     # common system library homes
@@ -133,11 +156,24 @@ def install(
     if getattr(sys, "_openai4s_audit_armed", False):
         return True
 
+    import importlib.machinery as _importlib_machinery
     import posix as _posix  # C-level getcwd, immune to os.getcwd monkeypatch
     import posixpath as _posixpath
 
     blocked = tuple(_writable_roots())
-    allowed = tuple(_allowed_prefixes())
+    allowed = tuple(_allowed_prefixes(blocked))
+    ext_suffixes = tuple(
+        dict.fromkeys(
+            s.lower()
+            for s in (
+                ".so",
+                ".dylib",
+                ".pyd",
+                *getattr(_importlib_machinery, "EXTENSION_SUFFIXES", ()),
+            )
+            if isinstance(s, str) and s
+        )
+    )
     registered_skill_loaders: set[object] = set()
     pending_skill_loads: dict[int, tuple[object, str, bool, str]] = {}
     code_type = type(install.__code__)
@@ -169,7 +205,11 @@ def install(
     def _trusted_recovery_path(
         value: object,
         *,
+        allow_synthetic: bool = False,
+        require_absolute: bool = False,
         _realpath=os.path.realpath,
+        _normpath=_posixpath.normpath,
+        _getcwd=_posix.getcwd,
         _allowed=allowed,
     ) -> bool:
         if not isinstance(value, (str, bytes)):
@@ -179,13 +219,18 @@ def install(
                 value = value.decode("utf-8", "surrogateescape")
             except Exception:  # noqa: BLE001
                 return False
-        if value.startswith("<") and value.endswith(">"):
+        if allow_synthetic and value.startswith("<") and value.endswith(">"):
             return True
+        if require_absolute and not value.startswith("/"):
+            return False
         try:
+            literal = _normpath(
+                value if value.startswith("/") else _getcwd() + "/" + value
+            )
             resolved = _realpath(value)
         except Exception:  # noqa: BLE001
             return False
-        return _under(resolved, _allowed)
+        return _under(literal, _allowed) and _under(resolved, _allowed)
 
     # Dependencies captured as keyword defaults AT DEF TIME — call-time lookups
     # in the (user-controllable) namespace cannot redirect them.
@@ -199,6 +244,7 @@ def install(
         _lexists=os.path.lexists,
         _blocked=blocked,
         _allowed=allowed,
+        _ext_suffixes=ext_suffixes,
         _perm=PermissionError,
         _dlopen_enabled=bool(enabled),
         _skill_sink=skill_event_sink,
@@ -311,24 +357,61 @@ def install(
             frozen_recovery = True
         if frozen_recovery:
             source_path = None
+            allow_synthetic = False
+            require_absolute = False
             if event == "open" and args:
                 source_path = args[0]
+                require_absolute = True
             elif event == "compile" and len(args) >= 2:
                 source_path = args[1]
+                allow_synthetic = True
             elif event == "exec" and args:
                 source_path = getattr(args[0], "co_filename", None)
-            if source_path is not None and not _trusted_recovery_path(source_path):
+                allow_synthetic = True
+            if source_path is not None and not _trusted_recovery_path(
+                source_path,
+                allow_synthetic=allow_synthetic,
+                require_absolute=require_absolute,
+            ):
                 raise _perm(
                     "Refusing mutable file/code access during frozen "
                     f"sidecar recovery: {source_path}"
                 )
         if not _dlopen_enabled:
             return
-        if event != "ctypes.dlopen":
+        if event == "ctypes.dlopen":
+            if not args:
+                return
+            name = args[0]
+        elif event == "import":
+            if len(args) < 2:
+                return
+            name = args[1]
+            if not isinstance(name, (str, bytes)):
+                return
+            if isinstance(name, bytes):
+                try:
+                    name = name.decode("utf-8", "surrogateescape")
+                except Exception:  # noqa: BLE001
+                    return
+            if not name:
+                return
+            low_name = name.lower()
+            is_ext_suffix = low_name.endswith(_ext_suffixes)
+            # `_imp.create_dynamic` audits ("import", name, filename, None, None, None);
+            # catch arbitrary-suffix ExtensionFileLoader paths too while never
+            # interfering with regular Python source/bytecode imports.
+            is_dynamic_loader = (
+                len(args) >= 5
+                and args[2] is None
+                and args[3] is None
+                and args[4] is None
+                and not low_name.endswith((".py", ".pyc", ".pyo"))
+            )
+            if not (is_ext_suffix or is_dynamic_loader):
+                return
+        else:
             return
-        if not args:
-            return
-        name = args[0]
         if not isinstance(name, (str, bytes)):
             return
         if isinstance(name, bytes):
@@ -386,5 +469,5 @@ def install(
     sys.addaudithook(_dlopen_guard)
     sys._openai4s_audit_armed = True  # type: ignore[attr-defined]
     # Drop every Python-level handle so nothing can unload / rebind the hook.
-    del _dlopen_guard, _posix, _posixpath, _signed_skill_event
+    del _dlopen_guard, _importlib_machinery, _posix, _posixpath, _signed_skill_event
     return True

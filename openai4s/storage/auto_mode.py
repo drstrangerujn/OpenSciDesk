@@ -1540,6 +1540,9 @@ class AutoModeRepository:
                 )
 
         def promotion_receipt(metadata: Mapping[str, Any]) -> dict[str, Any]:
+            digest_metadata = {
+                key: value for key, value in metadata.items() if key != "research_trace"
+            }
             receipt: dict[str, Any] = {
                 "schema_version": 1,
                 "message_id": message_id,
@@ -1547,7 +1550,7 @@ class AutoModeRepository:
                 "review_status": expected_status,
                 "candidate_content_sha256": expected_candidate_sha256,
                 "content_sha256": expected_reviewed_sha256,
-                "message_metadata_sha256": _digest(dict(metadata)),
+                "message_metadata_sha256": _digest(digest_metadata),
             }
             if delivery_id is not None:
                 assert delivery is not None
@@ -3632,6 +3635,10 @@ class AutoModeRepository:
         ).fetchall()
         has_unknown_attempt = any(
             str(attempt["terminal_state"] or "").lower() == "outcome_unknown"
+            or (
+                str(attempt["terminal_state"] or "").lower() == "abandoned"
+                and attempt["started_at"] is not None
+            )
             for attempt in attempts
         )
         proposed: list[str] = []
@@ -8368,9 +8375,14 @@ class AutoModeRepository:
             raise AutoModeConflictError(
                 "terminal message promotion metadata is invalid"
             ) from error
+        digest_metadata = (
+            {key: value for key, value in metadata.items() if key != "research_trace"}
+            if isinstance(metadata, dict)
+            else metadata
+        )
         if (
             not isinstance(metadata, dict)
-            or _digest(metadata) != receipt["message_metadata_sha256"]
+            or _digest(digest_metadata) != receipt["message_metadata_sha256"]
             or metadata.get("review_status") != run["status"]
             or metadata.get("gates_completion") is not True
             or metadata.get("unverified") is not (run["status"] != "verified")
@@ -9056,6 +9068,15 @@ class AutoModeRepository:
                 else:
                     result = self._release_budget_locked(admission_id, now=now)
                 self._connection.commit()
+            except AutoBudgetDenied:
+                # Unknown token settlement records the safety state and opens
+                # the circuit before raising; those facts must survive.
+                try:
+                    self._connection.commit()
+                except Exception:
+                    self._connection.rollback()
+                    raise
+                raise
             except Exception:
                 self._connection.rollback()
                 raise
@@ -9766,6 +9787,10 @@ class AutoModeRepository:
                 "reservation": self._decode_budget_reservation(row),
                 "created": False,
             }
+        if current == "committed" and new_state == "committed" and event_type != "reconcile":
+            raise AutoBudgetConflictError(
+                "committed Auto Budget reservation amount cannot be rewritten"
+            )
         if current not in allowed and current != new_state:
             if current in _BUDGET_SETTLED:
                 return {

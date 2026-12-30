@@ -94,6 +94,8 @@ pub enum ShellEffect {
 pub struct ShellState {
     opts: ShellOptions,
     pub app_url: Option<String>,
+    paused_app_url: Option<String>,
+    last_fatal_failure: Option<ShellFailure>,
     pub last_wsl_kind: Option<String>,
     splash_state: SplashState,
     splash_ready: bool,
@@ -116,6 +118,8 @@ impl ShellState {
         Self {
             opts,
             app_url: None,
+            paused_app_url: None,
+            last_fatal_failure: None,
             last_wsl_kind: None,
             splash_state: SplashState::new(locale),
             splash_ready: false,
@@ -163,6 +167,22 @@ impl ShellState {
 
     fn request_backend_start(&mut self, out: &mut Vec<ShellEffect>) {
         if !self.opts.has_backend {
+            let failure = self.last_fatal_failure.clone().unwrap_or_else(|| ShellFailure {
+                title: "OpenSciDesk could not start".into(),
+                detail: "The desktop backend is unavailable in this installation.".into(),
+                show_wsl: false,
+                show_browser: false,
+                show_restart_wsl: false,
+                wsl_kind: self.last_wsl_kind.clone(),
+            });
+            if self.opts.browser_fallback {
+                out.push(ShellEffect::ShowMessageBox {
+                    title: failure.title,
+                    detail: failure.detail,
+                });
+            } else {
+                self.push_error(failure, out);
+            }
             return;
         }
         if self.backend_busy {
@@ -178,6 +198,10 @@ impl ShellState {
     }
 
     fn reset_splash_and_restart(&mut self, status: Option<&str>, out: &mut Vec<ShellEffect>) {
+        if !self.opts.has_backend {
+            self.request_backend_start(out);
+            return;
+        }
         self.ipc_policy.set_splash(true);
         self.ipc_policy.clear_error();
         self.splash_ready = false;
@@ -255,6 +279,7 @@ impl ShellState {
         out
     }
 
+    #[cfg(any(target_os = "windows", test))]
     pub fn on_log(&mut self, generation: u64, line: String) -> Vec<ShellEffect> {
         if generation != self.active_gen {
             return Vec::new();
@@ -282,6 +307,7 @@ impl ShellState {
         out.push(ShellEffect::SetNavOrigin(url.clone()));
         self.ipc_policy.set_app_origin(&url);
         self.app_url = Some(url.clone());
+        self.paused_app_url = None;
         self.splash_ready = false;
         if self.opts.browser_fallback {
             out.push(ShellEffect::OpenBrowserApp(url.clone()));
@@ -315,6 +341,9 @@ impl ShellState {
             failure.title, failure.detail
         )));
         self.last_wsl_kind = failure.wsl_kind.clone();
+        if !self.opts.has_backend {
+            self.last_fatal_failure = Some(failure.clone());
+        }
         if self.opts.browser_fallback {
             out.push(ShellEffect::ShowMessageBox {
                 title: failure.title,
@@ -364,6 +393,7 @@ impl ShellState {
                 self.recovery.reset();
                 out.push(ShellEffect::StopWatchdog);
                 self.app_url = None;
+                self.paused_app_url = None;
                 self.reset_splash_and_restart(None, &mut out);
             }
             Some(SplashAction::EnableWsl) => {
@@ -379,6 +409,7 @@ impl ShellState {
                 self.recovery.reset();
                 out.push(ShellEffect::StopWatchdog);
                 self.app_url = None;
+                self.paused_app_url = None;
                 self.splash_state.set_status(status, 10);
                 out.push(ShellEffect::EvalSplash(splash::update_status_script(
                     status, 10,
@@ -386,7 +417,7 @@ impl ShellState {
                 out.push(ShellEffect::StartRestartWsl);
             }
             Some(SplashAction::OpenBrowser) => {
-                if let Some(url) = &self.app_url {
+                if let Some(url) = self.app_url.as_ref().or(self.paused_app_url.as_ref()) {
                     out.push(ShellEffect::OpenExternal(url.clone()));
                 }
             }
@@ -430,12 +461,71 @@ impl ShellState {
         }
     }
 
+    /// Server is still alive but `/health` kept timing out. Keep waiting
+    /// without killing or auto-restarting it, and surface a manual restart.
+    pub fn on_server_slow(&mut self) -> Vec<ShellEffect> {
+        let mut out = vec![ShellEffect::Log(
+            "server health watchdog: server is alive but timing out; keeping it running".into(),
+        )];
+        if let Some(url) = self.app_url.take() {
+            self.paused_app_url = Some(url);
+        }
+        let has_url = self.paused_app_url.is_some();
+        let detail = if self.opts.offers_restart_wsl_on_loss {
+            "The local OpenSciDesk server appears busy and has not responded yet. Waiting for it to finish — you can also restart it manually, restart WSL, or open the logs."
+        } else {
+            "The local OpenSciDesk server appears busy and has not responded yet. Waiting for it to finish — you can also restart it manually or open the logs."
+        };
+        let failure = ShellFailure {
+            title: "OpenSciDesk is busy or not responding".into(),
+            detail: detail.into(),
+            show_wsl: false,
+            show_browser: has_url,
+            show_restart_wsl: self.opts.offers_restart_wsl_on_loss,
+            wsl_kind: self.last_wsl_kind.clone(),
+        };
+        if self.opts.browser_fallback {
+            out.push(ShellEffect::ShowMessageBox {
+                title: failure.title,
+                detail: failure.detail,
+            });
+        } else {
+            self.splash_ready = false;
+            self.splash_state = SplashState::new(self.opts.locale);
+            self.push_error(failure, &mut out);
+            out.push(ShellEffect::LoadSplashHtml(splash::splash_html(
+                self.opts.locale,
+            )));
+            self.splash_shown = true;
+            out.push(ShellEffect::ShowWindow);
+        }
+        out
+    }
+
+    /// Server answered `/health` again after a `ServerSlow` notice.
+    pub fn on_server_recovered(&mut self) -> Vec<ShellEffect> {
+        let Some(url) = self.paused_app_url.take() else {
+            return Vec::new();
+        };
+        self.app_url = Some(url.clone());
+        self.ipc_policy.set_app_origin(&url);
+        self.splash_ready = false;
+        let mut out = vec![ShellEffect::Log(
+            "server health watchdog: server responded again".into(),
+        )];
+        if !self.opts.browser_fallback {
+            out.push(ShellEffect::LoadUrl(url));
+        }
+        out
+    }
+
     pub fn on_server_lost(&mut self, now: Instant) -> Vec<ShellEffect> {
         let mut out = vec![
             ShellEffect::Log("server health watchdog: server lost".into()),
             ShellEffect::StopWatchdog,
         ];
         self.app_url = None;
+        self.paused_app_url = None;
         self.splash_state = SplashState::new(self.opts.locale);
         if self.recovery.try_claim_auto_restart(now) {
             let status = "Connection lost — reconnecting to OpenSciDesk…";
@@ -502,7 +592,9 @@ impl ShellState {
             MENU_ZOOM_RESET => self.apply_zoom(1.0),
             MENU_BROWSER => self
                 .app_url
-                .clone()
+                .as_ref()
+                .or(self.paused_app_url.as_ref())
+                .cloned()
                 .map(|url| vec![ShellEffect::OpenExternal(url)])
                 .unwrap_or_default(),
             MENU_LOGS => vec![ShellEffect::RevealLogs],
@@ -775,5 +867,64 @@ mod tests {
         let fx = s.on_ipc("app_ready");
         assert!(fx.contains(&ShellEffect::ShowWindow));
         assert!(s.on_ipc("splash_ready").is_empty());
+    }
+
+    #[test]
+    fn retry_without_backend_reemits_fatal_failure() {
+        let opts = ShellOptions {
+            locale: Locale::En,
+            browser_fallback: false,
+            has_tray: true,
+            has_backend: false,
+            offers_restart_wsl_on_loss: false,
+            initial_zoom: 1.0,
+            initial_state: SavedWindowState::default(),
+        };
+        let policy = IpcPolicy::new(IpcPolicyState {
+            splash_active: true,
+            ..Default::default()
+        });
+        let mut s = ShellState::new(opts, policy);
+        let _ = s.on_ipc("splash_ready");
+        let _ = s.on_failed(
+            0,
+            ShellFailure {
+                title: "This installation is incomplete".into(),
+                detail: "missing runtime".into(),
+                show_wsl: false,
+                show_browser: false,
+                show_restart_wsl: false,
+                wsl_kind: None,
+            },
+        );
+        let fx = s.on_ipc("retry");
+        assert!(!fx.iter().any(|e| matches!(e, ShellEffect::StartBackend { .. })));
+        assert!(!fx.iter().any(|e| matches!(e, ShellEffect::LoadSplashHtml(_))));
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            ShellEffect::EvalSplash(js) if js.contains("This installation is incomplete")
+        )));
+    }
+
+    #[test]
+    fn server_slow_keeps_waiting_without_auto_restart_and_recovers() {
+        let mut s = make_shell(false, true);
+        let g1 = s.claim_initial_backend().unwrap();
+        let url = "http://127.0.0.1:8760/?token=t".to_string();
+        let _ = s.on_ready(g1, url.clone());
+
+        let fx = s.on_server_slow();
+        assert!(!fx.iter().any(|e| matches!(e, ShellEffect::StopWatchdog)));
+        assert!(!fx.iter().any(|e| matches!(e, ShellEffect::StartBackend { .. })));
+        assert!(fx.iter().any(|e| matches!(e, ShellEffect::LoadSplashHtml(_))));
+        assert!(fx.contains(&ShellEffect::ShowWindow));
+        assert_eq!(
+            s.on_menu(MENU_BROWSER),
+            vec![ShellEffect::OpenExternal(url.clone())]
+        );
+
+        let rec = s.on_server_recovered();
+        assert!(rec.contains(&ShellEffect::LoadUrl(url)));
+        assert!(!rec.iter().any(|e| matches!(e, ShellEffect::StartBackend { .. })));
     }
 }

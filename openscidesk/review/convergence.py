@@ -92,6 +92,14 @@ class ConvergenceTracker:
                     detail_zh="剩余待确认项需要你补充信息，已停止自动修订（未代填）。",
                     detail_en="Remaining items require user input; stopped without fabricating.",
                 )
+            if verdict != "pass":
+                return ConvergenceDecision(
+                    should_continue=False,
+                    stop_reason="review_failed",
+                    remaining_count=0,
+                    detail_zh="独立审阅未通过，已停止自动修订。",
+                    detail_en="Independent review did not pass; stopping with issues.",
+                )
             return ConvergenceDecision(
                 should_continue=False,
                 stop_reason="verified",

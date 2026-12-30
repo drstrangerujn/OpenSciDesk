@@ -354,7 +354,10 @@ def test_without_trusted_delivery_nothing_changes(tmp_path):
     commits = _commits(lab)
     result = lab.cell({f"f{index}": b"%d" % index for index in range(5)})
     assert len(result.artifacts) == 5
-    assert len(commits) >= 10
+    # Each file is still recorded in its own transaction (not batched). Since
+    # capture now freezes before recording, no follow-up snapshot UPDATE commit
+    # is needed (5 individual artifact_record_cell savepoints instead of 10+).
+    assert sum("artifact_record_cell" in entry for entry in commits) == 5
 
 
 def test_a_receipt_between_other_files_keeps_its_place(tmp_path):

@@ -109,6 +109,22 @@ def shared_pkgs_dirs(data_dir: Path | str | None = None) -> list[str]:
     return dirs
 
 
+def _safe_prefix_under(envs_root: Path, env_name: str) -> Path | None:
+    """Return a resolved env prefix guaranteed to sit strictly inside ``envs_root``."""
+    candidate_name = str(env_name or "").strip()
+    if not candidate_name or not _SAFE_ENV_NAME.fullmatch(candidate_name):
+        return None
+    root_resolved = envs_root.resolve(strict=False)
+    candidate = (root_resolved / candidate_name).resolve(strict=False)
+    try:
+        candidate.relative_to(root_resolved)
+    except ValueError:
+        return None
+    if candidate == root_resolved:
+        return None
+    return candidate
+
+
 def sanitize_env_name(raw: str | None, *, session_id: str | None = None) -> str:
     text = str(raw or "").strip()
     if not text or text in _PROTECTED_ENV_NAMES:
@@ -225,14 +241,23 @@ def install_isolated(
     #   `python`/`r` templates stay untouched!
     envs_root = managed_conda_envs_dir(data_dir)
     envs_root.mkdir(parents=True, exist_ok=True)
+    envs_root_resolved = envs_root.resolve(strict=False)
+    current_prefix = (
+        _safe_prefix_under(envs_root_resolved, current_env)
+        if current_env and current_env not in _PROTECTED_ENV_NAMES
+        else None
+    )
     if name and name.strip() and name.strip() not in _PROTECTED_ENV_NAMES and name.strip() != "analysis":
         target_name = sanitize_env_name(name, session_id=session_id)
-    elif current_env and current_env not in _PROTECTED_ENV_NAMES and (envs_root / current_env).is_dir():
-        target_name = current_env
+    elif current_prefix is not None and current_prefix.is_dir():
+        target_name = current_env  # type: ignore[assignment]
     else:
         target_name = sanitize_env_name(None, session_id=session_id)
 
-    prefix = envs_root / target_name
+    prefix = _safe_prefix_under(envs_root_resolved, target_name)
+    if prefix is None:
+        msg = f"unsafe Conda environment name: {target_name!r}"
+        return {"ok": False, "installed": [], "failed": [{"name": "validation", "error": msg}], "error": msg}
     ch_args: list[str] = []
     for ch in (channels or ["conda-forge", "bioconda"]):
         ch_clean = str(ch or "").strip()
@@ -241,11 +266,24 @@ def install_isolated(
 
     sub_env = _conda_subprocess_env(data_dir)
     created = built = False
+    created_by_call = False
     logs: list[str] = []
+
+    def _remove_if_created() -> None:
+        if not created_by_call:
+            return
+        try:
+            resolved_prefix = prefix.resolve(strict=False)
+            resolved_prefix.relative_to(envs_root_resolved)
+        except ValueError:
+            return
+        if resolved_prefix != envs_root_resolved:
+            shutil.rmtree(resolved_prefix, ignore_errors=True)
 
     try:
         if not (prefix / "conda-meta").is_dir():
             created = True
+            created_by_call = not prefix.exists() and not prefix.is_symlink()
             base_specs = [f"python={python_version}", "pip"]
             if not use_pip:
                 base_specs.extend(clean_pkgs)
@@ -254,14 +292,15 @@ def install_isolated(
             logs.append((proc.stdout or "") + (proc.stderr or ""))
             built = proc.returncode == 0
             if not built:
-                shutil.rmtree(prefix, ignore_errors=True)
+                _remove_if_created()
                 if not use_pip:
                     # Retry creating base Python+pip via Conda and installing requested packages via pip inside prefix
+                    created_by_call = created_by_call or (not prefix.exists() and not prefix.is_symlink())
                     cmd_py = [exe, "create", "-y", "-p", str(prefix), "-c", "conda-forge", f"python={python_version}", "pip"]
                     proc_py = subprocess.run(cmd_py, capture_output=True, text=True, timeout=timeout, env=sub_env)
                     logs.append((proc_py.stdout or "") + (proc_py.stderr or ""))
                     if proc_py.returncode != 0:
-                        shutil.rmtree(prefix, ignore_errors=True)
+                        _remove_if_created()
                         tail = "\n".join(logs)[-2000:]
                         return {
                             "ok": False,
@@ -310,7 +349,7 @@ def install_isolated(
         # conda-meta is written first, so the next call would take the rest of
         # an interrupted creation for a finished environment.
         if created and not built:
-            shutil.rmtree(prefix, ignore_errors=True)
+            _remove_if_created()
         return {
             "ok": False,
             "name": target_name,

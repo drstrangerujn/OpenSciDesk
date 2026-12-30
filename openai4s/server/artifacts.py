@@ -41,6 +41,7 @@ from openai4s.server.errors import record_diagnostic
 from openai4s.storage.artifacts import (
     LEGACY_PYTHON_KERNEL_MODES,
     ArtifactDeliveryReferenceError,
+    ArtifactNameConflictError,
 )
 
 _EMBEDDED_IMAGE_TYPES = frozenset(
@@ -1993,11 +1994,30 @@ class ArtifactManager:
                     self._remove_new_upload_path(payload["pending"], payload)
                     backup = payload["backup"]
                     if self._upload_path_exists(backup, live_parent):
-                        if not self._upload_path_matches_previous(
+                        if self._upload_path_matches_previous(
                             backup, payload, live_parent
                         ):
-                            raise OSError("upload recovery backup is not exact")
-                        self._remove_upload_path(backup, live_parent)
+                            self._remove_upload_path(backup, live_parent)
+                        else:
+                            # Row, snapshot, and published live inode all
+                            # verified above. Quarantine an altered superseded
+                            # backup aside instead of blocking startup.
+                            quarantined = backup.with_name(
+                                f"{backup.name}.quarantined-{uuid.uuid4().hex[:8]}"
+                            )
+                            try:
+                                live_parent.replace(backup, quarantined)
+                                record_diagnostic(
+                                    OSError(
+                                        "upload recovery backup differed; quarantined"
+                                    ),
+                                    surface="artifacts:upload:recover:backup_quarantined",
+                                )
+                            except OSError as error:
+                                record_diagnostic(
+                                    error,
+                                    surface="artifacts:upload:recover:backup_quarantine_failed",
+                                )
                     journal.unlink(missing_ok=True)
                     self._fsync_directory(journal.parent)
                     return
@@ -2196,22 +2216,95 @@ class ArtifactManager:
         data: bytes | None = None,
     ) -> None:
         """Freeze one version's bytes while its DB path stays live/mutable."""
+        pending: Path | None = None
+        target_descriptor: int | None = None
+        source_descriptor: int | None = None
         try:
             current = self.store.version_meta(version_id)
             existing = (current or {}).get("snapshot_path")
             if existing and Path(existing).is_file():
                 return
+            expected_checksum = (current or {}).get("checksum")
+            expected_size = (current or {}).get("size_bytes")
             safe = snapshot_name(filename)
-            snapshot = self.versions_dir() / f"{version_id}__{safe}"
+            directory = self.versions_dir()
+            snapshot = directory / f"{version_id}__{safe}"
+            pending = directory / f".snapshot-{uuid.uuid4().hex}.part"
             if data is not None:
-                snapshot.write_bytes(data)
+                size = len(data)
+                checksum = hashlib.sha256(data).hexdigest()
+                if (expected_checksum and checksum != expected_checksum) or (
+                    isinstance(expected_size, int) and size != expected_size
+                ):
+                    record_diagnostic(
+                        OSError("artifact snapshot bytes do not match recorded digest"),
+                        surface="artifacts:snapshot:checksum_mismatch",
+                    )
+                    return
+                target_descriptor = os.open(
+                    pending,
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
+                view = memoryview(data)
+                while view:
+                    written = os.write(target_descriptor, view)
+                    if written <= 0:
+                        raise OSError("artifact snapshot write made no progress")
+                    view = view[written:]
+                os.fsync(target_descriptor)
+                os.close(target_descriptor)
+                target_descriptor = None
             elif src_path is not None:
-                shutil.copyfile(src_path, snapshot)
+                source_descriptor = os.open(
+                    src_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                )
+                if not stat.S_ISREG(os.fstat(source_descriptor).st_mode):
+                    raise OSError("artifact source is not a regular file")
+                target_descriptor = os.open(
+                    pending,
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
+                size, checksum = self._copy_descriptor(
+                    source_descriptor, target_descriptor
+                )
+                os.fsync(target_descriptor)
+                os.close(target_descriptor)
+                target_descriptor = None
+                os.close(source_descriptor)
+                source_descriptor = None
+                if (expected_checksum and checksum != expected_checksum) or (
+                    isinstance(expected_size, int) and size != expected_size
+                ):
+                    pending.unlink(missing_ok=True)
+                    pending = None
+                    record_diagnostic(
+                        OSError("artifact snapshot bytes do not match recorded digest"),
+                        surface="artifacts:snapshot:checksum_mismatch",
+                    )
+                    return
             else:
                 return
+            os.replace(pending, snapshot)
+            pending = None
+            self._fsync_directory(directory)
             self.store.set_version_snapshot(version_id, str(snapshot))
-        except OSError:
-            pass
+        except OSError as error:
+            record_diagnostic(error, surface="artifacts:snapshot:write")
+        finally:
+            if target_descriptor is not None:
+                os.close(target_descriptor)
+            if source_descriptor is not None:
+                os.close(source_descriptor)
+            if pending is not None:
+                pending.unlink(missing_ok=True)
 
     def protect_latest(self, session: ArtifactSession) -> None:
         """Backfill immutable bytes before a later cell overwrites a live file."""
@@ -2576,7 +2669,10 @@ class ArtifactManager:
         if not artifact:
             raise ArtifactOperationError(404, "artifact not found")
         self.live_path({**artifact, "filename": filename})
-        self.store.rename_artifact(artifact_id, filename)
+        try:
+            self.store.rename_artifact(artifact_id, filename)
+        except ArtifactNameConflictError as error:
+            raise ArtifactOperationError(409, str(error)) from error
         root_frame_id = artifact.get("root_frame_id")
         self._notify(
             root_frame_id,
@@ -3656,6 +3752,7 @@ class ArtifactManager:
         """Persist one produced file as a versioned artifact and notify the UI."""
         relative = str(path.relative_to(session.workspace))
         frozen = frozen_snapshot
+        use_trusted_reuse = frozen is not None or self.trusted_delivery
         if frozen is not None:
             size = frozen.size_bytes
             checksum = frozen.checksum
@@ -3670,11 +3767,14 @@ class ArtifactManager:
             size = frozen.size_bytes
             checksum = frozen.checksum
         else:
+            # Freeze before hashing/recording so the saved snapshot always
+            # matches the checksum persisted in SQLite (no hash-then-copy TOCTOU).
             try:
-                size = path.stat().st_size
-                checksum = self.checksum(path)
-            except OSError:
+                frozen = self.freeze_capture_snapshot(relative, path)
+            except (_SourceUnavailable, OSError):
                 return None
+            size = frozen.size_bytes
+            checksum = frozen.checksum
         if expected_checksum is not None and checksum != expected_checksum:
             if frozen is not None:
                 frozen.path.unlink(missing_ok=True)
@@ -3693,18 +3793,17 @@ class ArtifactManager:
             input_version_ids=input_version_ids,
         )
         if frozen is not None:
-            record_fields.update(
-                snapshot_path=str(frozen.path),
-                reuse_matching_head=True,
-            )
+            record_fields["snapshot_path"] = str(frozen.path)
+            if use_trusted_reuse:
+                record_fields["reuse_matching_head"] = True
         try:
             record = self.store.record_cell_artifact(**record_fields)
         except Exception:
             if frozen is not None:
                 frozen.path.unlink(missing_ok=True)
             raise
-        display_filename = record.get("filename") or relative
         if frozen is None:
+            display_filename = record.get("filename") or relative
             self.write_version_snapshot(
                 record["version_id"], display_filename, src_path=path
             )

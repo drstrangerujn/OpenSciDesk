@@ -109,6 +109,8 @@ _REQUIRED_JSON = (
 _SECRET_NAMES = frozenset(
     {
         ".env",
+        ".netrc",
+        ".git-credentials",
         "credentials",
         "credentials.json",
         "service-account.json",
@@ -117,28 +119,33 @@ _SECRET_NAMES = frozenset(
 )
 _SECRET_SUFFIXES = frozenset({".key", ".pem", ".p12", ".pfx"})
 _SECRET_KEY = re.compile(
-    r"(?:api[_-]?key|access[_-]?token|auth[_-]?token|password|passwd|secret|"
-    r"credential|private[_-]?key)$",
+    r"(?:api[_-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|password|"
+    r"passwd|secret|credential|private[_-]?key)$",
     re.IGNORECASE,
 )
 _ENV_SECRET = re.compile(
-    r"(?im)\b([A-Za-z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|"
-    r"PRIVATE_KEY)[A-Za-z0-9_]*)\s*=\s*(\"[^\"\n]*\"|'[^'\n]*'|[^\s#;]+)"
+    r"(?im)\b([A-Za-z0-9_]+)\s*=\s*"
+    r"(\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|[^\s#;]+)"
 )
 _JSON_SECRET = re.compile(
-    r"(?i)([\"']?(?:api[_-]?key|access[_-]?token|auth[_-]?token|password|"
-    r"passwd|secret|credential|private[_-]?key)[\"']?\s*:\s*)"
-    r"(\"[^\"\n]*\"|'[^'\n]*'|[^,}\]\s]+)"
+    r"(?i)([\"']?(?:(?:aws[_-]?secret[_-]?)?access[_-]?key|api[_-]?key|"
+    r"access[_-]?token|auth[_-]?token|password|passwd|secret|credential|"
+    r"private[_-]?key)[\"']?\s*:\s*)"
+    r"(\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|[^,}\]\s]+)"
 )
 _BEARER_SECRET = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}")
 _TOKEN_SECRET = re.compile(
-    r"(?i)\b(?:sk|ark|ghp|gho|github_pat|hf|xox[baprs])[-_]" r"[A-Za-z0-9._-]{8,}\b"
+    r"(?i)\b(?:(?:sk|ark|ghp|gho|ghs|github_pat|hf|xox[baprs]|glpat|npm)[-_]"
+    r"[A-Za-z0-9._-]{8,}|(?-i:AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{16,}))\b"
 )
-_PRIVATE_KEY_BLOCK = re.compile(
-    r"-----BEGIN [^-\r\n]*PRIVATE KEY-----.*?" r"-----END [^-\r\n]*PRIVATE KEY-----",
-    re.DOTALL,
+_NETRC_SECRET = re.compile(
+    r"(?im)(\b(?:machine\s+\S+|default\b)[^\n]*?\bpassword\s+)(\S+)"
 )
+_PRIVATE_KEY_BEGIN = re.compile(r"-----BEGIN [^-\r\n]*PRIVATE KEY-----")
+_PRIVATE_KEY_END = re.compile(r"-----END [^-\r\n]*PRIVATE KEY-----")
+_WORD_TAIL = re.compile(r"[A-Za-z0-9_]*")
 _REDACTED = "[REDACTED]"
+_REDACTED_VALUE = re.compile(r"\[REDACTED\][),\]}]*")
 #: Ordinary words that merely contain a keyword of `_ENV_SECRET`: a secreted
 #: protein, the secretory pathway, a gamma-secretase, a tokenizer.
 _NOT_A_SECRET_WORD = re.compile(
@@ -568,12 +575,14 @@ _SECRET_PREFIXES: tuple[tuple[str, re.Pattern[str]], ...] = (
         (prefix, _TOKEN_SECRET)
         for prefix in (
             *("sk-", "sk_", "ark-", "ark_", "hf-", "hf_"),
-            *("ghp", "gho", "github_pat", "xox"),
+            *("ghp", "gho", "ghs", "github_pat", "xox", "glpat-", "npm-"),
+            *("npm_", "akia", "aiza"),
         )
     ),
 )
 _SECRET_NAMED = (
     *("api_key", "api-key", "apikey"),
+    *("access_key", "access-key", "accesskey"),
     *("private_key", "private-key", "privatekey"),
     *("token", "secret", "password", "passwd", "credential"),
 )
@@ -582,6 +591,45 @@ _ASSIGNMENT = re.compile(r"[A-Za-z0-9_]*[\"']?\s*[=:]")
 #: The only non-ASCII characters that match an ASCII letter when a pattern
 #: ignores case: dotted and dotless I, long s and the Kelvin sign.
 _ASCII_LOOKALIKES = ("\u0130", "\u0131", "\u017f", "\u212a")
+
+
+def _redact_private_keys(text: str) -> str:
+    """Linear-time replacement for ``BEGIN ... PRIVATE KEY`` blocks.
+
+    A lazy regex with ``re.DOTALL`` degrades quadratically on repeated ``BEGIN``
+    headers with no matching ``END``. Scanning forward with ``find`` stops as
+    soon as no ``END`` remains.
+    """
+    if "PRIVATE KEY-----" not in text:
+        return text
+    parts: list[str] = []
+    pos = 0
+    while True:
+        start = text.find("-----BEGIN ", pos)
+        if start < 0:
+            break
+        begin = _PRIVATE_KEY_BEGIN.match(text, start)
+        if begin is None:
+            pos_next = start + 11
+            parts.append(text[pos:pos_next])
+            pos = pos_next
+            continue
+        end = _PRIVATE_KEY_END.search(text, begin.end())
+        if end is None:
+            break
+        parts.append(text[pos:start])
+        parts.append(_REDACTED)
+        pos = end.end()
+    if not parts:
+        return text
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
+def _redact_netrc(match: re.Match[str]) -> str:
+    if _REDACTED_VALUE.fullmatch(match.group(2)):
+        return match.group(0)
+    return f"{match.group(1)}{_REDACTED}"
 
 
 def _may_hold_secret(text: str) -> bool:
@@ -597,6 +645,8 @@ def _may_hold_secret(text: str) -> bool:
         return True
     # Without those characters lower-casing keeps every offset.
     lowered = text.lower()
+    if "password" in lowered and ("machine" in lowered or "default" in lowered):
+        return True
     for literal, pattern in _SECRET_PREFIXES:
         at = lowered.find(literal)
         while at >= 0:
@@ -606,9 +656,18 @@ def _may_hold_secret(text: str) -> bool:
     for name in _SECRET_NAMED:
         at = lowered.find(name)
         while at >= 0:
-            if _ASSIGNMENT.match(text, at + len(name)):
+            tail = _WORD_TAIL.match(text, at + len(name))
+            run_end = tail.end() if tail is not None else at + len(name)
+            if _ASSIGNMENT.match(text, run_end):
                 return True
-            at = lowered.find(name, at + 1)
+            # Skip the entire contiguous word run once tested so repeated
+            # names inside a single identifier stay O(n). When the run stops at
+            # a hyphen, advance past the current name instead so hyphenated
+            # names like ``API-KEYAPI-KEY:`` are not skipped over.
+            if run_end < len(text) and text[run_end] == "-":
+                at = lowered.find(name, at + len(name))
+            else:
+                at = lowered.find(name, max(run_end, at + 1))
     return False
 
 
@@ -631,11 +690,15 @@ def _redact_assignment(match: re.Match[str]) -> str:
     """
 
     name, value = match.group(1), match.group(2)
+    if not _SECRET_WORD.search(name):
+        return match.group(0)
     words = {
         word.group(0).upper()
         for word in _SECRET_WORD.finditer(_NOT_A_SECRET_WORD.sub("", name))
     }
     if not words:
+        return match.group(0)
+    if _REDACTED_VALUE.fullmatch(value):
         return match.group(0)
     if words == {"TOKEN"}:
         if _COUNT_VALUE.fullmatch(value):
@@ -655,9 +718,10 @@ def _safe_text(value: Any) -> str:
     # all of an export's strings are ordinary text that needs no pattern run.
     if not _may_hold_secret(text):
         return text
-    text = _PRIVATE_KEY_BLOCK.sub(_REDACTED, text)
+    text = _redact_private_keys(text)
     text = _BEARER_SECRET.sub(f"Bearer {_REDACTED}", text)
     text = _TOKEN_SECRET.sub(_redact_token, text)
+    text = _NETRC_SECRET.sub(_redact_netrc, text)
     text = _ENV_SECRET.sub(_redact_assignment, text)
     text = _JSON_SECRET.sub(lambda match: f'{match.group(1)}"{_REDACTED}"', text)
     return text
@@ -895,6 +959,24 @@ _STORED_SECRET_KEY = re.compile(
     r"(?:^|[_-])(?:api)?keys?)$",
     re.IGNORECASE,
 )
+_ENV_SECRET_KEY = re.compile(
+    r"(?:token|password|passwd|secret|credentials?|authorization|"
+    r"(?:^|[_-])(?:(?:api|access)[_-]?)?keys?)$",
+    re.IGNORECASE,
+)
+
+
+def _json_escaped_secret_variants(secret: bytes) -> tuple[bytes, ...]:
+    """Return raw and JSON-escaped byte spellings of a known secret value."""
+    text = secret.decode("utf-8", errors="ignore")
+    if not text:
+        return (secret,)
+    variants = [secret]
+    for ensure_ascii in (False, True):
+        escaped = json.dumps(text, ensure_ascii=ensure_ascii)[1:-1].encode("utf-8")
+        if escaped not in variants:
+            variants.append(escaped)
+    return tuple(variants)
 
 
 def known_secret_bytes(store: Any) -> tuple[bytes, ...]:
@@ -946,7 +1028,7 @@ def known_secret_bytes(store: Any) -> tuple[bytes, ...]:
             collect_stored(stored)
 
     for name, value in os.environ.items():
-        if _SECRET_KEY.search(name) and len(value) >= 8:
+        if _ENV_SECRET_KEY.search(name) and len(value) >= 8:
             values.add(value)
     credentials = {setting for setting, _scope in SETTINGS_SECRETS}
     for setting in (*sorted(credentials), "model_profiles"):
@@ -1079,6 +1161,19 @@ class SessionPackageService:
 
         return known_secret_bytes(self.store)
 
+    def _contains_known_secret_bytes(
+        self, data: bytes, known: tuple[bytes, ...] | None = None
+    ) -> bool:
+        """Whether ``data`` holds any configured secret (raw or JSON-escaped)."""
+
+        if known is None:
+            known = self._known_secret_bytes()
+        for secret in known:
+            for variant in _json_escaped_secret_variants(secret):
+                if variant in data:
+                    return True
+        return False
+
     def _contains_secret_bytes(
         self, data: bytes, known: tuple[bytes, ...] | None = None
     ) -> bool:
@@ -1090,9 +1185,32 @@ class SessionPackageService:
 
         if _secret_text_bytes(data):
             return True
-        if known is None:
-            known = self._known_secret_bytes()
-        return any(secret in data for secret in known)
+        return self._contains_known_secret_bytes(data, known)
+
+    def _member_contains_secret(
+        self, name: str, data: bytes, known: tuple[bytes, ...] | None = None
+    ) -> bool:
+        """Check JSON members on decoded values and blobs on raw bytes.
+
+        Running text regexes over JSON-serialized strings makes already-redacted
+        values (such as ``API_KEY=[REDACTED]``) or newlines (``max_tokens = 4096\\ny``)
+        look like new secrets. For JSON members, validate decoded keys/strings
+        with ``_assert_secret_free`` and check raw bytes only for configured
+        secret values (including their JSON-escaped spellings). Unparseable
+        ``.json`` members and non-JSON blobs keep the full raw-byte scan.
+        """
+
+        if name.endswith(".json"):
+            try:
+                document = json.loads(data)
+            except (TypeError, ValueError, RecursionError):
+                return self._contains_secret_bytes(data, known)
+            try:
+                _assert_secret_free(document, path=name)
+            except SessionPackageError:
+                return True
+            return self._contains_known_secret_bytes(data, known)
+        return self._contains_secret_bytes(data, known)
 
     def _scan_untrusted_text(self, text: Any) -> str:
         """Annotate imported text that trips the static injection detector.
@@ -1491,7 +1609,7 @@ class SessionPackageService:
                 and payload is workspace_files.get(name)
             ):
                 continue
-            if self._contains_secret_bytes(payload, known_secrets):
+            if self._member_contains_secret(name, payload, known_secrets):
                 raise SessionPackageError(
                     f"session package export still contains secret material: {name}"
                 )
@@ -1647,7 +1765,7 @@ class SessionPackageService:
         output: dict[str, bytes] = {}
         for path, document in sorted(documents.items()):
             payload = _canonical_json(document)
-            if self._contains_secret_bytes(payload, known_secrets):
+            if self._member_contains_secret(path, payload, known_secrets):
                 name = path.removeprefix("runtime/").removesuffix(".json")
                 sections[name] = {"status": "omitted", "reason": "secret_filter"}
                 continue
@@ -1686,7 +1804,7 @@ class SessionPackageService:
                 ).encode("utf-8"),
             }
             for path, payload in derived.items():
-                if self._contains_secret_bytes(payload, known_secrets):
+                if self._member_contains_secret(path, payload, known_secrets):
                     sections["diagnosis"] = {
                         "status": "omitted",
                         "reason": "secret_filter",
@@ -2312,18 +2430,23 @@ class SessionPackageService:
         self._injection_flags = 0
         files, manifest = self._read_untrusted(data)
         known_secrets = self._known_secret_bytes()
-        for name, payload in files.items():
-            if name != "manifest.json" and self._contains_secret_bytes(
-                payload, known_secrets
-            ):
-                raise SessionPackageError(
-                    f"session package contains secret material: {name}"
-                )
         documents = {
             name: self._load_json(files[name], name) for name in _REQUIRED_JSON
         }
         for name, document in documents.items():
             _assert_secret_free(document, path=name)
+        for name, payload in files.items():
+            if name == "manifest.json":
+                continue
+            if name in documents:
+                if self._contains_known_secret_bytes(payload, known_secrets):
+                    raise SessionPackageError(
+                        f"session package contains secret material: {name}"
+                    )
+            elif self._member_contains_secret(name, payload, known_secrets):
+                raise SessionPackageError(
+                    f"session package contains secret material: {name}"
+                )
         self._validate_documents(documents, files)
         activity_steps = self._read_activity_steps(
             files, str(documents["session.json"]["source"]["root_frame_id"])

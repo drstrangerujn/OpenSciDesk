@@ -55,6 +55,10 @@ _POLL_TOOLS = frozenset({"compute_result", "exec_peek", "collect_children"})
 _ACTIVE_COMPUTE_STATUSES = frozenset({"running", "queued", "pending", "starting"})
 MALFORMED_THRESHOLD = 2
 SIMILAR_ERROR_THRESHOLD = 2
+#: Same error class across distinct call fingerprints (e.g. editing two
+#: different files that both miss `old_string`, or two 404s for different IDs)
+#: gets a higher ceiling so ordinary exploration is not aborted at turn 2.
+SIMILAR_ERROR_DISTINCT_CALL_THRESHOLD = 4
 LONG_TEXT_THRESHOLD = 3
 #: Consecutive replies with no text, no tool call and no cell. A reasoning
 #: model that spends its whole completion budget thinking returns exactly that
@@ -80,6 +84,20 @@ _UUID_RE = re.compile(
 )
 _HEX_RE = re.compile(r"\b[0-9a-f]{16,}\b", re.IGNORECASE)
 _NUMBER_RE = re.compile(r"\b\d+\b")
+_HTTP_STATUS_CODE_RE = re.compile(
+    r"(?i)"
+    r"(?P<prefix>\b(?:http(?:/\d(?:\.\d)?)?\s+|status(?:\s+code)?[\s:=]+|code[\s:=]+))"
+    r"(?P<status>[1-5]\d{2})\b"
+    r"|\b(?P<reason_status>[45]\d{2})"
+    r"(?=\s+(?:bad request|unauthorized|forbidden|not found|method not allowed|"
+    r"conflict|gone|unprocessable|too many requests|internal server error|"
+    r"bad gateway|service unavailable|gateway timeout))",
+)
+_USAGE_FOOTER_RE = re.compile(
+    r"\s*\[usage\s+wall=[^\]]*cpu=[^\]]*rss=[^\]]*\]\s*$",
+    re.IGNORECASE,
+)
+_CELL_ID_LINE_RE = re.compile(r"(?m)^\[cell id:\s*[^\]]+\]\s*\n?")
 _WS_RE = re.compile(r"\s+")
 _TOOL_ERROR_PREFIX_RE = re.compile(r"^\[tool error\]\s*", re.IGNORECASE)
 
@@ -149,19 +167,45 @@ def fingerprint_native_calls(calls: Sequence[_CallLike]) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def _strip_volatile_cell_markers(text: str) -> str:
+    text = _CELL_ID_LINE_RE.sub("", text)
+    return _USAGE_FOOTER_RE.sub("", text)
+
+
+def _collapse_numbers_preserving_http_status(text: str) -> str:
+    saved: list[str] = []
+
+    def stash(match: re.Match[str]) -> str:
+        prefix = match.group("prefix") or ""
+        code = match.group("status") or match.group("reason_status") or ""
+        token = f"\x00http{len(saved)}\x00"
+        saved.append(code)
+        return f"{prefix}{token}"
+
+    protected = _HTTP_STATUS_CODE_RE.sub(stash, text)
+    collapsed = _NUMBER_RE.sub("<n>", protected)
+    for index, code in enumerate(saved):
+        collapsed = collapsed.replace(f"\x00http{index}\x00", code)
+    return collapsed
+
+
 def fingerprint_native_results(results: Sequence[Mapping[str, Any]]) -> str:
     """Hash the ordered tool results: name, error flag, normalized content.
 
     Call ids are excluded, as in `fingerprint_native_calls`. Numbers are
     deliberately *not* collapsed the way `normalize_tool_error` collapses
     them: "10%" then "55%" is the delta a poll exists to observe.
+    Volatile cell markers (``[cell id: ...]`` and trailing ``[usage wall=...]``)
+    are stripped so identical cell outputs/failures match across executions.
     """
 
     payload = [
         {
             "name": str(message.get("name") or ""),
             "is_error": bool(message.get("is_error")),
-            "content": _normalize_whitespace(_result_text(message.get("content"))),
+            "content": _normalize_whitespace(
+                _strip_volatile_cell_markers(_result_text(message.get("content")))
+            ),
         }
         for message in results
         if isinstance(message, Mapping)
@@ -173,13 +217,13 @@ def fingerprint_native_results(results: Sequence[Mapping[str, Any]]) -> str:
 
 
 def normalize_tool_error(value: Any) -> str:
-    """Collapse ids/numbers so the same error class compares equal."""
+    """Collapse ids/numbers (preserving HTTP status codes) so error classes compare equal."""
 
-    text = _result_text(value).strip().lower()
+    text = _strip_volatile_cell_markers(_result_text(value)).strip().lower()
     text = _TOOL_ERROR_PREFIX_RE.sub("", text)
     text = _UUID_RE.sub("<id>", text)
     text = _HEX_RE.sub("<id>", text)
-    text = _NUMBER_RE.sub("<n>", text)
+    text = _collapse_numbers_preserving_http_status(text)
     return _WS_RE.sub(" ", text).strip()
 
 
@@ -227,6 +271,7 @@ class ProgressCircuit:
     _active_compute_poll: bool = False
     malformed_streak: int = 0
     error_fingerprint: str | None = None
+    error_call_fingerprint: str | None = None
     error_streak: int = 0
     long_text_normalized: str | None = None
     long_text_streak: int = 0
@@ -267,7 +312,23 @@ class ProgressCircuit:
             self.observe_execute_cell(action.call, outcome.history_messages)
             return
         if isinstance(action, CodeCell):
-            self.observe_code_progress()
+            if outcome.is_error:
+                call = _ProposedCall(
+                    name=EXECUTE_CELL_NAME,
+                    arguments={"language": action.language, "code": action.code},
+                )
+                self.observe_native_batch(
+                    (call,),
+                    (
+                        {
+                            "name": EXECUTE_CELL_NAME,
+                            "is_error": True,
+                            "content": _result_text(outcome.observation),
+                        },
+                    ),
+                )
+            else:
+                self.observe_code_progress()
 
     def observe_finalize(
         self,
@@ -330,7 +391,7 @@ class ProgressCircuit:
             self.same_action_fingerprint = fingerprint
             self.same_result_digest = digest
             self.same_action_streak = 1
-        self._observe_tool_results(results or ())
+        self._observe_tool_results(results or (), call_fingerprint=fingerprint)
         self._maybe_trip()
 
     def observe_assistant_text(self, content: str) -> None:
@@ -382,12 +443,30 @@ class ProgressCircuit:
                 self.observe_finalize(calls[0], results)
             return
         if kind == _CODE_KIND:
-            self.observe_code_progress()
+            code_call, code_obs, code_is_error = _group_code_outcome(group)
+            if code_is_error and code_call is not None:
+                self.observe_native_batch(
+                    (code_call,),
+                    (
+                        {
+                            "name": EXECUTE_CELL_NAME,
+                            "is_error": True,
+                            "content": code_obs,
+                        },
+                    ),
+                )
+            else:
+                self.observe_code_progress()
             return
         if kind == _NO_ACTION_KIND:
             self.observe_assistant_text(_group_assistant_text(group))
 
-    def _observe_tool_results(self, results: Sequence[Mapping[str, Any]]) -> None:
+    def _observe_tool_results(
+        self,
+        results: Sequence[Mapping[str, Any]],
+        *,
+        call_fingerprint: str | None = None,
+    ) -> None:
         error_messages = [
             message
             for message in results
@@ -417,8 +496,11 @@ class ProgressCircuit:
         fingerprint = fingerprints[0]
         if fingerprint == self.error_fingerprint:
             self.error_streak += 1
+            if call_fingerprint != self.error_call_fingerprint:
+                self.error_call_fingerprint = None
         else:
             self.error_fingerprint = fingerprint
+            self.error_call_fingerprint = call_fingerprint
             self.error_streak = 1
 
     def _reset_same_action(self) -> None:
@@ -430,6 +512,7 @@ class ProgressCircuit:
 
     def _reset_error(self) -> None:
         self.error_fingerprint = None
+        self.error_call_fingerprint = None
         self.error_streak = 0
 
     def _maybe_trip(self) -> None:
@@ -446,7 +529,12 @@ class ProgressCircuit:
         if self.malformed_streak >= MALFORMED_THRESHOLD:
             self.trip_reason = PROGRESS_REASON_MALFORMED
             return
-        if self.error_streak >= SIMILAR_ERROR_THRESHOLD:
+        error_threshold = (
+            SIMILAR_ERROR_THRESHOLD
+            if self.error_call_fingerprint is not None
+            else SIMILAR_ERROR_DISTINCT_CALL_THRESHOLD
+        )
+        if self.error_streak >= error_threshold:
             self.trip_reason = PROGRESS_REASON_TOOL_ERROR
             return
         if self.long_text_streak >= LONG_TEXT_THRESHOLD:
@@ -534,6 +622,36 @@ def _finalize_accepted(results: Sequence[Mapping[str, Any]] | None) -> bool:
 
     messages = [message for message in results or () if isinstance(message, Mapping)]
     return bool(messages) and not any(message.get("is_error") for message in messages)
+
+
+def _group_code_outcome(
+    group: Mapping[str, Any],
+) -> tuple[_ProposedCall | None, str, bool]:
+    events = [
+        event for event in (group.get("events") or ()) if isinstance(event, Mapping)
+    ]
+    call: _ProposedCall | None = None
+    observation = ""
+    is_error = False
+    for event in events:
+        if event.get("type") == "proposed":
+            canonical = event.get("canonical_arguments")
+            if isinstance(canonical, Mapping) and isinstance(canonical.get("code"), str):
+                call = _ProposedCall(
+                    name=EXECUTE_CELL_NAME,
+                    arguments={
+                        "language": str(canonical.get("language") or "python"),
+                        "code": str(canonical.get("code") or ""),
+                    },
+                )
+        elif event.get("type") == "observation":
+            result = _mapping(event.get("result"))
+            if result is not None:
+                is_error = bool(result.get("is_error"))
+                raw_obs = result.get("observation")
+                if isinstance(raw_obs, str):
+                    observation = raw_obs
+    return call, observation, is_error
 
 
 def _group_calls_and_results(
@@ -637,6 +755,7 @@ __all__ = [
     "PROGRESS_REASON_SAME_ACTION",
     "PROGRESS_REASON_TOOL_ERROR",
     "SAME_ACTION_THRESHOLD",
+    "SIMILAR_ERROR_DISTINCT_CALL_THRESHOLD",
     "SIMILAR_ERROR_THRESHOLD",
     "ProgressCircuit",
     "attach_progress_circuit",

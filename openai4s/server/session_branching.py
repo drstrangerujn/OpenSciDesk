@@ -425,6 +425,7 @@ class SessionBranchingService:
             "revert_checkpoint_id": revert_checkpoint_id,
             "target_tree_id": target["workspace_tree_id"],
             "undo_tree_id": undo["workspace_tree_id"],
+            "baseline_tree_id": str(current.get("workspace_tree_id") or ""),
         }
         # Enrich the already-durable pre-undo marker with both recovery trees.
         self._set_revert_recovery_state(root_frame_id, recovery_state)
@@ -934,10 +935,21 @@ class SessionBranchingService:
             or reverted_metadata.get("undo_checkpoint_id") != undo_id
         ):
             raise RuntimeError("committed revert checkpoint binding is inconsistent")
+        baseline_tree = str(marker.get("baseline_tree_id") or "").strip()
+        if not baseline_tree:
+            # Older markers predate baseline_tree_id: recover the original
+            # branch head from the undo checkpoint's parent so files created
+            # after that head remain untracked instead of being deleted.
+            parent_id = str(undo.get("parent_checkpoint_id") or "").strip()
+            if parent_id:
+                parent_cp = self._checkpoint(root_frame_id, parent_id)
+                baseline_tree = str(parent_cp.get("workspace_tree_id") or "").strip()
+        if not baseline_tree:
+            baseline_tree = undo_tree
         restored = self.cas.restore(
             target_tree,
             workspace,
-            baseline_tree_id=undo_tree,
+            baseline_tree_id=baseline_tree,
         )
         if not restored.get("applied"):
             raise RuntimeError("committed revert conflicts with workspace")

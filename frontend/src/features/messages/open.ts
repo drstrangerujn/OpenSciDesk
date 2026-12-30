@@ -171,6 +171,7 @@ function resetSessionScoped(): void {
   liveCells.value = [];
   _liveCell.value = null;
   dockArtifact.value = null;
+  callLane("resetViewerSessionUi");
   kernelFilter.value = null;
   actionTimeline.value = null;
   // C2: a session switch must not keep the previous session's remote tasks.
@@ -349,6 +350,14 @@ function rememberSessionHistory(fid: string, snap: SessionHistorySnapshot): void
   }
 }
 
+function sameField(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a === "string" || typeof b === "string" || a == null || b == null) {
+    return false;
+  }
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
 function sameSnapshot(
   cached: SessionHistorySnapshot,
   nextMsgs: StoredMessage[],
@@ -364,10 +373,12 @@ function sameSnapshot(
     if (
       a?.seq !== b?.seq ||
       a?.message_id !== b?.message_id ||
-      a?.review_status !== b?.review_status ||
-      (typeof a?.content === "string" && typeof b?.content === "string"
-        ? a.content.length !== b.content.length
-        : JSON.stringify(a?.content ?? null) !== JSON.stringify(b?.content ?? null))
+      !sameField(a?.review_status ?? null, b?.review_status ?? null) ||
+      !sameField(a?.content ?? null, b?.content ?? null) ||
+      !sameField(a?.research_trace ?? null, b?.research_trace ?? null) ||
+      !sameField(a?.failure ?? null, b?.failure ?? null) ||
+      !sameField(a?.cancelled ?? null, b?.cancelled ?? null) ||
+      !sameField(a?.artifact_refs ?? null, b?.artifact_refs ?? null)
     ) {
       return false;
     }

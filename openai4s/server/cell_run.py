@@ -530,7 +530,9 @@ class CellExecutionService:
                 interrupted=True,
             )
 
-        lease = session.kernels.lease("r") if request.language == "r" else None
+        lease = session.kernels.lease(
+            "r" if request.language == "r" else "python"
+        )
         try:
             with frame_scope(session.root_frame_id):
                 result = self.ports.run(session, request, cell_id, on_chunk, lease)
@@ -538,7 +540,7 @@ class CellExecutionService:
             egress_decision = _egress_decision_from_failure(exc)
             if egress_decision is not None:
                 # The kernel is still usable: a boundary refusal sends no
-                # Cell, so the R lease stays published for a later Cell.
+                # Cell, so the lease stays published for a later Cell.
                 return self._refuse_egress_boundary(
                     session,
                     request,
@@ -550,9 +552,9 @@ class CellExecutionService:
                     generation_id,
                     egress_decision,
                 )
-            # A live R process can still be protocol-desynchronized when its
-            # reader exits through a callback/parse error. Close only this lease;
-            # watchdog recovery may already have advanced the generation.
+            # A live kernel process can still be protocol-desynchronized when
+            # its reader exits through a callback/parse error. Close only this
+            # lease; watchdog recovery may already have advanced the generation.
             if lease is not None:
                 session.kernels.shutdown_if_current(lease)
             # `str(exc)` for a worker death is

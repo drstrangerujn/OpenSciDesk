@@ -173,7 +173,15 @@ def _anthropic_messages(messages: list[dict]) -> tuple[str, list[dict]]:
             wire_state = message.get("wire_state") or {}
             raw_blocks = wire_state.get("anthropic_content")
             if isinstance(raw_blocks, list):
-                content = raw_blocks
+                content = [
+                    block
+                    for block in raw_blocks
+                    if not (
+                        isinstance(block, dict)
+                        and block.get("type") == "text"
+                        and not block.get("text")
+                    )
+                ]
             else:
                 content = []
                 text = message.get("content")
@@ -189,7 +197,8 @@ def _anthropic_messages(messages: list[dict]) -> tuple[str, list[dict]]:
                             "input": call["arguments"] or {},
                         }
                     )
-            conv.append({"role": "assistant", "content": content})
+            if content:
+                conv.append({"role": "assistant", "content": content})
         else:
             conv.append(
                 {

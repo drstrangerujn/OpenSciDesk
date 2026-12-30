@@ -103,8 +103,8 @@ class SessionControlService:
     def status(self, spec: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Return a compact, path-free projection of the current session."""
 
-        limit = _bounded_limit((spec or {}).get("checkpoint_limit"), default=20)
         try:
+            limit = _bounded_limit((spec or {}).get("checkpoint_limit"), default=20)
             root, project_id, frame = self._current()
             domain = self._domain()
             if domain is not None:
@@ -222,8 +222,8 @@ class SessionControlService:
     ) -> dict[str, Any]:
         """List identities and audit metadata, never stored approval inputs."""
 
-        limit = _bounded_limit((spec or {}).get("limit"), default=50)
         try:
+            limit = _bounded_limit((spec or {}).get("limit"), default=50)
             root, _project_id, _frame = self._current()
             rows = self.store.list_permission_requests(
                 root_frame_id=root,

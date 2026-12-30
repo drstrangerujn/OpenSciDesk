@@ -12,9 +12,10 @@ use crate::ipc_policy::{IpcPolicy, IpcPolicyState};
 use crate::logging::{self, Logger};
 use crate::process_util::ManagedChild;
 use crate::shell_state::{ShellFailure, ShellOptions, ShellState};
-use crate::single_instance::{UnixInstance, UnixRole};
+use crate::single_instance::{NotifyOutcome, UnixInstance, UnixRole};
 use crate::splash::{self, Locale};
 use crate::unix_runtime::{PythonRuntime, ReuseOutcome};
+use crate::url_policy;
 use crate::window_state::SavedWindowState;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,13 +29,14 @@ use wry::{PageLoadEvent, WebView, WebViewBuilder};
 
 const HEALTH_DEADLINE: Duration = Duration::from_secs(35);
 const HEALTH_HARD_DEADLINE: Duration = Duration::from_secs(300);
-const TERM_GRACE: Duration = Duration::from_secs(3);
+const TERM_GRACE: Duration = Duration::from_secs(12);
 
 /// Starts (or reuses) the bundled server and owns the managed child process.
 struct MacBackend {
     runtime: PythonRuntime,
     logger: Logger,
     child: Mutex<Option<ManagedChild>>,
+    reused_port: Mutex<Option<u16>>,
     shutting_down: AtomicBool,
 }
 
@@ -55,7 +57,18 @@ impl MacBackend {
             runtime,
             logger,
             child: Mutex::new(None),
+            reused_port: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
+        }
+    }
+
+    fn is_child_alive(&self) -> Option<bool> {
+        let mut guard = config::lock_unpoisoned(&self.child);
+        let child = guard.as_mut()?;
+        match child.try_wait() {
+            Ok(Some(_)) => Some(false),
+            Ok(None) => Some(true),
+            Err(_) => None,
         }
     }
 
@@ -71,23 +84,22 @@ impl MacBackend {
 
         let version = config::app_version(&self.runtime.config.app_dir);
         progress("Checking for a running OpenSciDesk…".into(), 10);
-        if let ReuseOutcome::Reused(url) =
-            self.runtime.try_reuse_or_stop_stale(&version, &self.logger)
-        {
-            return Ok(url);
+        match self.runtime.try_reuse_or_stop_stale(&version, &self.logger) {
+            ReuseOutcome::Reused(url) => {
+                *config::lock_unpoisoned(&self.reused_port) =
+                    url_policy::split_http_url(&url).map(|p| p.port);
+                return Ok(url);
+            }
+            ReuseOutcome::StopFailed(err) => return Err(err),
+            ReuseOutcome::NotRunning => {}
         }
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err("OpenSciDesk is shutting down.".into());
         }
 
         progress("Starting OpenSciDesk server…".into(), 30);
-        let nonce = health::generate_nonce();
-        let spawn_expected = HealthIdentity::expected(version, Some(&nonce));
-        let port = config::allocate_port(
-            &self.runtime.config.bind_host,
-            self.runtime.config.preferred_port,
-        );
-
+        // Stop any previous child BEFORE allocating a port so retries keep the
+        // same origin (and localStorage).
         let previous = {
             let mut guard = config::lock_unpoisoned(&self.child);
             if self.shutting_down.load(Ordering::SeqCst) {
@@ -96,8 +108,24 @@ impl MacBackend {
             guard.take()
         };
         if let Some(mut old) = previous {
-            let _ = old.terminate(Duration::from_millis(500));
+            let _ = old.terminate(TERM_GRACE);
+            let _ = config::wait_port_free_on(
+                &self.runtime.config.bind_host,
+                self.runtime.config.preferred_port,
+                Duration::from_secs(2),
+            );
         }
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err("OpenSciDesk is shutting down.".into());
+        }
+
+        let nonce = health::generate_nonce();
+        let spawn_expected = HealthIdentity::expected(version, Some(&nonce));
+        let port = config::allocate_port(
+            &self.runtime.config.bind_host,
+            self.runtime.config.preferred_port,
+        );
+
         let (child, app_out) = self.runtime.spawn_serve(port, &nonce)?;
         self.logger
             .log(&format!("spawned server pid {} on port {port}", child.id()));
@@ -106,10 +134,11 @@ impl MacBackend {
             if self.shutting_down.load(Ordering::SeqCst) {
                 drop(guard);
                 let mut child = child;
-                let _ = child.terminate(Duration::from_millis(200));
+                let _ = child.terminate(TERM_GRACE);
                 return Err("OpenSciDesk is shutting down.".into());
             }
             *guard = Some(child);
+            *config::lock_unpoisoned(&self.reused_port) = None;
         }
 
         progress("Waiting for OpenSciDesk to respond…".into(), 60);
@@ -152,9 +181,17 @@ impl MacBackend {
 
     fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
-        if let Some(mut child) = config::lock_unpoisoned(&self.child).take() {
+        let child = config::lock_unpoisoned(&self.child).take();
+        let reused_port = config::lock_unpoisoned(&self.reused_port).take();
+        if let Some(mut child) = child {
             let status = child.terminate(TERM_GRACE);
             self.logger.log(&format!("server stopped: {status:?}"));
+        } else if let Some(port) = reused_port {
+            let out = self.runtime.cli_with_timeout(port, "stop", TERM_GRACE);
+            self.logger.log(&format!(
+                "reused server on port {port} stop: {:?}",
+                out.as_ref().map(|o| (o.code, o.timed_out))
+            ));
         }
     }
 }
@@ -312,6 +349,11 @@ impl GuiHost for MacHost {
     fn on_shutdown(&mut self) {
         self.backend.shutdown();
     }
+
+    fn child_alive_probe(&self) -> Option<gui_common::ChildAliveProbe> {
+        let backend = self.backend.clone();
+        Some(Arc::new(move || backend.is_child_alive()))
+    }
 }
 
 pub fn run() -> i32 {
@@ -334,15 +376,28 @@ pub fn run() -> i32 {
 
     let instance = match UnixInstance::acquire(&config.data_dir) {
         Ok(UnixRole::Primary(instance)) => Some(instance),
-        Ok(UnixRole::Secondary) => {
-            UnixInstance::notify_existing(&config.data_dir);
-            return 0;
-        }
+        Ok(UnixRole::Secondary) => match UnixInstance::notify_existing(&config.data_dir) {
+            NotifyOutcome::Quitting => {
+                match UnixInstance::acquire_after_quitting(
+                    &config.data_dir,
+                    Duration::from_secs(16),
+                ) {
+                    Ok(UnixRole::Primary(instance)) => Some(instance),
+                    Ok(UnixRole::Secondary) => return 0,
+                    Err(err) => {
+                        logger.log(&format!("single-instance retry failed: {err}"));
+                        None
+                    }
+                }
+            }
+            NotifyOutcome::Shown | NotifyOutcome::Failed => return 0,
+        },
         Err(err) => {
             logger.log(&format!("single-instance check failed: {err}"));
             None
         }
     };
+    let quitting = instance.as_ref().map(|inst| inst.quitting_flag());
 
     let event_loop: EventLoop<UserEvent> = EventLoopBuilder::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -464,6 +519,7 @@ pub fn run() -> i32 {
         logger,
         policy,
         proxy,
+        quitting,
     };
     gui_common::run_gui_shell(event_loop, window, Some(webview), shell, ctx, host, instance)
 }

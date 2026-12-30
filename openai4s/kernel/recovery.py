@@ -110,7 +110,10 @@ _REPLAY_RISKY_IMPORT_ROOTS = frozenset(
         "socket",
         "socketserver",
         "requests",
+        "httpx",
+        "aiohttp",
         "urllib",
+        "urllib3",
         "http",
         "ftplib",
         "smtplib",
@@ -123,8 +126,79 @@ _REPLAY_RISKY_IMPORT_ROOTS = frozenset(
         "ssl",
         "webbrowser",
         "pty",
+        "importlib",
+        "builtins",
+        "runpy",
+        "sqlite3",
+        "joblib",
+        "pickle",
+        "dill",
+        "shelve",
+        "h5py",
     }
 )
+_REPLAY_UNSAFE_BUILTINS = frozenset({"open", "__import__", "exec", "eval", "compile"})
+_REPLAY_UNSAFE_ATTRS = frozenset(
+    {
+        "chmod",
+        "chown",
+        "dump",
+        "execute",
+        "executemany",
+        "executescript",
+        "import_module",
+        "link",
+        "makedirs",
+        "mkdir",
+        "open",
+        "remove",
+        "rename",
+        "replace",
+        "rmdir",
+        "rmtree",
+        "run_module",
+        "run_path",
+        "save",
+        "savefig",
+        "savetxt",
+        "savez",
+        "savez_compressed",
+        "symlink",
+        "to_csv",
+        "to_excel",
+        "to_feather",
+        "to_gbq",
+        "to_hdf",
+        "to_json",
+        "to_orc",
+        "to_parquet",
+        "to_pickle",
+        "to_sql",
+        "to_stata",
+        "touch",
+        "unlink",
+        "write",
+        "write_bytes",
+        "write_csv",
+        "write_excel",
+        "write_html",
+        "write_ipc",
+        "write_json",
+        "write_ndjson",
+        "write_parquet",
+        "write_text",
+        "__import__",
+    }
+)
+_REPLAY_REMOTE_URL = re.compile(
+    r"^(?:https?|ftps?|s3|gs|az|abfs|hf)://", re.IGNORECASE
+)
+_REPLAY_IO_CALL_PREFIX = re.compile(
+    r"^(?:read_|load|open|download|fetch|url)", re.IGNORECASE
+)
+_REPLAY_IO_CALL_EXACT = frozenset({"get", "post", "put", "patch", "delete", "head", "request"})
+_R_FILE_CAT = re.compile(r"(?i)\bcat\s*\([^)]*\bfile\s*=")
+_R_NETWORK_NS = re.compile(r"(?i)\b(?:httr2?|curl|rcurl|rvest)::")
 
 
 def _canonical_bytes(value: Any) -> bytes:
@@ -908,10 +982,16 @@ def replay_safety_error(
                 roots = []
             if roots and any(root in _REPLAY_RISKY_IMPORT_ROOTS for root in roots):
                 return "cell imports a direct process/filesystem/network module"
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                if node.id in _REPLAY_UNSAFE_BUILTINS:
+                    return f"recovery cell uses unsafe builtin: {node.id}"
+            if isinstance(node, ast.Attribute) and node.attr in {"open", "__import__"}:
+                return f"recovery cell may write external state: {node.attr}"
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                if node.func.id in {"open", "exec", "eval", "compile"}:
+                if node.func.id in _REPLAY_UNSAFE_BUILTINS:
                     return f"recovery cell uses unsafe builtin: {node.func.id}"
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                call_name = node.func.id
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
                 owner = node.func.value
                 if isinstance(owner, ast.Name) and owner.id == "host":
                     method = node.func.attr
@@ -919,45 +999,87 @@ def replay_safety_error(
                         return f"unsafe Host method: {method}"
                     if method not in _SAFE_HOST_METHODS:
                         return f"unknown Host method: {method}"
-                if node.func.attr in {
-                    "mkdir",
-                    "rename",
-                    "replace",
-                    "rmdir",
-                    "save",
-                    "savefig",
-                    "to_csv",
-                    "to_excel",
-                    "to_json",
-                    "to_parquet",
-                    "to_pickle",
-                    "unlink",
-                    "write",
-                    "write_bytes",
-                    "write_text",
-                }:
+                if node.func.attr in _REPLAY_UNSAFE_ATTRS:
                     return f"recovery cell may write external state: {node.func.attr}"
+                call_name = node.func.attr
+            else:
+                call_name = ""
+            if call_name and (
+                _REPLAY_IO_CALL_PREFIX.match(call_name)
+                or call_name.lower() in _REPLAY_IO_CALL_EXACT
+            ):
+                for arg in (
+                    *node.args,
+                    *(kw.value for kw in node.keywords),
+                ):
+                    if (
+                        isinstance(arg, ast.Constant)
+                        and isinstance(arg.value, str)
+                        and _REPLAY_REMOTE_URL.match(arg.value.strip())
+                    ):
+                        return f"recovery cell accesses remote URL via {call_name}"
     else:
         lowered = code.lower()
-        if any(
-            marker in lowered
-            for marker in (
-                "host$",
-                "submit_output",
-                "system(",
-                "system2(",
-                "pipe(",
-                "write.csv",
-                "write.table",
-                "writelines(",
-                "saverds(",
-                "ggsave(",
-                "file.copy",
-                "file.remove",
-                "file.rename",
-                "unlink(",
-                "download.file",
+        if (
+            any(
+                marker in lowered
+                for marker in (
+                    "host$",
+                    "submit_output",
+                    "system(",
+                    "system2(",
+                    "pipe(",
+                    "write.csv",
+                    "write.csv2",
+                    "write.table",
+                    "write.delim",
+                    "write(",
+                    "writelines(",
+                    "write_tsv(",
+                    "write_csv(",
+                    "write_csv2(",
+                    "write_delim(",
+                    "write_lines(",
+                    "write_rds(",
+                    "write_feather(",
+                    "write_parquet(",
+                    "writebin(",
+                    "writechar(",
+                    "fwrite(",
+                    "saverds(",
+                    "save(",
+                    "save.image(",
+                    "ggsave(",
+                    "pdf(",
+                    "png(",
+                    "jpeg(",
+                    "jpg(",
+                    "svg(",
+                    "tiff(",
+                    "bmp(",
+                    "postscript(",
+                    "cairo_pdf(",
+                    "sink(",
+                    "dput(",
+                    "dump(",
+                    "file.create",
+                    "file.copy",
+                    "file.remove",
+                    "file.rename",
+                    "dir.create",
+                    "unlink(",
+                    "download.file",
+                    "dbexecute(",
+                    "dbwritetable(",
+                    "dbremove(",
+                    "sqldf(",
+                    "xml2::read_html",
+                    "jsonlite::write_json",
+                    "arrow::write_",
+                )
             )
+            or _R_FILE_CAT.search(code)
+            or _R_NETWORK_NS.search(code)
         ):
             return "R recovery cell contains Host/shell/filesystem/network side effects"
     return None
