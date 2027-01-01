@@ -23,7 +23,7 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from openscidesk.runtime.isolation import sanitized_wrapper_env
+from openscidesk.runtime.isolation import sanitized_wrapper_env, wait_process_exit
 from openscidesk.runtime.ports import CellEvent, CellHost, IsolationPort, SandboxSpec, VarInfo
 
 WORKER_PATH = pathlib.Path(__file__).resolve().with_name("worker.py")
@@ -311,11 +311,12 @@ class LocalKernelManager:
     async def _watch_worker_exit(self, sess: _KernelSession) -> None:
         """Detect worker exit even if a forked child inherited stdout and keeps it open."""
         try:
-            rc = await sess.proc.wait()
+            rc = await wait_process_exit(sess.proc)
             sess.exit_code = rc
             if not sess.stopping:
                 await asyncio.sleep(0.05)
                 await self._handle_worker_eof(sess)
+                _kill_pg(sess.pgid, signal.SIGKILL)
         except asyncio.CancelledError:
             raise
 
@@ -626,9 +627,8 @@ class LocalKernelManager:
                 await asyncio.wait_for(sess.proc.wait(), timeout=self._stop_grace_s)
 
         _kill_pg(sess.pgid, signal.SIGKILL)
-        if sess.proc.returncode is None:
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(sess.proc.wait(), timeout=1.0)
+        with contextlib.suppress(asyncio.TimeoutError, BaseException):
+            await asyncio.wait_for(sess.proc.wait(), timeout=1.0)
 
         for task in (sess.exit_task, sess.rpc_task, sess.stdout_task, sess.stderr_task):
             if task is not None and not task.done():

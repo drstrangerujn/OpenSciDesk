@@ -36,7 +36,11 @@ try:
 except ImportError:  # pragma: no cover
     import sre_parse as _re_parser  # type: ignore[no-redef]
 
-from openscidesk.runtime.isolation import kill_process_tree, sanitized_wrapper_env
+from openscidesk.runtime.isolation import (
+    kill_process_tree,
+    sanitized_wrapper_env,
+    wait_process_exit,
+)
 from openscidesk.runtime.ports import FileStat, HostPort, IsolationPort, ProcEvent, SandboxSpec
 
 __all__ = [
@@ -1214,7 +1218,7 @@ class LocalHost:
             asyncio.create_task(_pump(proc.stdout, "stdout")),
             asyncio.create_task(_pump(proc.stderr, "stderr")),
         ]
-        wait_task: asyncio.Task[int] = asyncio.create_task(proc.wait())
+        wait_task: asyncio.Task[int] = asyncio.create_task(wait_process_exit(proc))
         get_task: asyncio.Task[ProcEvent | None] | None = None
         killed_tree = False
         exit_code: int | None = None
@@ -1274,9 +1278,8 @@ class LocalHost:
                         await kill_task
                     raise
             await asyncio.gather(*pumps, wait_task, return_exceptions=True)
-            if proc.returncode is None:
-                with suppress(BaseException):
-                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+            with suppress(BaseException):
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
 
 
 _PORT_CHECK: type[HostPort] = HostPort

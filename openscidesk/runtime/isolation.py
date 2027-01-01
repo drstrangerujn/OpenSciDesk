@@ -14,6 +14,8 @@ Implements ``ProcessIsolation`` over:
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import os
 import pwd
 import re
@@ -34,6 +36,7 @@ __all__ = [
     "build_seatbelt_profile",
     "kill_process_tree",
     "sanitized_wrapper_env",
+    "wait_process_exit",
 ]
 
 WhichFn = Callable[[str], str | None]
@@ -727,6 +730,32 @@ class ProcessIsolation:
 
     def kill_tree(self, pid: int, grace_s: float = 2.0) -> None:
         kill_process_tree(pid, grace_s=grace_s)
+
+
+async def wait_process_exit(
+    proc: asyncio.subprocess.Process, *, poll_s: float = 0.05
+) -> int:
+    """Return the child exit code as soon as the process exits, even if a
+    descendant inherited stdout/stderr pipes (Python < 3.14 blocks proc.wait()
+    until all pipe transports close)."""
+    if proc.returncode is not None:
+        return proc.returncode
+    wait_task = asyncio.create_task(proc.wait())
+    try:
+        while not wait_task.done():
+            if proc.returncode is not None:
+                return proc.returncode
+            try:
+                return await asyncio.wait_for(asyncio.shield(wait_task), timeout=poll_s)
+            except asyncio.TimeoutError:
+                if proc.returncode is not None:
+                    return proc.returncode
+        return wait_task.result()
+    finally:
+        if not wait_task.done():
+            wait_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, BaseException):
+                await wait_task
 
 
 # Static conformance check helper (runtime-free, verified by typecheck/tests).
