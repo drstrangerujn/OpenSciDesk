@@ -705,6 +705,14 @@ def test_migrator_p1_31_duplicate_root_path_and_p1_32_delegate_messages(
     con = sqlite3.connect(db_path)
     try:
         con.execute(
+            "UPDATE projects SET created_at = 1760000000100 WHERE project_id = ?",
+            (p1["project_id"],),
+        )
+        con.execute(
+            "UPDATE projects SET created_at = 1760000000200 WHERE project_id = ?",
+            (p2["project_id"],),
+        )
+        con.execute(
             "INSERT INTO frames(frame_id, project_id, parent_id, root_frame_id, kind, name, depth, created_at, updated_at) "
             "VALUES ('del_1', ?, ?, ?, 'delegate', 'Worker', 1, 1760000001000, 1760000001000)",
             (p1["project_id"], f1, f1),
