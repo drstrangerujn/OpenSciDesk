@@ -174,15 +174,13 @@ export function ComputeTab({ expert = true }: { expert?: boolean } = {}) {
       return next;
     });
     try {
-      const r = currentId.value
-        ? await api(`/frames/${currentId.value}/kernel/install`, {
-            method: "POST",
-            body: JSON.stringify({ packages: pkgs, restart: true }),
-          })
-        : await api(`/kernel/install`, {
-            method: "POST",
-            body: JSON.stringify({ packages: pkgs }),
-          });
+      const r = await api("/osd/compute/kernel/install", {
+        method: "POST",
+        body: JSON.stringify({
+          packages: pkgs,
+          ...(currentId.value ? { session_id: currentId.value, restart: true } : {}),
+        }),
+      });
       if (!r.ok) {
         const failDetail =
           (asList(r.failed)[0] as { error?: string } | undefined)?.error ||

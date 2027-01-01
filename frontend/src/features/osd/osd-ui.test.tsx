@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Shell } from "../../components/dashboard/Shell";
 import { Customize } from "../../components/customize/Customize";
 import { ConnectorSettings } from "./ConnectorSettings";
-import { DualSlotBar, FastReviewPill } from "./DualSlotBar";
+import { DualSlotBar, FastReviewPill, getOutgoingTurnOptions } from "./DualSlotBar";
 import { EvidenceMemoryManager } from "./EvidenceMemory";
 import { LineagePane } from "./LineagePane";
 import { closeCust, openCust } from "../customize/actions";
@@ -77,7 +77,7 @@ describe("OpenSciDesk workbench", () => {
     expect(root.querySelector(".lang-seg")).toBeNull();
   });
 
-  it("starts in Simple mode (4 core tabs) and reveals all 11 tabs plus subsections in Expert mode", async () => {
+  it("starts in Simple mode (4 core tabs) and reveals all 10 tabs plus subsections in Expert mode (Skills hidden per G11, OperonImport removed)", async () => {
     await act(() => {
       openCust();
       render(<Customize />, root);
@@ -92,18 +92,19 @@ describe("OpenSciDesk workbench", () => {
       "permissions",
     ]);
     await act(() => root.querySelector<HTMLButtonElement>('[data-cust-mode="expert"]')!.click());
+    const visibleTabs = CUST_TABS.filter((id) => id !== "skills");
     expect([...root.querySelectorAll<HTMLButtonElement>(".cust-tab")].map((node) => node.dataset.tab)).toHaveLength(
-      CUST_TABS.length,
+      visibleTabs.length,
     );
+    expect(root.querySelector('[data-tab="skills"]')).toBeNull();
     const sections: Record<string, string[]> = {
-      models: ["osd-model-slots", "osd-model-compare"],
+      models: ["osd-model-slots", "osd-v2-providers", "osd-model-compare"],
       review: ["osd-review-policy", "osd-review-prompt", "osd-style-test"],
       connectors: ["osd-connector-grid", "osd-mcp-registry"],
       compute: ["osd-ssh-runbook", "osd-nim-panel"],
-      skills: ["osd-domain-packs", "osd-skill-import"],
-      memory: ["osd-evidence-memory", "osd-operon-import"],
+      memory: ["osd-evidence-memory"],
     };
-    for (const id of CUST_TABS) {
+    for (const id of visibleTabs) {
       const tab = root.querySelector<HTMLButtonElement>(`[data-tab="${id}"]`)!;
       await act(() => tab.click());
       expect(tab.getAttribute("aria-selected"), id).toBe("true");
@@ -113,12 +114,14 @@ describe("OpenSciDesk workbench", () => {
         expect(root.querySelector(`#cust-content #${section}`), id).toBeTruthy();
       }
     }
+    await act(() => root.querySelector<HTMLButtonElement>('[data-tab="memory"]')!.click());
+    expect(root.querySelector("#osd-operon-import")).toBeNull();
   });
 });
 
 function mockRoutes(routes: Record<string, unknown | ((init?: RequestInit) => unknown)>) {
   const fetch = vi.fn(async (input: string, init?: RequestInit) => {
-    const route = input.replace(/^\/api\/v1(\/osd)?/, "").split("?")[0]!;
+    const route = input.replace(/^\/(?:api\/v1(?:\/osd)?|osd|v2)/, "").split("?")[0]!;
     const reply = routes[route];
     return Response.json(typeof reply === "function" ? reply(init) : reply ?? {});
   });
@@ -143,17 +146,33 @@ function submit(form: HTMLFormElement) {
 
 describe("OpenSciDesk review and documents", () => {
   it("shows local ChatGPT authorization and preserves an unavailable legacy binding", async () => {
-    const legacy = {
-      id: "legacy", provider: "chatgpt_plan", model: "saved-model",
-      available: false, availability_reason: "reauthorization_required",
-    };
     const requests = mockRoutes({
-      "/models/chatgpt-plan": { state: "login_required", available: false, models: [] },
-      "/models/profiles": { profiles: [legacy] },
-      "/models/slots": {
-        slots: { author_profile_id: legacy.id, reviewer_profile_id: "", review_mode: "off" },
-        author: legacy,
+      "/auth/chatgpt-plan": { state: "login_required", available: false, models: [] },
+      "/providers": {
+        providers: [
+          {
+            name: "chatgpt_plan",
+            kind: "chatgpt_plan",
+            base_url: "",
+            has_credential: false,
+            is_local: false,
+            models: ["saved-model"],
+          },
+        ],
+        presets: [],
+        default_provider: "chatgpt_plan",
+        default_model: "chatgpt_plan/saved-model",
+        reviewer_model: "",
+        chatgpt_plan: { state: "login_required", available: false, models: [] },
       },
+      "/settings": {
+        settings: {
+          "llm.default_model": "chatgpt_plan/saved-model",
+          "llm.reviewer_model": "",
+          "review.mode": "off",
+        },
+      },
+      "/credentials": { names: [] },
     });
     await act(() => {
       openCust("models");
@@ -164,13 +183,16 @@ describe("OpenSciDesk review and documents", () => {
     expect(panel.textContent).toContain("Continue with ChatGPT");
     expect(panel.textContent).toContain("已有模型绑定会保留");
     expect(panel.querySelector("a")).toBeNull();
-    expect(root.querySelector<HTMLOptionElement>('option[value="legacy"]')?.disabled).toBe(true);
+    expect(root.querySelector<HTMLOptionElement>('option[value="chatgpt_plan/saved-model"]')?.disabled).toBe(true);
     expect(requests.mock.calls.some(([url]) => url.includes("/codex-auth"))).toBe(false);
   });
 
   it("disables personal plan authorization controls in team mode", async () => {
     mockRoutes({
-      "/models/chatgpt-plan": { state: "team_disabled", available: false, models: [] },
+      "/auth/chatgpt-plan": { state: "team_disabled", available: false, models: [] },
+      "/providers": { providers: [], presets: [], default_provider: "", default_model: "", reviewer_model: "" },
+      "/settings": { settings: {} },
+      "/credentials": { names: [] },
     });
     await act(() => {
       openCust("models");
@@ -183,19 +205,33 @@ describe("OpenSciDesk review and documents", () => {
   });
 
   it("supports one-click ChatGPT sign-in, manual callback completion, and plan-only quota guidance", async () => {
-    let planState: "login_required" | "ready" = "login_required";
+    let planState: "login_required" | "connected" = "login_required";
     let pollCount = 0;
     const opened: string[] = [];
     vi.stubGlobal("open", vi.fn((url: string) => {
       opened.push(url);
       return null;
     }));
+    const planModels = [
+      {
+        slug: "gpt-6.2-sol",
+        display_name: "GPT-6.2 Sol",
+        supported_reasoning_levels: ["low", "medium", "high"],
+        service_tiers: ["standard", "fast"],
+      },
+      {
+        slug: "gpt-6-luna",
+        display_name: "GPT-6 Luna",
+        supported_reasoning_levels: ["low", "medium"],
+        service_tiers: ["standard"],
+      },
+    ];
     const requests = mockRoutes({
-      "/models/chatgpt-plan": () =>
-        planState === "ready"
-          ? { state: "ready", available: true, models: [{ slug: "gpt-6.2-sol", display_name: "GPT-6.2 Sol" }] }
+      "/auth/chatgpt-plan": () =>
+        planState === "connected"
+          ? { state: "connected", available: true, models: planModels }
           : { state: "login_required", available: false, models: [] },
-      "/models/chatgpt-plan/login/start": () => ({
+      "/auth/chatgpt-plan/login/start": () => ({
         ok: true,
         attempt_id: "att-1",
         mode: "loopback",
@@ -205,25 +241,44 @@ describe("OpenSciDesk review and documents", () => {
         redirect_uri: "http://127.0.0.1:41234/auth/callback",
         expires_in: 300,
       }),
-      "/models/chatgpt-plan/login/status": () => {
+      "/auth/chatgpt-plan/login/status": () => {
         pollCount += 1;
         return { active: true, attempt_id: "att-1", mode: "loopback", state: "pending" };
       },
-      "/models/chatgpt-plan/login/complete": () => {
-        planState = "ready";
-        return { state: "ready", available: true, models: [{ slug: "gpt-6.2-sol", display_name: "GPT-6.2 Sol" }] };
+      "/auth/chatgpt-plan/login/complete": () => {
+        planState = "connected";
+        return { state: "connected", available: true, models: planModels };
       },
-      "/models/profiles": () => ({
-        profiles: [
-          { id: "chatgpt_plan:gpt-6.2-sol", provider: "chatgpt_plan", model: "gpt-6.2-sol", available: planState === "ready" },
-          { id: "chatgpt_plan:gpt-6-luna", provider: "chatgpt_plan", model: "gpt-6-luna", is_fast_tier: true, available: planState === "ready" },
-        ],
+      "/providers": () => ({
+        providers:
+          planState === "connected"
+            ? [
+                {
+                  name: "chatgpt_plan",
+                  kind: "chatgpt_plan",
+                  base_url: "",
+                  has_credential: true,
+                  is_local: false,
+                  models: ["gpt-6.2-sol", "gpt-6-luna"],
+                },
+              ]
+            : [],
+        presets: [],
+        default_provider: "chatgpt_plan",
+        default_model: "",
+        reviewer_model: "",
+        chatgpt_plan: { state: planState, available: planState === "connected", models: planState === "connected" ? planModels : [] },
       }),
-      "/models/slots": () => ({
-        slots: { author_profile_id: "", reviewer_profile_id: "", review_mode: "auto_fix", reviewer_token_ratio_cap: 0.15, max_repair_rounds: 5 },
-        plan_only: planState === "ready",
-        effective_max_repair_rounds: planState === "ready" ? 2 : 5,
+      "/settings": () => ({
+        settings: {
+          "llm.default_model": "",
+          "llm.reviewer_model": "",
+          "review.mode": "auto_fix",
+          "review.reviewer_token_ratio_cap": 0.15,
+          "review.max_repair_rounds": 5,
+        },
       }),
+      "/credentials": { names: [] },
     });
     await act(() => {
       openCust("models");
@@ -246,27 +301,39 @@ describe("OpenSciDesk review and documents", () => {
       submit(form);
     });
     await vi.waitFor(() => expect(planPanel.textContent).toContain("已获得 ChatGPT 订阅授权"));
+    expect(planPanel.textContent).toContain("GPT-6.2 Sol");
+    expect(planPanel.textContent).toContain("low/medium/high");
     expect(pollCount).toBeGreaterThanOrEqual(0);
     expect(
-      requests.mock.calls.some(([url]) => url === "/api/v1/osd/models/chatgpt-plan/login/complete"),
+      requests.mock.calls.some(([url]) => url === "/v2/auth/chatgpt-plan/login/complete"),
     ).toBe(true);
     const slotsPanel = root.querySelector("#osd-model-slots")!;
     await vi.waitFor(() => expect(slotsPanel.textContent).toContain("上限为 2 轮"));
   });
 
   it("allows an explicit same-model reviewer with a truthful separate-call note", async () => {
-    const author = { id: "mp-author", model: "same-model", provider: "openai", model_fingerprint: "abc", available: true };
-    const reviewer = { ...author, id: "reviewer", is_fast_tier: true };
     mockRoutes({
-      "/models/profiles": { profiles: [author, reviewer] },
-      "/models/chatgpt-plan": { state: "login_required", available: false, models: [] },
-      "/models/slots": {
-        slots: {
-          author_profile_id: author.id, reviewer_profile_id: "",
-          review_mode: "auto_fix", reviewer_token_ratio_cap: 0.15, max_repair_rounds: 2,
-        },
-        author, reviewer: null,
+      "/providers": {
+        providers: [
+          { name: "openai", kind: "openai_chat", base_url: "https://api.openai.com/v1", has_credential: true, is_local: false, models: ["same-model"] },
+          { name: "openai-fast", kind: "openai_chat", base_url: "https://api.openai.com/v1", has_credential: true, is_local: false, models: ["same-model"] },
+        ],
+        presets: [],
+        default_provider: "openai",
+        default_model: "openai/same-model",
+        reviewer_model: "",
       },
+      "/auth/chatgpt-plan": { state: "login_required", available: false, models: [] },
+      "/settings": {
+        settings: {
+          "llm.default_model": "openai/same-model",
+          "llm.reviewer_model": "",
+          "review.mode": "auto_fix",
+          "review.reviewer_token_ratio_cap": 0.15,
+          "review.max_repair_rounds": 2,
+        },
+      },
+      "/credentials": { names: [] },
     });
     await act(() => {
       openCust("models");
@@ -275,10 +342,10 @@ describe("OpenSciDesk review and documents", () => {
     const panel = root.querySelector("#osd-model-slots")!;
     expect(panel.textContent).not.toContain("SAME_MODEL_REVIEW_FORBIDDEN");
     const select = panel.querySelectorAll("select")[1]!;
-    await vi.waitFor(() => expect([...select.options].map((option) => option.value)).toContain(reviewer.id));
+    await vi.waitFor(() => expect([...select.options].map((option) => option.value)).toContain("openai/same-model"));
     expect(select.value).toBe("");
     await act(() => {
-      select.value = reviewer.id;
+      select.value = "openai/same-model";
       select.dispatchEvent(new Event("change", { bubbles: true }));
     });
     expect(panel.querySelector("[role=note]")?.textContent).toContain("建议换用不同模型以减少盲区");
@@ -287,20 +354,30 @@ describe("OpenSciDesk review and documents", () => {
   });
 
   it("keeps the L2 reviewer automatic by default and reports the effective model", async () => {
-    const author = { id: "mp-author", model: "gpt-6.2-sol", provider: "openai", available: true };
-    const fast = { id: "mp-fast", model: "glm-5.3-flash", provider: "glm", is_fast_tier: true, available: true };
     const requests = mockRoutes({
-      "/models/profiles": { profiles: [author, fast] },
-      "/models/chatgpt-plan": { state: "login_required", available: false, models: [] },
-      "/models/slots": {
-        slots: {
-          author_profile_id: author.id, reviewer_profile_id: "",
-          review_mode: "auto_fix", reviewer_token_ratio_cap: 0.15, max_repair_rounds: 2,
-        },
-        author, reviewer: null,
-        effective_reviewer_profile_id: fast.id,
-        reviewer_selection: "auto",
+      "/providers": {
+        providers: [
+          { name: "openai", kind: "openai_chat", base_url: "", has_credential: true, is_local: false, models: ["gpt-6.2-sol"] },
+          { name: "glm", kind: "openai_chat", base_url: "", has_credential: true, is_local: false, models: ["glm-5.3-flash"] },
+        ],
+        presets: [],
+        default_provider: "openai",
+        default_model: "openai/gpt-6.2-sol",
+        reviewer_model: "",
       },
+      "/auth/chatgpt-plan": { state: "login_required", available: false, models: [] },
+      "/settings": (init?: RequestInit) => ({
+        settings: init?.method === "PATCH"
+          ? JSON.parse(String(init.body || "{}"))
+          : {
+              "llm.default_model": "openai/gpt-6.2-sol",
+              "llm.reviewer_model": "",
+              "review.mode": "auto_fix",
+              "review.reviewer_token_ratio_cap": 0.15,
+              "review.max_repair_rounds": 2,
+            },
+      }),
+      "/credentials": { names: [] },
     });
     await act(() => {
       openCust("models");
@@ -324,24 +401,36 @@ describe("OpenSciDesk review and documents", () => {
     await act(() => save.click());
     await vi.waitFor(() =>
       expect(requests.mock.calls.some(([url, init]) =>
-        url === "/api/v1/osd/models/slots" && init?.method === "PUT" &&
-        JSON.parse(String(init.body)).reviewer_profile_id === "",
+        url === "/v2/settings" && init?.method === "PATCH" &&
+        JSON.parse(String(init.body))["llm.reviewer_model"] === "",
       )).toBe(true),
     );
   });
 
   it("preserves an explicit reviewer and lets the user return to automatic", async () => {
-    const author = { id: "mp-author", model: "gpt-6.2-sol", provider: "openai", available: true };
-    const other = { id: "mp-other", model: "glm-5.3", provider: "glm", available: true };
     const requests = mockRoutes({
-      "/models/profiles": { profiles: [author, other] },
-      "/models/slots": {
-        slots: {
-          author_profile_id: author.id, reviewer_profile_id: other.id,
-          review_mode: "auto_fix", reviewer_token_ratio_cap: 0.15, max_repair_rounds: 2,
-        },
-        author, reviewer: other,
+      "/providers": {
+        providers: [
+          { name: "openai", kind: "openai_chat", base_url: "", has_credential: true, is_local: false, models: ["gpt-6.2-sol"] },
+          { name: "glm", kind: "openai_chat", base_url: "", has_credential: true, is_local: false, models: ["glm-5.3"] },
+        ],
+        presets: [],
+        default_provider: "openai",
+        default_model: "openai/gpt-6.2-sol",
+        reviewer_model: "glm/glm-5.3",
       },
+      "/settings": (init?: RequestInit) => ({
+        settings: init?.method === "PATCH"
+          ? JSON.parse(String(init.body || "{}"))
+          : {
+              "llm.default_model": "openai/gpt-6.2-sol",
+              "llm.reviewer_model": "glm/glm-5.3",
+              "review.mode": "auto_fix",
+              "review.reviewer_token_ratio_cap": 0.15,
+              "review.max_repair_rounds": 2,
+            },
+      }),
+      "/credentials": { names: [] },
     });
     await act(() => {
       openCust("models");
@@ -349,8 +438,8 @@ describe("OpenSciDesk review and documents", () => {
     });
     const panel = root.querySelector("#osd-model-slots")!;
     const reviewerSelect = panel.querySelectorAll("select")[1]!;
-    await vi.waitFor(() => expect(reviewerSelect.value).toBe(other.id));
-    expect(panel.textContent).toContain("当前审阅模型：glm-5.3（已绑定）");
+    await vi.waitFor(() => expect(reviewerSelect.value).toBe("glm/glm-5.3"));
+    expect(panel.textContent).toContain("当前审阅模型：glm-5.3（显式指定）");
     await act(() => {
       reviewerSelect.value = "";
       reviewerSelect.dispatchEvent(new Event("change", { bubbles: true }));
@@ -360,23 +449,34 @@ describe("OpenSciDesk review and documents", () => {
     await act(() => save.click());
     await vi.waitFor(() =>
       expect(requests.mock.calls.some(([url, init]) =>
-        url === "/api/v1/osd/models/slots" && init?.method === "PUT" &&
-        JSON.parse(String(init.body)).reviewer_profile_id === "",
+        url === "/v2/settings" && init?.method === "PATCH" &&
+        JSON.parse(String(init.body))["llm.reviewer_model"] === "",
       )).toBe(true),
     );
   });
 
   it("offers a configured local profile and retains a missing bound reviewer", async () => {
-    const author = { id: "ollama_local:gemma4:31b", model: "gemma4:31b", provider: "ollama_local", available: true };
+    const authorId = "ollama_local/gemma4:31b";
     mockRoutes({
-      "/models/profiles": { profiles: [author] },
-      "/models/slots": {
-        slots: {
-          author_profile_id: author.id, reviewer_profile_id: "missing-reviewer",
-          review_mode: "auto_fix", reviewer_token_ratio_cap: 0.15, max_repair_rounds: 2,
-        },
-        author, reviewer: null,
+      "/providers": {
+        providers: [
+          { name: "ollama_local", kind: "openai_chat", base_url: "http://127.0.0.1:11434/v1", has_credential: false, is_local: true, models: ["gemma4:31b"] },
+        ],
+        presets: [],
+        default_provider: "ollama_local",
+        default_model: authorId,
+        reviewer_model: "",
       },
+      "/settings": {
+        settings: {
+          "llm.default_model": authorId,
+          "llm.reviewer_model": "missing-reviewer",
+          "review.mode": "auto_fix",
+          "review.reviewer_token_ratio_cap": 0.15,
+          "review.max_repair_rounds": 2,
+        },
+      },
+      "/credentials": { names: [] },
     });
     await act(() => {
       openCust("models");
@@ -385,11 +485,11 @@ describe("OpenSciDesk review and documents", () => {
     const panel = root.querySelector("#osd-model-slots")!;
     await vi.waitFor(() => {
       const selects = panel.querySelectorAll("select");
-      expect(selects).toHaveLength(2);
+      expect(selects.length).toBeGreaterThanOrEqual(4);
       const authorSelect = selects[0]!;
       const reviewerSelect = selects[1]!;
-      expect([...authorSelect.options].map((option) => option.value)).toEqual(["", author.id]);
-      expect([...reviewerSelect.options].map((option) => option.value)).toEqual(["", author.id, "missing-reviewer"]);
+      expect([...authorSelect.options].map((option) => option.value)).toEqual(["", authorId]);
+      expect([...reviewerSelect.options].map((option) => option.value)).toEqual(["", authorId, "missing-reviewer"]);
       expect(reviewerSelect.value).toBe("missing-reviewer");
       expect(button("保存绑定", panel).disabled).toBe(true);
     });
@@ -465,12 +565,12 @@ describe("OpenSciDesk review and documents", () => {
     const edit = viewer.querySelector<HTMLFormElement>(".osd-docx-editor form")!;
     await act(() => fill(edit.querySelector("textarea")!, "The sample count was 25 [1]."));
     await act(() => submit(edit));
-    const mutation = requests.mock.calls.find(([path]) => path === "/api/v1/osd/docs/docx/edit")?.[1];
+    const mutation = requests.mock.calls.find(([path]) => path === "/osd/docs/docx/edit")?.[1];
     expect(mutation).toMatchObject({ method: "POST", credentials: "same-origin" });
     expect(JSON.parse(String(mutation?.body))).toMatchObject({
       path: "paper.docx", in_place: true, edits: { 2: "The sample count was 25 [1]." },
     });
-    await vi.waitFor(() => expect(requests.mock.calls.filter(([path]) => path === "/api/v1/osd/docs/docx/preview-html").length).toBeGreaterThanOrEqual(2));
+    await vi.waitFor(() => expect(requests.mock.calls.filter(([path]) => path === "/osd/docs/docx/preview-html").length).toBeGreaterThanOrEqual(2));
   });
 
   it("keeps LaTeX edits in the current session across Inspector modes", async () => {
@@ -557,46 +657,56 @@ describe("OpenSciDesk review and documents", () => {
 
 
 describe("OpenSciDesk quick slot bar", () => {
-  const slotPayload = (reviewer_profile_id: string, extra: Record<string, unknown> = {}) => ({
-    "/models/slots": {
-      slots: {
-        author_profile_id: "a", reviewer_profile_id,
-        review_mode: "auto_fix", reviewer_token_ratio_cap: 0.15, max_repair_rounds: 2,
+  const slotPayload = (
+    reviewerModel: string,
+    opts: { reviewMode?: string; secondProvider?: boolean } = {},
+  ) => ({
+    "/providers": {
+      providers: [
+        { name: "openai", kind: "openai_chat", base_url: "", has_credential: true, is_local: false, models: ["a"] },
+        ...(opts.secondProvider
+          ? [{ name: "glm", kind: "openai_chat", base_url: "", has_credential: true, is_local: false, models: ["glm-5.3"] }]
+          : []),
+      ],
+      presets: [],
+      default_provider: "openai",
+      default_model: "openai/a",
+      reviewer_model: reviewerModel,
+    },
+    "/settings": {
+      settings: {
+        "llm.default_model": "openai/a",
+        "llm.reviewer_model": reviewerModel,
+        "review.mode": opts.reviewMode ?? "auto_fix",
+        "review.reviewer_token_ratio_cap": 0.15,
+        "review.max_repair_rounds": 2,
       },
-      ...extra,
     },
   });
 
   it("reflects automatic, explicit, missing, and off reviewer states on the review pill", async () => {
-    mockRoutes(slotPayload("", { effective_reviewer_profile_id: "fast", reviewer_selection: "auto" }));
+    mockRoutes(slotPayload("", { secondProvider: true }));
     await act(() => render(<FastReviewPill />, root));
     await vi.waitFor(() => expect(root.textContent).toBe("审阅：开"));
     await act(() => render(null, root));
 
-    mockRoutes(slotPayload("b", { reviewer: { id: "b", model: "glm-5.3", provider: "glm" } }));
+    mockRoutes(slotPayload("glm/glm-5.3", { secondProvider: true }));
     await act(() => render(<FastReviewPill />, root));
     await vi.waitFor(() => expect(root.textContent).toBe("审阅：开"));
     await act(() => render(null, root));
 
-    mockRoutes(slotPayload("", { reviewer: null, effective_reviewer_profile_id: "", reviewer_selection: "none" }));
+    mockRoutes(slotPayload("", { secondProvider: false }));
     await act(() => render(<FastReviewPill />, root));
     await vi.waitFor(() => expect(root.textContent).toBe("审阅：仅基础核查"));
     await act(() => render(null, root));
 
-    mockRoutes({
-      "/models/slots": {
-        slots: {
-          author_profile_id: "a", reviewer_profile_id: "",
-          review_mode: "off", reviewer_token_ratio_cap: 0.15, max_repair_rounds: 2,
-        },
-      },
-    });
+    mockRoutes(slotPayload("", { reviewMode: "off" }));
     await act(() => render(<FastReviewPill />, root));
     await vi.waitFor(() => expect(root.textContent).toBe("审阅：关"));
   });
 
   it("hides the dual-slot bar in Simple mode unless a second model slot is configured", async () => {
-    const unconfigured = mockRoutes(slotPayload("", { reviewer: null, effective_reviewer_profile_id: "", reviewer_selection: "none" }));
+    const unconfigured = mockRoutes(slotPayload("", { secondProvider: false }));
     await act(() => render(<DualSlotBar />, root));
     await vi.waitFor(() => expect(unconfigured).toHaveBeenCalled());
     await vi.waitFor(() => expect(root.querySelector(".osd-dual-slot")).toBeNull());
@@ -608,7 +718,7 @@ describe("OpenSciDesk quick slot bar", () => {
 
     await act(() => render(null, root));
     await act(() => setCustomizeExpertMode(false));
-    const configured = mockRoutes(slotPayload("b", { reviewer: { id: "b", model: "glm-5.3", provider: "glm" } }));
+    const configured = mockRoutes(slotPayload("glm/glm-5.3", { secondProvider: true }));
     await act(() => render(<DualSlotBar />, root));
     await vi.waitFor(() => expect(configured).toHaveBeenCalled());
     await vi.waitFor(() => expect(root.querySelector(".osd-dual-slot")).not.toBeNull());
@@ -625,7 +735,7 @@ describe("connector settings", () => {
     await act(() => render(<ConnectorSettings />, root));
     await vi.waitFor(() => expect(root.querySelector('[aria-label="PubMed 开关"]')).toBeTruthy());
     await act(() => root.querySelector<HTMLButtonElement>('[aria-label="PubMed 开关"]')!.click());
-    await vi.waitFor(() => expect(requests).toHaveBeenCalledWith("/api/v1/osd/connectors/preferences", expect.objectContaining({ method: "PUT", body: JSON.stringify({ id: "pubmed", enabled: false }) })));
+    await vi.waitFor(() => expect(requests).toHaveBeenCalledWith("/osd/connectors/preferences", expect.objectContaining({ method: "PUT", body: JSON.stringify({ id: "pubmed", enabled: false }) })));
   });
 
   it("preserves masked search pool keys when left blank and replaces them when entered", async () => {
@@ -636,12 +746,12 @@ describe("connector settings", () => {
     await vi.waitFor(() => expect(root.textContent).toContain("已配置 1 个密钥"));
     expect(button("保存搜索引擎").disabled).toBe(false);
     await act(() => button("保存搜索引擎").click());
-    await vi.waitFor(() => expect(requests).toHaveBeenCalledWith("/api/v1/osd/connectors/web-pool", expect.objectContaining({ method: "PUT", body: JSON.stringify({ web_pool: { providers: [{ name: "tavily", enabled: true, keys: [], preserve_keys: true, priority: 7 }], keyless_fallback: true } }) })));
-    await vi.waitFor(() => expect(requests.mock.calls.filter(([url]) => url === "/api/v1/osd/connectors/web-pool")).toHaveLength(3));
+    await vi.waitFor(() => expect(requests).toHaveBeenCalledWith("/osd/connectors/web-pool", expect.objectContaining({ method: "PUT", body: JSON.stringify({ web_pool: { providers: [{ name: "tavily", enabled: true, keys: [], preserve_keys: true, priority: 7 }], keyless_fallback: true } }) })));
+    await vi.waitFor(() => expect(requests.mock.calls.filter(([url]) => url === "/osd/connectors/web-pool")).toHaveLength(3));
     await vi.waitFor(() => expect(button("保存搜索引擎").disabled).toBe(false));
     await act(() => fill(root.querySelector<HTMLTextAreaElement>('[aria-label="tavily API 密钥"]')!, "first,second"));
     await act(() => button("保存搜索引擎").click());
-    await vi.waitFor(() => expect(requests).toHaveBeenCalledWith("/api/v1/osd/connectors/web-pool", expect.objectContaining({ method: "PUT", body: JSON.stringify({ web_pool: { providers: [{ name: "tavily", enabled: true, keys: ["first", "second"], priority: 7 }], keyless_fallback: true } }) })));
+    await vi.waitFor(() => expect(requests).toHaveBeenCalledWith("/osd/connectors/web-pool", expect.objectContaining({ method: "PUT", body: JSON.stringify({ web_pool: { providers: [{ name: "tavily", enabled: true, keys: ["first", "second"], priority: 7 }], keyless_fallback: true } }) })));
   });
 
   it("updates and removes an installed MCP server", async () => {
@@ -653,10 +763,10 @@ describe("connector settings", () => {
     await act(() => render(<ConnectorSettings />, root));
     await vi.waitFor(() => expect(root.querySelector('[aria-label="Example 开关"]')).toBeTruthy());
     await act(() => root.querySelector<HTMLButtonElement>('[aria-label="Example 开关"]')!.click());
-    await vi.waitFor(() => expect(requests).toHaveBeenCalledWith("/api/v1/osd/mcp/servers/example", expect.objectContaining({ method: "PATCH", body: JSON.stringify({ enabled: false }) })));
+    await vi.waitFor(() => expect(requests).toHaveBeenCalledWith("/osd/mcp/servers/example", expect.objectContaining({ method: "PATCH", body: JSON.stringify({ enabled: false }) })));
     await vi.waitFor(() => expect(button("删除").disabled).toBe(false));
     await act(() => button("删除").click());
-    await vi.waitFor(() => expect(requests).toHaveBeenCalledWith("/api/v1/osd/mcp/servers/example", expect.objectContaining({ method: "DELETE" })));
+    await vi.waitFor(() => expect(requests).toHaveBeenCalledWith("/osd/mcp/servers/example", expect.objectContaining({ method: "DELETE" })));
   });
 
   it("hides 62-connector grid and MCP in Simple mode while keeping WebPool accessible", async () => {
@@ -711,13 +821,13 @@ describe("connector settings", () => {
     await vi.waitFor(() => expect(root.querySelector("#osd-tooluniverse-card")).toBeTruthy());
     expect(root.textContent).toContain("待一键安装（约 586 MB）");
     await act(() => button("一键安装并启用").click());
-    await vi.waitFor(() => expect(requests).toHaveBeenCalledWith("/api/v1/osd/mcp/presets/tooluniverse/install", expect.objectContaining({ method: "POST" })));
+    await vi.waitFor(() => expect(requests).toHaveBeenCalledWith("/osd/mcp/presets/tooluniverse/install", expect.objectContaining({ method: "POST" })));
     await vi.waitFor(() => expect(root.querySelector('[aria-label="ToolUniverse 开关"]')).toBeTruthy());
     expect(root.textContent).toContain("已就绪 · Compact Mode");
     await act(() => button("测试连接").click());
     await vi.waitFor(() => expect(root.textContent).toContain("find_tools、execute_tool"));
     await act(() => root.querySelector<HTMLButtonElement>('[aria-label="ToolUniverse 开关"]')!.click());
-    await vi.waitFor(() => expect(requests).toHaveBeenCalledWith("/api/v1/osd/mcp/servers/tooluniverse", expect.objectContaining({ method: "PATCH", body: JSON.stringify({ enabled: false }) })));
+    await vi.waitFor(() => expect(requests).toHaveBeenCalledWith("/osd/mcp/servers/tooluniverse", expect.objectContaining({ method: "PATCH", body: JSON.stringify({ enabled: false }) })));
   });
 
   it("loads and saves critical review prompt settings and project redlines", async () => {
@@ -753,7 +863,7 @@ describe("connector settings", () => {
     await act(() => fill(areas[0]!, "Check pseudobulk"));
     await act(() => button("保存审阅提示词").click());
     await vi.waitFor(() => expect(requests).toHaveBeenCalledWith(
-      "/api/v1/osd/review/prompt",
+      "/osd/review/prompt",
       expect.objectContaining({ method: "PUT" }),
     ));
   });
@@ -807,32 +917,41 @@ describe("connector settings", () => {
     await vi.waitFor(() => expect(button("保存写作偏好").disabled).toBe(false));
     await act(() => button("保存写作偏好").click());
     await vi.waitFor(() => expect(requests).toHaveBeenCalledWith(
-      "/api/v1/osd/review/writing-profile",
+      "/osd/review/writing-profile",
       expect.objectContaining({ method: "PUT" }),
     ));
 
+    // Skills tab is hidden per G11 and redirects back to General.
     await act(() => {
       openCust("skills");
       render(<Customize />, root);
     });
-    await vi.waitFor(() => expect(root.querySelector("#osd-github-skills")).toBeTruthy());
-    const repoInput = root.querySelector<HTMLInputElement>('#osd-github-skills input[placeholder="owner/repo"]')!;
-    await act(() => fill(repoInput, "example/skills"));
-    await act(() => button("预览技能").click());
-    await vi.waitFor(() => expect(root.textContent).toContain("mit-skill"));
-    expect(root.textContent).toContain("已拦截");
-    await act(() => button("导入所选").click());
-    await vi.waitFor(() => expect(requests).toHaveBeenCalledWith(
-      "/api/v1/osd/skills/github/install",
-      expect.objectContaining({ method: "POST" }),
-    ));
+    expect(root.querySelector("#osd-github-skills")).toBeNull();
   });
 
   it("loads and switches active session specialist from SpecialistPill", async () => {
     currentId.value = "sess-spec-1";
     let active: { name: string; source: string } | null = null;
     const requests = mockRoutes({
-      "/models/slots": { slots: { author_profile_id: "a", reviewer_profile_id: "b", review_mode: "auto_fix", reviewer_token_ratio_cap: 0.15, max_repair_rounds: 2 } },
+      "/providers": {
+        providers: [
+          { name: "openai", kind: "openai_chat", base_url: "", has_credential: true, is_local: false, models: ["a"] },
+          { name: "glm", kind: "openai_chat", base_url: "", has_credential: true, is_local: false, models: ["b"] },
+        ],
+        presets: [],
+        default_provider: "openai",
+        default_model: "openai/a",
+        reviewer_model: "glm/b",
+      },
+      "/settings": {
+        settings: {
+          "llm.default_model": "openai/a",
+          "llm.reviewer_model": "glm/b",
+          "review.mode": "auto_fix",
+          "review.reviewer_token_ratio_cap": 0.15,
+          "review.max_repair_rounds": 2,
+        },
+      },
       "/specialists/session": (init?: RequestInit) => {
         if (init?.method === "PUT") {
           const body = JSON.parse(String(init.body || "{}"));
@@ -850,8 +969,11 @@ describe("connector settings", () => {
       },
     });
     await act(() => render(<Shell />, root));
-    const select = root.querySelector<HTMLSelectElement>(".osd-specialist-select")!;
-    expect(select).toBeTruthy();
+    const select = await vi.waitFor(() => {
+      const found = root.querySelector<HTMLSelectElement>(".osd-specialist-select");
+      expect(found).toBeTruthy();
+      return found!;
+    });
     await vi.waitFor(() => expect([...select.options].map((o) => o.value)).toContain("DOCKING_QA"));
     await act(() => {
       select.value = "DOCKING_QA";
@@ -859,7 +981,7 @@ describe("connector settings", () => {
     });
     await vi.waitFor(() =>
       expect(requests).toHaveBeenCalledWith(
-        "/api/v1/osd/specialists/session",
+        "/osd/specialists/session",
         expect.objectContaining({ method: "PUT" }),
       ),
     );
@@ -873,28 +995,38 @@ describe("connector settings", () => {
     window.addEventListener("osd:reveal-locator", onReveal);
     try {
       const requests = mockRoutes({
-        "/models/slots": (init?: RequestInit) => {
-          if (init?.method === "PUT") {
+        "/providers": {
+          providers: [
+            { name: "openai", kind: "openai_chat", base_url: "", has_credential: true, is_local: false, models: ["a"] },
+            { name: "glm", kind: "openai_chat", base_url: "", has_credential: true, is_local: false, models: ["b"] },
+          ],
+          presets: [],
+          default_provider: "openai",
+          default_model: "openai/a",
+          reviewer_model: "glm/b",
+        },
+        "/settings": (init?: RequestInit) => {
+          if (init?.method === "PATCH") {
             const body = JSON.parse(String(init.body || "{}"));
             return {
-              slots: {
-                author_profile_id: "a",
-                reviewer_profile_id: "b",
-                review_mode: "auto_fix",
-                reviewer_token_ratio_cap: 0.15,
-                max_repair_rounds: 2,
-                short_turn_min_tokens: body.short_turn_min_tokens ?? 0,
+              settings: {
+                "llm.default_model": "openai/a",
+                "llm.reviewer_model": "glm/b",
+                "review.mode": "auto_fix",
+                "review.reviewer_token_ratio_cap": 0.15,
+                "review.max_repair_rounds": 2,
+                "review.short_turn_min_tokens": body["review.short_turn_min_tokens"] ?? 0,
               },
             };
           }
           return {
-            slots: {
-              author_profile_id: "a",
-              reviewer_profile_id: "b",
-              review_mode: "auto_fix",
-              reviewer_token_ratio_cap: 0.15,
-              max_repair_rounds: 2,
-              short_turn_min_tokens: 0,
+            settings: {
+              "llm.default_model": "openai/a",
+              "llm.reviewer_model": "glm/b",
+              "review.mode": "auto_fix",
+              "review.reviewer_token_ratio_cap": 0.15,
+              "review.max_repair_rounds": 2,
+              "review.short_turn_min_tokens": 0,
             },
           };
         },
@@ -950,10 +1082,10 @@ describe("connector settings", () => {
       await act(() => button("保存审阅策略").click());
       await vi.waitFor(() =>
         expect(requests).toHaveBeenCalledWith(
-          "/api/v1/osd/models/slots",
+          "/v2/settings",
           expect.objectContaining({
-            method: "PUT",
-            body: expect.stringContaining('"short_turn_min_tokens":384'),
+            method: "PATCH",
+            body: expect.stringContaining('"review.short_turn_min_tokens":384'),
           }),
         ),
       );
@@ -1098,7 +1230,7 @@ describe("connector settings", () => {
       await act(() => submit(lineagePane.querySelector("form")!));
       await vi.waitFor(() =>
         expect(requests).toHaveBeenCalledWith(
-          "/api/v1/osd/review/freeze-plan",
+          "/osd/review/freeze-plan",
           expect.objectContaining({ method: "POST", body: JSON.stringify({ session_id: "sess-host-1", plan: { population: "OA cohort (n=38)" } }) }),
         ),
       );
@@ -1142,16 +1274,24 @@ describe("connector settings", () => {
     try {
       currentId.value = "sess-en-1";
       mockRoutes({
-        "/models/slots": {
-          slots: {
-            author_profile_id: "a",
-            reviewer_profile_id: "b",
-            review_mode: "auto_fix",
-            reviewer_token_ratio_cap: 0.15,
-            max_repair_rounds: 2,
+        "/providers": {
+          providers: [
+            { name: "openai", kind: "openai_chat", base_url: "", has_credential: true, is_local: false, models: ["a"] },
+            { name: "glm", kind: "openai_chat", base_url: "", has_credential: true, is_local: false, models: ["b"] },
+          ],
+          presets: [],
+          default_provider: "openai",
+          default_model: "openai/a",
+          reviewer_model: "glm/b",
+        },
+        "/settings": {
+          settings: {
+            "llm.default_model": "openai/a",
+            "llm.reviewer_model": "glm/b",
+            "review.mode": "auto_fix",
+            "review.reviewer_token_ratio_cap": 0.15,
+            "review.max_repair_rounds": 2,
           },
-          effective_reviewer_profile_id: "b",
-          reviewer_selection: "explicit",
         },
         "/specialists/session": { ok: true, session_id: "sess-en-1", active: null, available: [] },
         "/review/plans": { plans: [], verified: true },
@@ -1246,7 +1386,7 @@ describe("connector settings", () => {
         const method = init?.method ?? "GET";
         const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
         requests.push({ url: input, method, body });
-        if (input === "/api/v1/osd/compute/ssh-key") {
+        if (input === "/osd/compute/ssh-key") {
           if (method === "POST") hasKey = true;
           return Response.json(
             hasKey
@@ -1259,10 +1399,10 @@ describe("connector settings", () => {
               : { has_key: false },
           );
         }
-        if (input === "/api/v1/osd/compute/ssh-hosts" && method === "GET") {
+        if (input === "/osd/compute/ssh-hosts" && method === "GET") {
           return Response.json({ hosts, runbooks: [] });
         }
-        if (input === "/api/v1/osd/compute/ssh-hosts" && method === "POST") {
+        if (input === "/osd/compute/ssh-hosts" && method === "POST") {
           hosts = [
             {
               alias: body?.alias,
@@ -1290,23 +1430,23 @@ describe("connector settings", () => {
             hosts,
           });
         }
-        if (input === "/api/v1/osd/compute/ssh-hosts/test" && method === "POST") {
+        if (input === "/osd/compute/ssh-hosts/test" && method === "POST") {
           return Response.json({ ok: true, alias: body?.alias, cpus: 32, mem_mb: 65536, gpu_count: 0 });
         }
-        if (input.startsWith("/api/v1/osd/compute/ssh-hosts") && method === "DELETE") {
+        if (input.startsWith("/osd/compute/ssh-hosts") && method === "DELETE") {
           hosts = [];
           return Response.json({ ok: true, hosts });
         }
-        if (input === "/api/v1/kernel/install" && method === "POST") {
+        if (input === "/osd/compute/kernel/install" && method === "POST") {
           return Response.json({ ok: true, installed: body?.packages ?? [] });
         }
-        if (input === "/api/v1/compute/local/hostinfo") {
+        if (input === "/osd/compute/local/hostinfo") {
           return Response.json({ python: "3.13.18", cpu_count: 8, ram_gb: 16 });
         }
-        if (input === "/api/v1/compute/gpu") {
+        if (input === "/osd/compute/gpu") {
           return Response.json({ available: false });
         }
-        if (input.includes("/environments")) {
+        if (input.includes("/environments") || input.includes("/osd/doctor")) {
           return Response.json({ environments: [] });
         }
         return Response.json({ ok: true });
@@ -1344,7 +1484,7 @@ describe("connector settings", () => {
     expect(sshPanel.textContent).toContain("64 GB 内存");
 
     await act(() => button("测试连接", sshPanel).click());
-    expect(requests.some((r) => r.url === "/api/v1/osd/compute/ssh-hosts/test" && r.body?.alias === "lab-srv")).toBe(true);
+    expect(requests.some((r) => r.url === "/osd/compute/ssh-hosts/test" && r.body?.alias === "lab-srv")).toBe(true);
 
     // Wait for test probe state to settle, then edit existing managed server connection
     await vi.waitFor(() => expect(button("编辑连接", sshPanel).disabled).toBe(false));
@@ -1357,7 +1497,7 @@ describe("connector settings", () => {
     await vi.waitFor(() =>
       expect(
         requests.some(
-          (r) => r.url === "/api/v1/osd/compute/ssh-hosts" && r.body?.alias === "lab-srv" && r.body?.hostname === "203.0.113.11",
+          (r) => r.url === "/osd/compute/ssh-hosts" && r.body?.alias === "lab-srv" && r.body?.hostname === "203.0.113.11",
         ),
       ).toBe(true),
     );
@@ -1372,7 +1512,7 @@ describe("connector settings", () => {
       expect(
         requests.some(
           (r) =>
-            r.url === "/api/v1/kernel/install" &&
+            r.url === "/osd/compute/kernel/install" &&
             Array.isArray(r.body?.packages) &&
             r.body.packages.some((item: unknown) => typeof item === "string" && item.startsWith("scanpy")),
         ),
@@ -1393,7 +1533,7 @@ describe("connector settings", () => {
       vi.fn(async (input: string, init?: RequestInit) => {
         const method = init?.method ?? "GET";
         requests.push({ url: input, method });
-        if (input.startsWith("/api/v1/osd/compute/ssh-key")) {
+        if (input.startsWith("/osd/compute/ssh-key")) {
           if (input.includes("identity_file=")) {
             return Response.json({
               has_key: false,
@@ -1403,10 +1543,10 @@ describe("connector settings", () => {
           }
           return Response.json({ has_key: false });
         }
-        if (input === "/api/v1/osd/compute/ssh-hosts") {
+        if (input === "/osd/compute/ssh-hosts") {
           return Response.json({ hosts: [], runbooks: [] });
         }
-        if (input === "/api/v1/frames/sess-pkg-1/kernel/install" && method === "POST") {
+        if (input === "/osd/compute/kernel/install" && method === "POST") {
           return Response.json({
             ok: true,
             installed: ["rdkit", "biopython"],
@@ -1414,13 +1554,13 @@ describe("connector settings", () => {
             restart_error: "sandbox restart failed",
           });
         }
-        if (input === "/api/v1/compute/local/hostinfo") {
+        if (input === "/osd/compute/local/hostinfo") {
           return Response.json({ python: "3.13.18", cpu_count: 8, ram_gb: 16 });
         }
-        if (input === "/api/v1/compute/gpu") {
+        if (input === "/osd/compute/gpu") {
           return Response.json({ available: false });
         }
-        if (input.includes("/environments")) {
+        if (input.includes("/environments") || input.includes("/osd/doctor")) {
           return Response.json({
             environments: [
               {
@@ -1465,5 +1605,153 @@ describe("connector settings", () => {
       expect(requests.some((r) => r.url.includes("/compute/ssh-key?identity_file="))).toBe(true),
     );
     await vi.waitFor(() => expect(sshPanel.textContent).toContain("没有找到对应的 .pub 公钥文件"));
+  });
+
+  it("supports v2 provider live probe, write-only credential storage/deletion with immediate input clearing, and Effort/Thinking/Speed controls", async () => {
+    const storedCreds = new Set<string>(["existing_key"]);
+    const savedSettings: Record<string, unknown> = {
+      "llm.default_model": "openai/gpt-5",
+      "llm.reviewer_model": "",
+      "llm.effort": "medium",
+      "llm.thinking": false,
+      "llm.speed": "standard",
+      "review.mode": "auto_fix",
+    };
+    const requests = mockRoutes({
+      "/auth/chatgpt-plan": { state: "login_required", available: false, models: [] },
+      "/providers": {
+        providers: [
+          {
+            name: "openai",
+            kind: "openai_chat",
+            base_url: "https://api.openai.com/v1",
+            has_credential: true,
+            credential_name: "existing_key",
+            is_local: false,
+            models: ["gpt-5"],
+          },
+        ],
+        presets: [
+          {
+            id: "deepseek",
+            label: "DeepSeek",
+            kind: "openai_chat",
+            base_url: "https://api.deepseek.com/v1",
+            default_credential_name: "deepseek_api_key",
+            default_model: "deepseek-chat",
+            reviewer_model: "deepseek-chat",
+          },
+        ],
+        default_provider: "openai",
+        default_model: "openai/gpt-5",
+        reviewer_model: "",
+        effort_levels: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+        speed_tiers: ["standard", "fast", "priority", "flex"],
+      },
+      "/credentials": () => ({ names: [...storedCreds] }),
+      "/credentials/deepseek_api_key": (init?: RequestInit) => {
+        if (init?.method === "PUT") {
+          storedCreds.add("deepseek_api_key");
+          return { name: "deepseek_api_key", stored: true };
+        }
+        if (init?.method === "DELETE") {
+          storedCreds.delete("deepseek_api_key");
+          return { name: "deepseek_api_key", deleted: true };
+        }
+        return {};
+      },
+      "/providers/probe": () => ({
+        ok: true,
+        kind: "openai_chat",
+        base_url: "https://api.deepseek.com/v1",
+        models: [{ id: "deepseek-chat" }, { id: "deepseek-reasoner" }],
+        model_ids: ["deepseek-chat", "deepseek-reasoner"],
+        latency_ms: 88,
+      }),
+      "/settings": (init?: RequestInit) => {
+        if (init?.method === "PATCH") {
+          Object.assign(savedSettings, JSON.parse(String(init.body || "{}")));
+        }
+        return { settings: { ...savedSettings } };
+      },
+    });
+
+    await act(() => {
+      openCust("models");
+      render(<Customize />, root);
+    });
+
+    // 1. Apply preset, probe with transient key, verify immediate clearing + discovered model picker
+    const provSection = root.querySelector("#osd-v2-providers")!;
+    const presetBtn = await vi.waitFor(() => button("DeepSeek", provSection));
+    await act(() => presetBtn.click());
+
+    const keyInput = provSection.querySelector<HTMLInputElement>('input[type="password"]')!;
+    const fakeKey = "sk-" + "live-secret-do-not-persist";
+    await act(() => fill(keyInput, fakeKey));
+    await act(() => button("测试连接并拉取模型", provSection).click());
+    await vi.waitFor(() => expect(provSection.textContent).toContain("deepseek-reasoner"));
+    // Secret input must be cleared immediately after POST /v2/providers/probe
+    expect(keyInput.value).toBe("");
+
+    // 2. Save credential via PUT /v2/credentials/{name}, verify immediate clearing
+    await act(() => fill(keyInput, fakeKey));
+    await act(() => button("仅保存密钥", provSection).click());
+    await vi.waitFor(() =>
+      expect(
+        requests.mock.calls.some(
+          ([url, init]) => url === "/v2/credentials/deepseek_api_key" && init?.method === "PUT",
+        ),
+      ).toBe(true),
+    );
+    expect(keyInput.value).toBe("");
+
+    // 3. Save provider via PATCH /v2/settings and verify secret NEVER appears in settings payload
+    await act(() => button("保存提供商配置", provSection).click());
+    await vi.waitFor(() =>
+      expect(
+        requests.mock.calls.some(
+          ([url, init]) => url === "/v2/settings" && init?.method === "PATCH" && String(init.body).includes("deepseek"),
+        ),
+      ).toBe(true),
+    );
+    const settingsPatches = requests.mock.calls.filter(
+      ([url, init]) => url === "/v2/settings" && init?.method === "PATCH",
+    );
+    for (const [, init] of settingsPatches) {
+      expect(String(init?.body ?? "")).not.toContain(fakeKey);
+    }
+
+    // 4. Adjust Effort, Thinking, and Speed controls and persist via PATCH /v2/settings
+    const slotsPanel = root.querySelector("#osd-model-slots")!;
+    const effortSelect = slotsPanel.querySelector<HTMLSelectElement>('select[aria-label="推理强度"]')!;
+    const speedSelect = slotsPanel.querySelector<HTMLSelectElement>('select[aria-label="响应速度档位"]')!;
+    const thinkingBox = slotsPanel.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+
+    await act(() => {
+      effortSelect.value = "xhigh";
+      effortSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      speedSelect.value = "priority";
+      speedSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      thinkingBox.checked = true;
+      thinkingBox.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(() => button("保存绑定", slotsPanel).click());
+    await vi.waitFor(() =>
+      expect(
+        requests.mock.calls.some(([url, init]) => {
+          if (url !== "/v2/settings" || init?.method !== "PATCH") return false;
+          const body = JSON.parse(String(init.body || "{}"));
+          return body["llm.effort"] === "xhigh" && body["llm.thinking"] === true && body["llm.speed"] === "priority";
+        }),
+      ).toBe(true),
+    );
+    await vi.waitFor(() =>
+      expect(getOutgoingTurnOptions()).toEqual({
+        effort: "xhigh",
+        thinking: true,
+        speed: "priority",
+      }),
+    );
   });
 });

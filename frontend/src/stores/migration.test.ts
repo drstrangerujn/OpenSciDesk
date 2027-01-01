@@ -62,8 +62,8 @@ describe("S field migration table vs S_FIELD_META", () => {
       metaNotInMigration: [],
       migrationNotInMeta: [],
     });
-    expect(new Set(metaNames).size).toBe(122);
-    expect(migrationNames.size).toBe(122);
+    expect(new Set(metaNames).size).toBe(97);
+    expect(migrationNames.size).toBe(97);
   });
 
   it("each MIGRATION row store path matches S_FIELD_META", () => {
@@ -89,9 +89,9 @@ describe("S field migration table vs S_FIELD_META", () => {
     expect(Object.keys(sSignals).sort()).toEqual(S_FIELD_META.map((row) => row.name).sort());
   });
 
-  it("marks the three identity objects the plan names", () => {
+  it("marks the retained identity objects", () => {
     expect([...IDENTITY_S_FIELDS].sort()).toEqual(
-      ["_timelineView", "actionTimeline", "executionQueue"].sort(),
+      ["_seqSeen", "artifacts", "stepEls"].sort(),
     );
     for (const name of IDENTITY_S_FIELDS) {
       const meta = S_FIELD_META.find((row) => row.name === name);

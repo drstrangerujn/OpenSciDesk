@@ -33,7 +33,7 @@ function requestUrl(input: unknown): string {
 function mockRoutes(routes: Record<string, MockReply>) {
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const raw = requestUrl(input);
-    const path = raw.replace(/^\/api\/v1(\/osd)?/, "").split("?")[0] ?? "";
+    const path = raw.replace(/^\/(?:api\/v1(?:\/osd)?|osd|v2)/, "").split("?")[0] ?? "";
     const route = routes[path];
     const value = typeof route === "function"
       ? (route as (init?: RequestInit, url?: string) => unknown)(init, raw)
@@ -184,7 +184,7 @@ describe("v0.6.0 workbench wiring", () => {
     expect(root.querySelector('button[popovertarget="osd-review-popover"]')).toBeNull();
     expect(root.querySelector(".osd-async-review-pill")).toBeNull();
 
-    expect(calledUrls(fetchMock).some((url) => url === "/api/v1/osd/usage/session?session_id=sess-wiring-1")).toBe(true);
+    expect(calledUrls(fetchMock).some((url) => url === "/osd/usage/session?session_id=sess-wiring-1")).toBe(true);
   });
 
   it("opens DataHealthModal from osd:data-health, loads the report, and anonymizes with a toast", async () => {

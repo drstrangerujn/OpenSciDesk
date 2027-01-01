@@ -15,8 +15,9 @@ from pathlib import Path
 from xml.parsers import expat
 from zipfile import _ECD_ENTRIES_TOTAL, _ECD_SIZE, ZipFile, _EndRecData
 
-from openai4s.server import artifact_workbench as wb
-from openai4s.server.preview_engine import file_identity
+from openscidesk.osd.preview_engine import file_identity
+
+from . import _workbench as wb
 
 from .budget import bounded_payload
 

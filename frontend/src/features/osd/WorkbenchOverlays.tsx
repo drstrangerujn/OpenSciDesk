@@ -4,7 +4,6 @@ import { LANG } from "../../i18n/runtime";
 import { showToast } from "../chrome/toast";
 import { openCustomize } from "../customize";
 import { currentId, project } from "../../stores/session";
-import { loadDashboard } from "../sessions/dashboard";
 import { apiErrorText } from "../artifacts/api";
 import { osd } from "./api";
 import type { DataHealthReport } from "./DataHealthModal";
@@ -18,9 +17,6 @@ const ArchiveModal = lazy(() =>
 );
 const JobsDrawer = lazy(() =>
   import("./JobsDrawer").then((m) => ({ default: m.JobsDrawer })),
-);
-const OperonImportDialog = lazy(() =>
-  import("./OperonImport").then((m) => ({ default: m.OperonImportDialog })),
 );
 const UsagePanel = lazy(() =>
   import("./UsagePanel").then((m) => ({ default: m.UsagePanel })),
@@ -414,7 +410,6 @@ export function WorkbenchOverlays() {
       if (
         detail === "archive" ||
         detail === "jobs" ||
-        detail === "import" ||
         detail === "usage" ||
         detail === "deliverable" ||
         detail === "data-health" ||
@@ -463,9 +458,6 @@ export function WorkbenchOverlays() {
         <Suspense fallback={null}>
           {overlay === "archive" && <ArchiveModal close={close} />}
           {overlay === "jobs" && <JobsDrawer close={close} />}
-          {overlay === "import" && (
-            <OperonImportDialog close={close} onImported={() => { void loadDashboard(); }} />
-          )}
           {overlay === "usage" && (
             <Dialog title="用量与费用" close={close}>
               <UsagePanel

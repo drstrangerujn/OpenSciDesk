@@ -145,12 +145,12 @@ def _path_like_text(value: Any) -> str | None:
     return raw
 
 
-def _workspace_roots(handler: Any, cfg: Any) -> list[Path]:
+def _workspace_roots(handler: Any, cfg: Any, store: Any = None) -> list[Path]:
     raw_roots: list[Path] = []
 
     def add(value: Any) -> None:
         text = _path_like_text(value)
-        if text is None:
+        if text is None or text.startswith("v063://") or "://" in text:
             return
         try:
             raw_roots.append(Path(text).expanduser())
@@ -169,6 +169,18 @@ def _workspace_roots(handler: Any, cfg: Any) -> list[Path]:
         artifacts_dir = _path_like_text(getattr(cfg, "artifacts_dir", None))
         if artifacts_dir is not None:
             add(artifacts_dir)
+    if store is not None:
+        raw_store = getattr(store, "raw_store", store)
+        fetchall = getattr(raw_store, "fetchall", None)
+        if callable(fetchall):
+            try:
+                for row in fetchall(
+                    "SELECT root_path FROM project WHERE archived_at IS NULL"
+                ):
+                    rp = row["root_path"] if hasattr(row, "keys") else row[0]
+                    add(rp)
+            except Exception:  # noqa: BLE001
+                pass
 
     roots: list[Path] = []
     seen: set[Path] = set()
@@ -207,23 +219,16 @@ def _validate_workspace_path(raw: Any) -> str:
 
 
 def _session_root(handler: Any, session_id: Any, store: Any, runner: Any) -> Path:
-    """The workspace of a session this caller may read."""
+    """The workspace of a session (single-owner v1.0)."""
+    del handler
     if not isinstance(session_id, str) or not re.fullmatch(
         r"[A-Za-z0-9_-]+", session_id
     ):
         raise ValueError("invalid session_id")
     if store is None or runner is None:
         raise FileNotFoundError("session not found")
-    from openai4s.server.team_policy import may_use_session
-
     frame = store.get_frame(session_id)
-    if (
-        not frame
-        or frame.get("root_frame_id") not in (None, session_id)
-        or not may_use_session(
-            store, getattr(handler, "_team_identity", None), session_id
-        )
-    ):
+    if not frame or frame.get("root_frame_id") not in (None, session_id):
         raise FileNotFoundError("session not found")
     return Path(runner.active_workspace_for(session_id)).resolve()
 
@@ -243,7 +248,7 @@ def _resolve_workspace_file(
         # The shared roots below hold every member's session files.
         raise ValueError("session_id is required in team mode")
     else:
-        roots = _workspace_roots(handler, cfg)
+        roots = _workspace_roots(handler, cfg, store=store)
     if not roots:
         raise ValueError("workspace directory is not configured")
     missing = False

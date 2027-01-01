@@ -11,6 +11,11 @@ import { render } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+vi.mock("../../api/v2Client", () => ({
+  osd: vi.fn(),
+  v2: vi.fn(),
+  ApiError: class ApiError extends Error {},
+}));
 vi.mock("../../features/sessions/api", () => ({
   api: vi.fn(),
   apiErrorText: (e: unknown) => String(e),
@@ -20,7 +25,7 @@ vi.mock("../../features/artifacts/api", () => ({
   callWindow: vi.fn(),
 }));
 
-import { api } from "../../features/sessions/api";
+import { osd } from "../../api/v2Client";
 import { callWindow } from "../../features/artifacts/api";
 import { binds } from "../../features/sessions/binds";
 import { setLang } from "../../i18n/runtime";
@@ -28,7 +33,37 @@ import { projects } from "../../stores/session";
 import { resetStoreFields } from "../../stores/signal-field";
 import { ALL_PROJECTS_SCOPE, DashActivity, dayLabel } from "./DashActivity";
 
-const apiMock = vi.mocked(api);
+const osdMock = vi.mocked(osd);
+const apiMock = {
+  mockImplementation: (fn: (path: string) => Promise<unknown>) =>
+    osdMock.mockImplementation(async (path: string) => ({
+      data: await fn(path),
+      status: 200,
+      etag: null,
+      headers: new Headers(),
+    })),
+  mockResolvedValue: (val: unknown) =>
+    osdMock.mockResolvedValue({
+      data: val,
+      status: 200,
+      etag: null,
+      headers: new Headers(),
+    }),
+  mockResolvedValueOnce: (val: unknown) =>
+    osdMock.mockResolvedValueOnce({
+      data: val,
+      status: 200,
+      etag: null,
+      headers: new Headers(),
+    }),
+  mockRejectedValue: (err: unknown) => osdMock.mockRejectedValue(err),
+  mockRejectedValueOnce: (err: unknown) => osdMock.mockRejectedValueOnce(err),
+  mockClear: () => osdMock.mockClear(),
+  mockReset: () => osdMock.mockReset(),
+  get mock() {
+    return osdMock.mock;
+  },
+};
 
 // 52 weeks: Monday 2025-12-01 .. Sunday 2026-11-29 (364 days).
 const ALL_HEATMAP = {
@@ -138,7 +173,7 @@ describe("DashActivity", () => {
   it("defaults to all projects and renders the full 52-week strip with hover readout", async () => {
     await act(() => render(<DashActivity />, root));
     await vi.waitFor(() => expect(root.querySelector(".dash-heat-grid")).toBeTruthy());
-    expect(apiMock).toHaveBeenCalledWith("/osd/activity/heatmap?project_id=all&weeks=52");
+    expect(osdMock).toHaveBeenCalledWith("/osd/activity/heatmap?project_id=all&weeks=52");
     const select = root.querySelector<HTMLSelectElement>(".dash-activity-select")!;
     expect(select.value).toBe(ALL_PROJECTS_SCOPE);
     expect(select.textContent).toContain("All projects");
@@ -181,7 +216,7 @@ describe("DashActivity", () => {
 
     await act(() => rows[1]!.click());
     await vi.waitFor(() =>
-      expect(apiMock).toHaveBeenCalledWith("/osd/activity/heatmap?project_id=p2&weeks=52"),
+      expect(osdMock).toHaveBeenCalledWith("/osd/activity/heatmap?project_id=p2&weeks=52"),
     );
     await vi.waitFor(() => expect(root.querySelector(".dash-heat-total")!.textContent).toContain("428"));
   });

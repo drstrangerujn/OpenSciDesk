@@ -5,7 +5,16 @@
 
 import { fetchWithTimeout } from "../../lib/http";
 
-export const API = "/api/v1";
+export const API = "/v2";
+
+const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+function resolveChromeUrl(p: string): string {
+  if (p.startsWith("/v2/") || p === "/v2" || p.startsWith("/osd/") || p === "/osd") {
+    return p;
+  }
+  return API + p;
+}
 
 export class ApiError extends Error {
   code: string;
@@ -34,9 +43,18 @@ export async function api(path: string, opts: RequestInit = {}, timeoutMs?: numb
   if (typeof path !== "string" || path[0] !== "/" || path[1] === "/") {
     throw new Error("invalid api path");
   }
-  const r = await fetchWithTimeout(API + path, {
-    headers: { "content-type": "application/json" },
+  const method = String(opts.method || "GET").toUpperCase();
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    ...(MUTATING_METHODS.has(method) ? { "X-OSD": "1" } : {}),
+    ...(opts.headers && !(opts.headers instanceof Headers) && !Array.isArray(opts.headers)
+      ? (opts.headers as Record<string, string>)
+      : {}),
+  };
+  const r = await fetchWithTimeout(resolveChromeUrl(path), {
+    credentials: "same-origin",
     ...opts,
+    headers,
   }, timeoutMs);
   const text = await r.text();
   let parsed: unknown = null;

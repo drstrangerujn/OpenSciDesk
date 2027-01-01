@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "preact/hooks";
+import { osd as osdFetch } from "../../api/v2Client";
 import { LANG, languageRevision } from "../../i18n/runtime";
 import type { Lang } from "../../i18n/runtime";
 import { downloadText, Section } from "./ui";
@@ -134,25 +135,20 @@ function errorText(error: unknown, fallback: string): string {
 async function defaultLoadTemplates(
   signal?: AbortSignal,
 ): Promise<LabMcpTemplatesResponse> {
-  const response = await fetch("/api/v1/osd/mcp/lab-templates", {
-    credentials: "same-origin",
+  const { data } = await osdFetch<LabMcpTemplatesResponse>("/osd/mcp/lab-templates", {
     signal,
   });
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  return (await response.json()) as LabMcpTemplatesResponse;
+  return data;
 }
 
 async function defaultExportConfig(
   payload: LabMcpExportRequest,
 ): Promise<LabMcpExportResponse> {
-  const response = await fetch("/api/v1/osd/mcp/lab-templates/export", {
+  const { data } = await osdFetch<LabMcpExportResponse>("/osd/mcp/lab-templates/export", {
     method: "POST",
-    credentials: "same-origin",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
+    body: payload,
   });
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  return (await response.json()) as LabMcpExportResponse;
+  return data;
 }
 
 export function LabMcpTemplatesCard({

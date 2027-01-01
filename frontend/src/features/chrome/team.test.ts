@@ -392,7 +392,7 @@ describe("F-20 team surface", () => {
       ),
     );
     const answer = async (path: string, body: unknown): Promise<void> => {
-      const url = "/api/v1/files" + (path ? "?path=" + encodeURIComponent(path) : "");
+      const url = "/v2/files" + (path ? "?path=" + encodeURIComponent(path) : "");
       const respond = answers.get(url);
       expect(respond, url).toBeTruthy();
       respond!(body);

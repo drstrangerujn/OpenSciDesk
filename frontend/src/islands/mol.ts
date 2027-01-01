@@ -6,8 +6,8 @@
  */
 
 import { _molView, _molViewer } from "../stores/artifacts";
-import { currentId } from "../stores/session";
-import { api, ApiError, fetchArtifactText, isArtifactReadAborted, previewReadSignal } from "../features/artifacts/api";
+import { currentId, project } from "../stores/session";
+import { api, fetchArtifactText, isArtifactReadAborted, previewReadSignal } from "../features/artifacts/api";
 import { artifactBinding } from "../features/artifacts/cache";
 import { addComposerStructuredRef } from "../features/send/composer-context";
 import type { ArtifactRow } from "../features/artifacts/types";
@@ -149,18 +149,11 @@ async function uploadDockingSnapshot(frameId: string, filename: string, uri: str
   const mime = data[1], base64 = data[2];
   const bytes = Uint8Array.from(atob(base64), (character) => character.charCodeAt(0));
   const name = `${filename.replace(/\.[^.]+$/, "")}-view-${Date.now()}.png`;
+  const pid = project.value || "default";
   const form = new FormData();
   form.append("file", new Blob([bytes], { type: mime }), name);
-  try {
-    await api(`/frames/${encodeURIComponent(frameId)}/uploads`, { method: "POST", headers: {}, body: form });
-  } catch (error) {
-    // Older servers accept session uploads through the shared JSON endpoint.
-    if (!(error instanceof ApiError) || ![404, 405, 415].includes(error.status)) throw error;
-    await api("/uploads", {
-      method: "POST",
-      body: JSON.stringify({ frame_id: frameId, filename: name, content_base64: base64 }),
-    });
-  }
+  form.append("session_id", frameId);
+  await api(`/v2/projects/${encodeURIComponent(pid)}/artifacts`, { method: "POST", headers: {}, body: form });
   await loadArtifacts(frameId);
 }
 

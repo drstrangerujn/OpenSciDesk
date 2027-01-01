@@ -1,264 +1,464 @@
-"""OpenSciDesk commands and launch defaults."""
+"""OpenSciDesk v1.0 command-line interface (zero ``openai4s`` imports)."""
 
 from __future__ import annotations
 
 import argparse
-import io
+import asyncio
+import contextlib
+import getpass
 import json
 import os
+import signal
+import socket
 import sys
-from collections.abc import Callable
-from contextlib import redirect_stdout
-from dataclasses import asdict, replace
+import time
+import webbrowser
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 from openscidesk import PRODUCT_NAME, __version__
+from openscidesk.runtime.egress import EgressClient, format_origin, parse_loopback_origin
 
-_LAUNCH_DEFAULTS = {
-    "OPENSCIDESK_PRODUCT_NAME": PRODUCT_NAME,
-    "OPENSCIDESK_CLI_NAME": "openscidesk",
-    "OPENSCIDESK_LOCAL_NO_AUTH": "1",
-    "OPENSCIDESK_REVIEW_SLOTS": "1",
-    "OPENSCIDESK_SLIM_RUNTIME": "1",
-    "OPENAI4S_STAGE1_TRUSTED_DELIVERY": "1",
-    "OPENAI4S_STAGE2_AUTO_RUN_STORAGE": "1",
-    "OPENAI4S_STAGE3_SCIENTIFIC_REVIEW_SHADOW": "0",
-    "OPENAI4S_STAGE4_REVIEW_COMPLETION_GATE": "0",
-    "OPENAI4S_STAGE5_AUTO_REPAIR": "0",
-    "OPENAI4S_STAGE8_LIVE_NOTEBOOK_LINEAGE": "1",
-    "OPENAI4S_STAGE9_ARTIFACT_WORKBENCH": "1",
-    "OPENAI4S_STAGE10_SCIENTIFIC_CONNECTORS": "1",
-    "OPENAI4S_STAGE11_DURABLE_REMOTE_COMPUTE": "1",
-    "OPENAI4S_RESULT_REVIEW_MODE": "off",
-}
-_RUNTIME_COMMANDS = ("serve", "url", "status", "stop", "doctor", "run")
+_COMMANDS = (
+    "serve",
+    "url",
+    "status",
+    "stop",
+    "migrate",
+    "doctor",
+    "chatgpt-plan",
+)
 
 
-def _apply_default_data_dir() -> None:
-    """Default runtime data directory to ~/.openscidesk unless overridden or legacy DB exists."""
-    if os.environ.get("OPENAI4S_DATA_DIR"):
-        return
-    custom = os.environ.get("OPENSCIDESK_DATA_DIR")
-    if custom:
-        os.environ["OPENAI4S_DATA_DIR"] = custom
-        return
-    preferred = Path.home() / ".openscidesk"
-    legacy = Path.home() / ".openai4s"
-    has_preferred = (
-        (preferred / "openai4s.db").is_file()
-        or (preferred / "access-token").is_file()
-        or (preferred / "daemon.json").is_file()
-    )
-    if has_preferred or not (legacy / "openai4s.db").is_file():
-        os.environ["OPENAI4S_DATA_DIR"] = str(preferred)
+def _resolve_data_dir(explicit: Path | None = None) -> Path:
+    """Resolve the v1 data directory: --data-dir > OPENSCIDESK_DATA_DIR > OPENAI4S_DATA_DIR > ~/.openscidesk/v1."""
+    if explicit is not None:
+        return Path(explicit).expanduser().resolve()
+    env_dir = (
+        os.environ.get("OPENSCIDESK_DATA_DIR")
+        or os.environ.get("OPENAI4S_DATA_DIR")
+        or ""
+    ).strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    return (Path.home() / ".openscidesk" / "v1").resolve()
 
 
-def _apply_product_llm_defaults() -> None:
-    """Preserve an explicitly configured provider or use the API-key default."""
-    for name, value in _LAUNCH_DEFAULTS.items():
-        os.environ.setdefault(name, value)
-    if not os.environ.get("OPENAI4S_LLM_PROVIDER"):
-        os.environ["OPENAI4S_LLM_PROVIDER"] = "chatgpt"
-        os.environ.setdefault("OPENAI4S_LLM_MODEL", "gpt-5")
+def _server_json_path(data_dir: Path) -> Path:
+    direct = data_dir / "run" / "server.json"
+    if direct.is_file():
+        return direct
+    nested = data_dir / "v1" / "run" / "server.json"
+    if nested.is_file():
+        return nested
+    return direct
 
 
-def _url(argv: list[str], runtime_main: Callable[[list[str]], int]) -> int:
-    from openai4s.config import _canonical_http_origin
-
-    parser = argparse.ArgumentParser(prog="openscidesk url", add_help=False)
-    parser.add_argument("--public-url", metavar="ORIGIN")
-    args, runtime_args = parser.parse_known_args(argv)
-    if args.public_url is None:
-        return runtime_main(["url", *argv])
+def _read_server_json(data_dir: Path) -> dict[str, Any] | None:
+    path = _server_json_path(data_dir)
+    if not path.is_file():
+        return None
     try:
-        public = urlsplit(_canonical_http_origin(args.public_url))
-    except ValueError:
-        parser.error("--public-url must be an absolute HTTP or HTTPS origin")
+        raw = json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    pid = raw.get("pid")
+    port = raw.get("port")
+    if (
+        isinstance(pid, bool)
+        or not isinstance(pid, int)
+        or pid <= 0
+        or isinstance(port, bool)
+        or not isinstance(port, int)
+        or not (1 <= port <= 65535)
+    ):
+        return None
+    return raw
 
-    output = io.StringIO()
-    with redirect_stdout(output):
-        status = runtime_main(["url", *runtime_args])
-    if status:
-        return status
-    local = urlsplit(output.getvalue().strip())
-    print(local._replace(scheme=public.scheme, netloc=public.netloc).geturl())
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.is_file():
+        try:
+            data = stat_path.read_text("utf-8", errors="replace")
+            rparen = data.rfind(")")
+            state = data[rparen + 2 :].split()[0]
+            return state not in ("Z", "X")
+        except (OSError, IndexError):
+            return False
+    return True
+
+
+def _canonical_http_origin(raw: str) -> str:
+    """Validate and normalize an exact http(s) origin (no path, query, fragment, or userinfo)."""
+    text = str(raw or "").strip()
+    try:
+        parsed = urlsplit(text)
+        port = parsed.port
+    except ValueError as error:
+        raise ValueError("invalid HTTP origin") from error
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname
+    if (
+        scheme not in {"http", "https"}
+        or not host
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in {"", "/"}
+        or parsed.query
+        or parsed.fragment
+        or "*" in host
+        or "\\" in text
+        or any(ch.isspace() or ord(ch) < 0x20 for ch in text)
+    ):
+        raise ValueError("origin must be an exact http:// or https:// origin")
+    host = host.lower()
+    if ":" in host:
+        authority = f"[{host}]"
+    else:
+        try:
+            authority = host.encode("idna").decode("ascii")
+        except UnicodeError as error:
+            raise ValueError("invalid hostname in origin") from error
+    if port is not None and not (
+        (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+    ):
+        authority += f":{port}"
+    return f"{scheme}://{authority}"
+
+
+def _http_json(
+    method: str,
+    url: str,
+    *,
+    headers: Mapping[str, str] | None = None,
+    timeout: float = 5.0,
+) -> tuple[int, dict[str, Any]]:
+    """Send a loopback HTTP request via v1 ``EgressClient`` and decode JSON."""
+    origin = parse_loopback_origin(url)
+    allowed = (format_origin(origin),) if origin is not None else ()
+
+    async def _run() -> tuple[int, bytes]:
+        async with EgressClient(
+            allowed_loopback_origins=allowed,
+            max_redirects=0,
+        ) as client:
+            reply = await client.fetch(
+                method,
+                url,
+                purpose="cli_local_daemon",
+                headers=dict(headers or {}),
+                max_bytes=1_048_576,
+                timeout_s=timeout,
+            )
+            return reply.status, reply.body
+
+    status, body = asyncio.run(_run())
+    try:
+        data = json.loads(body.decode("utf-8", errors="replace")) if body else {}
+    except ValueError:
+        data = {}
+    return status, data if isinstance(data, dict) else {}
+
+
+def _probe_health(host: str, port: int, *, timeout: float = 3.0) -> dict[str, Any] | None:
+    url = f"http://{host}:{port}/v2/health"
+    try:
+        status, payload = _http_json("GET", url, timeout=timeout)
+    except Exception:  # noqa: BLE001
+        return None
+    if status != 200 or payload.get("status") != "ok":
+        return None
+    return payload
+
+
+def _cmd_serve(argv: list[str]) -> int:
+    from openscidesk.v1_app import main as v1_main
+
+    args = list(argv)
+    if "--data-dir" not in args and not any(a.startswith("--data-dir=") for a in args):
+        env_dir = (
+            os.environ.get("OPENSCIDESK_DATA_DIR")
+            or os.environ.get("OPENAI4S_DATA_DIR")
+            or ""
+        ).strip()
+        if env_dir:
+            args = ["--data-dir", env_dir, *args]
+    return int(v1_main(args))
+
+
+def _cmd_status(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="openscidesk status")
+    parser.add_argument("--json", action="store_true", help="print status as JSON")
+    parser.add_argument("--data-dir", type=Path, help="v1 data directory")
+    parser.add_argument("--host", default="127.0.0.1", help="daemon loopback host")
+    args = parser.parse_args(argv)
+
+    data_dir = _resolve_data_dir(args.data_dir)
+    info = _read_server_json(data_dir)
+    if info is None or not _pid_alive(int(info["pid"])):
+        payload = {
+            "running": False,
+            "healthy": False,
+            "pid": None,
+            "port": None,
+            "url": None,
+            "version": None,
+            "boot_id": None,
+        }
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            print("daemon: not running")
+        return 1
+
+    pid = int(info["pid"])
+    port = int(info["port"])
+    version = info.get("version")
+    boot_id = info.get("boot_id")
+    base_url = f"http://{args.host}:{port}"
+    health = _probe_health(args.host, port)
+
+    if health is None:
+        payload = {
+            "running": True,
+            "healthy": False,
+            "pid": pid,
+            "port": port,
+            "url": base_url,
+            "version": version,
+            "boot_id": boot_id,
+        }
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            print(f"daemon: pid {pid} alive but /v2/health unreachable")
+        return 2
+
+    if boot_id and health.get("boot_id") and str(health["boot_id"]) != str(boot_id):
+        payload = {
+            "running": False,
+            "healthy": False,
+            "pid": None,
+            "port": None,
+            "url": None,
+            "version": None,
+            "boot_id": None,
+        }
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            print("daemon: not running")
+        return 1
+
+    eff_version = str(health.get("version") or version or __version__)
+    payload = {
+        "running": True,
+        "healthy": True,
+        "pid": pid,
+        "port": port,
+        "url": base_url,
+        "version": eff_version,
+        "boot_id": health.get("boot_id") or boot_id,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(f"daemon: running (pid {pid}) at {base_url}")
     return 0
 
 
-def _slot_diagnostics(store, cfg) -> dict:
-    from openscidesk.dual_slot.profiles import (
-        ModelSlotConfig,
-        resolve_reviewer_selection,
+def _cmd_url(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="openscidesk url")
+    parser.add_argument("--data-dir", type=Path, help="v1 data directory")
+    parser.add_argument("--host", default="127.0.0.1", help="daemon loopback host")
+    parser.add_argument("--public-url", metavar="ORIGIN", help="replace scheme and host")
+    args = parser.parse_args(argv)
+
+    public = None
+    if args.public_url is not None:
+        try:
+            public = urlsplit(_canonical_http_origin(args.public_url))
+        except ValueError:
+            parser.error("--public-url must be an absolute HTTP or HTTPS origin")
+
+    data_dir = _resolve_data_dir(args.data_dir)
+    info = _read_server_json(data_dir)
+    if info is None or not _pid_alive(int(info["pid"])):
+        print("OpenSciDesk is not running.", file=sys.stderr)
+        return 1
+
+    bearer = str(info.get("bearer") or "").strip()
+    if not bearer:
+        print("Daemon bearer token is missing from server.json.", file=sys.stderr)
+        return 1
+
+    port = int(info["port"])
+    endpoint = f"http://{args.host}:{port}/v2/auth/launch-token"
+    try:
+        status, payload = _http_json(
+            "POST",
+            endpoint,
+            headers={"Authorization": f"Bearer {bearer}", "X-OSD": "1"},
+            timeout=5.0,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"Failed to contact OpenSciDesk daemon: {exc}", file=sys.stderr)
+        return 1
+
+    if status != 200 or not payload.get("url"):
+        msg = (
+            (payload.get("error") or {}).get("message")
+            if isinstance(payload.get("error"), dict)
+            else None
+        )
+        print(
+            msg or f"Failed to mint one-time launch URL (HTTP {status}).",
+            file=sys.stderr,
+        )
+        return 1
+
+    minted = str(payload["url"]).strip()
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in minted):
+        print("Daemon returned an invalid launch URL.", file=sys.stderr)
+        return 1
+
+    if public is not None:
+        parsed = urlsplit(minted)
+        minted = parsed._replace(scheme=public.scheme, netloc=public.netloc).geturl()
+
+    # TTY-safe: emit the bare launch URL with no ANSI control characters or extra prose.
+    sys.stdout.write(minted + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+def _cmd_stop(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="openscidesk stop")
+    parser.add_argument("--data-dir", type=Path, help="v1 data directory")
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=5.0,
+        help="seconds to wait for graceful shutdown",
     )
-    from openscidesk.dual_slot.routes import default_author, load_profiles
+    args = parser.parse_args(argv)
+
+    data_dir = _resolve_data_dir(args.data_dir)
+    server_file = _server_json_path(data_dir)
+    info = _read_server_json(data_dir)
+    if info is None:
+        print("OpenSciDesk is not running.", file=sys.stderr)
+        return 1
+
+    pid = int(info["pid"])
+    if not _pid_alive(pid):
+        with contextlib.suppress(OSError):
+            server_file.unlink()
+        print("OpenSciDesk is not running (removed stale server.json).", file=sys.stderr)
+        return 1
 
     try:
-        slots = ModelSlotConfig.load(store) if store is not None else ModelSlotConfig()
-        profiles = load_profiles(store, cfg) if store is not None else {}
-    except (TypeError, ValueError):
-        return {"anti_self_review": {"ok": False, "status": "invalid_settings"}}
-    author = default_author(slots, profiles, store, cfg)
-    resolved = resolve_reviewer_selection(slots, profiles, author_profile=author)
-    reviewer = resolved["profile"]
-    selection = resolved["selection"]
-    if selection == "off":
-        status = {"ok": True, "status": "off"}
-    elif selection in {
-        "explicit",
-        "explicit_same_identity",
-        "automatic",
-        "automatic_same_identity",
-    }:
-        # Same identity is an accepted, separate reviewer call. Report it
-        # truthfully instead of treating it as a configuration failure.
-        status = {
-            "ok": True,
-            "status": selection,
-            "independent": not resolved["same_identity"],
-        }
-    elif selection == "missing":
-        status = {"ok": False, "status": "missing_profile"}
-    elif selection == "unavailable" and not slots.reviewer_profile_id and not profiles:
-        # Nothing is configured yet; that is not a broken binding.
-        status = {"ok": True, "status": "unconfigured"}
-    else:
-        status = {"ok": False, "status": "unavailable"}
-    return {
-        "slots": asdict(slots),
-        "author_model": author.model if author else None,
-        "reviewer_model": reviewer.model if reviewer else None,
-        "requested_reviewer_profile_id": resolved["requested_profile_id"],
-        "effective_reviewer_profile_id": resolved["profile_id"],
-        "reviewer_selection": selection,
-        "reviewer_same_identity": resolved["same_identity"],
-        "anti_self_review": status,
-    }
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        with contextlib.suppress(OSError):
+            server_file.unlink()
+        return 0
+    except OSError as exc:
+        print(f"Failed to stop OpenSciDesk (pid {pid}): {exc}", file=sys.stderr)
+        return 1
+
+    deadline = time.monotonic() + max(0.0, float(args.timeout))
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            with contextlib.suppress(OSError):
+                server_file.unlink()
+            print(f"Stopped OpenSciDesk (pid {pid}).")
+            return 0
+        time.sleep(0.05)
+
+    if not _pid_alive(pid):
+        with contextlib.suppress(OSError):
+            server_file.unlink()
+        print(f"Stopped OpenSciDesk (pid {pid}).")
+        return 0
+
+    print(
+        f"Sent SIGTERM to OpenSciDesk (pid {pid}), still shutting down.",
+        file=sys.stderr,
+    )
+    return 0
 
 
-def _doctor(argv: list[str]) -> int:
-    from openai4s import doctor
-    from openai4s.config import get_config
-    from openai4s.server.local_auth import COOKIE_MAX_AGE_S
-    from openscidesk.compute.bionemo_nim import catalog
-    from openscidesk.conda_isolation import discover_conda_exe, managed_conda_envs_dir
-    from openscidesk.connectors.unified_search import UnifiedScienceConnector
-    from openscidesk.domain_packs.builtin_packs import iter_builtin_packs
+def _cmd_migrate(argv: list[str]) -> int:
+    from openscidesk.store.v06_migrator import main as migrator_main
 
-    _apply_product_llm_defaults()
+    return int(migrator_main(argv))
+
+
+def _cmd_doctor(argv: list[str]) -> int:
+    from openscidesk.env_doctor import run_env_doctor
+    from openscidesk.osd.adapter import OsdConfig, OsdStore
+    from openscidesk.runtime.credentials import FileCredentialStore
+    from openscidesk.store import DEFAULT_DB_FILENAME, StoreDB
+
     parser = argparse.ArgumentParser(prog="openscidesk doctor")
     parser.add_argument("--json", action="store_true", help="print JSON diagnostics")
-    parser.add_argument("--data-dir", type=Path, help="check this data directory")
-    parser.add_argument("--osd-only", action="store_true", help="allow core warnings")
+    parser.add_argument("--data-dir", type=Path, help="v1 data directory")
+    parser.add_argument("--osd-only", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    cfg = get_config(initialize_dirs=False)
-    if args.data_dir is not None:
-        cfg = replace(cfg, data_dir=args.data_dir.expanduser())
 
-    result = doctor.report(cfg)
-    conda_exe, conda_flavor = discover_conda_exe(cfg.data_dir)
-    store = doctor._store_for(cfg)
-    mcp_summary: dict = {
-        "servers_count": 0,
-        "enabled_count": 0,
-        "tooluniverse": {
-            "registered": False,
-            "enabled": False,
-            "runtime_status": "not_installed",
-            "ready": False,
-            "mode": "compact",
-        },
-    }
+    data_dir = _resolve_data_dir(args.data_dir)
+    cfg = OsdConfig(data_dir=data_dir)
+
+    raw_store: StoreDB | None = None
+    osd_store: OsdStore | None = None
+    db_file = data_dir / DEFAULT_DB_FILENAME
+    creds_file = data_dir / "credentials.json"
+    creds = FileCredentialStore(creds_file) if creds_file.is_file() else None
     try:
-        from openscidesk.mcp_registry.manager import MCPRegistryManager
-        from openscidesk.mcp_registry.presets import (
-            TOOLUNIVERSE_PRESET_ID,
-            detect_tooluniverse_runtime,
-        )
+        if db_file.is_file():
+            raw_store = StoreDB(db_file)
+            osd_store = OsdStore(raw_store, data_dir=data_dir, credentials=creds)
+        report = run_env_doctor(cfg, osd_store)
+    finally:
+        if raw_store is not None:
+            raw_store.close()
 
-        tu_runtime = detect_tooluniverse_runtime(cfg.data_dir)
-        mcp_servers = MCPRegistryManager(store).list_servers() if store is not None else []
-        tu_server = next(
-            (row for row in mcp_servers if row.get("id") == TOOLUNIVERSE_PRESET_ID), None
-        )
-        mcp_summary = {
-            "servers_count": len(mcp_servers),
-            "enabled_count": sum(1 for row in mcp_servers if row.get("enabled")),
-            "tooluniverse": {
-                "registered": tu_server is not None,
-                "enabled": bool(tu_server and tu_server.get("enabled")),
-                "runtime_status": tu_runtime["status"],
-                "ready": bool(tu_runtime["ready"]),
-                "mode": tu_runtime["mode"],
-            },
-        }
-    except Exception:  # noqa: BLE001 - informational doctor block only
-        pass
-    summary = {
-        "product": PRODUCT_NAME,
-        "version": __version__,
-        "telemetry_disabled": True,
-        "cookie_max_age_days": COOKIE_MAX_AGE_S // 86400,
-        "connectors_count": UnifiedScienceConnector().list_databases()["count"],
-        "bionemo_models_count": len(catalog()),
-        "domain_packs_count": len(iter_builtin_packs()),
-        "conda_isolation": {
-            "available": conda_exe is not None,
-            "executable": conda_exe,
-            "flavor": conda_flavor,
-            "managed_envs_dir": str(managed_conda_envs_dir(cfg.data_dir)),
-        },
-        "mcp": mcp_summary,
-        "dual_slot": _slot_diagnostics(store, cfg),
-    }
-    result["openscidesk"] = summary
-    slot_status = summary["dual_slot"]["anti_self_review"]
+    report["product"] = PRODUCT_NAME
+    report["version"] = __version__
+    report["data_dir"] = str(data_dir)
+
     if args.json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
-        print(f"{PRODUCT_NAME} {__version__}")
-        telemetry = "disabled" if summary["telemetry_disabled"] else "enabled"
-        print(f"Telemetry {telemetry}. Session cookie lasts {summary['cookie_max_age_days']} days.")
-        print(
-            f"{summary['connectors_count']} scientific databases, "
-            f"{summary['bionemo_models_count']} BioNeMo models, "
-            f"{summary['domain_packs_count']} domain packs."
-        )
-        print(f"Dual-slot review is {slot_status['status'].replace('_', ' ')}.\n")
-        print(doctor.render(result))
-    failing = {
-        row.get("name")
-        for row in (result.get("checks") or [])
-        if row.get("status") == doctor.FAIL
-    }
-    if args.osd_only and failing <= {"model"} and summary["telemetry_disabled"]:
-        return 0 if slot_status["ok"] else 1
-    if args.osd_only and result["status"] != doctor.FAIL:
-        return 0 if slot_status["ok"] else 1
-    return {doctor.OK: 0, doctor.WARN: 1, doctor.FAIL: 2}[result["status"]]
+        print(f"{PRODUCT_NAME} {__version__} ({data_dir})")
+        for light in report.get("lights") or ():
+            status = str(light.get("status", "unknown")).upper()
+            label = light.get("label_en") or light.get("id")
+            detail = light.get("detail_en") or ""
+            print(f"  [{status}] {label}: {detail}")
+        print(f"Overall: {report.get('overall', 'unknown')}")
 
-
-def _import_claude_science(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="openscidesk import-claude-science")
-    parser.add_argument("--db", required=True, type=Path)
-    parser.add_argument("--data-dir", type=Path)
-    parser.add_argument("--json", action="store_true", help="print the JSON import summary")
-    args = parser.parse_args(argv)
-    try:
-        from openscidesk.migration.cli import run_import
-    except ModuleNotFoundError as exc:
-        if exc.name != "openscidesk.migration.cli":
-            raise
-        print("Claude Science import is unavailable until the migration module is installed.", file=sys.stderr)
-        return 2
-    # The folder `openscidesk serve` will open, not the core's own default.
-    _apply_default_data_dir()
-    return run_import(db=args.db, data_dir=args.data_dir)
+    overall = str(report.get("overall", "green")).lower()
+    return {"green": 0, "yellow": 1, "red": 2}.get(overall, 1)
 
 
 def _loopback_port_available(port: int) -> bool:
-    import socket
-
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         try:
             sock.bind(("127.0.0.1", port))
@@ -267,19 +467,13 @@ def _loopback_port_available(port: int) -> bool:
             return False
 
 
-def _chatgpt_plan(argv: list[str]) -> int:
-    import getpass
-    import webbrowser
-
-    from openai4s.config import get_config
+def _cmd_chatgpt_plan(argv: list[str]) -> int:
     from openscidesk.chatgpt_plan_auth import (
         PlanAuthError,
         disconnect_plan,
         login_plan,
         plan_status,
     )
-
-    _apply_default_data_dir()
 
     parser = argparse.ArgumentParser(prog="openscidesk chatgpt-plan")
     commands = parser.add_subparsers(dest="action", required=True)
@@ -311,7 +505,7 @@ def _chatgpt_plan(argv: list[str]) -> int:
         elif action == "disconnect":
             command.add_argument("--account", help="disconnect a saved account ID")
     args = parser.parse_args(argv)
-    data_dir = args.data_dir or get_config(initialize_dirs=False).data_dir
+    data_dir = _resolve_data_dir(args.data_dir)
     is_remote_ssh = bool(
         os.environ.get("SSH_CONNECTION")
         or os.environ.get("SSH_CLIENT")
@@ -328,13 +522,11 @@ def _chatgpt_plan(argv: list[str]) -> int:
             port = parsed.port or 1455
             print(
                 "\nRemote SSH session detected. On your local computer (running the browser),\n"
-                "forward loopback port {p} first:\n"
-                "  ssh -N -L 127.0.0.1:{p}:127.0.0.1:{p} <user>@<your-server>\n"
-                "Then open the http://127.0.0.1:{p}/start/... link above in that local browser.\n"
+                f"forward loopback port {port} first:\n"
+                f"  ssh -N -L 127.0.0.1:{port}:127.0.0.1:{port} <user>@<your-server>\n"
+                f"Then open the http://127.0.0.1:{port}/start/... link above in that local browser.\n"
                 "Or re-run with `--manual` (no SSH tunnel needed):\n"
-                "  openscidesk chatgpt-plan login --data-dir {d} --manual".format(
-                    p=port, d=data_dir
-                ),
+                f"  openscidesk chatgpt-plan login --data-dir {data_dir} --manual",
                 flush=True,
             )
 
@@ -394,46 +586,7 @@ def _chatgpt_plan(argv: list[str]) -> int:
             file=sys.stderr,
         )
         return 1
-    return int(args.action == "login" and not result["available"])
-
-
-def _set_password(argv: list[str]) -> int:
-    import getpass
-
-    from openai4s.config import get_config
-    from openai4s.server import local_auth
-
-    _apply_default_data_dir()
-    parser = argparse.ArgumentParser(prog="openscidesk set-password")
-    parser.add_argument("--data-dir", type=Path, help="use this data directory")
-    parser.add_argument("--password", help="set the access password non-interactively")
-    parser.add_argument(
-        "--clear", action="store_true", help="remove the saved access password"
-    )
-    args = parser.parse_args(argv)
-    data_dir = args.data_dir or get_config(initialize_dirs=False).data_dir
-    if args.clear:
-        removed = local_auth.clear_local_password(data_dir)
-        print("Access password cleared." if removed else "No saved access password.")
-        return 0
-    password = args.password
-    if password is None:
-        if not sys.stdin.isatty():
-            password = sys.stdin.readline().strip()
-        else:
-            first = getpass.getpass("New OpenSciDesk password (min 4 chars): ")
-            second = getpass.getpass("Confirm password: ")
-            if first != second:
-                print("Passwords do not match.", file=sys.stderr)
-                return 1
-            password = first
-    try:
-        local_auth.set_local_password(data_dir, password)
-    except ValueError as exc:
-        print(str(exc), file=sys.stderr)
-        return 1
-    print(f"Access password saved under {data_dir}.")
-    return 0
+    return int(args.action == "login" and not result.get("available"))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -446,27 +599,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "-V", "--version", action="version", version=f"{PRODUCT_NAME} {__version__}"
     )
-    parser.add_argument(
-        "command",
-        choices=(*_RUNTIME_COMMANDS, "import-claude-science", "chatgpt-plan", "set-password"),
-    )
+    parser.add_argument("command", choices=_COMMANDS)
     parser.add_argument("args", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    if args.command == "import-claude-science":
-        return _import_claude_science(args.args)
-    if args.command == "chatgpt-plan":
-        return _chatgpt_plan(args.args)
-    if args.command == "set-password":
-        return _set_password(args.args)
-    _apply_default_data_dir()
-    if args.command == "doctor":
-        return _doctor(args.args)
-    from openai4s.cli.main import main as runtime_main
 
-    if args.command == "url":
-        return _url(args.args, runtime_main)
+    dispatch = {
+        "serve": _cmd_serve,
+        "url": _cmd_url,
+        "status": _cmd_status,
+        "stop": _cmd_stop,
+        "migrate": _cmd_migrate,
+        "doctor": _cmd_doctor,
+        "chatgpt-plan": _cmd_chatgpt_plan,
+    }
+    return dispatch[args.command](args.args)
 
-    if args.command in ("serve", "run"):
-        _apply_product_llm_defaults()
 
-    return runtime_main([args.command, *args.args])
+if __name__ == "__main__":
+    raise SystemExit(main())

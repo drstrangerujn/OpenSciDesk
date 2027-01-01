@@ -1,5 +1,5 @@
 //! Launcher configuration shared by every platform: directories, host/port
-//! resolution, loopback port allocation and a dependency-free `/health` probe.
+//! resolution, loopback port allocation and a dependency-free `/v2/health` probe.
 
 use std::ffi::OsString;
 use std::net::TcpListener;
@@ -16,6 +16,7 @@ pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const SLIM_RUNTIME_ENV: &str = "OPENSCIDESK_SLIM_RUNTIME";
 
 const DATA_DIR_ENV: &[&str] = &["OPENSCIDESK_DATA_DIR", "OPENAI4S_DATA_DIR"];
+const WORKSPACE_DIR_ENV: &[&str] = &["OPENSCIDESK_WORKSPACE"];
 const HOST_ENV: &[&str] = &["OPENSCIDESK_HOST", "OPENAI4S_HOST"];
 const PORT_ENV: &[&str] = &["OPENSCIDESK_PORT", "OPENAI4S_PORT"];
 
@@ -66,6 +67,8 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 pub struct Config {
     pub app_dir: PathBuf,
     pub data_dir: PathBuf,
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    pub workspace_dir: PathBuf,
     pub bind_host: String,
     pub client_host: String,
     pub preferred_port: u16,
@@ -77,6 +80,7 @@ impl Config {
         let app_dir = app_dir()?;
         let (bind_host, client_host) = resolve_hosts();
         let data_dir = resolve_data_dir();
+        let workspace_dir = resolve_workspace_dir();
         let env_port = env_first_with(PORT_ENV, |name| std::env::var(name).ok())
             .and_then(|value| parse_port(&value));
         let preferred_port = env_port
@@ -85,10 +89,16 @@ impl Config {
         Ok(Self {
             app_dir,
             data_dir,
+            workspace_dir,
             bind_host,
             client_host,
             preferred_port,
         })
+    }
+
+    /// Directory that holds v1.0 SQLite state and `run/` sockets/metadata.
+    pub fn v1_dir(&self) -> PathBuf {
+        self.data_dir.join("v1")
     }
 
     /// Directory that receives launcher and server logs.
@@ -241,6 +251,89 @@ pub fn resolve_data_dir_with(lookup: impl Fn(&str) -> Option<String>, windows: b
     resolve_data_dir_os_with(|name| lookup(name).map(OsString::from), None, windows)
 }
 
+/// Resolve the default workspace directory (`OPENSCIDESK_WORKSPACE`, else
+/// `~/OpenSciDesk`).
+pub fn resolve_workspace_dir() -> PathBuf {
+    let cwd = std::env::current_dir().ok();
+    resolve_workspace_dir_os_with(|name| std::env::var_os(name), cwd.as_deref(), cfg!(windows))
+}
+
+/// Testable OS-string variant of [`resolve_workspace_dir`].
+pub fn resolve_workspace_dir_os_with(
+    lookup: impl Fn(&str) -> Option<OsString>,
+    cwd: Option<&Path>,
+    windows: bool,
+) -> PathBuf {
+    let home_vars: &[&str] = if windows {
+        &["USERPROFILE", "HOME"]
+    } else {
+        &["HOME", "USERPROFILE"]
+    };
+    let home = env_first_os_with(home_vars, &lookup).map(PathBuf::from);
+    if let Some(dir) = env_first_os_with(WORKSPACE_DIR_ENV, &lookup) {
+        return expand_home_and_abs_with(Path::new(&dir), home.as_deref(), cwd);
+    }
+    match home {
+        Some(home) => home.join("OpenSciDesk"),
+        None => std::env::temp_dir().join("OpenSciDesk"),
+    }
+}
+
+/// Locate a v0.6 legacy data directory eligible for one-way migration to v1.0.
+///
+/// Returns `Some` when `<data_dir>/v1/openscidesk.db` is absent and
+/// `openai4s.db` exists in `data_dir`, else in `~/.openai4s`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn legacy_source(data_dir: &Path) -> Option<PathBuf> {
+    let home_vars: &[&str] = if cfg!(windows) {
+        &["USERPROFILE", "HOME"]
+    } else {
+        &["HOME", "USERPROFILE"]
+    };
+    let home = env_first_os_with(home_vars, |name| std::env::var_os(name)).map(PathBuf::from);
+    legacy_source_with(data_dir, home.as_deref())
+}
+
+/// Testable variant of [`legacy_source`] with an injectable home directory.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn legacy_source_with(data_dir: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    if data_dir.join("v1").join("openscidesk.db").exists() {
+        return None;
+    }
+    if data_dir.join("openai4s.db").is_file() {
+        return Some(data_dir.to_path_buf());
+    }
+    if let Some(home) = home {
+        let legacy_home = home.join(".openai4s");
+        if legacy_home.join("openai4s.db").is_file() {
+            return Some(legacy_home);
+        }
+    }
+    None
+}
+
+/// True when the user previously chose "Start fresh" (`v1/migration.json`
+/// records `{"choice":"skipped"}`).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn migration_skipped(data_dir: &Path) -> bool {
+    let path = data_dir.join("v1").join("migration.json");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(text.trim())
+        .ok()
+        .and_then(|v| v.get("choice").and_then(serde_json::Value::as_str).map(str::to_string))
+        .as_deref()
+        == Some("skipped")
+}
+
+/// Record `{"choice":"skipped"}` in `<data_dir>/v1/migration.json`.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+pub fn mark_migration_skipped(data_dir: &Path) -> std::io::Result<()> {
+    let path = data_dir.join("v1").join("migration.json");
+    write_file_atomic(&path, b"{\"choice\":\"skipped\"}\n")
+}
+
 /// Map a bind host to the host a local client should connect to.
 pub fn client_host_for(bind_host: &str) -> String {
     match bind_host.trim() {
@@ -329,53 +422,6 @@ pub fn merge_no_proxy(existing: Option<&str>) -> String {
     entries.join(",")
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
-fn is_truthy_env(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
-}
-
-/// Build `http://<host>:<port>/?token=<token>` directly from `access-token`
-/// without spawning Python. Returns `None` when team mode is active or the
-/// token file is missing/unusable so callers fall back to `openscidesk url`.
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
-pub fn build_direct_launch_url(data_dir: &Path, client_host: &str, port: u16) -> Option<String> {
-    build_direct_launch_url_with(data_dir, client_host, port, |name| std::env::var(name).ok())
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
-pub fn build_direct_launch_url_with(
-    data_dir: &Path,
-    client_host: &str,
-    port: u16,
-    lookup: impl Fn(&str) -> Option<String>,
-) -> Option<String> {
-    if lookup("OPENAI4S_TEAM_MODE")
-        .as_deref()
-        .is_some_and(is_truthy_env)
-    {
-        return None;
-    }
-    if let Ok(text) = std::fs::read_to_string(data_dir.join("daemon.json")) {
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-            if value.get("team_mode").and_then(serde_json::Value::as_bool) == Some(true) {
-                return None;
-            }
-        }
-    }
-    let token = std::fs::read_to_string(data_dir.join("access-token")).ok()?;
-    let token = token.trim();
-    if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return None;
-    }
-    Some(format!(
-        "http://{}:{port}/?token={token}",
-        crate::url_policy::url_host(client_host)
-    ))
-}
-
 /// Wait until `port` on `bind_host` (wildcard normalized to loopback) can be bound.
 pub fn wait_port_free_on(bind_host: &str, port: u16, timeout: Duration) -> bool {
     if port == 0 {
@@ -424,6 +470,7 @@ pub fn allocate_loopback_port(preferred: u16) -> u16 {
 }
 
 /// True when an HTTP status line reports `200`.
+#[cfg(test)]
 pub fn is_http_ok_status_line(line: &str) -> bool {
     let line = line.trim();
     let mut parts = line.split_whitespace();
@@ -666,38 +713,64 @@ mod tests {
     }
 
     #[test]
-    fn direct_launch_url_reads_token_and_respects_team_mode() {
-        let tmp = crate::manifest::test_support::TempDir::new("direct-url");
-        let dir = tmp.path();
-        assert_eq!(build_direct_launch_url_with(dir, "127.0.0.1", 8760, |_| None), None);
+    fn workspace_dir_and_legacy_source_and_v1_dir() {
+        let cwd = Path::new("/work");
+        let default_ws = resolve_workspace_dir_os_with(
+            |k| (k == "HOME").then(|| OsString::from("/home/u")),
+            Some(cwd),
+            false,
+        );
+        assert_eq!(default_ws, PathBuf::from("/home/u/OpenSciDesk"));
 
-        std::fs::write(dir.join("access-token"), "tok_abc123\n").unwrap();
-        assert_eq!(
-            build_direct_launch_url_with(dir, "127.0.0.1", 8760, |_| None).as_deref(),
-            Some("http://127.0.0.1:8760/?token=tok_abc123")
+        let custom_ws = resolve_workspace_dir_os_with(
+            |k| match k {
+                "OPENSCIDESK_WORKSPACE" => Some(OsString::from("~/lab")),
+                "HOME" => Some(OsString::from("/home/u")),
+                _ => None,
+            },
+            Some(cwd),
+            false,
         );
+        assert_eq!(custom_ws, PathBuf::from("/home/u/lab"));
+
+        let tmp = crate::manifest::test_support::TempDir::new("legacy-src");
+        let data = tmp.path().join("data");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(home.join(".openai4s")).unwrap();
+
+        assert_eq!(legacy_source_with(&data, Some(&home)), None);
+
+        // Falls back to ~/.openai4s/openai4s.db
+        std::fs::write(home.join(".openai4s").join("openai4s.db"), b"legacy").unwrap();
         assert_eq!(
-            build_direct_launch_url_with(dir, "::1", 9001, |_| None).as_deref(),
-            Some("http://[::1]:9001/?token=tok_abc123")
-        );
-        assert_eq!(
-            build_direct_launch_url_with(dir, "127.0.0.1", 8760, |k| {
-                (k == "OPENAI4S_TEAM_MODE").then(|| "1".to_string())
-            }),
-            None
+            legacy_source_with(&data, Some(&home)),
+            Some(home.join(".openai4s"))
         );
 
-        std::fs::write(dir.join("daemon.json"), r#"{"team_mode": false}"#).unwrap();
-        assert_eq!(
-            build_direct_launch_url_with(dir, "127.0.0.1", 8760, |_| None).as_deref(),
-            Some("http://127.0.0.1:8760/?token=tok_abc123")
-        );
-        std::fs::write(dir.join("daemon.json"), r#"{"team_mode": true}"#).unwrap();
-        assert_eq!(build_direct_launch_url_with(dir, "127.0.0.1", 8760, |_| None), None);
+        // Prefers data_dir/openai4s.db when present.
+        std::fs::write(data.join("openai4s.db"), b"legacy").unwrap();
+        assert_eq!(legacy_source_with(&data, Some(&home)), Some(data.clone()));
 
-        std::fs::remove_file(dir.join("daemon.json")).unwrap();
-        std::fs::write(dir.join("access-token"), "bad token\n").unwrap();
-        assert_eq!(build_direct_launch_url_with(dir, "127.0.0.1", 8760, |_| None), None);
+        // Disabled once v1/openscidesk.db exists.
+        std::fs::create_dir_all(data.join("v1")).unwrap();
+        std::fs::write(data.join("v1").join("openscidesk.db"), b"v1").unwrap();
+        assert_eq!(legacy_source_with(&data, Some(&home)), None);
+        assert_eq!(legacy_source(&data), None);
+
+        assert!(!migration_skipped(&data));
+        mark_migration_skipped(&data).unwrap();
+        assert!(migration_skipped(&data));
+
+        let cfg = Config {
+            app_dir: tmp.path().to_path_buf(),
+            data_dir: data.clone(),
+            workspace_dir: custom_ws,
+            bind_host: "127.0.0.1".into(),
+            client_host: "127.0.0.1".into(),
+            preferred_port: 8760,
+        };
+        assert_eq!(cfg.v1_dir(), data.join("v1"));
     }
 
     #[test]

@@ -109,7 +109,7 @@ export async function resolveArtifactVersion(
 
 async function defaultFetchVersions(id: string): Promise<ArtifactVersionRow[]> {
   try {
-    const body = await api(`/artifacts/${encodeURIComponent(id)}/versions`);
+    const body = await api(`/v2/artifacts/${encodeURIComponent(id)}/versions`);
     return asVersionList(body);
   } catch (e) {
     if (isApiStatus(e, 404)) return [];

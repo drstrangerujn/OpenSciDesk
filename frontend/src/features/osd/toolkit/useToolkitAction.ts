@@ -1,4 +1,5 @@
 import { useState } from "preact/hooks";
+import { osd as osdFetch } from "../../../api/v2Client";
 import type { Copy, LangCode } from "./copy";
 import { asString } from "./payload";
 
@@ -27,24 +28,14 @@ export async function defaultToolkitRequest(
   body?: Record<string, unknown>,
   method: "GET" | "POST" = body === undefined ? "GET" : "POST",
 ): Promise<Record<string, unknown>> {
-  const response = await fetch(`/api/v1/osd/toolkit${path}`, {
+  const { data } = await osdFetch<unknown>(`/osd/toolkit${path}` as `/osd/${string}`, {
     method,
-    credentials: "same-origin",
-    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
+    body,
   });
-  const payload: unknown = await response.json().catch(() => null);
-  if (!response.ok) {
-    const detail =
-      payload && typeof payload === "object" && !Array.isArray(payload)
-        ? (payload as Record<string, unknown>).error
-        : undefined;
-    throw new Error(detail ? String(detail) : `Request failed (HTTP ${response.status})`);
-  }
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
     throw new Error("Invalid JSON response from research toolkit");
   }
-  return payload as Record<string, unknown>;
+  return data as Record<string, unknown>;
 }
 
 /** The payload, or an error when the route reports a failure in a 200 answer. */

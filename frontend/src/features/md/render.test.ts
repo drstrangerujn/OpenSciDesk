@@ -78,10 +78,10 @@ describe("renderMd esc-then-markup chain", () => {
     // reopened session's "Artifacts:" list was dead. Exactly the one-segment
     // form is rewritten.
     expect(renderMd("- [stats.json](/api/artifacts/a-c7c20745a417)")).toBe(
-      '<ul><li><a href="/api/v1/artifacts/a-c7c20745a417" target="_blank" rel="noopener">stats.json</a></li></ul>',
+      '<ul><li><a href="/v2/artifacts/a-c7c20745a417" target="_blank" rel="noopener">stats.json</a></li></ul>',
     );
     expect(mdInline("[x](/api/artifacts/artifact%2Flegacy)")).toContain(
-      'href="/api/v1/artifacts/artifact%2Flegacy"',
+      'href="/v2/artifacts/artifact%2Flegacy"',
     );
     // Current links and every other shape are left exactly as written.
     expect(mdInline("[x](/api/v1/artifacts/a-1)")).toContain('href="/api/v1/artifacts/a-1"');

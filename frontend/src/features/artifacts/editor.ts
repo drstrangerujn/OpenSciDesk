@@ -1,5 +1,14 @@
-/** Conditional text edits. State outlives Viewer DOM and session navigation. */
-import { API, api, ApiError, artifactsFetch } from "./api";
+/** Conditional text edits with v2 strong If-Match & 412 conflict resolution (NEVER auto-retries 412). */
+import { project } from "../../stores/session";
+import {
+  api,
+  ApiError,
+  artifactsFetch,
+  asVersionList,
+  readProjectFile,
+  restoreArtifactVersion,
+  writeProjectFile,
+} from "./api";
 import type { ArtifactRow } from "./types";
 
 export const EDITOR_MAX_DRAFTS = 10;
@@ -7,33 +16,93 @@ export const EDITOR_MAX_BYTES = 8 * 1024 * 1024;
 const utf8 = (text: string): number => new TextEncoder().encode(text).byteLength;
 export type EditorPhase = "loading" | "ready" | "saving" | "error";
 export type EditorProblem = "load" | "capacity" | "conflict" | "unknown" | "rejected" | null;
-type Baseline = Readonly<{ sessionId: string; artifactId: string; versionId: string; original: string }>;
+type Baseline = Readonly<{
+  sessionId: string;
+  artifactId: string;
+  versionId: string;
+  original: string;
+}>;
 type Head = { versionId: string; sizeBytes: number; checksum: string };
-type Saved = { ok: true; artifact_id: string; version_id: string; size_bytes: number; unchanged: boolean };
+type Saved = { ok: true; artifact_id: string; version_id: string; size_bytes: number; unchanged: boolean; path?: string };
 export interface EditorIO {
   head(id: string, versionId?: string): Promise<Head>;
   text(versionId: string, limit: number, checksum: string): Promise<string>;
-  save(id: string, versionId: string, content: string): Promise<unknown>;
+  save(id: string, versionId: string, content: string, context?: { artifact?: Readonly<ArtifactRow>; etag?: string }): Promise<unknown>;
+  saveCopy?(artifact: Readonly<ArtifactRow>, copyPath: string, content: string): Promise<Saved>;
+  overwrite?(artifact: Readonly<ArtifactRow>, content: string): Promise<Saved>;
+  restore?(artifactId: string, versionNo: number): Promise<unknown>;
+}
+
+const SHA256_RE = /^[a-f0-9]{64}$/i;
+
+export function deriveCopyPath(rawPath: string): string {
+  const trimmed = rawPath.trim() || "untitled.txt";
+  const slash = trimmed.lastIndexOf("/");
+  const dir = slash >= 0 ? trimmed.slice(0, slash + 1) : "";
+  const base = slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
+  const dot = base.lastIndexOf(".");
+  if (dot > 0) {
+    return `${dir}${base.slice(0, dot)}.copy${base.slice(dot)}`;
+  }
+  return `${dir}${base}.copy`;
+}
+
+function projectContextFor(artifact?: Readonly<ArtifactRow>): { pid: string; path: string } | null {
+  if (!artifact) return null;
+  const pid = String(artifact.project_id || project.value || "").trim();
+  const path = String(
+    (typeof artifact.path === "string" && artifact.path) ||
+      (typeof artifact.filename === "string" && artifact.filename) ||
+      "",
+  ).trim();
+  if (!pid || !path) return null;
+  return { pid, path };
 }
 
 export async function readEditorHead(id: string, versionId?: string): Promise<Head> {
-  const result = await api(`/artifacts/${encodeURIComponent(id)}/versions`);
-  const rows = (result as { versions?: unknown } | null)?.versions;
-  if (!Array.isArray(rows) || !rows.length || rows.some((row) =>
-    !row || typeof row.version_id !== "string" || !row.version_id.trim() ||
-    typeof row.is_latest !== "boolean")) {
-    throw new Error("invalid artifact versions");
+  const result = await api(`/v2/artifacts/${encodeURIComponent(id)}/versions`);
+  const rawObj = result as { items?: unknown; versions?: unknown } | null;
+  const isV2Items = Array.isArray(rawObj?.items);
+  if (!isV2Items) {
+    const legacyRows = rawObj?.versions;
+    if (
+      !Array.isArray(legacyRows) ||
+      !legacyRows.length ||
+      legacyRows.some(
+        (row) =>
+          !row ||
+          typeof row.version_id !== "string" ||
+          !row.version_id.trim() ||
+          typeof row.is_latest !== "boolean",
+      )
+    ) {
+      throw new Error("invalid artifact versions");
+    }
   }
-  const heads = rows.filter((row) => versionId ? row.version_id === versionId : row.is_latest);
+  const rows = asVersionList(result);
+  if (!rows.length) throw new Error("invalid artifact versions");
+  const heads = rows.filter((row) =>
+    versionId ? row.version_id === versionId || row.checksum === versionId : row.is_latest === true,
+  );
   if (heads.length !== 1) throw new Error("unconfirmed artifact head");
-  const selected = heads[0];
-  if (!Number.isSafeInteger(selected.size_bytes) || selected.size_bytes < 0 ||
-    typeof selected.checksum !== "string" || !/^[a-f0-9]{64}$/i.test(selected.checksum)) throw new Error("unverified artifact version");
-  return { versionId: heads[0].version_id, sizeBytes: heads[0].size_bytes, checksum: heads[0].checksum };
+  const selected = heads[0]!;
+  const checksum = typeof selected.checksum === "string" ? selected.checksum : "";
+  if (!SHA256_RE.test(checksum)) throw new Error("unverified artifact version");
+  const sizeBytes =
+    selected.size_bytes == null
+      ? 0
+      : Number.isSafeInteger(selected.size_bytes) && selected.size_bytes >= 0
+        ? selected.size_bytes
+        : -1;
+  if (sizeBytes < 0) throw new Error("unverified artifact version");
+  return { versionId: selected.version_id, sizeBytes, checksum };
 }
 
-async function readEditorText(versionId: string, limit: number, checksum: string): Promise<string> {
-  const response = await artifactsFetch(`${API}/artifacts/versions/${encodeURIComponent(versionId)}`);
+async function readEditorText(_versionId: string, limit: number, checksum: string): Promise<string> {
+  const sha = checksum.toLowerCase();
+  const response = await artifactsFetch(`/v2/blobs/${encodeURIComponent(sha)}`, {
+    credentials: "same-origin",
+  });
   if (!response.ok) throw new ApiError(null, response.status);
   if (!response.body) throw new Error("missing artifact body");
   const reader = response.body.getReader();
@@ -50,11 +119,9 @@ async function readEditorText(versionId: string, limit: number, checksum: string
     }
     chunks.push(decoder.decode());
     const text = chunks.join("");
-    // Older servers may serve mutable live bytes when a snapshot is missing.
-    // Never call those bytes the immutable baseline without matching evidence.
     const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
     const actual = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-    if (actual !== checksum.toLowerCase()) throw new Error("artifact version checksum mismatch");
+    if (actual !== sha) throw new Error("artifact version checksum mismatch");
     return text;
   } finally {
     await reader.cancel().catch(() => {});
@@ -65,35 +132,88 @@ async function readEditorText(versionId: string, limit: number, checksum: string
 const defaultIO: EditorIO = {
   head: readEditorHead,
   text: readEditorText,
-  save: (id, versionId, content) => api(`/artifacts/${encodeURIComponent(id)}/edit`, {
-    method: "POST", body: JSON.stringify({ content, expected_version_id: versionId }),
-  }),
+  save: async (id, versionId, content, context) => {
+    const fileCtx = projectContextFor(context?.artifact);
+    if (fileCtx) {
+      const ifMatch = context?.etag || versionId;
+      // Strong If-Match CAS write; NEVER auto-retries 412.
+      const res = await writeProjectFile(fileCtx.pid, fileCtx.path, content, ifMatch);
+      const isUnchanged = Boolean(res.sha256 && context?.etag && res.sha256 === context.etag);
+      return {
+        ok: true,
+        artifact_id: id,
+        version_id: isUnchanged ? versionId : (res.sha256 || res.etag || versionId),
+        size_bytes: res.size,
+        unchanged: isUnchanged,
+        path: res.path,
+      } satisfies Saved;
+    }
+    // Artifact-only fallback: create new version on v2 project artifacts if project_id exists.
+    const pid = String(project.value || "").trim();
+    if (pid) {
+      const created = (await api(`/v2/projects/${encodeURIComponent(pid)}/artifacts`, {
+        method: "POST",
+        body: JSON.stringify({
+          path: String(context?.artifact?.filename || id),
+          content_text: content,
+          mime: String(context?.artifact?.content_type || "text/plain"),
+        }),
+      })) as { id?: string; version?: { id?: string; sha256?: string } };
+      return {
+        ok: true,
+        artifact_id: created?.id || id,
+        version_id: created?.version?.id || created?.version?.sha256 || versionId,
+        size_bytes: utf8(content),
+        unchanged: false,
+      } satisfies Saved;
+    }
+    throw new ApiError({ error: { code: "missing_project", message: "Project context required to save file." } }, 400);
+  },
+  saveCopy: async (artifact, copyPath, content) => {
+    const fileCtx = projectContextFor(artifact);
+    if (!fileCtx) {
+      throw new ApiError({ error: { code: "missing_project", message: "Project context required to save copy." } }, 400);
+    }
+    const res = await writeProjectFile(fileCtx.pid, copyPath, content);
+    return {
+      ok: true,
+      artifact_id: artifact.id,
+      version_id: res.sha256 || res.etag || "copy",
+      size_bytes: res.size,
+      unchanged: false,
+      path: res.path,
+    };
+  },
+  overwrite: async (artifact, content) => {
+    const fileCtx = projectContextFor(artifact);
+    if (!fileCtx) {
+      throw new ApiError({ error: { code: "missing_project", message: "Project context required to overwrite file." } }, 400);
+    }
+    // Explicit user-confirmed overwrite uses strong wildcard If-Match: *.
+    const res = await writeProjectFile(fileCtx.pid, fileCtx.path, content, "*");
+    return {
+      ok: true,
+      artifact_id: artifact.id,
+      version_id: res.sha256 || res.etag || "overwrite",
+      size_bytes: res.size,
+      unchanged: false,
+      path: res.path,
+    };
+  },
+  restore: (artifactId, versionNo) => restoreArtifactVersion(artifactId, versionNo),
 };
+
 class EditorCapacityError extends Error {}
 
 export class ArtifactEditorStore {
-  /** The empty version is a loading reservation; completed drafts use the exact baseline. */
   readonly drafts = new Map<string, ArtifactEditor>();
   onChange: (() => void) | null = null;
   constructor(readonly io: EditorIO = defaultIO) {}
-  /** Sum of each draft's kept counts: no draft is re-encoded to answer it. */
   get bytes(): number {
     let sum = 0;
     for (const draft of this.drafts.values()) sum += draft.bytes;
     return sum;
   }
-  /**
-   * What a load may still stream, halved because a draft costs its original
-   * plus its edited copy.
-   *
-   * `bytes` counts committed drafts only, so a load opened against an already
-   * full store used to download its whole 4 MiB allowance and only then be
-   * refused. This is deliberately NOT a reservation: a promise held across the
-   * read would have to survive a read that never settles, and a claim that
-   * outlives its load refuses every other editor with a `capacity` error the
-   * view offers no retry for. That trades a bounded, transient over-read for
-   * an outage, so the budget stays a fact about committed drafts.
-   */
   get readLimit(): number {
     return Math.max(0, EDITOR_MAX_BYTES - this.bytes) / 2;
   }
@@ -127,17 +247,13 @@ export class ArtifactEditor {
   phase: EditorPhase = "loading";
   problem: EditorProblem = null;
   baseline: Baseline | null = null;
+  private baselineEtag = "";
   inputAtCapacity = false;
-  /**
-   * The draft and the UTF-8 sizes behind `bytes`, kept as the text changes.
-   * Every keystroke used to re-encode every draft (original and edit) to
-   * check capacity: up to 8 MiB encoded, and allocated, several times over.
-   */
+  lastSavedCopyPath: string | null = null;
   private draft = "";
   private draftBytes = 0;
   private originalBytes = 0;
   onChange: (() => void) | null = null;
-  /** Read-only reconciliation facts, never an acknowledgement of this write. */
   observed: { versionId: string; matchesDraft: boolean } | null = null;
   checking = false;
   checkFailed = false;
@@ -150,19 +266,41 @@ export class ArtifactEditor {
   private emit(): void { this.store.onChange?.(); this.onChange?.(); }
 
   async load(): Promise<void> {
-    // Retry reads only for a failed initial load, never replace an existing draft.
     if (this.baseline || (this.phase !== "loading" && this.problem !== "load")) return;
     this.phase = "loading"; this.problem = null; this.emit();
     try {
       const version = this.artifact.version_id || this.artifact.latest_version_id;
-      const head = await this.store.io.head(this.artifact.id, version || undefined);
-      if (head.sizeBytes * 2 > EDITOR_MAX_BYTES) throw new EditorCapacityError();
-      const text = await this.store.io.text(head.versionId, this.store.readLimit, head.checksum);
+      let versionId: string;
+      let etag: string;
+      let text: string;
+      try {
+        const head = await this.store.io.head(this.artifact.id, version || undefined);
+        if (head.sizeBytes * 2 > EDITOR_MAX_BYTES) throw new EditorCapacityError();
+        text = await this.store.io.text(head.versionId, this.store.readLimit, head.checksum);
+        versionId = head.versionId;
+        etag = head.checksum;
+      } catch (err) {
+        if (err instanceof EditorCapacityError) throw err;
+        // Fallback for workspace files opened directly by path without artifact version rows.
+        const fileCtx = projectContextFor(this.artifact);
+        if (!fileCtx || this.store.io !== defaultIO) throw err;
+        const loaded = await readProjectFile(fileCtx.pid, fileCtx.path);
+        if (!loaded.etag) throw err;
+        text = loaded.text;
+        versionId = loaded.etag;
+        etag = loaded.etag;
+      }
       if (this.store.drafts.get(this.key) !== this) return;
       const size = utf8(text);
       if (this.store.bytes + 2 * size > EDITOR_MAX_BYTES) throw new EditorCapacityError();
       this.store.drafts.delete(this.key);
-      this.baseline = Object.freeze({ sessionId: this.sessionId, artifactId: this.artifact.id, versionId: head.versionId, original: text });
+      this.baseline = Object.freeze({
+        sessionId: this.sessionId,
+        artifactId: this.artifact.id,
+        versionId,
+        original: text,
+      });
+      this.baselineEtag = etag;
       this.draft = text;
       this.originalBytes = this.draftBytes = size;
       this.store.drafts.set(this.key, this);
@@ -171,10 +309,6 @@ export class ArtifactEditor {
       this.phase = "error";
       this.problem = error instanceof EditorCapacityError ? "capacity" : "load";
       if (this.problem === "capacity" && !this.baseline && this.store.drafts.get(this.key) === this) {
-        // Nothing was read, so there is no draft to protect, and the view
-        // offers no retry for "capacity". Leaving the reservation registered
-        // would hold one of EDITOR_MAX_DRAFTS for the session and make open()
-        // hand back this same dead object on every later attempt.
         this.store.drafts.delete(this.key);
       }
     }
@@ -193,25 +327,143 @@ export class ArtifactEditor {
   async save(): Promise<Saved | null> {
     if (!this.canSave || !this.baseline) return null;
     const { artifactId, versionId } = this.baseline;
+    const etag = this.baselineEtag;
     const content = this.text;
     const size = this.draftBytes;
-    this.phase = "saving"; this.problem = null; this.emit();
+    this.phase = "saving"; this.problem = null; this.lastSavedCopyPath = null; this.emit();
     try {
-      const result = await this.store.io.save(artifactId, versionId, content) as Partial<Saved> | null;
-      if (!result || result.ok !== true || result.artifact_id !== artifactId ||
-        typeof result.version_id !== "string" || !result.version_id.trim() ||
-        result.size_bytes !== size || typeof result.unchanged !== "boolean" ||
-        (result.unchanged ? result.version_id !== versionId : result.version_id === versionId)) throw new Error("unconfirmed edit result");
+      // NEVER auto-retry 412 or any other save failure.
+      const result = (
+        this.store.io === defaultIO
+          ? await this.store.io.save(artifactId, versionId, content, {
+              artifact: this.artifact,
+              etag,
+            })
+          : await this.store.io.save(artifactId, versionId, content)
+      ) as Partial<Saved> | null;
+      if (
+        !result ||
+        result.ok !== true ||
+        result.artifact_id !== artifactId ||
+        typeof result.version_id !== "string" ||
+        !result.version_id.trim() ||
+        result.size_bytes !== size ||
+        typeof result.unchanged !== "boolean" ||
+        (result.unchanged ? result.version_id !== versionId : result.version_id === versionId)
+      ) {
+        throw new Error("unconfirmed edit result");
+      }
       this.phase = "ready";
       this.store.discard(this);
       return result as Saved;
     } catch (error) {
       this.phase = "error";
-      this.problem = error instanceof ApiError && error.status >= 400 && error.status < 500
-        ? error.code === "artifact_version_conflict" ? "conflict" : "rejected"
-        : "unknown";
+      const status = error instanceof ApiError ? error.status : (error as { status?: unknown } | null)?.status;
+      const code = error instanceof ApiError ? error.code : (error as { code?: unknown } | null)?.code;
+      const isConflict =
+        status === 412 ||
+        code === "precondition_failed" ||
+        code === "artifact_version_conflict";
+      this.problem = isConflict
+        ? "conflict"
+        : typeof status === "number" && status >= 400 && status < 500
+          ? "rejected"
+          : "unknown";
       this.emit();
       if (this.problem === "unknown" || this.problem === "conflict") await this.check();
+      return null;
+    }
+  }
+
+  /** Explicit user action from 412 dialog: discard local conflict and reload latest server file. */
+  async reloadFromServer(): Promise<boolean> {
+    if (this.phase === "saving") return false;
+    this.phase = "loading";
+    this.problem = null;
+    this.observed = null;
+    this.checkFailed = false;
+    this.lastSavedCopyPath = null;
+    this.emit();
+    try {
+      let versionId: string;
+      let etag: string;
+      let text: string;
+      const fileCtx = projectContextFor(this.artifact);
+      if (fileCtx && this.store.io === defaultIO) {
+        const loaded = await readProjectFile(fileCtx.pid, fileCtx.path);
+        text = loaded.text;
+        versionId = loaded.etag || "latest";
+        etag = loaded.etag || versionId;
+      } else {
+        const head = await this.store.io.head(this.artifact.id);
+        const limit = Math.min(EDITOR_MAX_BYTES, head.sizeBytes || EDITOR_MAX_BYTES);
+        text = await this.store.io.text(head.versionId, limit, head.checksum);
+        versionId = head.versionId;
+        etag = head.checksum;
+      }
+      const size = utf8(text);
+      const oldKey = this.key;
+      if (this.store.drafts.get(oldKey) === this) this.store.drafts.delete(oldKey);
+      this.baseline = Object.freeze({
+        sessionId: this.sessionId,
+        artifactId: this.artifact.id,
+        versionId,
+        original: text,
+      });
+      this.baselineEtag = etag;
+      this.draft = text;
+      this.originalBytes = this.draftBytes = size;
+      this.store.drafts.set(this.key, this);
+      this.phase = "ready";
+      this.emit();
+      return true;
+    } catch {
+      this.phase = "error";
+      this.problem = "load";
+      this.emit();
+      return false;
+    }
+  }
+
+  /** Explicit user action from 412 dialog: save retained draft to a new copy path. */
+  async saveAsCopy(copyPath?: string): Promise<Saved | null> {
+    if (this.phase === "saving" || !this.baseline) return null;
+    const targetPath = (copyPath || deriveCopyPath(String(this.artifact.filename || this.artifact.id))).trim();
+    if (!targetPath) return null;
+    this.phase = "saving";
+    this.emit();
+    try {
+      const fn = this.store.io.saveCopy ?? defaultIO.saveCopy!;
+      const saved = await fn(this.artifact, targetPath, this.text);
+      this.lastSavedCopyPath = saved.path || targetPath;
+      this.phase = "ready";
+      this.problem = null;
+      this.store.discard(this);
+      return saved;
+    } catch {
+      this.phase = "error";
+      this.problem = "conflict";
+      this.emit();
+      return null;
+    }
+  }
+
+  /** Explicit user action from 412 dialog: intentionally overwrite server file. */
+  async overwriteServer(): Promise<Saved | null> {
+    if (this.phase === "saving" || !this.baseline) return null;
+    this.phase = "saving";
+    this.emit();
+    try {
+      const fn = this.store.io.overwrite ?? defaultIO.overwrite!;
+      const saved = await fn(this.artifact, this.text);
+      this.phase = "ready";
+      this.problem = null;
+      this.store.discard(this);
+      return saved;
+    } catch {
+      this.phase = "error";
+      this.problem = "conflict";
+      this.emit();
       return null;
     }
   }
@@ -221,22 +473,7 @@ export class ArtifactEditor {
     this.checking = true; this.checkFailed = false; this.emit();
     try {
       const head = await this.store.io.head(this.artifact.id);
-      // The ceiling is the declared length, not the whole budget. `limit` is a
-      // ceiling rather than an allocation — it caps a server that streams more
-      // than it said it would, which is the only way this read can grow — and
-      // EDITOR_MAX_BYTES let every editor's reconciliation read grow to the
-      // entire cap on its own, on top of the drafts already counted in `bytes`.
-      //
-      // `head.sizeBytes` is used ONLY as that ceiling, never as the answer.
-      // Deciding `matchesDraft` from it would have been cheaper still, and
-      // wrong: `readEditorHead` validates the field's shape and never
-      // cross-checks it against the checksum, so the UI would have claimed
-      // "read version X, its content differs" — and enabled the button that
-      // opens X — about bytes nobody fetched and a checksum nobody verified.
-      // A wrong ceiling only aborts the read, which `checkFailed` reports
-      // honestly; a wrong oracle is a confident false statement about a user's
-      // unsaved work.
-      const limit = Math.min(EDITOR_MAX_BYTES, head.sizeBytes);
+      const limit = Math.min(EDITOR_MAX_BYTES, head.sizeBytes || EDITOR_MAX_BYTES);
       const text = await this.store.io.text(head.versionId, limit, head.checksum);
       this.observed = { versionId: head.versionId, matchesDraft: text === this.text };
     } catch {

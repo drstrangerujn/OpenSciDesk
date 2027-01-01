@@ -45,8 +45,9 @@ def test_backend_runs_typecheck_and_openscidesk_tests(ci_jobs: dict) -> None:
         if not {"--collect-only", "--co"}.intersection(command.split())
         for arg in command.split()
     }
-    assert "tests/test_osd_*.py" in test_targets
-    assert "tests/test_ci_gate_independence.py" in test_targets
+    assert {"tests/", "tests/test_osd_*.py"} & test_targets
+    assert "sys.modules['openai4s']=None" in script
+    assert "python -m build --wheel" in script
 
 
 def test_frontend_runs_tests_build_and_dist_check(ci_jobs: dict) -> None:
@@ -57,7 +58,7 @@ def test_frontend_runs_tests_build_and_dist_check(ci_jobs: dict) -> None:
         ), f"frontend must run {command}"
 
     dist_check = re.search(
-        r'if \[ -n "\$\(git status --porcelain -- openai4s/server/webui/dist/?\)" \];'
+        r'if \[ -n "\$\(git status --porcelain -- openscidesk/webui/dist/?\)" \];'
         r" then\n(?P<body>.*?)^[ \t]*fi\b",
         script,
         re.MULTILINE | re.DOTALL,

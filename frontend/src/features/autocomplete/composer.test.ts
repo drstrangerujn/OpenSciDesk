@@ -282,8 +282,7 @@ describe("composer @ mentions use one artifact-index page", () => {
     expect(pending).toHaveLength(1);
     expect(AC_INDEX_LIMIT).toBe(20);
     const url = pending[0]!.url;
-    expect(url).toContain("/projects/a%2Fb%20c/artifact-index?q=abc&limit=20");
-    expect(url).not.toMatch(/\/artifacts(?:\?|$)/);
+    expect(url).toContain("/v2/projects/a%2Fb%20c/artifacts?q=abc&limit=20");
     pending[0]!.resolve(page([]));
     await update;
   });
@@ -336,7 +335,7 @@ describe("composer @ mentions use one artifact-index page", () => {
     const update = acUpdate();
     await vi.advanceTimersByTimeAsync(AC_DEBOUNCE_MS);
     expect(pending).toHaveLength(1);
-    expect(pending[0]!.url).toContain("/projects/proj%2F1/artifact-index?");
+    expect(pending[0]!.url).toContain("/v2/projects/proj%2F1/artifacts?");
     expectHint("searching");
     expect(labels()).toEqual(["ab-local.txt"]);
     project.value = "proj/2";
@@ -378,8 +377,7 @@ describe("composer @ mentions use one artifact-index page", () => {
     await vi.advanceTimersByTimeAsync(AC_DEBOUNCE_MS);
     await expect(update).resolves.toBeUndefined();
     expect(urls).toHaveLength(1);
-    expect(urls[0]).toContain("/projects/proj/artifact-index?q=abc&limit=20");
-    expect(urls[0]).not.toMatch(/\/artifacts(?:\?|$)/);
+    expect(urls[0]).toContain("/v2/projects/proj/artifacts?q=abc&limit=20");
     expect(labels()).toEqual(["abc-local.txt"]);
     expectHint("failed");
     expect(ac.open).toBe(true);

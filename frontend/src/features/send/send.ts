@@ -13,9 +13,12 @@
  * pinned dispatch id, never whatever `currentId` happens to hold.
  */
 
-import { LANG, onLanguageChange, planModePayload, t } from "../../i18n/runtime";
+import { ApiError, v2 } from "../../api/v2Client";
+import type { EffortLevel, TurnCreateExtended, TurnRow } from "../../api/v2Types";
+import { LANG, onLanguageChange, t } from "../../i18n/runtime";
 import {
   _environmentStatusRefreshFailed,
+  defaultModelName,
   standardProfileReadiness,
 } from "../../stores/customize";
 import {
@@ -23,16 +26,12 @@ import {
   beginHistorySubmission,
   annotations,
   currentId,
-  lastAnnotationReservation,
   project,
 } from "../../stores/session";
 import {
   exploreMode,
+  pendingExecutionId,
   planMode,
-  planPending,
-  planPendingTurn,
-  planReady,
-  planStatus,
   running,
 } from "../../stores/stream";
 import {
@@ -48,22 +47,24 @@ import {
 import { loadSkillsCatalog } from "../autocomplete/catalog";
 import { acHoldSend, acPending } from "../autocomplete/composer";
 import { effProject } from "../customize/host";
-import { composerChoiceMark, composerModelChoicePending, composerEffortForSend, composerSpeedForSend, modelT, noteAdmittedEffort, noteAdmittedModelBinding, noteAdmittedSpeed, noteSessionModelBinding } from "../customize/models";
+import {
+  composerModelChoicePending,
+  getOutgoingTurnOptions,
+  modelT,
+} from "../customize/models";
+import {
+  clearLocalAnnotationDrafts,
+  foldAnnotationsIntoMessage,
+} from "../messages/annotations";
 import { $, el } from "../messages/dom";
 import { down } from "../messages/scroll";
-import { runtimeSummary } from "../notebook/kernel";
-import { api, apiErrorText } from "../sessions/api";
+import { apiErrorText } from "../sessions/api";
 import { hint } from "../sessions/chrome";
 import { enableComposer, grow } from "../sessions/dom";
 import { loadSessions } from "../sessions/load";
 import { renderComposerRefChips } from "../sessions/transcript";
 import { clearComposerStructuredRefs, serializeComposerStructuredRefs } from "./composer-context";
 import { sub } from "../ws/connect";
-import {
-  admissionSettled,
-  forgetAdmission,
-  rememberAdmission,
-} from "./admission";
 import {
   isEnvironmentReadinessError,
   refreshEnvironmentStatus,
@@ -90,6 +91,104 @@ type Annotation = {
   body?: string;
   status?: string;
 };
+
+let thinkingOverride: boolean | null = null;
+
+/** Read optional extended-thinking flag for outgoing turns. */
+export function composerThinkingForSend(): boolean | null {
+  if (thinkingOverride !== null) return thinkingOverride;
+  try {
+    const raw =
+      typeof localStorage !== "undefined" ? localStorage.getItem("osd-composer-thinking") : null;
+    if (raw === "1" || raw === "true") return true;
+    if (raw === "0" || raw === "false") return false;
+  } catch {
+    /* ignore storage errors */
+  }
+  return null;
+}
+
+/** Update the optional extended-thinking flag for outgoing turns. */
+export function setComposerThinking(enabled: boolean | null): void {
+  thinkingOverride = enabled;
+  try {
+    if (typeof localStorage !== "undefined") {
+      if (enabled === null) localStorage.removeItem("osd-composer-thinking");
+      else localStorage.setItem("osd-composer-thinking", enabled ? "1" : "0");
+    }
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+/** Mint a UUID idempotency key for an outgoing turn submission. */
+export function mintTurnIdempotencyKey(): string {
+  const cryptoObj =
+    (globalThis as { crypto?: Crypto }).crypto ||
+    (typeof window !== "undefined" ? window.crypto : undefined);
+  if (cryptoObj && typeof cryptoObj.randomUUID === "function") {
+    return cryptoObj.randomUUID();
+  }
+  if (cryptoObj && typeof cryptoObj.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    cryptoObj.getRandomValues(bytes);
+    bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+    bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+    const hex = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  return `turn-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** Send steering guidance to an actively running turn via `POST /v2/turns/{tid}/steer`. */
+export async function steerTurn(
+  turnId: string,
+  text: string,
+): Promise<{ steered: boolean; turn_id: string }> {
+  const res = await v2<{ steered: boolean; turn_id: string }>(
+    `/v2/turns/${encodeURIComponent(turnId)}/steer`,
+    { method: "POST", body: { text } },
+  );
+  return res.data;
+}
+
+/** Surface an inline steer action button on a message bubble after `409 turn_active`. */
+function renderSteerOption(
+  bubbleWrap: HTMLElement,
+  activeTurnId: string,
+  steerText: string,
+  onSteered: () => void,
+): void {
+  const bar = el("div", "steer-offer");
+  const label = el(
+    "span",
+    "steer-offer-text",
+    LANG === "zh" ? "当前轮次仍在运行，可改为中途引导：" : "A turn is currently running:",
+  );
+  const btn = el(
+    "button",
+    "steer-offer-btn outline-btn small",
+    LANG === "zh" ? "作为引导发送" : "Send as steer",
+  ) as HTMLButtonElement;
+  btn.type = "button";
+  btn.onclick = async () => {
+    btn.disabled = true;
+    try {
+      await steerTurn(activeTurnId, steerText);
+      bar.remove();
+      bubbleWrap.classList.remove("cancelled");
+      delete bubbleWrap.dataset.sendState;
+      onSteered();
+      hint(LANG === "zh" ? "已发送引导消息" : "Steering guidance sent");
+    } catch (err) {
+      btn.disabled = false;
+      hint(t("toast.sendFailed", apiErrorText(err)), true);
+    }
+  };
+  bar.appendChild(label);
+  bar.appendChild(btn);
+  bubbleWrap.appendChild(bar);
+}
 
 /**
  * The single preparation owner. app.js keeps this on `S._sendPreparing`; here
@@ -129,19 +228,8 @@ function setLocalAnnotationStatus(ids: string[], status: string): void {
   );
 }
 
-async function loadAnnotationsLocal(fid: string): Promise<boolean> {
-  const via = callLane("loadAnnotations", fid);
-  if (via && typeof (via as Promise<unknown>).then === "function") {
-    return !!(await (via as Promise<unknown>));
-  }
-  let res: { annotations?: Annotation[] } | null = null;
-  try {
-    res = (await api(`/frames/${encodeURIComponent(fid)}/annotations`)) as { annotations?: Annotation[] };
-  } catch {
-    return false;
-  }
-  if (fid !== currentId.value) return true;
-  annotations.value = (res && res.annotations) || [];
+/** Annotations are local drafts only in v1.0 (no server GET/POST/DELETE). */
+async function loadAnnotationsLocal(_fid: string): Promise<boolean> {
   callLane("updateAnnotBadge");
   return true;
 }
@@ -179,20 +267,17 @@ function mintAdmissionId(): string {
   return "resv-" + [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/** How long an unanswered POST /message keeps its optimistic bubble protected. */
+/** How long an unanswered POST /turns keeps its optimistic bubble protected. */
 export const SUBMISSION_GRACE_MS = 5000;
 
-export async function send(text?: string | null, opts?: { execute?: boolean }): Promise<void> {
+export async function send(
+  text?: string | null,
+  opts?: { execute?: boolean; thinking?: boolean | null },
+): Promise<void> {
   text = (text || "").trim();
   opts = opts || {};
   if (composerModelChoicePending()) {
     hint(modelT("model.session.pending"), false, true);
-    return;
-  }
-  const queueing = running.value;
-  const runtime = runtimeSummary();
-  if (currentId.value && runtime.viewOnly && runtime.trustState === "quarantined") {
-    hint(t("runtime.quarantineHint"), true);
     return;
   }
   const anns = openAnnotations();
@@ -203,8 +288,6 @@ export async function send(text?: string | null, opts?: { execute?: boolean }): 
   const sourceFrameId = currentId.value || null;
   const sourceProjectId = effProject() || project.value || null;
   const sourceOpenGen = _openGen.value || 0;
-  // One preparation owner. Repeated Enter while FileReader is still working
-  // must not wake two identical sends when the same upload promise settles.
   const activePreparation = sendPreparing;
   if (
     activePreparation &&
@@ -212,8 +295,6 @@ export async function send(text?: string | null, opts?: { execute?: boolean }): 
     activePreparation.projectId === sourceProjectId &&
     activePreparation.openGen === sourceOpenGen
   ) {
-    // Say why. Returning silently here made a slow (or stuck) upload look like
-    // a dead composer: Enter did nothing and nothing explained it.
     hint(t("upload.pendingSend"), false, true);
     return;
   }
@@ -224,18 +305,12 @@ export async function send(text?: string | null, opts?: { execute?: boolean }): 
   };
   sendPreparing = preparation;
   const sendProjectId = sourceProjectId;
-  const planNow = planMode.value && !opts.execute;
-  const exploreNow = exploreMode.value && !planNow && !opts.execute;
   let skillDirective = "";
   const skillCandidates: string[] = [];
-  if (!planNow) {
-    text.replace(/(^|\s)\/([A-Za-z0-9][\w:-]*)/g, (m, _p, nm: string) => {
-      if (!skillCandidates.includes(nm)) skillCandidates.push(nm);
-      return m;
-    });
-  }
-  // The full catalog includes lazy collection members, so fetching it can be
-  // noticeable on a cold send. Ordinary prose has nothing to resolve here.
+  text.replace(/(^|\s)\/([A-Za-z0-9][\w:-]*)/g, (m, _p, nm: string) => {
+    if (!skillCandidates.includes(nm)) skillCandidates.push(nm);
+    return m;
+  });
   if (skillCandidates.length) {
     try {
       const cat = await loadSkillsCatalog();
@@ -367,19 +442,8 @@ export async function send(text?: string | null, opts?: { execute?: boolean }): 
     hint(modelT("model.session.pending"), false, true);
     return;
   }
-  // Mint the admission id before this send changes any state: minting can
-  // refuse (no platform CSPRNG), and refusing after the draft was cleared and
-  // the turn locked would strand the composer behind a turn never posted.
+  // Fold open local draft pins directly into outgoing message text (no server reservation).
   const annIds = anns.map((x) => annotationId(x)).filter(Boolean);
-  let admissionId = "";
-  if (annIds.length) {
-    try {
-      admissionId = mintAdmissionId();
-    } catch (error) {
-      hint(t("toast.sendFailed", apiErrorText(error)), true);
-      return;
-    }
-  }
   const g = $(".generated");
   if (g) g.remove();
   const es = $(".empty-session");
@@ -393,142 +457,93 @@ export async function send(text?: string | null, opts?: { execute?: boolean }): 
       : structuredRefs.map((ref) => ref.filename || ref.artifact_id).join(", "));
   w.appendChild(b);
   if (anns.length) w.appendChild(annotAttachment(anns));
-  if (queueing) w.classList.add("queued");
   const host = $("#messages");
   if (host) host.appendChild(w);
   down(true);
-  let payload = text;
-  if (planNow) {
-    const oldCard = $("#plan-card-live");
-    if (oldCard) oldCard.remove();
-    planReady.value = null;
-    planStatus.value = null;
-    payload = planModePayload(text);
-    planPending.value = true;
-  }
+  let payload = foldAnnotationsIntoMessage(
+    text,
+    anns.map((an, idx) => ({
+      number: Number(an.number) || idx + 1,
+      artifact_name: an.artifact_name,
+      body: an.body || "",
+    })),
+  );
   if (skillDirective) payload += skillDirective;
-  // Read AFTER every await above and BEFORE this send touches `running`. The
-  // snapshot at the top of `send` is only good enough to decide how the bubble
-  // looks: the skills catalogue and, on a first message, creating the frame
-  // all await, and another tab or a recovered turn can take ownership in that
-  // window.
   const sawRunningAtDispatch = running.value;
-  // Which turn the plan flag waits on: queued behind a running turn, the end
-  // of that turn is not this one's (turn.ts `endedAnotherTurn`).
-  const planTurn = planNow ? { queued: sawRunningAtDispatch, executionId: null as string | null } : null;
-  if (planTurn) planPendingTurn.value = planTurn;
   const turnTicketToken = sawRunningAtDispatch ? null : openTurnTicket();
-  if (!turnTicketToken) hint(t("queue.accepted"));
-  else {
+  if (!sawRunningAtDispatch) {
     running.value = true;
     enableComposer(false);
     setCancelHidden(false);
     hint(t("toast.running"), false, true);
   }
-  // The textarea remains editable while FileReader/upload is pending. Clear
-  // only the draft that this invocation captured; text typed during that wait
-  // belongs to the next message and must survive. And only when that draft is
-  // what this call sends: a programmatic send (a permission's Continue, a plan
-  // approval) carries its own text, and the user's unrelated draft is theirs.
   const composer = $("#composer") as HTMLTextAreaElement | null;
   if (composer && composer.value === composerDraft && composerDraft.trim() === text) composer.value = "";
   grow();
+  const attachmentPaths = structuredRefs
+    .map((ref) => ref.filename || "")
+    .filter((p) => p.length > 0);
   if (structuredRefs.length) clearComposerStructuredRefs();
   renderComposerRefChips();
   if (annIds.length) {
-    rememberAdmission(dispatchFrameId, admissionId);
     setLocalAnnotationStatus(annIds, "pending");
     callLane("refreshAllStages");
     callLane("updateAnnotBadge");
   }
-  // Guarantee this client is subscribed BEFORE the POST spawns the turn
-  // thread, on the pinned id the POST is about.
+  // Guarantee this client is subscribed BEFORE the POST spawns the turn.
   sub(dispatchFrameId);
-  // Taken before the POST: a model chosen while it is out is newer than its 202.
-  const choiceMark = composerChoiceMark();
-  // Only an explicit 快速/标准/深入 choice travels; an untouched control keeps
-  // the deployment's previous provider default. The server persists it on the
-  // frame, so a queued turn and every later turn see the same level.
-  const effort = composerEffortForSend();
-  // Same discipline for the service tier ("speed") toggle.
-  const speed = composerSpeedForSend();
+  const model = typeof defaultModelName.value === "string" && defaultModelName.value.trim()
+    ? defaultModelName.value.trim()
+    : null;
+  const turnOptions = getOutgoingTurnOptions();
+  const effort = (turnOptions.effort ?? null) as EffortLevel | null;
+  const localThinking = composerThinkingForSend();
+  const thinking =
+    opts.thinking !== undefined
+      ? opts.thinking
+      : localThinking !== null
+        ? localThinking
+        : (turnOptions.thinking ?? null);
+  const speed = turnOptions.speed ?? null;
+  const idempotencyKey = mintTurnIdempotencyKey();
+  const turnBody: TurnCreateExtended = {
+    text: payload,
+    ...(attachmentPaths.length ? { attachments: attachmentPaths } : {}),
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+    ...(thinking !== null && thinking !== undefined ? { thinking } : {}),
+    ...(speed ? { speed } : {}),
+  };
   try {
-    const accepted = (await api(`/frames/${dispatchFrameId}/message`, {
-      method: "POST",
-      body: JSON.stringify({
-        input_data: { request: payload },
-        plan: planNow,
-        explore: exploreNow,
-        annotation_ids: annIds,
-        annotation_reservation_id: admissionId || undefined,
-        ...(structuredRefs.length ? { artifact_refs: structuredRefs } : {}),
-        reasoning_effort: effort || undefined,
-        service_tier: speed || undefined,
-        wait: false,
-      }),
-    })) as {
-      execution_id?: unknown;
-      request_id?: unknown;
-      queue_position?: unknown;
-      annotations?: unknown;
-      annotation_reservation_id?: unknown;
-      model_binding?: unknown;
-      reasoning_effort?: unknown;
-      service_tier?: unknown;
+    const res = await v2<TurnRow>(
+      `/v2/sessions/${encodeURIComponent(dispatchFrameId)}/turns`,
+      {
+        method: "POST",
+        idempotencyKey,
+        body: turnBody,
+      },
+    );
+    const turn = res.data;
+    confirmHistorySubmission();
+    if (turn?.id) w.dataset.executionId = String(turn.id);
+    const accepted = {
+      request_id: turn?.client_key || idempotencyKey,
+      execution_id: turn?.id,
+      queue_position: 0,
     };
-    if (accepted?.request_id) confirmHistorySubmission();
-    // Admission is what pins a fresh session (its first send binds the
-    // default), and the 202 names the pair: the composer shows it rather than
-    // keep calling the session unpinned -- i.e. whatever the default is later.
-    if (accepted?.model_binding) noteAdmittedModelBinding(dispatchFrameId, accepted.model_binding, choiceMark);
-    if (accepted && "reasoning_effort" in accepted) {
-      noteAdmittedEffort(dispatchFrameId, accepted.reasoning_effort);
-    }
-    if (accepted && "service_tier" in accepted) {
-      noteAdmittedSpeed(dispatchFrameId, accepted.service_tier);
-    }
-    if (accepted && accepted.execution_id) w.dataset.executionId = String(accepted.execution_id);
-    if (planTurn && planPendingTurn.value === planTurn && accepted && accepted.execution_id) {
-      planPendingTurn.value = { ...planTurn, executionId: String(accepted.execution_id) };
-    }
     if (!acceptTurnTicket(turnTicketToken, accepted)) retireTurnTicket(turnTicketToken);
     if (annIds.length) {
-      const said = accepted && accepted.annotations;
-      if (said === "none") setLocalAnnotationStatus(annIds, "open");
-      else if (said === "sent") setLocalAnnotationStatus(annIds, "sent");
-      if (accepted && accepted.annotation_reservation_id) {
-        lastAnnotationReservation.value = accepted.annotation_reservation_id;
-      }
-      if (admissionId && admissionSettled(said)) {
-        forgetAdmission(dispatchFrameId, admissionId);
-      }
-      try {
-        await loadAnnotationsLocal(dispatchFrameId);
-      } catch {
-        /* reload is best-effort */
-      }
+      clearLocalAnnotationDrafts();
+      void loadAnnotationsLocal(dispatchFrameId);
       callLane("refreshAllStages");
       callLane("updateAnnotBadge");
     }
+    void (mintAdmissionId);
   } catch (e) {
-    const refused = !!(e && Number.isInteger((e as { status?: number }).status) && (e as { status: number }).status >= 400);
-    // The refusal belongs to the session this message was sent from, and the
-    // composer, the hint line and Customize are shared by every session. Once
-    // the user has opened another one, putting this draft back or asking about
-    // this refusal would land it there (a rebind would even re-bind the
-    // session no longer on screen): the refused text goes with its bubble.
+    const status = e instanceof ApiError ? e.status : Number((e as { status?: number })?.status || 0);
+    const code = e instanceof ApiError ? e.code : String((e as { code?: string })?.code || "");
+    const refused = Number.isInteger(status) && status >= 400;
     const onDispatchFrame = (): boolean => currentId.value === dispatchFrameId;
-    // A plan send the server refused never runs, so no end will come for
-    // the plan flag to wait on; a queued one would otherwise sit there.
-    if (planTurn && planPendingTurn.value === planTurn && refused && Number((e as { status?: number }).status) < 500) {
-      planPending.value = false;
-      planPendingTurn.value = null;
-    }
-    // A refusal is a definite answer. A transport failure is indeterminate:
-    // the server may still commit the admission, so hold the optimistic
-    // bubble for one bounded grace rather than for the rest of the visit —
-    // an unreleased token defers every later history read and refuses a
-    // stopped run state (locked composer) until the user navigates away.
     if (refused) confirmHistorySubmission();
     else {
       setTimeout(() => {
@@ -539,11 +554,34 @@ export async function send(text?: string | null, opts?: { execute?: boolean }): 
       }, SUBMISSION_GRACE_MS);
     }
     if (annIds.length) {
-      if (admissionId && refused) forgetAdmission(dispatchFrameId, admissionId);
-      const reloaded = await loadAnnotationsLocal(dispatchFrameId);
-      if (!reloaded) setLocalAnnotationStatus(annIds, refused ? "open" : "pending");
+      setLocalAnnotationStatus(annIds, refused ? "open" : "pending");
       callLane("refreshAllStages");
       callLane("updateAnnotBadge");
+    }
+    if (status === 409 && code === "turn_active") {
+      const detail = e instanceof ApiError ? e.detail : (e as { detail?: Record<string, unknown> })?.detail;
+      const activeTurnId =
+        (typeof detail?.active_turn_id === "string" && detail.active_turn_id) ||
+        (pendingExecutionId.value ? String(pendingExecutionId.value) : "");
+      if (ownsTurnTicket(turnTicketToken)) retireTurnTicket(turnTicketToken);
+      if (activeTurnId) {
+        renderSteerOption(w, activeTurnId, payload, () => {
+          if (currentId.value === dispatchFrameId && (_openGen.value || 0) === dispatchOpenGen) {
+            resumeWatch(dispatchFrameId, dispatchOpenGen);
+          }
+        });
+        hint(
+          LANG === "zh"
+            ? "当前有进行中的轮次，点击“作为引导发送”可中途补充"
+            : "A turn is active — choose Send as steer to guide it",
+          false,
+          true,
+        );
+      } else {
+        if (onDispatchFrame()) settleRefusedBubble(w, text);
+        hint(t("toast.sendFailed", apiErrorText(e)), true);
+      }
+      return;
     }
     if (isEnvironmentReadinessError(e)) {
       await refreshEnvironmentStatus();
@@ -560,57 +598,20 @@ export async function send(text?: string | null, opts?: { execute?: boolean }): 
       void loadSessions();
       return;
     }
-    const err = e as { code?: string; status?: number };
-    // A 4xx is the server refusing this message before admission -- a model
-    // profile with no key, a pin that cannot be honoured, nothing active to
-    // rebind to. No user row and no job exist for it, so a reload would not
-    // show the text: it goes back into the composer and the optimistic bubble
-    // goes -- unless the composer already holds something new, in which case
-    // the bubble is the only copy left and stays, marked not sent. A 5xx may
-    // still have been admitted, and keeps both as before.
-    const notAdmitted = refused && Number(err.status) < 500;
+    const notAdmitted = refused && status < 500;
     if (notAdmitted && onDispatchFrame()) settleRefusedBubble(w, text);
-    let lasting = t("toast.sendFailed", apiErrorText(e));
-    let settingsCode = err?.code;
-    if (
-      onDispatchFrame() &&
-      err &&
-      (err.code === "model_revision_unavailable" || err.code === "model_revision_ambiguous")
-    ) {
-      const ask =
-        typeof globalThis.confirm === "function" ? globalThis.confirm(rebindConfirmText(err)) : false;
-      if (ask) {
-        try {
-          const rebound = await api(`/frames/${encodeURIComponent(dispatchFrameId)}/model-binding`, {
-            method: "POST",
-          });
-          noteSessionModelBinding(dispatchFrameId, rebound);
-          if (ownsTurnTicket(turnTicketToken)) turnDone("failed");
-          if (onDispatchFrame()) hint(rebindDoneText(rebound));
-          void loadSessions();
-          return;
-        } catch (rebindError) {
-          lasting = apiErrorText(rebindError);
-          settingsCode = (rebindError as { code?: string } | null)?.code;
-        }
-      }
-    }
-    // turnDone paints its generic "This turn failed" hint in the same tick, so
-    // it goes first: the server's reason is the hint that has to stay.
+    const lasting = t("toast.sendFailed", apiErrorText(e));
     if (ownsTurnTicket(turnTicketToken)) turnDone("failed");
     else if (!notAdmitted) w.classList.add("cancelled");
     if (onDispatchFrame()) {
       hint(lasting, true);
-      if (settingsCode === "model_profile_needs_key" || settingsCode === "model_profile_needs_active") {
+      if (code === "model_profile_needs_key" || code === "model_profile_needs_active" || code === "no_provider") {
         callLane("openCust", "models");
       }
     }
     void loadSessions();
     return;
   }
-  // The async POST returns as soon as the job is accepted. Keep the composer
-  // locked until the authoritative WebSocket frame_update arrives; the status
-  // watchdog covers a missed terminal event after reconnects.
   if (currentId.value === dispatchFrameId && (_openGen.value || 0) === dispatchOpenGen) {
     resumeWatch(dispatchFrameId, dispatchOpenGen);
   }

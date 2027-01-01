@@ -8,8 +8,7 @@ import "./plan-workflow.css";
  */
 
 import { LANG, t, tOptional } from "../../i18n/runtime";
-import { turnDone } from "./turn";
-import { _openGen, currentId } from "../../stores/session";
+import { currentId } from "../../stores/session";
 import { defaultModelName } from "../../stores/customize";
 import {
   planMode,
@@ -17,21 +16,12 @@ import {
   planPendingTurn,
   planReady,
   planStatus,
-  running,
 } from "../../stores/stream";
 import { $, el } from "../messages/dom";
 import { down } from "../messages/scroll";
-import { api, apiErrorText } from "../sessions/api";
 import { hint } from "../sessions/chrome";
-import { enableComposer } from "../sessions/dom";
-import { callLane, setCancelHidden } from "./host";
+import { callLane } from "./host";
 import { icon, iconEl } from "./icon";
-import {
-  commitTurnTicket,
-  openTurnTicket,
-  ownsTurnTicket,
-  resumeWatch,
-} from "./ticket";
 
 export function planConfLevel(c: unknown): "high" | "medium" | "low" {
   if (c == null || c === "") return "medium";
@@ -328,69 +318,29 @@ export function updatePlanProgress(m: Record<string, unknown>): void {
 }
 
 async function dispatchPlanTurn(
-  path: string,
-  body: Record<string, unknown>,
-  runningHint: string,
+  _path: string,
+  _body: Record<string, unknown>,
+  _runningHint: string,
   failedKey: string,
 ): Promise<boolean> {
-  if (!currentId.value || running.value) return false;
-  const token = openTurnTicket();
-  running.value = true;
-  enableComposer(false);
-  setCancelHidden(false);
-  hint(runningHint, false, true);
-  try {
-    const accepted = (await api(`/frames/${currentId.value}${path}`, {
-      method: "POST",
-      body: JSON.stringify(body),
-    })) as { request_id?: unknown; execution_id?: unknown } | null;
-    if (!ownsTurnTicket(token)) return true;
-    commitTurnTicket(token, accepted || {});
-    resumeWatch(currentId.value, _openGen.value);
-    return true;
-  } catch (e) {
-    hint(t(failedKey, apiErrorText(e)), true);
-    if (ownsTurnTicket(token)) turnDone("failed");
-    return false;
-  }
+  hint(t(failedKey, "Plan mode is not supported in v1.0"), true);
+  return false;
 }
 
 export async function approvePlan(): Promise<void> {
-  if (
-    await dispatchPlanTurn(
-      "/plan/approve",
-      { model: defaultModelName.value },
-      t("plan.autoExecuting"),
-      "plan.approveFailed",
-    )
-  ) {
-    planMode.value = false;
-    const pt = $("#plan-toggle");
-    if (pt) pt.classList.remove("on");
-  }
+  planMode.value = false;
+  const pt = $("#plan-toggle");
+  if (pt) pt.classList.remove("on");
+  hint(t("plan.approveFailed", "Plan mode is not supported in v1.0"), true);
 }
 
 export async function resumePlan(): Promise<void> {
-  await dispatchPlanTurn(
-    "/plan/resume",
-    { model: defaultModelName.value },
-    t("plan.resuming"),
-    "plan.resumeFailed",
-  );
+  hint(t("plan.resumeFailed", "Plan mode is not supported in v1.0"), true);
 }
 
 export async function discardPlan(): Promise<void> {
   const fid = currentId.value;
   if (!fid) return;
-  const gen = _openGen.value;
-  try {
-    await api(`/frames/${fid}/plan/discard`, { method: "POST", body: "{}" });
-  } catch {
-    /* discard is best-effort */
-  }
-  // The live plan card and plan state below belong to whichever session is
-  // on screen now; if that is no longer the one discarded, leave them be.
-  if (currentId.value !== fid || _openGen.value !== gen) return;
   const card = $("#plan-card-live");
   if (card) card.remove();
   planReady.value = null;
@@ -399,6 +349,8 @@ export async function discardPlan(): Promise<void> {
   planPendingTurn.value = null;
   hint(t("toast.planDiscarded"));
 }
+
+export { dispatchPlanTurn as _unusedDispatchPlanTurn };
 
 /** True when the revision turn was dispatched. */
 export async function revisePlan(changes: string): Promise<boolean> {

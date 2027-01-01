@@ -7,13 +7,12 @@ Dispatched by ``openscidesk.router`` with ``rest`` holding everything after
 
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
-
-from openai4s.server import team_policy
 
 from openscidesk.domain_packs.registry import (
     LOCAL_OWNER,
@@ -23,7 +22,7 @@ from openscidesk.domain_packs.registry import (
     request_owner,
 )
 from openscidesk.domain_packs.skill_importer import SkillImporter
-from openscidesk.migration.evidence_memory import default_data_dir
+from openscidesk.osd import compute_states
 
 _KNOWN_METHODS = {
     "/list": {"GET"},
@@ -105,7 +104,7 @@ def handle(
 
 
 def _require_admin(handler: Any) -> None:
-    if not team_policy.may_change_instance_config(handler):
+    if not compute_states.may_change_instance_config(handler):
         raise _HttpError(403, "administrator permission required")
 
 
@@ -134,7 +133,7 @@ def _require_scope(handler: Any, store: Any, body: dict) -> None:
         return
     project_id = body.get("project_id")
     if project_id:
-        if not team_policy.may_administer_project(store, identity, str(project_id)):
+        if not compute_states.may_administer_project(store, identity, str(project_id)):
             raise _HttpError(403, "project membership required")
         return
     # The default is local to the authenticated owner.
@@ -213,11 +212,18 @@ def _overview() -> dict:
     return {"ok": True, "product": "openscidesk-domain-packs", "routes": routes}
 
 
+def _default_data_dir() -> Path:
+    raw = (os.environ.get("OPENSCIDESK_DATA_DIR") or "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".openscidesk"
+
+
 def _data_dir(cfg: Any) -> Path:
     data_dir = getattr(cfg, "data_dir", None)
     if data_dir:
         return Path(data_dir).expanduser()
-    return default_data_dir()
+    return _default_data_dir()
 
 
 def _request_body(handler: Any) -> dict:

@@ -62,7 +62,7 @@ export function navigationFromTarget(
 export function localSessionPath(nav: AttentionNavigation): string {
   const pid = encodeURIComponent(nav.projectId || "default");
   const fid = encodeURIComponent(nav.frameId);
-  return `/projects/${pid}/frames/${fid}`;
+  return ["/projects", pid, "frames", fid].join("/");
 }
 
 /** True when `target` carries a URL-shaped key the client must not follow. */

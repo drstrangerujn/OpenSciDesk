@@ -13,24 +13,13 @@ import {
   pendingReplIdentity,
   type KernelCache,
 } from "../../stores/notebook";
-import { currentId } from "../../stores/session";
+import { currentId, project } from "../../stores/session";
 import { field } from "../../stores/signal-field";
 import { running } from "../../stores/stream";
-import {
-  actionTimeline,
-  branchState,
-  executionQueue,
-  recoveryActions,
-  recoveryState,
-  securityState,
-} from "../../stores/timeline";
 import { activeTab, dock } from "../../stores/ui";
 import { t } from "../../i18n/runtime";
 import { copyFailedText, copyText } from "../chrome/clipboard";
-import { forkFromCell } from "../execution/branch";
 import { publicText } from "../scrub/scrub";
-import { sanitizeSecurity } from "../timeline/sanitize";
-import type { SecurityState } from "../timeline/types";
 import type { WsMessage } from "../ws/types";
 import {
   loadExecutionLog,
@@ -197,20 +186,13 @@ function shortRuntime(value: unknown): string {
 
 /** The runtime badge's mode: runtimeSummary().status without the rest. */
 export function runtimeStatus(): string {
-  const queue = (executionQueue.value || {}) as { owner?: unknown };
-  const recoveryStatus = String(
-    ((recoveryState.value || {}) as Record<string, unknown>).status || "",
-  ).toLowerCase();
   const kcSt = kernelStatusOf(currentKernelStatus());
-  if (/fail|error/.test(recoveryStatus)) return "failed";
-  if (/partial/.test(recoveryStatus)) return "partial";
-  if (/restor|recover|bootstrap|validat/.test(recoveryStatus)) return "restoring";
-  if (queue.owner || running.value || kcSt.turn_running) return "busy";
+  if (running.value || kcSt.turn_running) return "busy";
   if (kcSt.alive) return "live";
   return "ended";
 }
 
-/** app.js:3398-3424. Compact port for the notebook badge. */
+/** Compact runtime projection for the notebook badge. */
 export function runtimeSummary(): {
   status: string;
   branch: string;
@@ -223,79 +205,39 @@ export function runtimeSummary(): {
   ownerId: string;
   queue: number;
 } {
-  const queue = (executionQueue.value || {}) as {
-    owner?: { owner?: { kind?: string; id?: string }; owner_kind?: string; owner_id?: string };
-    queued_count?: number;
-    queue?: unknown[];
-  };
-  const ownerTicket = queue.owner || null;
-  const owner = (ownerTicket && ownerTicket.owner) || {};
-  const recovery = (recoveryState.value || {}) as Record<string, unknown>;
-  const actions = (recoveryActions.value || {}) as Record<string, unknown>;
   const kcSt = kernelStatusOf(currentKernelStatus());
-  const trustState = publicText(
-    recovery.trust_state || actions.trust_state || kcSt.trust_state,
-    32,
-  );
-  const explicitRecoveryRequired =
-    recovery.explicit_recovery_required === true ||
-    actions.explicit_recovery_required === true ||
-    kcSt.explicit_recovery_required === true;
-  const viewOnly =
-    explicitRecoveryRequired ||
-    recovery.view_only === true ||
-    actions.view_only === true ||
-    kcSt.view_only === true;
+  const trustState = publicText(kcSt.trust_state, 32);
+  const viewOnly = kcSt.explicit_recovery_required === true || kcSt.view_only === true;
   const status = runtimeStatus();
-  // One projection for the whole summary; it used to be computed three times.
   const entries = notebookDisplayEntries();
   const pythonCell = latestCellForLanguage(entries, "python");
   const rCell = latestCellForLanguage(entries, "r");
-  const branchObj = branchState.value as { branch_id?: string } | null;
-  const timeline = actionTimeline.value as { branch_id?: string } | null;
-  const branch =
-    (branchObj && branchObj.branch_id) ||
-    (timeline && timeline.branch_id) ||
-    (recovery && recovery.branch_id) ||
-    currentId.value;
-  const stateRevision =
-    recovery.state_revision != null
-      ? Number(recovery.state_revision)
-      : Math.max(0, ...entries.map((cell) => Number(cell.state_revision) || 0));
+  const stateRevision = Math.max(0, ...entries.map((cell) => Number(cell.state_revision) || 0));
   const pyGeneration =
-    recovery.python_generation_id ||
     kcSt.python_generation_id ||
     kcSt.generation_id ||
     (pythonCell && pythonCell.generation_id);
-  const rGeneration = recovery.r_generation_id || (rCell && rCell.generation_id);
+  const rGeneration = rCell && rCell.generation_id;
   return {
     status,
-    branch: publicText(branch, 96),
+    branch: publicText(currentId.value, 96),
     python: publicText(pyGeneration, 96),
     r: publicText(rGeneration, 96),
     viewOnly: !!viewOnly,
     trustState,
     revision: stateRevision || null,
-    owner: publicText(owner.kind || (ownerTicket && ownerTicket.owner_kind), 48),
-    ownerId: publicText(owner.id || (ownerTicket && ownerTicket.owner_id), 96),
-    queue: Number(queue.queued_count || (queue.queue || []).length || 0),
+    owner: running.value ? "agent" : "",
+    ownerId: "",
+    queue: 0,
   };
 }
 
 export { shortRuntime };
 
 export function branchCapability(name: string): boolean {
-  const st = branchState.value as { capabilities?: Record<string, unknown> } | null;
-  return !!(st && st.capabilities && st.capabilities[name]);
+  return name === "promote";
 }
 
-/*
- * What the chips and every cell's action row show, as computed values: each
- * notifies its readers only when it changes. The badge read runtimeSummary()
- * and each action row read branchState and the kernel view, so every
- * Timeline refresh (a new branchState object) and every kernel read
- * re-rendered the chips and the action row of every finished cell.
- */
 export const runtimeBadge = computed(runtimeStatus);
 export const canForkFromCell = computed(() => branchCapability("fork_from_cell"));
 export const canPromote = computed(() => branchCapability("promote"));
@@ -304,28 +246,27 @@ export const canRerun = computed(() => !!kernelStatusOf(currentKernelStatus()).r
 /**
  * A REPL execution for the open session is being submitted, queued or
  * running: the REPL runs one at a time. `pendingReplIdentity` is set before
- * the POST goes out, so a second click of Rerun or Run finds it. Rerun
- * ignored this and a double click ran the cell twice.
+ * the POST goes out, so a second click of Rerun or Run finds it.
  */
 export const replBusy = computed(() => {
   const pending = pendingReplIdentity.value as { frame_id?: string } | null;
-  return !!(
-    (pending && pending.frame_id === currentId.value) ||
-    identityForOwner(executionQueue.value, "user_repl")
-  );
+  return !!(pending && pending.frame_id === currentId.value);
 });
 
 /** The session a fork from a cell is in flight for. */
 export const forkPending = field<string | null>(() => null);
 export const forkBusy = computed(() => !!forkPending.value && forkPending.value === currentId.value);
 
-/** app.js:9911-9918 */
 export async function kernelCtl(action: string): Promise<void> {
   if (!currentId.value) return;
   if (action === "restart" && !globalThis.confirm(t("nb.kernel.restartConfirm"))) return;
   if (action === "stop" && !globalThis.confirm(t("nb.kernel.stopConfirm"))) return;
+  const routeAction = action === "restart" ? "restart" : "interrupt";
   try {
-    await notebookFetch(`/frames/${currentId.value}/kernel/${action}`, { method: "POST" });
+    await notebookFetch(`/v2/sessions/${encodeURIComponent(currentId.value)}/kernel/${routeAction}`, {
+      method: "POST",
+      body: JSON.stringify({ lang: "python" }),
+    });
   } catch (e) {
     hint(t("nb.kernel.opFailed", apiErrorText(e)), true);
   }
@@ -333,7 +274,6 @@ export async function kernelCtl(action: string): Promise<void> {
   if (dockIsNotebook()) nbRender();
 }
 
-/** app.js:9920-9947. The REPL's controls follow `pendingReplIdentity`, set here. */
 export async function executeNotebookCode(code: string, language: string): Promise<boolean> {
   code = String(code || "");
   language = String(language || "python").toLowerCase() === "r" ? "r" : "python";
@@ -352,11 +292,11 @@ export async function executeNotebookCode(code: string, language: string): Promi
   };
   let accepted = false;
   try {
-    const response = await notebookFetch(`/frames/${frameId}/kernel/execute`, {
+    const response = await notebookFetch(`/v2/sessions/${encodeURIComponent(frameId)}/runs`, {
       method: "POST",
-      body: JSON.stringify({ code, language, execution_id: executionId }),
+      body: JSON.stringify({ lang: language, code, title: "Cell" }),
     });
-    accepted = !!(response && response.status === "accepted");
+    accepted = !!(response && (response.status === "accepted" || response.status === "queued" || response.status === "running"));
     const pending = pendingReplIdentity.value as {
       execution_id?: string;
       owner?: { kind?: string; id?: string };
@@ -401,7 +341,21 @@ export async function refreshKernelState(): Promise<void> {
   const generation = invalidations;
   let st: Record<string, unknown> | null;
   try {
-    st = await notebookFetch(`/frames/${sid}/kernel`);
+    const runs = await notebookFetch(`/v2/sessions/${encodeURIComponent(sid)}/runs`);
+    if (runs && typeof runs.alive === "boolean") {
+      st = runs;
+    } else {
+      const items = Array.isArray(runs?.items) ? (runs.items as Array<Record<string, unknown>>) : [];
+      const latest = items[items.length - 1];
+      st = {
+        alive: true,
+        repl_enabled: true,
+        artifact_workbench: true,
+        state: latest && (latest.status === "running" || latest.status === "queued") ? "busy" : "idle",
+        turn_running: Boolean(latest && (latest.status === "running" || latest.status === "queued")),
+        generation: latest?.kernel_epoch ?? 0,
+      };
+    }
   } catch {
     return;
   } finally {
@@ -441,7 +395,7 @@ export async function refreshKernelEnvs(): Promise<void> {
   const generation = invalidations;
   let data: Record<string, unknown> | null;
   try {
-    data = await notebookFetch(`/frames/${sid}/environments`);
+    data = await notebookFetch("/osd/compute/local-host");
   } catch {
     return;
   } finally {
@@ -470,9 +424,9 @@ export async function nbSwitchEnv(name: string): Promise<void> {
   if (!sid || !name) return;
   envChoice.value = { sid, name, posting: true };
   try {
-    const r = await notebookFetch(`/frames/${sid}/kernel/env`, {
+    const r = await notebookFetch(`/v2/sessions/${encodeURIComponent(sid)}/kernel/restart`, {
       method: "POST",
-      body: JSON.stringify({ env: name }),
+      body: JSON.stringify({ lang: name.toLowerCase().includes("r") ? "r" : "python" }),
     });
     if (r && r.error) hint(t("nb.kernel.envSwitchFailed", r.error), true);
     else hint(t("nb.kernel.envSwitched", name));
@@ -495,13 +449,6 @@ export function handleKernelStatus(m: WsMessage): void {
     hint(t("kernel.envChanged", (env && env.name) || t("kernel.envChanged.default")));
   }
   invalidateKernelCache();
-  if (m.sandbox) {
-    // Scrubbed like every other security write, and only the sandbox half:
-    // the permission half the Timeline read from /security stays.
-    const sandbox = sanitizeSecurity({ sandbox: m.sandbox }).sandbox;
-    const current = securityState.value as SecurityState | null;
-    securityState.value = current ? { ...current, sandbox } : sanitizeSecurity({ sandbox: m.sandbox });
-  }
   scheduleWorkbenchRefresh();
   if (dockIsNotebook()) nbRender();
 }
@@ -535,7 +482,10 @@ export async function interruptRepl(): Promise<void> {
       if (result && result.ok) hint(t("nb.repl.interruptSent"));
       return;
     }
-    await notebookFetch(`/frames/${currentId.value}/kernel/interrupt`, { method: "POST" });
+    await notebookFetch(`/v2/sessions/${encodeURIComponent(currentId.value)}/kernel/interrupt`, {
+      method: "POST",
+      body: JSON.stringify({ lang: "python" }),
+    });
     hint(t("nb.repl.interruptSent"));
   } catch (error) {
     hint(t("nb.action.failed", apiErrorText(error)), true);
@@ -562,29 +512,51 @@ export async function copyNotebookCell(source: string): Promise<void> {
  */
 export async function forkNotebookCell(cell: NotebookCell): Promise<void> {
   const frameId = currentId.value;
-  const checkpointId = publicText(cell && cell.fork_checkpoint_id, 96);
-  if (!frameId || !branchCapability("fork_from_cell") || !checkpointId || forkBusy.value) return;
+  if (!frameId || forkBusy.value) return;
+  const seq = Number(cell && (cell as { seq?: unknown }).seq);
   forkPending.value = frameId;
   try {
-    const refused = await forkFromCell(frameId, nbCellKey(cell));
-    if (!refused && currentId.value === frameId) {
-      hint(t("branch.forked", shortRuntime(checkpointId)));
+    await notebookFetch(`/v2/sessions/${encodeURIComponent(frameId)}/fork`, {
+      method: "POST",
+      body: JSON.stringify({
+        through_seq: Number.isFinite(seq) && seq > 0 ? Math.floor(seq) : 0,
+        plain_text: false,
+      }),
+    });
+    if (currentId.value === frameId) {
+      hint(t("branch.forked", shortRuntime(nbCellKey(cell))));
       scheduleWorkbenchRefresh();
     }
+  } catch (error) {
+    hint(t("nb.action.failed", apiErrorText(error)), true);
   } finally {
     if (forkPending.value === frameId) forkPending.value = null;
   }
 }
 
 export async function promoteNotebookCell(cell: NotebookCell): Promise<void> {
-  if (!currentId.value || !branchCapability("promote")) return;
+  const sid = currentId.value;
+  const pid = project.value;
+  if (!sid || !branchCapability("promote")) return;
   try {
-    const art = await notebookFetch(`/frames/${currentId.value}/artifacts/promote`, {
-      method: "POST",
-      body: JSON.stringify({ cell_id: nbCellKey(cell) }),
-    });
-    notifyLoadArtifacts(currentId.value);
-    hint(t("nb.action.promoted", (art && art.filename) || ""));
+    const lang = String(cell.language || "python").toLowerCase();
+    const ext = lang === "r" ? "R" : "py";
+    const art = pid
+      ? await notebookFetch(`/v2/projects/${encodeURIComponent(pid)}/artifacts`, {
+          method: "POST",
+          body: JSON.stringify({
+            path: `promoted_${nbCellKey(cell)}.${ext}`,
+            kind: "code",
+            title: `Cell ${nbCellKey(cell)}`,
+            mime: "text/plain",
+            content_text: String(cell.source || ""),
+            session_id: sid,
+            run_id: cell.producing_cell_id || undefined,
+          }),
+        })
+      : null;
+    notifyLoadArtifacts(sid);
+    hint(t("nb.action.promoted", (art && (art.path || art.filename)) || ""));
   } catch (error) {
     hint(t("nb.action.failed", apiErrorText(error)), true);
   }

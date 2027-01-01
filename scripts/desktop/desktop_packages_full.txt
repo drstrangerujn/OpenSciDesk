@@ -39,7 +39,12 @@ openpyxl         openpyxl
 pypdf            pypdf
 pypdfium2        pypdfium2
 
-# --- web / parsing / networking / ChatGPT OAuth ---
+# --- v1.0 runtime / web / parsing / networking / ChatGPT OAuth ---
+msgspec          msgspec
+starlette        starlette
+uvicorn          uvicorn
+websockets       websockets
+truststore       truststore
 requests         requests
 httpx            httpx
 socksio          socksio

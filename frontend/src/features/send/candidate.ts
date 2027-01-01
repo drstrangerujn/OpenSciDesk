@@ -21,7 +21,7 @@ import {
 } from "../messages/identity";
 import { el } from "../messages/dom";
 import { addMsgActions } from "../messages/list";
-import { scheduleConversationResync } from "../timeline/island";
+import { recoverConversation } from "../messages/open";
 
 export { reviewStatusFrom };
 
@@ -174,7 +174,7 @@ export function replaceMessageAnswer(node: HTMLElement | null | undefined, text:
 
 function resyncFid(fid: unknown): void {
   const id = typeof fid === "string" ? fid : fid != null ? String(fid) : "";
-  if (id) scheduleConversationResync(id);
+  if (id) void recoverConversation(id);
 }
 
 export type CandidateResolution = {

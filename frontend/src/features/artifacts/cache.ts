@@ -67,19 +67,33 @@ export function syncArtifactVersion(patch: ArtifactPatch, force?: boolean): bool
   return changed || (dockMatch && !!force);
 }
 
+const SHA256_RE = /^[0-9a-f]{64}$/i;
+
+function artifactSha256(a: ArtifactRow): string | null {
+  const raw = (a.checksum || (a.latest_sha256 as string | undefined) || "").trim();
+  return SHA256_RE.test(raw) ? raw.toLowerCase() : null;
+}
+
 /**
- * app.js:8577, plus M-03 exact-version pin.
- *
- * A pinned `_exactVersion` artifact is addressed at `/artifacts/versions/{vid}`
- * so the byte path cannot silently serve latest. Unpinned artifacts keep the
- * original id URL plus `_artBust` query.
+ * Resolve the byte URL for an artifact row on `/v2`:
+ * - Immutable SHA-256 digest → `/v2/blobs/{sha}`
+ * - Pinned `_exactVersion` without digest → `/v2/artifacts/{id}/versions?version_id={vid}`
+ * - Workspace file (`project_id` + `path`/`filename`) → `/v2/projects/{pid}/file?path=...`
+ * - Fallback → `/v2/artifacts/{id}` (plus `_artBust` cache buster when present)
  */
 export function artUrl(a: ArtifactRow): string {
+  const sha = artifactSha256(a);
   if (a._exactVersion) {
-    if (!a.version_id) throw new Error("exact artifact version is missing");
-    return `${API}/artifacts/versions/${encodeURIComponent(String(a.version_id))}`;
+    if (!a.version_id && !sha) throw new Error("exact artifact version is missing");
+    if (sha) return `${API}/blobs/${sha}`;
+    return `${API}/artifacts/${encodeURIComponent(a.id)}/versions?version_id=${encodeURIComponent(String(a.version_id))}`;
   }
+  if (sha) return `${API}/blobs/${sha}`;
   const b = (_artBust.value || {})[a.id];
+  const filePath = (typeof a.path === "string" && a.path) || (typeof a.filename === "string" && a.filename) || "";
+  if (a.project_id && filePath) {
+    return `${API}/projects/${encodeURIComponent(String(a.project_id))}/file?path=${encodeURIComponent(filePath)}` + (b ? `&_=${b}` : "");
+  }
   return `${API}/artifacts/${encodeURIComponent(a.id)}` + (b ? `?_=${b}` : "");
 }
 

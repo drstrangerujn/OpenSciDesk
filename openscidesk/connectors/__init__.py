@@ -108,7 +108,7 @@ def default_transport(
 ) -> HTTPResponse:
     """Perform one bounded stdlib HTTP request."""
 
-    from openai4s import egress, webtools
+    from openscidesk.osd.egress_sync import EgressBlocked, check_url
 
     data = body.encode("utf-8") if isinstance(body, str) else body
     merged = {"User-Agent": USER_AGENT, "Accept": "*/*", **(headers or {})}
@@ -122,14 +122,11 @@ def default_transport(
             for name in merged
         )
     )
-    if not webtools.network_allowed():
-        raise ConnectorError("network is disabled")
     opener = _get_default_opener()
     for _ in range(6):
         try:
-            egress.check_url(url)
-            webtools.guard_url(url)
-        except (egress.EgressBlocked, webtools.SSRFBlocked, ValueError) as error:
+            check_url(url, method=method)
+        except (EgressBlocked, ValueError) as error:
             raise ConnectorError(str(error)) from error
         request_obj = urllib.request.Request(
             url, data=data, headers=merged, method=method

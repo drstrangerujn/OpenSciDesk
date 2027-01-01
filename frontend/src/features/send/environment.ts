@@ -14,7 +14,7 @@ import {
   sanitizeStandardProfileReadiness,
   type StandardReadiness,
 } from "../customize/environment";
-import { api } from "../sessions/api";
+import { osd } from "../../api/v2Client";
 import { hint } from "../sessions/chrome";
 import { callLane } from "./host";
 
@@ -63,7 +63,8 @@ export async function refreshEnvironmentStatus(): Promise<unknown> {
   if (existing) return existing;
   const pending = (async () => {
     try {
-      const payload = await api("/environments/status");
+      const res = await osd("/osd/doctor");
+      const payload = res.data;
       _environmentStatusRefreshFailed.value = false;
       environmentStatus.value = payload && typeof payload === "object" ? payload : null;
       const env = environmentStatus.value as { standard_profile_readiness?: unknown } | null;

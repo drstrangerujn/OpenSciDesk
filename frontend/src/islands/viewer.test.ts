@@ -10,7 +10,7 @@ import { resetStoreFields } from "../stores/signal-field";
 const menu = vi.hoisted(() => ({ open: vi.fn() }));
 vi.mock("../features/sessions/chrome", () => ({ openMenu: (...args: unknown[]) => menu.open(...args), hint: vi.fn() }));
 vi.mock("../features/artifacts/renderers", () => ({ renderArtifactBody: vi.fn() }));
-vi.mock("../features/execution/provenance", () => ({ renderProvenanceInto: vi.fn(), decorateViewerWithProvenance: vi.fn() }));
+vi.mock("../features/artifacts/provenance", () => ({ renderProvenanceInto: vi.fn(), decorateViewerWithProvenance: vi.fn() }));
 vi.mock("../features/autocomplete/editor", () => ({ edacTeardown: vi.fn(), bindEditorAutocomplete: vi.fn() }));
 vi.mock("./mol", () => ({ molTeardown: vi.fn() }));
 vi.mock("../features/chrome/modal", () => ({ openModalEl: vi.fn() }));
@@ -418,7 +418,7 @@ it("metadata export freezes a known latest version and matching output identity 
     await vi.waitFor(() => expect(blobs).toHaveLength(1));
     const exported = JSON.parse(await blobs[0]!.text());
     expect(exported).toMatchObject({ version_id: "v1", filename: "original.png", size_bytes: 10, lineage: { version_id: "v1" } });
-    expect(urls).toContain("/api/v1/artifacts/a/lineage?version=v1");
+    expect(urls).toContain("/v2/artifacts/a/lineage?version=v1");
   });
 });
 

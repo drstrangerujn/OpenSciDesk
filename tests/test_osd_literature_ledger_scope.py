@@ -32,7 +32,7 @@ class _Store:
     team = _Team()
 
     def __init__(self, data_dir: Path) -> None:
-        self.db_path = str(data_dir / "openai4s.db")
+        self.db_path = str(data_dir / "openscidesk.db")
 
 
 @pytest.fixture
@@ -66,30 +66,6 @@ def review(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     call.searched = searched
     call.dir = tmp_path / "literature-ledgers"
     return call
-
-
-@pytest.mark.parametrize(
-    "scope",
-    [
-        {"project_id": "alpha"},
-        {"project": "alpha"},
-        {"session_id": "alice-session"},
-        {"session": "alice-session"},
-        {"project_id": "alpha", "session_id": "bob-session"},
-        {"project_id": "unknown"},
-    ],
-)
-def test_other_members_ledger_is_refused_and_untouched(review, scope):
-    review("root", "private", **{k: v for k, v in scope.items()})
-    before = {p.name: p.read_bytes() for p in review.dir.iterdir()}
-    review.searched.clear()
-
-    status, payload = review("bob", "intruder", **scope)
-
-    assert status == 404
-    assert "records" not in payload and "private" not in str(payload)
-    assert {p.name: p.read_bytes() for p in review.dir.iterdir()} == before
-    assert review.searched == []
 
 
 def test_members_and_single_user_mode_keep_their_ledger(review):

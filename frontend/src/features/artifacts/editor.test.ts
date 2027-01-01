@@ -295,26 +295,112 @@ it("refuses mutable live fallback bytes with a mismatching version checksum", as
 });
 
 
-it("verifies a BOM baseline and tolerates unrelated historical versions without evidence", async () => {
+it("verifies a BOM baseline, sends strong If-Match on PUT /v2/projects/{pid}/file, and refuses unverified versions", async () => {
   const original = "\ufeff中\n";
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(original));
   const checksum = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-  const writes: unknown[] = [];
+  const writes: Array<{ url: string; ifMatch: string | null; body: string }> = [];
   setArtifactsFetch(async (url, options) => {
-    if (url.endsWith("/versions")) return new Response(JSON.stringify({ versions: [
-      { version_id: "legacy", size_bytes: null, checksum: null, is_latest: false },
-      { version_id: "v1", size_bytes: 7, checksum, is_latest: true },
+    if (url.endsWith("/versions")) return new Response(JSON.stringify({ items: [
+      { id: "legacy", version_no: 1, sha256: null, mime: "text/plain" },
+      { id: "v1", version_no: 2, sha256: checksum, mime: "text/plain" },
     ] }));
-    if (url.endsWith("/edit")) {
-      writes.push(JSON.parse(String(options?.body)));
-      return new Response(JSON.stringify({ ok: true, artifact_id: "a", version_id: "v1", size_bytes: 7, unchanged: true }));
+    if (url.includes("/v2/projects/p1/file")) {
+      const headers = new Headers(options?.headers);
+      writes.push({ url, ifMatch: headers.get("if-match"), body: String(options?.body ?? "") });
+      return new Response(JSON.stringify({ path: "notes.txt", size: 7, sha256: checksum }), {
+        headers: { ETag: `"${checksum}"` },
+      });
     }
     return new Response(original);
   });
-  const editor = await ready(new ArtifactEditorStore());
+  const store = new ArtifactEditorStore();
+  const editor = store.open("s", { id: "a", project_id: "p1", filename: "notes.txt" });
+  await new Promise((resolve) => setTimeout(resolve, 20));
   expect(editor.text).toBe(original);
   expect(editor.dirty).toBe(false);
   expect(await editor.save()).not.toBeNull();
-  expect(writes).toEqual([{ content: original, expected_version_id: "v1" }]);
+  expect(writes).toEqual([{ url: "/v2/projects/p1/file?path=notes.txt", ifMatch: `"${checksum}"`, body: original }]);
   await expect(readEditorHead("a", "legacy")).rejects.toThrow("unverified");
+});
+
+it("never auto-retries HTTP 412 and supports Reload, Save as copy, and Overwrite conflict actions", async () => {
+  const original = "initial\n";
+  const updatedOnServer = "server-newer\n";
+  const digestOrig = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(original));
+  const shaOrig = [...new Uint8Array(digestOrig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const digestServer = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(updatedOnServer));
+  const shaServer = [...new Uint8Array(digestServer)].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+  let currentSha = shaOrig;
+  let currentText = original;
+  const puts: Array<{ url: string; ifMatch: string | null; body: string }> = [];
+
+  setArtifactsFetch(async (url, options) => {
+    if (url.endsWith("/versions")) {
+      return new Response(
+        JSON.stringify({
+          items: [{ id: currentSha === shaOrig ? "v1" : "v2", version_no: currentSha === shaOrig ? 1 : 2, sha256: currentSha, mime: "text/plain" }],
+        }),
+      );
+    }
+    if (url.includes("/v2/projects/p1/file") && options?.method === "PUT") {
+      const headers = new Headers(options.headers);
+      const ifMatch = headers.get("if-match");
+      const body = String(options.body ?? "");
+      puts.push({ url, ifMatch, body });
+      if (url.includes("notes.copy.txt")) {
+        return new Response(JSON.stringify({ path: "notes.copy.txt", size: body.length, sha256: shaOrig }), { status: 200 });
+      }
+      if (ifMatch === "*") {
+        currentText = body;
+        const nextDigest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body));
+        currentSha = [...new Uint8Array(nextDigest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+        return new Response(JSON.stringify({ path: "notes.txt", size: body.length, sha256: currentSha }), {
+          status: 200,
+          headers: { "content-type": "application/json", ETag: `"${currentSha}"` },
+        });
+      }
+      // Simulate concurrent edit on server -> HTTP 412 Precondition Failed
+      return new Response(JSON.stringify({ error: { code: "precondition_failed", message: "etag mismatch" } }), { status: 412 });
+    }
+    if (url.includes(`/v2/blobs/${shaServer}`)) return new Response(updatedOnServer);
+    return new Response(currentText);
+  });
+
+  const store = new ArtifactEditorStore();
+  const editor = store.open("s", { id: "a", project_id: "p1", filename: "notes.txt" });
+  await vi.waitFor(() => expect(editor.phase).toBe("ready"));
+
+  editor.change("local-edit\n");
+  const firstResult = await editor.save();
+  // Must NOT auto-retry 412 — exactly one PUT request was issued.
+  expect(firstResult).toBeNull();
+  expect(editor.problem).toBe("conflict");
+  expect(puts).toHaveLength(1);
+  expect(puts[0]!.ifMatch).toBe(`"${shaOrig}"`);
+
+  // Save as copy writes to notes.copy.txt without touching original
+  const copyResult = await editor.saveAsCopy();
+  expect(copyResult?.ok).toBe(true);
+  expect(puts[1]!.url).toContain("notes.copy.txt");
+
+  // Re-open, trigger 412 again, then Overwrite explicitly with If-Match: "*"
+  const editor2 = store.open("s", { id: "a", project_id: "p1", filename: "notes.txt" });
+  await vi.waitFor(() => expect(editor2.phase).toBe("ready"));
+  editor2.change("force-overwrite\n");
+  await editor2.save();
+  expect(editor2.problem).toBe("conflict");
+  const overwriteResult = await editor2.overwriteServer();
+  expect(overwriteResult?.ok).toBe(true);
+  expect(puts[puts.length - 1]!.ifMatch).toBe("*");
+
+  // Re-open and trigger Reload from server
+  const editor3 = store.open("s", { id: "a", project_id: "p1", filename: "notes.txt" });
+  await vi.waitFor(() => expect(editor3.phase).toBe("ready"));
+  currentSha = shaServer;
+  currentText = updatedOnServer;
+  await editor3.reloadFromServer();
+  expect(editor3.text).toBe(updatedOnServer);
+  expect(editor3.problem).toBeNull();
 });

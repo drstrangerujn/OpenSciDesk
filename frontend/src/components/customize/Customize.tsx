@@ -30,7 +30,6 @@ import {
 import { plainCopy } from "../../features/osd/plain-copy";
 import { Icon } from "./icons";
 import { GeneralTab } from "./GeneralTab";
-import { SkillsTab } from "./SkillsTab";
 import { SpecialistsTab } from "./SpecialistsTab";
 import { ConnectorsTab } from "./ConnectorsTab";
 import { ComputeTab } from "./ComputeTab";
@@ -92,9 +91,8 @@ function TabButton({ id, active }: { id: CustTab; active: boolean }) {
 function ActiveTab({ expert }: { expert: boolean }) {
   switch (customizeTab.value) {
     case "general":
-      return <GeneralTab expert={expert} />;
     case "skills":
-      return <SkillsTab />;
+      return <GeneralTab expert={expert} />;
     case "specialists":
       return <SpecialistsTab />;
     case "connectors":

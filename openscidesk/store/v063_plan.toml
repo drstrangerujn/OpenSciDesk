@@ -1,0 +1,685 @@
+# OpenSciDesk v0.6.3 -> v1.0 frozen migration plan (O16 §1.3).
+# Generated from real openai4s.store.Store (user_version=47, 85 tables in sqlite_master:
+# 84 user tables + sqlite_sequence) and all auxiliary OpenSciDesk SQLite databases.
+
+[meta]
+source_version = "0.6.3"
+source_user_version = 47
+source_table_count = 85
+source_user_table_count = 84
+mapped_table_count = 14
+rebuilt_table_count = 6
+kept_in_v06_table_count = 65
+source_schema_sha256 = "4f8b9e3f1c4fa93f8b2646a4dd49fdb8eec0e37e5ed4bf5bcb3d489c0cdafcc3"
+source_tables_columns_sha256 = "92e401d38a3a74c5fe1edcfdbc987cd6bfdfb829ac1434c9d8faf5c4802e9b4a"
+target_schema_version = 1
+target_application_id = "0x4F534431"
+
+[settings_allowlist]
+# Only explicitly allow-listed non-secret settings migrate; everything else is
+# dropped and counted. Keys matching secret patterns are NEVER migrated (I10).
+exact = [
+  "default_model",
+  "theme",
+  "locale",
+  "language",
+  "osd.compute.runbooks",
+  "osd.writing.profile",
+  "osd.review.mode",
+  "osd.ui.preferences",
+]
+prefixes = [
+  "ui.",
+  "model.price.",
+  "osd.ui.",
+  "osd.compute.host.",
+]
+secret_key_regex = '(?i:(?:^|[^a-z0-9])(?:key|keys|apikey|token|tokens|secret|secrets|password|passwords|passwd|passphrase|credential|credentials|auth|authorization|oauth|cookie|cookies|bearer|private|privatekey|jwt)(?:$|[^a-z0-9]))|(?<=[a-z])(?:Key|Keys|Token|Tokens|Secret|Secrets|Password|Passwords|Passwd|Passphrase|Credential|Credentials|Auth|Cookie|Cookies|Bearer|Private)(?=$|[^a-z])'
+
+[tables.action_events]
+status = "mapped"
+action = "map"
+to = "item"
+columns = { event_id = "item.data.old_event_id", group_id = "item.session_id_via_action_group", sequence = "item.data.old_sequence", type = "item.data.legacy_event_type", action_id = "item.data.action_id", tool_call_id = "item.data.call_id", canonical_arguments = "item.data.args", raw_arguments = "item.data.raw_args", result = "item.data.result", created_at = "item.ts" }
+dropped = { wire_id = "provider wire protocol id retained in v0.6.3", side_effect_class = "v0.6.3 policy classifier replaced in v1.0", resource_keys = "v0.6.3 policy resource keys replaced in v1.0" }
+
+[tables.action_groups]
+status = "kept_in_v06"
+action = "drop"
+reason = "provider wire-state envelopes; tool events migrated via action_events"
+columns = ["group_id", "root_frame_id", "branch_id", "turn_id", "ordinal", "kind", "provider", "model", "wire_state", "assistant_content", "assistant_message", "usage", "cost_usd", "created_at"]
+
+[tables.agents]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy custom agent definitions retained in v0.6.3"
+columns = ["name", "description", "skill_names", "connectors", "unrestricted", "created_at", "updated_at", "system_prompt", "kind"]
+
+[tables.allocations]
+status = "kept_in_v06"
+action = "drop"
+reason = "ephemeral compute workload allocations (I10: no live jobs migrated)"
+columns = ["id", "workload_id", "epoch", "phase", "external_backend", "external_ns", "external_id", "submission_token", "reason", "observed_json", "created_at", "released_at"]
+
+[tables.annotation_admissions]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy figure annotation reservation queue retained in v0.6.3"
+columns = ["reservation_id", "root_frame_id", "annotation_ids", "request_id", "job_id", "message_id", "state", "created_at", "updated_at"]
+
+[tables.annotations]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy canvas pin annotations retained in v0.6.3"
+columns = ["annotation_id", "root_frame_id", "artifact_id", "artifact_name", "rel_x", "rel_y", "version_id", "checksum", "number", "body", "reservation_id", "status", "created_at", "updated_at", "kind", "locator"]
+
+[tables.artifact_capture_observations]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy capture audit log retained in v0.6.3"
+columns = ["ordinal", "observation_id", "artifact_id", "version_id", "producing_cell_id", "frame_id", "capture_kind", "filename", "content_type", "size_bytes", "checksum", "path", "snapshot_path", "env_snapshot_id", "source", "input_version_ids_json", "created_at", "updated_at"]
+
+[tables.artifact_versions]
+status = "mapped"
+action = "map"
+to = "artifact_version"
+columns = { version_id = "artifact_version.id", artifact_id = "artifact_version.artifact_id", filename = "artifact_version.meta.filename", content_type = "artifact_version.mime", size_bytes = "blob.size", checksum = "artifact_version.sha256", path = "blob.source_path", snapshot_path = "blob.snapshot_path", created_at = "artifact_version.created_at", source = "artifact_version.meta.source" }
+dropped = { producing_cell_id = "v1.0 run table stays empty during migration (I10); run_id is NULL", frame_id = "v0.6.3 frame link retained in v0.6.3", env_snapshot_id = "legacy env snapshot link retained in v0.6.3" }
+
+[tables.artifacts]
+status = "mapped"
+action = "map"
+to = "artifact"
+columns = { artifact_id = "artifact.id", project_id = "artifact.project_id", filename = "artifact.path", content_type = "artifact.kind_hint", priority = "artifact.pinned", created_at = "artifact.created_at" }
+dropped = { root_frame_id = "v1.0 artifacts are project-scoped", is_user_upload = "upload provenance retained in v0.6.3", latest_version_id = "derived as max(version_no) on artifact_version", updated_at = "derived from latest artifact_version.created_at" }
+
+[tables.auth_sessions]
+status = "kept_in_v06"
+action = "drop"
+reason = "multi-user auth tokens removed in single-user v1.0 (I10)"
+columns = ["token_hash", "user_id", "created_at", "expires_at", "last_seen_at"]
+
+[tables.auto_mode_budget_events]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy auto-mode ledger replaced by v1.0 auto_run (I10)"
+columns = ["event_id", "run_id", "root_run_id", "admission_id", "type", "payload_json", "created_at"]
+
+[tables.auto_mode_budget_reservations]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy auto-mode reservations replaced by v1.0 auto_run (I10)"
+columns = ["admission_id", "run_id", "root_run_id", "consumer", "action_group_id", "reserved_amount", "committed_amount", "state", "created_at", "updated_at"]
+
+[tables.auto_mode_budget_state]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy auto-mode budget state replaced by v1.0 auto_run (I10)"
+columns = ["run_id", "root_run_id", "revision", "started_at", "initial_turn_tokens", "computed_extra_token_limit", "review_rounds", "repair_rounds", "repair_turns", "extra_cells", "same_action_streak", "no_progress_turns", "last_action_sha256", "last_delta_cursor"]
+
+[tables.auto_mode_events]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy auto-mode event stream replaced by v1.0 item(auto_state)"
+columns = ["event_id", "root_frame_id", "event_cursor", "run_id", "branch_id", "turn_id", "execution_id", "sequence", "idempotency_key", "type", "request_sha256", "payload_json", "payload_sha256", "created_at"]
+
+[tables.auto_mode_runs]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy auto-mode runs not migrated; v1.0 auto_run starts empty (I10)"
+columns = ["run_id", "idempotency_key", "root_frame_id", "branch_id", "turn_id", "execution_id", "mode", "selection_json", "budgets_json", "request_sha256", "owner_instance_id", "trust_state", "status", "state_revision", "candidate_id", "candidate_snapshot_sha256", "evidence_snapshot_sha256", "artifact_set_sha256", "candidate_artifact_ids_json", "candidate_version_ids_json", "terminal_reason", "stop_reason", "terminal_idempotency_key", "terminal_request_sha256", "source_claimed_status", "source_terminal_reason", "abandoned_at", "abandoned_by_checkpoint_id", "created_at", "updated_at", "finished_at"]
+
+[tables.auto_mode_selections]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy auto-mode presets retained in v0.6.3"
+columns = ["scope_kind", "scope_id", "is_set", "preset", "result_review_mode", "approvals_reviewer", "budgets_json", "revision", "updated_at"]
+
+[tables.background_exec_receipts]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy background execution receipts; v1.0 run starts empty (I10)"
+columns = ["exec_id", "root_frame_id", "frame_id", "owner_user_id", "daemon_instance", "origin", "code_sha256", "code_chars", "env_generation", "status", "error", "interrupted", "output", "output_bytes", "output_truncated", "created_at", "updated_at", "started_at", "ended_at"]
+
+[tables.capability_events]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy capability audit trail retained in v0.6.3"
+columns = ["event_id", "kind", "name", "normalized_name", "scope", "scope_id", "event", "enabled", "metadata", "created_at"]
+
+[tables.capability_manifests]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy session capability snapshots retained in v0.6.3"
+columns = ["manifest_id", "session_id", "project_id", "kind", "entries", "created_at"]
+
+[tables.capability_states]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy capability toggles retained in v0.6.3"
+columns = ["kind", "name", "normalized_name", "scope", "scope_id", "enabled", "metadata", "created_at", "updated_at"]
+
+[tables.checkpoint_state_snapshots]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy checkpoint JSON snapshots replaced by v1.0 fork-at-seq"
+columns = ["checkpoint_id", "root_frame_id", "branch_id", "project_id", "schema_version", "state_json", "state_sha256", "source_checkpoint_id", "trust_state", "import_source_sha256", "created_at"]
+
+[tables.compaction_archives]
+status = "mapped"
+action = "map"
+to = "item"
+columns = { archive_id = "item.data.old_archive_id", frame_id = "item.session_id_via_frame", summary = "item.text", n_messages = "item.data.n_messages", created_at = "item.ts" }
+dropped = { project_id = "derived from session.project_id in v1.0", branch_id = "v0.6.3 branch id retained in v0.6.3", ledger_cursor = "v0.6.3 cursor replaced by item.seq", recovery_pointer = "v0.6.3 recovery pointer replaced in v1.0", generation_id = "v0.6.3 kernel generation retained in v0.6.3", metadata = "raw compaction metadata retained in v0.6.3", handoff = "v0.6.3 handoff payload retained in v0.6.3", compacted = "raw compacted message slice already represented in messages", context_before = "context stats retained in v0.6.3", context_after = "context stats retained in v0.6.3", artifact_refs = "artifacts migrated independently via artifacts table" }
+
+[tables.completion_deliveries]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy delivery envelopes retained in v0.6.3"
+columns = ["delivery_id", "idempotency_key", "root_frame_id", "branch_id", "frame_id", "message_id", "manifest_json", "manifest_sha256", "content_sha256", "status", "created_at", "published_at"]
+
+[tables.completion_delivery_artifacts]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy delivery artifact join table retained in v0.6.3"
+columns = ["delivery_id", "ordinal", "artifact_id", "version_id", "size_bytes", "sha256"]
+
+[tables.compute_job_events]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy remote job events; v1.0 run starts empty (I10)"
+columns = ["job_id", "seq", "kind", "at", "payload"]
+
+[tables.compute_jobs]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy remote compute jobs; v1.0 run starts empty (I10)"
+columns = ["job_id", "idempotency_key", "provider", "status", "alias", "workdir", "pid", "pgid", "sandbox_id", "receipt", "outputs", "input_versions", "owner_key", "exit_code", "reason", "termination_reason", "artifact_manifest", "integrity_sha256", "created_at", "updated_at", "submitted_at", "terminal_at"]
+
+[tables.connectors]
+status = "mapped"
+action = "map"
+to = "setting"
+columns = { connector_id = "setting.mcp.servers.id", name = "setting.mcp.servers.name", description = "setting.mcp.servers.description", command = "setting.mcp.servers.command", args = "setting.mcp.servers.args", updated_at = "setting.updated_at" }
+dropped = { env = "connector env may contain secrets (I10); only key names recorded in receipt", enabled = "migrated connectors always start disabled until user re-enables", created_at = "stored as consolidated setting row" }
+
+[tables.custom_skills]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy inline skill definitions retained in v0.6.3"
+columns = ["name", "origin", "skill_md", "created_at", "updated_at"]
+
+[tables.datapro_index_batches]
+status = "rebuilt"
+action = "drop"
+reason = "derived structured search index rebuilt in v1.0 FTS5"
+columns = ["batch_id", "query", "project_id", "root_frame_id", "artifact_id", "structured_content", "search_text", "source_leaf_count", "indexed_leaf_count", "source_digest", "indexed_digest", "entry_count", "created_at", "updated_at"]
+
+[tables.datapro_index_entries]
+status = "rebuilt"
+action = "drop"
+reason = "derived structured search index entries rebuilt in v1.0 FTS5"
+columns = ["entry_id", "batch_id", "json_pointer", "content_json", "context_json", "search_text", "created_at"]
+
+[tables.dataset_verification_receipts]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy dataset verification receipts retained in v0.6.3"
+columns = ["version_id", "source_sha256", "checksum", "size_bytes", "snapshot_path", "root_frame_id", "project_id", "verified_at"]
+
+[tables.delegation_attempts]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy subagent delegation attempts replaced by v1.0 session(subagent)"
+columns = ["attempt_id", "request_id", "attempt_no", "previous_attempt_id", "child_id", "state", "created_at", "updated_at", "artifact_refs_json"]
+
+[tables.delegation_children]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy subagent delegation children replaced by v1.0 session(subagent)"
+columns = ["root_frame_id", "child_id", "parent_child_id", "parent_frame_id", "frame_id", "name", "depth", "status", "owner_instance_id", "runner_instance_id", "overrides_json", "result_json", "error", "stop_reason", "task_status", "turn_boundary", "max_turns", "last_progress_at", "created_at", "started_at", "finished_at"]
+
+[tables.delegation_requests]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy subagent delegation requests replaced by v1.0 session(subagent)"
+columns = ["request_id", "root_frame_id", "parent_action_group_id", "native_call_id", "request_sha256", "child_id", "created_at", "payload_json"]
+
+[tables.delegation_sessions]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy subagent delegation budgets replaced by v1.0 auto_run"
+columns = ["root_frame_id", "budget_limit", "spawned", "active", "child_sequence", "owner_instance_id", "runner_instance_id", "created_at", "updated_at"]
+
+[tables.delegation_steering]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy subagent steering queue retained in v0.6.3"
+columns = ["root_frame_id", "message_id", "child_id", "status", "text_preview", "queued_at", "delivered_at", "boundary", "owner_instance_id", "runner_instance_id"]
+
+[tables.env_snapshots]
+status = "rebuilt"
+action = "drop"
+reason = "v1.0 captures canonical content-addressed environment lock blobs on new runs"
+columns = ["snapshot_id", "created_at", "kind", "python_version", "implementation", "platform", "package_count", "packages_json", "remote_json", "interpreter", "environment_name", "generation_id", "generation_confidence", "packages_unavailable", "provenance"]
+
+[tables.execution_attempts]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy cell execution attempt telemetry; v1.0 run starts empty (I10)"
+columns = ["attempt_id", "group_id", "producing_cell_id", "attempt_ordinal", "state_revision", "generation_id", "owner_instance_id", "allocated_at", "started_at", "response_at", "capture_at", "finished_at", "terminal_state", "error", "replayed_from_cell_id"]
+
+[tables.execution_log]
+status = "mapped"
+action = "map"
+to = "item"
+columns = { producing_cell_id = "item.data.old_cell_id", frame_id = "item.data.old_frame_id", root_frame_id = "item.session_id", project_id = "item.data.project_id", cell_seq = "item.data.cell_seq", cell_index = "item.data.cell_index", language = "item.data.lang", status = "item.data.status", code = "item.text", code_hash = "item.data.old_code_hash", stdout = "item.data.stdout", stderr = "item.data.stderr", error = "item.data.error", interrupted = "item.data.interrupted", wall_s = "item.data.wall_s", created_at = "item.ts" }
+dropped = { state_revision = "v0.6.3 cells stay readable items with run_id NULL (no v1 code ledger entry)", kernel_id = "historical kernel instance id not replayed in v1.0", origin = "historical execution origin retained in v0.6.3", visibility = "v0.6.3 cell visibility flag not used in v1.0 item", pin = "v0.6.3 replay pin not used in v1.0", replay_policy = "v0.6.3 replay policy not used in v1.0", variable_reads = "v0.6.3 AST dependency cache not used in v1.0", variable_writes = "v0.6.3 AST dependency cache not used in v1.0", variable_deletes = "v0.6.3 AST dependency cache not used in v1.0", mutation_uncertain = "v0.6.3 AST dependency flag not used in v1.0", figures = "figures migrated via artifacts and artifact_versions", files_read = "legacy path hints without verified hashes", files_written = "written files migrated via artifacts and artifact_versions", cpu_s = "runtime telemetry retained in v0.6.3", peak_rss_kb = "runtime telemetry retained in v0.6.3", generation_id = "legacy kernel generation id retained in v0.6.3" }
+
+[tables.folders]
+status = "kept_in_v06"
+action = "drop"
+reason = "chat folders removed in v1.0 flat project session list"
+columns = ["folder_id", "project_id", "name", "created_at"]
+
+[tables.frame_steps]
+status = "mapped"
+action = "map"
+to = "item"
+columns = { step_id = "item.data.old_step_id", frame_id = "item.session_id_via_frame", seq = "item.data.old_seq", kind = "item.data.legacy_step_kind", title = "item.data.title", summary = "item.text", input = "item.data.input", output = "item.data.output", status = "item.data.status", created_at = "item.ts" }
+dropped = { updated_at = "item rows are append-only and carry created timestamp" }
+
+[tables.frames]
+status = "mapped"
+action = "map"
+to = "session"
+columns = { frame_id = "session.id", project_id = "session.project_id", parent_id = "session.parent_id", root_frame_id = "session.parent_id_or_self", kind = "session.kind", name = "session.title", task_summary = "session.title_fallback", created_at = "session.created_at", updated_at = "session.updated_at" }
+dropped = { model = "v1.0 records model per turn/llm_call rather than on session", effort = "v1.0 records effort per model profile/turn", service_tier = "v1.0 records provider tier per setting/turn", status = "migrated v0.6.3 chats are frozen read-only sessions", runtime_env = "v1.0 binds environment lock blobs per run", depth = "derived from session.parent_id hierarchy in v1.0", input_tokens = "historical token totals retained in v0.6.3", output_tokens = "historical token totals retained in v0.6.3", cost_usd = "historical cost totals retained in v0.6.3", folder_id = "v1.0 removed nested chat folders", model_profile_id = "v1.0 stores model profiles in setting", model_profile_revision = "v1.0 stores model profiles in setting" }
+
+[tables.host_call_log]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy host bridge call audit log retained in v0.6.3"
+columns = ["call_id", "frame_id", "action_group_id", "action_id", "permission_decision_id", "method", "args_preview", "result_preview", "result_digest", "side_effect_class", "resource_keys", "ok", "created_at"]
+
+[tables.invites]
+status = "kept_in_v06"
+action = "drop"
+reason = "team invitations removed in single-user v1.0"
+columns = ["token_hash", "project_id", "created_by", "expires_at", "used_at"]
+
+[tables.kernel_generations]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy kernel generation lifecycle rows retained in v0.6.3"
+columns = ["generation_id", "root_frame_id", "branch_id", "language", "ordinal", "parent_generation_id", "environment_manifest_id", "bootstrap_manifest_id", "environment_json", "bootstrap_json", "worker_pid", "owner_instance_id", "state", "started_at", "last_activity_at", "ended_at", "ended_reason", "recovered_from_generation_id"]
+
+[tables.leases]
+status = "kept_in_v06"
+action = "drop"
+reason = "ephemeral workload leases (I10: no active workloads migrated)"
+columns = ["workload_id", "created_at", "last_active_at", "idle_ttl_s", "max_lifetime_s", "released_at"]
+
+[tables.lineage_edges]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy artifact lineage edges retained in v0.6.3"
+columns = ["edge_id", "input_version_id", "output_version_id", "producing_cell_id", "frame_id", "created_at"]
+
+[tables.managed_endpoints]
+status = "mapped"
+action = "map"
+to = "setting"
+columns = { name = "setting.compute.endpoints.name", url = "setting.compute.endpoints.url", skill = "setting.compute.endpoints.skill", port = "setting.compute.endpoints.port", start_script = "setting.compute.endpoints.start_script", stop_script = "setting.compute.endpoints.stop_script", live_route = "setting.compute.endpoints.live_route", updated_at = "setting.updated_at" }
+dropped = { credential = "endpoint credentials are never migrated (I10); name recorded in receipt", status = "migrated endpoints always start disabled/stopped", created_at = "stored as consolidated setting row" }
+
+[tables.memories]
+status = "mapped"
+action = "map"
+to = "memory"
+columns = { memory_id = "memory.id", project_id = "memory.project_id", block = "memory.text_prefix", content = "memory.text", created_at = "memory.created_at", updated_at = "memory.updated_at" }
+dropped = { root_frame_id = "v1.0 memory is project-scoped (source='v063')" }
+
+[tables.messages]
+status = "mapped"
+action = "map"
+to = "item"
+columns = { message_id = "item.data.old_id", root_frame_id = "item.session_id", branch_id = "item.data.branch_id", frame_id = "item.data.old_frame_id", seq = "item.data.old_seq", role = "item.actor", content = "item.text", metadata = "item.data.legacy_metadata", created_at = "item.ts" }
+dropped = {  }
+
+[tables.model_capability_receipts]
+status = "rebuilt"
+action = "drop"
+reason = "ephemeral model probe cache rebuilt on first v1.0 probe"
+columns = ["receipt_id", "profile_id", "revision", "endpoint_sha256", "model", "wire", "probe_version", "reachable", "native_tool_call", "streaming", "context_window_tokens", "max_output_tokens", "observed_at", "receipt_sha256"]
+
+[tables.notes]
+status = "mapped"
+action = "map"
+to = "memory"
+columns = { note_id = "memory.id", project_id = "memory.project_id", title = "memory.text_prefix", body = "memory.text", created_at = "memory.created_at" }
+dropped = {  }
+
+[tables.permission_requests]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy approval requests; v1.0 approval table starts empty (I10)"
+columns = ["decision_id", "root_frame_id", "frame_id", "project_id", "action_group_id", "action_id", "tool_call_id", "tool", "target", "side_effect_class", "resource_keys", "payload", "dangerous", "canonical_arguments_sha256", "action_digest", "state", "scope", "pattern", "message", "resolution_context", "continuation_required", "continuation_expires_at", "continuation_consumed_at", "created_at", "expires_at", "resolved_at"]
+
+[tables.permission_review_assessments]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy permission audit records retained in v0.6.3"
+columns = ["assessment_id", "audit_id", "run_id", "root_frame_id", "branch_id", "turn_id", "execution_id", "decision_id", "action_digest", "policy_version", "start_idempotency_key", "start_request_sha256", "completion_idempotency_key", "completion_request_sha256", "audit_request_digest", "assessment_json", "assessment_envelope_json", "assessment_digest", "outcome", "risk", "public_summary", "status", "started_at", "completed_at"]
+
+[tables.permission_rules]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy standing permission grants not migrated (I10)"
+columns = ["rule_id", "scope", "scope_id", "tool", "pattern", "decision", "created_at", "updated_at"]
+
+[tables.plans]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy plan records retained in v0.6.3"
+columns = ["plan_id", "frame_id", "project_id", "title", "rationale", "confidence", "steps", "status", "step_status", "artifact_id", "created_at", "updated_at"]
+
+[tables.project_members]
+status = "kept_in_v06"
+action = "drop"
+reason = "team memberships removed in single-user v1.0"
+columns = ["project_id", "user_id", "role"]
+
+[tables.projects]
+status = "mapped"
+action = "map"
+to = "project"
+columns = { project_id = "project.id", name = "project.name", folder_path = "project.root_path", created_at = "project.created_at" }
+dropped = { description = "legacy project blurb; retained in v0.6.3 database", context = "legacy prompt prefix; retained in v0.6.3 database", is_example = "v1.0 does not distinguish example projects in schema", updated_at = "v1.0 project table tracks created_at and archived_at only" }
+
+[tables.quotas]
+status = "kept_in_v06"
+action = "drop"
+reason = "team usage quotas removed in single-user v1.0"
+columns = ["scope", "scope_id", "kind", "limit_amount", "window"]
+
+[tables.recovery_journal]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy kernel recovery journal retained in v0.6.3"
+columns = ["entry_id", "recovery_id", "root_frame_id", "branch_id", "sequence", "source_generation_id", "candidate_generation_id", "phase", "status", "detail", "created_at"]
+
+[tables.repair_execution_groups]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy review-repair bindings retained in v0.6.3"
+columns = ["repair_run_id", "action_group_id", "binding_ordinal", "action_group_kind", "run_id", "root_frame_id", "branch_id", "turn_id", "execution_id", "idempotency_key", "request_sha256", "bound_at", "ledger_event_count", "ledger_sha256", "sealed_at"]
+
+[tables.repair_runs]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy review-repair runs retained in v0.6.3"
+columns = ["repair_run_id", "run_id", "root_frame_id", "branch_id", "turn_id", "execution_id", "start_idempotency_key", "start_request_sha256", "completion_idempotency_key", "completion_request_sha256", "finding_ids_json", "before_version_ids_json", "after_version_ids_json", "execution_group_ids_json", "verification_review_run_id", "checkpoint_id", "status", "started_at", "completed_at"]
+
+[tables.review_findings]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy dual-slot review findings replaced by v1.0 finding"
+columns = ["finding_id", "review_run_id", "run_id", "root_frame_id", "branch_id", "turn_id", "execution_id", "candidate_id", "finding_ordinal", "fingerprint", "severity", "category", "claim", "evidence_refs_json", "artifact_ids_json", "version_ids_json", "cell_ids_json", "status", "created_at", "updated_at"]
+
+[tables.review_runs]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy dual-slot review runs replaced by v1.0 review"
+columns = ["review_run_id", "audit_id", "run_id", "root_frame_id", "branch_id", "turn_id", "execution_id", "start_idempotency_key", "start_request_sha256", "completion_idempotency_key", "completion_request_sha256", "candidate_id", "candidate_snapshot_sha256", "evidence_snapshot_json", "evidence_snapshot_sha256", "round_index", "attempt", "reviewer_json", "audit_request_digest", "status", "verdict", "assessment_json", "assessment_envelope_json", "assessment_digest", "usage_json", "public_summary", "started_at", "completed_at"]
+
+[tables.schema_migrations]
+status = "rebuilt"
+action = "drop"
+reason = "v1.0 tracks schema version via PRAGMA user_version"
+columns = ["version", "name", "checksum", "applied_at"]
+
+[tables.session_branch_selection]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy multi-branch cursor replaced by v1.0 fork-at-seq"
+columns = ["root_frame_id", "current_branch_id", "updated_at"]
+
+[tables.session_branches]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy session branches replaced by v1.0 fork-at-seq"
+columns = ["branch_id", "root_frame_id", "parent_branch_id", "base_checkpoint_id", "head_checkpoint_id", "name", "created_at", "updated_at"]
+
+[tables.session_checkpoints]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy session checkpoints replaced by v1.0 fork-at-seq"
+columns = ["checkpoint_id", "root_frame_id", "branch_id", "parent_checkpoint_id", "source_kind", "source_id", "internal", "reason", "action_cursor", "message_cursor", "cell_cursor", "auto_event_cursor", "workspace_tree_id", "artifact_versions", "environment_pins", "generation_refs", "capability_state", "permission_state", "recovery_recipe", "metadata", "created_at"]
+
+[tables.session_owners]
+status = "kept_in_v06"
+action = "drop"
+reason = "multi-user session ownership removed in single-user v1.0"
+columns = ["session_id", "user_id", "project_id", "visibility"]
+
+[tables.session_recipe_parts]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy replay recipe fragments retained in v0.6.3"
+columns = ["part_id", "root_frame_id", "digest", "body"]
+
+[tables.session_workloads]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy session-workload bindings retained in v0.6.3"
+columns = ["session_id", "workload_id", "created_at"]
+
+[tables.settings]
+status = "mapped"
+action = "map"
+to = "setting"
+columns = { key = "setting.key", value = "setting.value", updated_at = "setting.updated_at" }
+dropped = {  }
+
+[tables.shares]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy published share snapshots replaced by v1.0 share_export"
+columns = ["share_id", "root_frame_id", "title", "status", "snapshot_id", "pending_snapshot_id", "bundle_sha256", "bundle_size", "projection_id", "counts_json", "created_at", "updated_at", "revoked_at", "expires_at"]
+
+[tables.skill_blobs]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy skill store blobs retained in v0.6.3"
+columns = ["sha256", "size_bytes", "content", "created_at"]
+
+[tables.skill_installation_events]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy skill install events retained in v0.6.3"
+columns = ["event_id", "installation_id", "event", "from_version_id", "to_version_id", "metadata", "created_at"]
+
+[tables.skill_installations]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy skill installations retained in v0.6.3"
+columns = ["installation_id", "scope", "scope_id", "name", "normalized_name", "slug", "active_version_id", "created_at", "updated_at"]
+
+[tables.skill_version_files]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy skill file manifests retained in v0.6.3"
+columns = ["version_id", "path", "blob_sha256", "size_bytes"]
+
+[tables.skill_versions]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy skill version records retained in v0.6.3"
+columns = ["version_id", "manifest_sha256", "name", "normalized_name", "slug", "origin", "document_sha256", "sidecar_sha256", "manifest", "created_at"]
+
+[tables.snapshot_operations]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy checkpoint restore operations retained in v0.6.3"
+columns = ["operation_id", "root_frame_id", "branch_id", "kind", "source_checkpoint_id", "target_checkpoint_id", "status", "preview", "error", "created_at", "finished_at"]
+
+[tables.sqlite_sequence]
+status = "rebuilt"
+action = "drop"
+reason = "SQLite internal autoincrement table rebuilt automatically in v1.0"
+columns = ["name", "seq"]
+
+[tables.team_audit_log]
+status = "kept_in_v06"
+action = "drop"
+reason = "team audit log removed in single-user v1.0"
+columns = ["id", "ts", "actor", "delegated_by", "user_id", "project_id", "action", "target", "detail"]
+
+[tables.usage_ledger]
+status = "kept_in_v06"
+action = "drop"
+reason = "legacy team usage ledger retained in v0.6.3"
+columns = ["id", "ts", "user_id", "project_id", "kind", "amount", "ref"]
+
+[tables.user_llm_keys]
+status = "kept_in_v06"
+action = "drop"
+reason = "user API key secret refs never migrated (I10); provider names listed in receipt"
+columns = ["user_id", "provider", "secret_ref", "created_at", "updated_at"]
+
+[tables.users]
+status = "kept_in_v06"
+action = "drop"
+reason = "multi-user accounts and password hashes removed in single-user v1.0 (I10)"
+columns = ["id", "username", "display_name", "role", "password_hash", "password_salt", "iterations", "disabled", "created_at"]
+
+[tables.workloads]
+status = "kept_in_v06"
+action = "drop"
+reason = "ephemeral compute workloads not migrated (I10)"
+columns = ["id", "kind", "owner_user_id", "project_id", "backend", "spec_json", "spec_revision", "desired_state", "phase", "execution_epoch", "reason", "created_at", "updated_at"]
+
+# Auxiliary OpenSciDesk SQLite databases beside openai4s.db
+
+[auxiliary.osd_usage]
+filename = "osd_usage.db"
+source_module = "openscidesk/usage_stats.py"
+table_count = 2
+
+[auxiliary.osd_usage.tables.osd_usage_events]
+status = "kept_in_v06"
+reason = "legacy token usage ledger; v1.0 records usage per turn and llm_call item"
+columns = ["id", "ts_ms", "session_id", "project_id", "provider", "model", "role", "billing_mode", "input_tokens", "cached_tokens", "output_tokens", "total_tokens"]
+
+[auxiliary.osd_usage.tables.osd_usage_settings]
+status = "kept_in_v06"
+reason = "legacy usage display config; v1.0 stores pricing and prefs in setting"
+columns = ["key", "value_json"]
+
+[auxiliary.osd_knowledge]
+filename = "osd_knowledge.db"
+source_module = "openscidesk/migration/evidence_memory.py, openscidesk/migration/archive_search.py"
+table_count = 13
+
+[auxiliary.osd_knowledge.tables.osd_meta]
+status = "rebuilt"
+reason = "archive DB metadata rebuilt if needed"
+columns = ["key", "value"]
+
+[auxiliary.osd_knowledge.tables.osd_projects]
+status = "kept_in_v06"
+reason = "imported archive project mirror retained in v0.6.3"
+columns = ["id", "source_origin", "source_id", "name", "description", "context", "created_at", "updated_at", "archived_at", "content_hash"]
+
+[auxiliary.osd_knowledge.tables.osd_memories]
+status = "kept_in_v06"
+reason = "4-tier evidence archive memories retained read-only in v0.6.3"
+columns = ["id", "source_origin", "source_id", "project_id", "artifact_id", "frame_id", "source_frame_id", "scope", "evidence_refs", "store_memory_id", "body", "category", "origin", "evidence", "evidence_tier", "superseded_by", "superseded_at", "created_at", "updated_at", "content_hash"]
+
+[auxiliary.osd_knowledge.tables.osd_frames]
+status = "kept_in_v06"
+reason = "imported archive sessions retained read-only in v0.6.3"
+columns = ["id", "source_origin", "source_id", "parent_frame_id", "root_frame_id", "agent_name", "status", "model", "project_id", "name", "conversation_type", "task_summary", "created_at", "updated_at", "content_hash"]
+
+[auxiliary.osd_knowledge.tables.osd_frame_messages]
+status = "kept_in_v06"
+reason = "imported archive messages retained read-only in v0.6.3"
+columns = ["id", "source_origin", "source_id", "frame_id", "idx", "msg_json", "msg_uuid", "content_hash"]
+
+[auxiliary.osd_knowledge.tables.osd_compaction_archives]
+status = "kept_in_v06"
+reason = "imported archive compactions retained read-only in v0.6.3"
+columns = ["id", "source_origin", "source_id", "frame_id", "compaction_index", "message_count", "summary", "messages", "created_at", "content_hash"]
+
+[auxiliary.osd_knowledge.tables.osd_artifacts]
+status = "kept_in_v06"
+reason = "imported archive artifacts retained read-only in v0.6.3"
+columns = ["id", "source_origin", "source_id", "project_id", "root_frame_id", "frame_id", "filename", "latest_version_id", "priority", "created_at", "content_hash"]
+
+[auxiliary.osd_knowledge.tables.osd_artifact_versions]
+status = "kept_in_v06"
+reason = "imported archive artifact versions retained read-only in v0.6.3"
+columns = ["id", "source_origin", "source_id", "artifact_id", "version_number", "content_type", "size_bytes", "checksum", "storage_path", "extracted_code", "code_description", "language", "created_at", "blob_path", "blob_missing", "content_hash"]
+
+[auxiliary.osd_knowledge.tables.osd_compute_runbooks]
+status = "kept_in_v06"
+reason = "imported archive compute runbooks retained read-only in v0.6.3"
+columns = ["id", "source_origin", "source_id", "name", "family", "memory_md", "environments", "memory_rev", "scratch_root", "scheduler", "data_roots", "content_hash"]
+
+[auxiliary.osd_knowledge.tables.osd_import_runs]
+status = "kept_in_v06"
+reason = "legacy operon import receipts retained in v0.6.3"
+columns = ["id", "source_db", "source_sha256", "imported_at", "counts_json"]
+
+[auxiliary.osd_knowledge.tables.osd_memory_text]
+status = "rebuilt"
+reason = "FTS5 index over osd_memories rebuilt by v1.0 search"
+columns = ["body"]
+
+[auxiliary.osd_knowledge.tables.osd_archive_fts]
+status = "rebuilt"
+reason = "contentless FTS5 archive index rebuilt by v1.0 search"
+columns = ["search_text"]
+
+[auxiliary.osd_knowledge.tables.osd_archive_meta]
+status = "rebuilt"
+reason = "FTS5 archive metadata rebuilt by v1.0 search"
+columns = ["id", "kind", "ref_id", "project_id", "frame_id", "ts", "evidence_tier", "source", "workbench_project", "entry_ref", "scope"]
+
+[auxiliary.osd_aside]
+filename = "osd_aside.db"
+source_module = "openscidesk/aside/store.py"
+table_count = 3
+
+[auxiliary.osd_aside.tables.osd_aside_threads]
+status = "kept_in_v06"
+reason = "anchor-scoped aside discussions retained in v0.6.3"
+columns = ["aside_id", "session_id", "anchor_key", "title", "artifact_id", "version_id", "excerpt"]
+
+[auxiliary.osd_aside.tables.osd_aside_messages]
+status = "kept_in_v06"
+reason = "aside discussion messages retained in v0.6.3"
+columns = ["message_id", "aside_id", "role", "content"]
+
+[auxiliary.osd_aside.tables.osd_aside_exchanges]
+status = "kept_in_v06"
+reason = "aside request idempotency pairs retained in v0.6.3"
+columns = ["aside_id", "request_id", "user_message_id", "reply_id"]
+
+[auxiliary.connector_cache]
+filename = "connector_cache.db"
+source_module = "openscidesk/connectors/cache.py"
+table_count = 1
+
+[auxiliary.connector_cache.tables.connector_cache]
+status = "rebuilt"
+reason = "ephemeral TTL response cache safely rebuilt in v1.0"
+columns = ["cache_key", "value_json", "expires_at", "last_used_at"]
+
+[auxiliary.host_runbook]
+filename = "openai4s.db (settings key osd.compute.runbooks)"
+source_module = "openscidesk/compute/host_runbook.py"
+table_count = 0
+status = "mapped"
+note = "Stored inside openai4s.db settings table under key osd.compute.runbooks; migrated via settings allowlist with hosts disabled and credentials stripped."

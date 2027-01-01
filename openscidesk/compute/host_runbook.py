@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import json
 import re
 import shlex
+import threading
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import quote
 
-from openai4s.store import Store
+_RUNBOOK_LOCK = threading.RLock()
 
 _SCHEDULERS = {"ssh_detached", "at", "slurm", "pbs"}
 _SETTING = "osd.compute.runbooks"
@@ -104,20 +107,40 @@ def discover_ssh_hosts(config_path: Path | str | None = None) -> list[dict]:
     return hosts
 
 
-def _runbooks(store: Store) -> dict:
-    return json.loads(store.get_setting(_SETTING) or "{}")
+@contextlib.contextmanager
+def _runbook_tx(store: Any) -> Iterator[None]:
+    raw_store = getattr(store, "raw_store", None)
+    if raw_store is not None and callable(getattr(raw_store, "tx", None)):
+        with _RUNBOOK_LOCK, raw_store.tx():
+            yield
+        return
+    lock = getattr(store, "_lock", None)
+    conn = getattr(store, "_conn", None)
+    if lock is not None and conn is not None:
+        with lock, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            yield
+        return
+    with _RUNBOOK_LOCK:
+        yield
 
 
-def list_runbooks(store: Store) -> list[dict]:
+def _runbooks(store: Any) -> dict:
+    raw = store.get_setting(_SETTING)
+    if isinstance(raw, dict):
+        return dict(raw)
+    return json.loads(raw or "{}")
+
+
+def list_runbooks(store: Any) -> list[dict]:
     """Return saved runbooks, including those whose alias is no longer local."""
     return [row for _, row in sorted(_runbooks(store).items())]
 
 
-def delete_runbook(store: Store, provider: str) -> bool:
+def delete_runbook(store: Any, provider: str) -> bool:
     """Delete the saved runbook for an SSH provider if it exists."""
     _validate_provider(provider)
-    with store._lock, store._conn:
-        store._conn.execute("BEGIN IMMEDIATE")
+    with _runbook_tx(store):
         books = _runbooks(store)
         if provider not in books:
             return False
@@ -154,7 +177,7 @@ def _size_limit(threshold_mb: int) -> int:
 
 
 def _save_runbook(
-    store: Store,
+    store: Any,
     provider: str,
     mode: str,
     changes: dict,
@@ -193,10 +216,7 @@ def _save_runbook(
     if "remote_residency_threshold_mb" in changes:
         _size_limit(changes["remote_residency_threshold_mb"])
 
-    # Use the Store's connection and lock. BEGIN IMMEDIATE also serializes
-    # separate Store handles for the same data directory.
-    with store._lock, store._conn:
-        store._conn.execute("BEGIN IMMEDIATE")
+    with _runbook_tx(store):
         books = _runbooks(store)
         old = books.get(provider, _defaults(provider))
         if expected_revision is not None and expected_revision != old["memory_rev"]:
@@ -214,7 +234,7 @@ def _save_runbook(
 
 
 def compute_details(
-    store: Store,
+    store: Any,
     provider: str,
     mode: Literal["read", "update", "append"] = "read",
     memory_md: str = "",
@@ -244,7 +264,7 @@ def compute_details(
 
 
 class HostRunbookManager:
-    def __init__(self, store: Store):
+    def __init__(self, store: Any):
         self.store = store
 
     def read_runbook(self, provider: str) -> dict:

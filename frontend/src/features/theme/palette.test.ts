@@ -15,7 +15,7 @@ import {
 
 const here = dirname(fileURLToPath(import.meta.url));
 const css = readFileSync(join(here, "../../styles/palettes.css"), "utf8");
-const bootstrap = readFileSync(join(here, "../../../../openai4s/server/webui/theme-bootstrap.js"), "utf8");
+const bootstrap = readFileSync(join(here, "../../../../openscidesk/webui/theme-bootstrap.js"), "utf8");
 
 afterEach(() => {
   localStorage.clear();

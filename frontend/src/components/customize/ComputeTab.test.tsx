@@ -98,7 +98,7 @@ async function flush(): Promise<void> {
 
 const jobReads = () =>
   mocks.fetch.mock.calls.filter(
-    ([url, init]) => url === "/api/v1/compute/jobs" && !(init as RequestInit | undefined)?.method,
+    ([url, init]) => url === "/osd/compute/jobs" && !(init as RequestInit | undefined)?.method,
   ).length;
 const button = (label: string) => find(render(), (node) => node.type === "button" && text(node) === label)!;
 
@@ -110,7 +110,7 @@ beforeEach(() => {
   mocks.lease = createTimerLease();
   mocks.hint.mockReset();
   mocks.fetch.mockReset().mockImplementation((url: string) =>
-    reply(url === "/api/v1/compute/jobs" ? RUNNING : url === "/api/v1/compute/gpu" ? { available: false } : {}),
+    reply(url === "/osd/compute/jobs" ? RUNNING : url === "/osd/compute/gpu" ? { available: false } : {}),
   );
   vi.stubGlobal("fetch", mocks.fetch);
 });
@@ -147,11 +147,11 @@ describe("Compute job polling", () => {
     // A cancel that could not stop the job is a 500 now. It used to land in
     // an empty catch that also skipped the re-read, so nothing said it failed.
     mocks.fetch.mockImplementation((url: string, init?: RequestInit) => {
-      if (url === "/api/v1/compute/jobs/job-1/cancel" && init?.method === "POST") {
+      if (url === "/osd/compute/jobs/job-1/cancel" && init?.method === "POST") {
         const body = { error: "the job is still running: killed", code: "job_cancel_failed" };
         return Promise.resolve({ ok: false, status: 500, text: () => Promise.resolve(JSON.stringify(body)) });
       }
-      return reply(url === "/api/v1/compute/jobs" ? RUNNING : url === "/api/v1/compute/gpu" ? { available: false } : {});
+      return reply(url === "/osd/compute/jobs" ? RUNNING : url === "/osd/compute/gpu" ? { available: false } : {});
     });
     render();
     effects.splice(0).forEach((effect) => effect());
@@ -168,7 +168,7 @@ describe("Compute job polling", () => {
     let answerFirst!: (body: unknown) => void;
     let reads = 0;
     mocks.fetch.mockImplementation((url: string, init?: RequestInit) => {
-      if (url !== "/api/v1/compute/jobs" || init?.method) return reply({});
+      if (url !== "/osd/compute/jobs" || init?.method) return reply({});
       reads += 1;
       if (reads > 1) return reply({ jobs: [{ id: "job-2", kind: "bash", command: "true", status: "done" }] });
       return new Promise((resolve) => {

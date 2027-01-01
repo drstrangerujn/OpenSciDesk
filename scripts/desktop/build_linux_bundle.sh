@@ -139,9 +139,9 @@ find "$RUNTIME" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null
 echo "-- [4/10] copying OpenSciDesk source tree --"
 EXTRA_RSYNC_EXCLUDES=()
 if [ "${BUNDLE_PROFILE:-slim}" != "full" ]; then
-  EXTRA_RSYNC_EXCLUDES+=(--exclude '/openai4s/server/webui/vendor/ketcher')
+  EXTRA_RSYNC_EXCLUDES+=(--exclude '/openscidesk/webui/vendor/ketcher')
 fi
-rsync -a --include '/openai4s/server/webui/dist/***' \
+rsync -a --include '/openscidesk/webui/dist/***' \
   "${EXTRA_RSYNC_EXCLUDES[@]}" \
   --exclude '.git' --exclude '.venv' --exclude '.build' --exclude 'dist' \
   --exclude '__pycache__' --exclude '*.pyc' --exclude '.pytest_cache' \
@@ -150,8 +150,7 @@ rsync -a --include '/openai4s/server/webui/dist/***' \
   --exclude '.claude' --exclude 'AGENTS.md' \
   --exclude 'docs/progress' --exclude 'docs/plans' --exclude 'scripts/export_public_release.py' \
   --exclude 'desktop-rs/target' \
-  "$REPO_ROOT/openscidesk" "$REPO_ROOT/openai4s" \
-  "$REPO_ROOT/openai4s_compute_provider" "$REPO_ROOT/openai4s_worker_runtime" \
+  "$REPO_ROOT/openscidesk" \
   "$REPO_ROOT/envs" "$REPO_ROOT/skills" \
   "$REPO_ROOT/scripts" "$REPO_ROOT/docs" \
   "$SRC/"
@@ -181,8 +180,7 @@ while [ -L "$SOURCE" ]; do
 done
 APPDIR="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
 export PYTHONPATH="$APPDIR/src${PYTHONPATH:+:$PYTHONPATH}"
-DATA_DIR="${OPENAI4S_DATA_DIR:-${OPENSCIDESK_DATA_DIR:-$HOME/.openscidesk}}"
-export OPENAI4S_DATA_DIR="$DATA_DIR"
+DATA_DIR="${OPENSCIDESK_DATA_DIR:-${OPENAI4S_DATA_DIR:-$HOME/.openscidesk}}"
 export OPENSCIDESK_SLIM_RUNTIME="${OPENSCIDESK_SLIM_RUNTIME:-1}"
 export PYTHONUSERBASE="${PYTHONUSERBASE:-$DATA_DIR/pysite}"
 export PATH="$APPDIR/runtime/bin:$PATH"
@@ -220,8 +218,7 @@ PY="$APPDIR/runtime/bin/python3"
 SRC="$APPDIR/src"
 
 export PYTHONPATH="$SRC${PYTHONPATH:+:$PYTHONPATH}"
-DATA_DIR="${OPENAI4S_DATA_DIR:-${OPENSCIDESK_DATA_DIR:-$HOME/.openscidesk}}"
-export OPENAI4S_DATA_DIR="$DATA_DIR"
+DATA_DIR="${OPENSCIDESK_DATA_DIR:-${OPENAI4S_DATA_DIR:-$HOME/.openscidesk}}"
 export OPENSCIDESK_SLIM_RUNTIME="${OPENSCIDESK_SLIM_RUNTIME:-1}"
 export OPENAI4S_HOST="${OPENAI4S_HOST:-127.0.0.1}"
 export OPENAI4S_PORT="${OPENAI4S_PORT:-8760}"

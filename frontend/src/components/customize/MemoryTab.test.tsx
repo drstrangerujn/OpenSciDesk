@@ -113,10 +113,10 @@ describe("MemoryTab first read", () => {
     await settle();
     const asked = mocks.fetch.mock.calls.map(([url]) => String(url).replace(/\?.*$/, ""));
     expect(asked.sort()).toEqual([
-      "/api/v1/memory",
-      "/api/v1/memory/categories",
-      "/api/v1/memory/context",
-      "/api/v1/memory/enabled",
+      "/osd/memory",
+      "/osd/memory/categories",
+      "/osd/memory/context",
+      "/osd/memory/enabled",
     ]);
   });
 });
@@ -126,7 +126,7 @@ describe("MemoryTab add", () => {
     let finish!: (value: Response) => void;
     mocks.fetch.mockImplementation((url: string, init?: RequestInit) => {
       if (init?.method === "POST") return new Promise<Response>((resolve) => (finish = resolve));
-      if (url.startsWith("/api/v1/memory/enabled")) return Promise.resolve(response({ enabled: true }));
+      if (url.startsWith("/osd/memory/enabled")) return Promise.resolve(response({ enabled: true }));
       return Promise.resolve(response({}));
     });
     render();

@@ -3,7 +3,6 @@ import { beginNavigation } from "./navigation";
 
 import { t } from "../../i18n";
 import { _openGen, currentId } from "../../stores/session";
-import { callLane } from "./lane";
 
 export function $(sel: string): HTMLElement | null {
   if (typeof document === "undefined") return null;
@@ -33,7 +32,7 @@ export function ago(iso: string | undefined | null): string {
 }
 
 export function framePath(fid: string, pid?: string | null): string {
-  return `/projects/${encodeURIComponent(pid || "default")}/frames/${encodeURIComponent(fid)}`;
+  return ["/projects", encodeURIComponent(pid || "default"), "frames", encodeURIComponent(fid)].join("/");
 }
 
 /** The two paths `routeInitialView` opens in the workspace rather than on the dashboard. */
@@ -72,7 +71,6 @@ export function enableComposer(on: boolean): void {
   c.disabled = false;
   c.classList.toggle("queueing", !on);
   c.placeholder = t(on ? "composer.placeholder" : "composer.placeholderQueue");
-  callLane("renderQueueStrip");
 }
 
 export function grow(): void {
@@ -100,19 +98,22 @@ export function setSidebar(collapsed: boolean): void {
     scrim.onclick = () => setSidebar(true);
     document.body.appendChild(scrim);
   }
-  const mobile = typeof window !== "undefined" && window.matchMedia("(max-width: 900px)").matches;
+  const mobile =
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(max-width: 900px)").matches;
   scrim.classList.toggle("hidden", collapsed || !mobile);
 }
 
 export function syncMobileChrome(resetDesktop: boolean): void {
-  if (typeof window === "undefined") return;
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
   const mobile = window.matchMedia("(max-width: 900px)").matches;
   if (mobile) setSidebar(true);
   else if (resetDesktop) setSidebar(false);
 }
 
 export function isMobile(): boolean {
-  if (typeof window === "undefined") return false;
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
   return window.matchMedia("(max-width: 900px)").matches;
 }
 

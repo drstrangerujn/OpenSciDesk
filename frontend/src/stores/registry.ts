@@ -4,14 +4,12 @@ import { customizeSignals } from "./customize";
 import { notebookSignals } from "./notebook";
 import { sessionSignals } from "./session";
 import { streamSignals } from "./stream";
-import { timelineSignals } from "./timeline";
 import { uiSignals } from "./ui";
 
 export type StoreId =
   | "session"
   | "stream"
   | "notebook"
-  | "timeline"
   | "artifacts"
   | "ui"
   | "customize";
@@ -93,31 +91,6 @@ export const S_FIELD_META: readonly SFieldMeta[] = [
   { name: "_replDraft", store: "notebook", origin: "dynamic", originLine: 10430, identity: false },
   { name: "_replDrafts", store: "notebook", origin: "dynamic", originLine: 10430, identity: true },
   { name: "_replLanguage", store: "notebook", origin: "dynamic", originLine: 10431, identity: false },
-  { name: "actionTimeline", store: "timeline", origin: "declared", originLine: 124, identity: true },
-  { name: "executionQueue", store: "timeline", origin: "declared", originLine: 124, identity: true },
-  { name: "executionIdentity", store: "timeline", origin: "declared", originLine: 124, identity: true },
-  { name: "recoveryState", store: "timeline", origin: "declared", originLine: 124, identity: true },
-  { name: "actionTimelineSelectedGroupId", store: "timeline", origin: "declared", originLine: 125, identity: false },
-  { name: "actionTimelineSelectedBranchId", store: "timeline", origin: "declared", originLine: 125, identity: false },
-  { name: "recoveryActions", store: "timeline", origin: "declared", originLine: 126, identity: true },
-  { name: "branchState", store: "timeline", origin: "declared", originLine: 126, identity: true },
-  { name: "branchUndo", store: "timeline", origin: "declared", originLine: 126, identity: true },
-  { name: "contextState", store: "timeline", origin: "declared", originLine: 126, identity: true },
-  { name: "securityState", store: "timeline", origin: "declared", originLine: 126, identity: true },
-  { name: "computeTasks", store: "timeline", origin: "declared", originLine: 126, identity: true },
-  { name: "delegationState", store: "timeline", origin: "declared", originLine: 127, identity: true },
-  { name: "workbenchErrors", store: "timeline", origin: "declared", originLine: 129, identity: true },
-  { name: "_workbenchReq", store: "timeline", origin: "declared", originLine: 129, identity: false },
-  { name: "_timelineHistoryReq", store: "timeline", origin: "declared", originLine: 129, identity: false },
-  { name: "_timelineHistoryLoading", store: "timeline", origin: "declared", originLine: 129, identity: true },
-  { name: "_timelineView", store: "timeline", origin: "declared", originLine: 129, identity: true },
-  { name: "_recoveryActionLoading", store: "timeline", origin: "declared", originLine: 130, identity: false },
-  { name: "_branchActionLoading", store: "timeline", origin: "declared", originLine: 130, identity: false },
-  { name: "_timelineRestoreFocusGroupId", store: "timeline", origin: "declared", originLine: 130, identity: false },
-  { name: "_workbenchLoading", store: "timeline", origin: "dynamic", originLine: 3356, identity: false },
-  { name: "_workbenchTimer", store: "timeline", origin: "dynamic", originLine: 3387, identity: false },
-  { name: "_branchConversationTimer", store: "timeline", origin: "dynamic", originLine: 3391, identity: false },
-  { name: "computeStatus", store: "timeline", origin: "dynamic", originLine: 7153, identity: true },
   { name: "artifacts", store: "artifacts", origin: "declared", originLine: 120, identity: true },
   { name: "dockArtifact", store: "artifacts", origin: "declared", originLine: 120, identity: true },
   { name: "filesScope", store: "artifacts", origin: "declared", originLine: 120, identity: false },
@@ -157,14 +130,13 @@ export const S_FIELD_META: readonly SFieldMeta[] = [
   { name: "defaultModelName", store: "customize", origin: "dynamic", originLine: 8344, identity: false },
 ];
 
-/** Fields whose object identity E2E asserts (`===` after write / nested mutate). */
-export const IDENTITY_S_FIELDS = ["_timelineView", "actionTimeline", "executionQueue"] as const;
+/** Fields whose object identity tests assert (`===` after write / nested mutate). */
+export const IDENTITY_S_FIELDS = ["_seqSeen", "artifacts", "stepEls"] as const;
 
 export const sSignals = {
   ...sessionSignals,
   ...streamSignals,
   ...notebookSignals,
-  ...timelineSignals,
   ...artifactsSignals,
   ...uiSignals,
   ...customizeSignals,

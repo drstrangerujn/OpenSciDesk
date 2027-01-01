@@ -1,6 +1,6 @@
 //! Server identity probing and startup polling helpers.
 //!
-//! The launcher only reuses a server when `/health` answers JSON with
+//! The launcher only reuses a server when `/v2/health` answers JSON with
 //! `status == "ok"` and any identity fields the server reports match this
 //! launcher's expectations.
 
@@ -17,15 +17,16 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
 pub const WATCHDOG_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 /// Read/write timeout for loopback health probes.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(2);
-/// Name reported by the OpenSciDesk server in `/health`.
+/// Name reported by the OpenSciDesk server in `/v2/health`.
 pub const APP_ID: &str = "openscidesk";
 
-/// Identity fields reported by a server's `/health` endpoint.
+/// Identity fields reported by a server's `/v2/health` endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HealthIdentity {
     pub app: Option<String>,
     pub version: Option<String>,
     pub nonce: Option<String>,
+    pub boot_id: Option<String>,
 }
 
 impl HealthIdentity {
@@ -35,21 +36,37 @@ impl HealthIdentity {
             app: Some(APP_ID.to_string()),
             version: Some(version.into()),
             nonce: nonce.map(str::to_string),
+            boot_id: None,
         }
     }
 
+    /// Attach an expected `boot_id` observed at startup.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub fn with_boot_id(mut self, boot_id: Option<String>) -> Self {
+        self.boot_id = boot_id;
+        self
+    }
 }
 
-/// Result of probing a loopback port.
+/// Result of probing a loopback port's `/v2/health` endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HealthProbeResult {
     Healthy(HealthIdentity),
     VersionMismatch(HealthIdentity),
     Foreign,
+    TimedOut,
     Unreachable,
 }
 
-/// Parse a `/health` JSON body. Returns `None` for non-JSON bodies, missing
+/// Result of probing `/v2/ready`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadyState {
+    Ready,
+    Recovering,
+    Unreachable,
+}
+
+/// Parse a `/v2/health` JSON body. Returns `None` for non-JSON bodies, missing
 /// `status`, non-`ok` status or malformed identity fields.
 pub fn parse_health_identity(body: &str) -> Option<HealthIdentity> {
     let value: Value = serde_json::from_str(body.trim()).ok()?;
@@ -68,6 +85,7 @@ pub fn parse_health_identity(body: &str) -> Option<HealthIdentity> {
         app: field("app")?,
         version: field("version")?,
         nonce: field("nonce")?,
+        boot_id: field("boot_id")?,
     })
 }
 
@@ -198,7 +216,33 @@ fn decode_chunked(body: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-fn read_http_body_with_deadline(stream: &mut TcpStream, total_timeout: Duration) -> Option<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HttpResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HttpFetchError {
+    Refused,
+    TimedOut,
+    BadResponse,
+}
+
+fn parse_http_status_code(line: &str) -> Option<u16> {
+    let mut parts = line.split_whitespace();
+    let version = parts.next()?;
+    let code = parts.next()?;
+    if !version.starts_with("HTTP/1.") {
+        return None;
+    }
+    code.parse::<u16>().ok()
+}
+
+fn read_http_response_with_deadline(
+    stream: &mut TcpStream,
+    total_timeout: Duration,
+) -> Result<HttpResponse, HttpFetchError> {
     let deadline = Instant::now() + total_timeout;
     let mut received = Vec::with_capacity(2048);
     let mut buf = [0u8; 2048];
@@ -211,9 +255,11 @@ fn read_http_body_with_deadline(stream: &mut TcpStream, total_timeout: Duration)
         if received.len() >= 128 * 1024 {
             break;
         }
-        let remaining = deadline.checked_duration_since(Instant::now())?;
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(HttpFetchError::TimedOut);
+        };
         if remaining.is_zero() {
-            return None;
+            return Err(HttpFetchError::TimedOut);
         }
         let _ = stream.set_read_timeout(Some(remaining));
         match stream.read(&mut buf) {
@@ -226,7 +272,7 @@ fn read_http_body_with_deadline(stream: &mut TcpStream, total_timeout: Duration)
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
-                return None;
+                return Err(HttpFetchError::TimedOut);
             }
             Err(_) => break,
         }
@@ -237,7 +283,8 @@ fn read_http_body_with_deadline(stream: &mut TcpStream, total_timeout: Duration)
                 header_end = Some(end);
                 body_start = start;
                 let hdrs = &received[..end];
-                expected_body_len = parse_content_length(hdrs).ok()?;
+                expected_body_len =
+                    parse_content_length(hdrs).map_err(|()| HttpFetchError::BadResponse)?;
                 chunked = expected_body_len.is_none() && is_chunked_encoding(hdrs);
             } else {
                 scan_from = received.len().saturating_sub(3);
@@ -253,29 +300,34 @@ fn read_http_body_with_deadline(stream: &mut TcpStream, total_timeout: Duration)
             }
         }
     }
-    let end = header_end?;
+    let end = header_end.ok_or(HttpFetchError::BadResponse)?;
     let status_line_end = received[..end]
         .iter()
         .position(|&b| b == b'\n')
         .unwrap_or(end);
-    let status_line = std::str::from_utf8(&received[..status_line_end]).ok()?;
-    if !crate::config::is_http_ok_status_line(status_line) {
-        return None;
-    }
+    let status_line = std::str::from_utf8(&received[..status_line_end])
+        .map_err(|_| HttpFetchError::BadResponse)?;
+    let status = parse_http_status_code(status_line).ok_or(HttpFetchError::BadResponse)?;
     let raw_body = &received[body_start..];
-    if chunked {
-        let decoded = decode_chunked(raw_body)?;
-        return Some(String::from_utf8_lossy(&decoded).into_owned());
-    }
-    let body_end = match expected_body_len {
-        Some(length) => length.min(raw_body.len()),
-        None => raw_body.len(),
+    let body = if chunked {
+        let decoded = decode_chunked(raw_body).ok_or(HttpFetchError::BadResponse)?;
+        String::from_utf8_lossy(&decoded).into_owned()
+    } else {
+        let body_end = match expected_body_len {
+            Some(length) => length.min(raw_body.len()),
+            None => raw_body.len(),
+        };
+        String::from_utf8_lossy(&raw_body[..body_end]).into_owned()
     };
-    Some(String::from_utf8_lossy(&raw_body[..body_end]).into_owned())
+    Ok(HttpResponse { status, body })
 }
 
-fn read_http_body(stream: &mut TcpStream) -> Option<String> {
-    read_http_body_with_deadline(stream, READ_TIMEOUT)
+#[cfg(test)]
+fn read_http_body_with_deadline(stream: &mut TcpStream, total_timeout: Duration) -> Option<String> {
+    read_http_response_with_deadline(stream, total_timeout)
+        .ok()
+        .filter(|resp| resp.status == 200)
+        .map(|resp| resp.body)
 }
 
 fn find_header_end(bytes: &[u8]) -> Option<usize> {
@@ -287,72 +339,100 @@ fn find_header_end(bytes: &[u8]) -> Option<usize> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FetchError {
-    Refused,
-    TimedOut,
-}
-
-fn fetch_health_body_detailed(
+pub(crate) fn send_http_request(
     host: &str,
     port: u16,
+    request: &str,
     connect_timeout: Duration,
-) -> Result<String, FetchError> {
+    read_timeout: Duration,
+) -> Result<HttpResponse, HttpFetchError> {
     let host = host.trim().trim_start_matches('[').trim_end_matches(']');
     let Ok(addrs) = (host, port).to_socket_addrs() else {
-        return Err(FetchError::Refused);
+        return Err(HttpFetchError::Refused);
     };
     let mut addrs: Vec<SocketAddr> = addrs.collect();
     if addrs.is_empty() {
-        return Err(FetchError::Refused);
+        return Err(HttpFetchError::Refused);
     }
     // Prefer IPv4 when host is a name like "localhost" so we don't stall on [::1]
     // against an IPv4-only server.
     if !host.contains(':') {
         addrs.sort_by_key(|a| !a.is_ipv4());
     }
-    let mut all_refused = true;
+    let mut last_err = HttpFetchError::Refused;
     for addr in addrs {
         let mut stream = match TcpStream::connect_timeout(&addr, connect_timeout) {
-            Ok(s) => {
-                all_refused = false;
-                s
-            }
+            Ok(s) => s,
             Err(err) => {
                 if err.kind() != std::io::ErrorKind::ConnectionRefused {
-                    all_refused = false;
+                    last_err = HttpFetchError::TimedOut;
                 }
                 continue;
             }
         };
         let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
-        let request = format!(
-            "GET /health HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n",
-            crate::url_policy::url_host(host),
-            port
-        );
+        let _ = stream.set_read_timeout(Some(read_timeout));
+        let _ = stream.set_write_timeout(Some(read_timeout));
         if stream.write_all(request.as_bytes()).is_err() {
+            last_err = HttpFetchError::BadResponse;
             continue;
         }
-        if let Some(body) = read_http_body(&mut stream) {
-            return Ok(body);
+        match read_http_response_with_deadline(&mut stream, read_timeout) {
+            Ok(resp) => return Ok(resp),
+            Err(err) => last_err = err,
         }
     }
-    if all_refused {
-        Err(FetchError::Refused)
-    } else {
-        Err(FetchError::TimedOut)
-    }
+    Err(last_err)
 }
 
-fn fetch_health_body_with_timeout(
+fn fetch_health_body_detailed(
     host: &str,
     port: u16,
     connect_timeout: Duration,
-) -> Option<String> {
-    fetch_health_body_detailed(host, port, connect_timeout).ok()
+) -> Result<String, HttpFetchError> {
+    let clean_host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let request = format!(
+        "GET /v2/health HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n",
+        crate::url_policy::url_host(clean_host),
+        port
+    );
+    let resp = send_http_request(clean_host, port, &request, connect_timeout, READ_TIMEOUT)?;
+    if resp.status == 200 {
+        Ok(resp.body)
+    } else {
+        Err(HttpFetchError::BadResponse)
+    }
+}
+
+/// Probe `/v2/ready` with an explicit connect timeout.
+///
+/// Returns `Ready` on `200` with `ready: true`, `Recovering` on `503` (or `200`)
+/// with `ready: false`, and `Unreachable` otherwise.
+pub fn probe_ready_with_timeout(host: &str, port: u16, connect_timeout: Duration) -> ReadyState {
+    let clean_host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let request = format!(
+        "GET /v2/ready HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n",
+        crate::url_policy::url_host(clean_host),
+        port
+    );
+    let Ok(resp) = send_http_request(clean_host, port, &request, connect_timeout, READ_TIMEOUT)
+    else {
+        return ReadyState::Unreachable;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(resp.body.trim()) else {
+        return ReadyState::Unreachable;
+    };
+    let ready_flag = val.get("ready").and_then(Value::as_bool);
+    match (resp.status, ready_flag) {
+        (200, Some(true)) => ReadyState::Ready,
+        (200 | 503, Some(false)) => ReadyState::Recovering,
+        _ => ReadyState::Unreachable,
+    }
+}
+
+/// Probe `/v2/ready` using the default connect timeout.
+pub fn probe_ready(host: &str, port: u16) -> ReadyState {
+    probe_ready_with_timeout(host, port, CONNECT_TIMEOUT)
 }
 
 /// Outcome of a single watchdog probe distinguishing a dead/refused port from
@@ -365,9 +445,9 @@ pub enum WatchdogProbeOutcome {
     TimedOut,
 }
 
-/// Probe `/health` for the watchdog, distinguishing `Healthy`, `Refused` (dead
-/// or replaced by another server), and `TimedOut` (alive/busy/unreachable without
-/// explicit refusal).
+/// Probe `/v2/health` for the watchdog, distinguishing `Healthy`, `Refused`
+/// (dead or replaced by another server), and `TimedOut` (alive/busy/unreachable
+/// without explicit refusal).
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 pub fn probe_watchdog_with_timeout(
     host: &str,
@@ -377,8 +457,10 @@ pub fn probe_watchdog_with_timeout(
 ) -> WatchdogProbeOutcome {
     let body = match fetch_health_body_detailed(host, port, connect_timeout) {
         Ok(body) => body,
-        Err(FetchError::Refused) => return WatchdogProbeOutcome::Refused,
-        Err(FetchError::TimedOut) => return WatchdogProbeOutcome::TimedOut,
+        Err(HttpFetchError::Refused | HttpFetchError::BadResponse) => {
+            return WatchdogProbeOutcome::Refused;
+        }
+        Err(HttpFetchError::TimedOut) => return WatchdogProbeOutcome::TimedOut,
     };
     let Some(identity) = parse_health_identity(&body) else {
         return WatchdogProbeOutcome::Refused;
@@ -401,18 +483,28 @@ pub fn probe_watchdog_with_timeout(
             _ => return WatchdogProbeOutcome::Refused,
         }
     }
+    if let Some(want) = &expected.boot_id {
+        match &identity.boot_id {
+            Some(actual) if actual == want => {}
+            _ => return WatchdogProbeOutcome::Refused,
+        }
+    }
     WatchdogProbeOutcome::Healthy
 }
 
-/// Probe `/health` with an explicit connect timeout and classify the response against `expected`.
+/// Probe `/v2/health` with an explicit connect timeout and classify the response against `expected`.
 pub fn classify_identity_with_timeout(
     host: &str,
     port: u16,
     expected: &HealthIdentity,
     connect_timeout: Duration,
 ) -> HealthProbeResult {
-    let Some(body) = fetch_health_body_with_timeout(host, port, connect_timeout) else {
-        return HealthProbeResult::Unreachable;
+    let body = match fetch_health_body_detailed(host, port, connect_timeout) {
+        Ok(body) => body,
+        Err(HttpFetchError::TimedOut) => return HealthProbeResult::TimedOut,
+        Err(HttpFetchError::Refused | HttpFetchError::BadResponse) => {
+            return HealthProbeResult::Unreachable;
+        }
     };
     let Some(identity) = parse_health_identity(&body) else {
         return HealthProbeResult::Foreign;
@@ -435,10 +527,16 @@ pub fn classify_identity_with_timeout(
             _ => return HealthProbeResult::VersionMismatch(identity),
         }
     }
+    if let Some(want) = &expected.boot_id {
+        match &identity.boot_id {
+            Some(actual) if actual == want => {}
+            _ => return HealthProbeResult::VersionMismatch(identity),
+        }
+    }
     HealthProbeResult::Healthy(identity)
 }
 
-/// Probe `/health` and classify the response against `expected`.
+/// Probe `/v2/health` and classify the response against `expected`.
 pub fn classify_identity(host: &str, port: u16, expected: &HealthIdentity) -> HealthProbeResult {
     classify_identity_with_timeout(host, port, expected, CONNECT_TIMEOUT)
 }
@@ -457,7 +555,8 @@ pub fn probe_identity_with_timeout(
     )
 }
 
-/// True when `/health` reports a matching OpenSciDesk identity.
+/// True when `/v2/health` reports a matching OpenSciDesk identity.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn probe_identity(host: &str, port: u16, expected: &HealthIdentity) -> bool {
     matches!(
         classify_identity(host, port, expected),
@@ -707,11 +806,12 @@ mod tests {
             Some(HealthIdentity::default())
         );
         assert_eq!(
-            parse_health_identity(r#"{"status":"ok","app":"openscidesk","version":"0.5.0","nonce":"n-1"}"#),
+            parse_health_identity(r#"{"status":"ok","app":"openscidesk","version":"0.5.0","nonce":"n-1","boot_id":"b-7"}"#),
             Some(HealthIdentity {
                 app: Some("openscidesk".into()),
                 version: Some("0.5.0".into()),
                 nonce: Some("n-1".into()),
+                boot_id: Some("b-7".into()),
             })
         );
         assert!(parse_health_identity("<html>200 OK</html>").is_none());
@@ -824,7 +924,7 @@ mod tests {
             }
         });
         let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        client.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+        client.write_all(b"GET /v2/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
         let start = Instant::now();
         assert_eq!(read_http_body_with_deadline(&mut client, Duration::from_millis(180)), None);
         assert!(start.elapsed() < Duration::from_millis(350), "took {:?}", start.elapsed());
@@ -1002,5 +1102,52 @@ mod tests {
         assert!(!tracker.try_claim_auto_restart(t0 + Duration::from_secs(130)));
         tracker.reset();
         assert!(tracker.try_claim_auto_restart(t0 + Duration::from_secs(131)));
+    }
+
+    #[test]
+    fn probes_v2_health_path_and_v2_ready_states() {
+        // Verify /v2/health request path is sent.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let h = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            let n = stream.read(&mut req).unwrap();
+            let req_text = String::from_utf8_lossy(&req[..n]);
+            assert!(req_text.starts_with("GET /v2/health HTTP/1.1\r\n"), "got: {req_text}");
+            let body = r#"{"status":"ok","app":"openscidesk","version":"1.0.0","boot_id":"b-42"}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        });
+        let exp = HealthIdentity::expected("1.0.0", None).with_boot_id(Some("b-42".into()));
+        assert!(probe_identity("127.0.0.1", port, &exp));
+        h.join().unwrap();
+
+        // /v2/ready: 200 ready:true -> Ready
+        let ready_ok = "HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\n{\"ready\":true}";
+        assert_eq!(probe_ready("127.0.0.1", serve_once(ready_ok)), ReadyState::Ready);
+
+        // /v2/ready: 503 ready:false -> Recovering
+        let recovering = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 15\r\n\r\n{\"ready\":false}";
+        assert_eq!(
+            probe_ready("127.0.0.1", serve_once(recovering)),
+            ReadyState::Recovering
+        );
+
+        // /v2/ready: 503 non-JSON -> Unreachable
+        let bad_503 = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 5\r\n\r\nerror";
+        assert_eq!(
+            probe_ready("127.0.0.1", serve_once(bad_503)),
+            ReadyState::Unreachable
+        );
+
+        // Closed port -> Unreachable
+        let closed = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        assert_eq!(probe_ready("127.0.0.1", closed_port), ReadyState::Unreachable);
     }
 }

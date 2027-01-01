@@ -12,7 +12,7 @@ import { running } from "../../stores/stream";
 import { observeLiveResearch } from "../messages/research-live";
 import { autoModeHint } from "../automode/hints";
 import { enableComposer } from "../sessions/dom";
-import { scheduleWorkbenchRefresh } from "../timeline/island";
+import { scheduleWorkbenchRefresh } from "../notebook/kernel";
 import { eventFrameId, isStaleTurnEvent, mine } from "../ws/guards";
 import { registerWsHandler } from "../ws/registry";
 import type { WsMessage } from "../ws/types";

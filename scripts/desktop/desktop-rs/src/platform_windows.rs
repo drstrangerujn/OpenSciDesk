@@ -4,6 +4,7 @@
 use crate::config::{self, Config};
 use crate::gui_common::{self, GuiHost, NavPolicy, ShellContext, UserEvent};
 use crate::ipc_policy::{IpcPolicy, IpcPolicyState};
+use crate::launch;
 use crate::logging::{self, Logger};
 use crate::manifest::{self, PackageFacts};
 use crate::shell_state::{ShellFailure, ShellOptions, ShellState};
@@ -50,8 +51,20 @@ fn webview2_data_dir(config: &Config) -> PathBuf {
         .unwrap_or_else(|| config.data_dir.join("webview2"))
 }
 
-/// Open `url` in an Edge/Chrome app window, or the default browser.
-fn open_in_browser_app(url: &str) {
+/// Open a local 0600 redirect file in an Edge/Chrome app window, or via the
+/// default handler. Never puts a launch token into browser argv.
+fn open_in_browser_app(redirect_path: &Path, run_dir: &Path) {
+    let Ok(canon) = url_policy::validate_local_redirect(redirect_path, run_dir) else {
+        return;
+    };
+    let clean = config::strip_verbatim_prefix(&canon);
+    let file_url = format!(
+        "file:///{}",
+        clean
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+    );
     let mut candidates: Vec<PathBuf> = Vec::new();
     for (var, rel) in [
         ("ProgramFiles(x86)", r"Microsoft\Edge\Application\msedge.exe"),
@@ -66,14 +79,14 @@ fn open_in_browser_app(url: &str) {
     }
     if let Some(browser) = candidates.into_iter().find(|p| p.is_file()) {
         if std::process::Command::new(browser)
-            .arg(format!("--app={url}"))
+            .arg(format!("--app={file_url}"))
             .spawn()
             .is_ok()
         {
             return;
         }
     }
-    let _ = url_policy::open_external(url);
+    let _ = url_policy::open_local_redirect(&canon, run_dir);
 }
 
 fn failure_payload(err: BackendError) -> ShellFailure {
@@ -92,6 +105,7 @@ fn failure_payload(err: BackendError) -> ShellFailure {
         show_wsl,
         show_browser: false,
         show_restart_wsl,
+        show_migrate: err.show_migrate,
         wsl_kind,
     }
 }
@@ -121,6 +135,8 @@ fn spawn_wsl_backend(
 
 struct WindowsHost {
     backend: Option<Arc<WslBackend>>,
+    run_dir: PathBuf,
+    data_dir: PathBuf,
     icon_rgba: (Vec<u8>, u32, u32),
     logger: Logger,
 }
@@ -152,8 +168,51 @@ impl GuiHost for WindowsHost {
         Some(Arc::new(move || backend.is_child_alive()))
     }
 
-    fn on_open_browser_app(&mut self, url: &str) {
-        open_in_browser_app(url);
+    fn current_boot_id(&self) -> Option<String> {
+        self.backend.as_ref().and_then(|b| b.current_boot_id())
+    }
+
+    fn on_mint_and_load(&mut self, proxy: EventLoopProxy<UserEvent>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let logger = self.logger.clone();
+        std::thread::spawn(move || match backend.mint_launch_url() {
+            Ok(url) => {
+                let _ = proxy.send_event(UserEvent::LoadMinted(url));
+            }
+            Err(err) => logger.log(&format!("relogin mint failed: {err}")),
+        });
+    }
+
+    fn on_mint_and_open_browser(&mut self) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let run_dir = self.run_dir.clone();
+        let logger = self.logger.clone();
+        std::thread::spawn(move || match backend.mint_launch_url() {
+            Ok(url) => match launch::write_redirect(&run_dir, &url) {
+                Ok(path) => open_in_browser_app(&path, &run_dir),
+                Err(err) => logger.log(&format!("write_redirect failed: {err}")),
+            },
+            Err(err) => logger.log(&format!("mint for browser failed: {err}")),
+        });
+    }
+
+    fn on_start_migration(&mut self, proxy: EventLoopProxy<UserEvent>) {
+        let _ = proxy.send_event(UserEvent::Ipc("retry".into()));
+    }
+
+    fn on_skip_migration(&mut self, proxy: EventLoopProxy<UserEvent>) {
+        let data_dir = self.data_dir.clone();
+        let logger = self.logger.clone();
+        std::thread::spawn(move || {
+            if let Err(err) = config::mark_migration_skipped(&data_dir) {
+                logger.log(&format!("cannot write migration.json: {err}"));
+            }
+            let _ = proxy.send_event(UserEvent::Ipc("retry".into()));
+        });
     }
 
     fn on_enable_wsl(&mut self, proxy: EventLoopProxy<UserEvent>) {
@@ -296,6 +355,7 @@ fn run_app() -> i32 {
                     show_wsl: false,
                     show_browser: false,
                     show_restart_wsl: false,
+                    show_migrate: false,
                     wsl_kind: None,
                 },
             ));
@@ -378,8 +438,12 @@ fn run_app() -> i32 {
     });
     shell.set_window_init(browser_fallback, current_zoom, initial_state);
 
+    let run_dir = config.v1_dir().join("run");
+    launch::cleanup_old_redirects(&run_dir, Duration::from_secs(60));
     let host = WindowsHost {
         backend,
+        run_dir,
+        data_dir: config.data_dir.clone(),
         icon_rgba,
         logger: logger.clone(),
     };
@@ -691,6 +755,8 @@ fn run_smoke_test(report_path: &Path) -> i32 {
                         UserEvent::Log(..) => "Log",
                         UserEvent::Ready(..) => "Ready",
                         UserEvent::Failed(..) => "Failed",
+                        UserEvent::NavigateInWebView(_) => "NavigateInWebView",
+                        UserEvent::LoadMinted(_) => "LoadMinted",
                         UserEvent::Menu(_) => "Menu",
                         UserEvent::TrayActivate => "TrayActivate",
                         UserEvent::Ipc(_) => "Ipc",

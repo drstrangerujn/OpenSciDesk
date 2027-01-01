@@ -44,7 +44,8 @@ export async function loadArtifacts(id: string): Promise<void> {
   let a: ArtifactRow[] = [];
   let failed = false;
   try {
-    a = asArtifactList(await api(`/frames/${encodeURIComponent(id)}/artifacts`));
+    const pid = project.value || id;
+    a = asArtifactList(await api(`/v2/projects/${encodeURIComponent(pid)}/artifacts`));
   } catch {
     failed = true;
   }

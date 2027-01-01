@@ -13,7 +13,6 @@ import { t } from "../../i18n/runtime";
 import { delimiterFor, parseDelimited } from "../csv/csv";
 import { esc } from "../md/esc";
 import { mdHighlight } from "../md/highlight";
-import { API } from "../ws/connect";
 import type { WsMessage } from "../ws/types";
 import { bindNotebookArtifact, resetCellOutputs } from "./cells";
 import type { NotebookCell, NotebookOutputArtifact } from "./types";
@@ -115,10 +114,13 @@ export const NOTEBOOK_EXPORTS: NotebookExportOption[] = [
   { path: "/execution-sources/export", key: "prov.exec.downloadSources", suffix: "sources.zip" },
 ];
 
-/** app.js:10133-10136 */
 export function notebookExportHref(frameId: string, option: NotebookExportOption): string {
-  const base = `${API}/frames/${encodeURIComponent(frameId)}`;
-  return option.path ? `${base}${option.path}` : `${base}/notebook/export?language=${option.language}`;
+  const sid = encodeURIComponent(frameId);
+  if (option.path) return `/v2/sessions/${sid}/export/bundle`;
+  if (option.language === "python") return `/v2/sessions/${sid}/export/repro?format=ipynb`;
+  if (option.language === "r") return `/v2/sessions/${sid}/export/repro?format=r`;
+  if (option.language === "markdown") return `/v2/sessions/${sid}/export/repro?format=qmd`;
+  return `/v2/sessions/${sid}/export/bundle`;
 }
 
 /** app.js:10231-10264. Contract global. */

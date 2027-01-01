@@ -3,32 +3,62 @@
 
 use crate::config::{self, Config};
 use crate::health::{self, HealthIdentity, HealthProbeResult};
+use crate::launch::{self, LaunchUrl, LockVerdict, ServerState};
 use crate::logging::{self, Logger};
 use crate::ownership;
 use crate::process_util::{run_with_timeout, spawn_managed, CmdOutput, ManagedChild};
-use crate::url_policy;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 const CLI_TIMEOUT: Duration = Duration::from_secs(35);
+const TOKEN_FILE_WAIT: Duration = Duration::from_secs(5);
 
 /// Result of checking whether a same-version server is already listening.
 pub enum ReuseOutcome {
-    Reused(String),
+    Reused(LaunchUrl),
+    Busy(u16),
     NotRunning,
     StopFailed(String),
 }
 
-/// Port of the live server that owns `data_dir`, or `None` when there is none.
-/// A process of another user cannot be signalled, so a stale pid that was
-/// reused does not pass either.
-fn own_server_port(data_dir: &Path, preferred: u16) -> Option<u16> {
+/// Handle and metadata for a freshly spawned v1 server.
+pub struct SpawnedServe {
+    pub child: ManagedChild,
+    pub log_path: PathBuf,
+    pub log_offset: u64,
+    pub token_file: PathBuf,
+}
+
+/// True when a Unix process with `pid` is currently alive and signalable by
+/// this user.
+pub fn pid_alive(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    pid > 0 && unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Live server state from `<v1_dir>/run/server.json` when its PID is alive.
+pub fn own_server_state(v1_dir: &Path) -> Option<ServerState> {
+    let state = launch::read_server_state(v1_dir)?;
+    pid_alive(state.pid).then_some(state)
+}
+
+/// Port of the live v1 server that owns `v1_dir`, or `None` when there is none.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn own_server_port(v1_dir: &Path) -> Option<u16> {
+    own_server_state(v1_dir).map(|st| st.port)
+}
+
+/// Legacy v0.6 server reader (`openai4s.pid` + `daemon.json`), used only
+/// before migration. Returns `None` unless `daemon.json` matches the live PID.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub fn legacy_server(data_dir: &Path) -> Option<u16> {
     let read = |name: &str| std::fs::read_to_string(data_dir.join(name)).ok();
     ownership::recorded_port(
         read("openai4s.pid").as_deref(),
         read("daemon.json").as_deref(),
-        preferred,
         |pid| unsafe { libc::kill(pid, 0) } == 0,
     )
 }
@@ -38,7 +68,6 @@ pub struct PythonRuntime {
     pub python: PathBuf,
     pub src: PathBuf,
     pub config: Config,
-    pub enforce_sandbox: bool,
 }
 
 impl PythonRuntime {
@@ -57,6 +86,10 @@ impl PythonRuntime {
         self.config.logs_dir().join("app.out")
     }
 
+    pub fn run_dir(&self) -> PathBuf {
+        self.config.v1_dir().join("run")
+    }
+
     pub fn command(&self, port: u16, nonce: Option<&str>) -> Command {
         let mut cmd = Command::new(&self.python);
         let bin_dir = self.python.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -66,16 +99,17 @@ impl PythonRuntime {
         paths.extend(std::env::split_paths(&existing));
         let path = std::env::join_paths(paths).unwrap_or(existing);
         let data = config::ensure_data_dir_path(&self.config.data_dir);
+        let workspace = config::ensure_data_dir_path(&self.config.workspace_dir);
         let no_proxy = config::merge_no_proxy(
             config::env_first(&["NO_PROXY", "no_proxy"]).as_deref(),
         );
         cmd.env_remove("PYTHONHOME")
             .env("PATH", path)
             .env("PYTHONPATH", &self.src)
-            .env("OPENAI4S_DATA_DIR", &data)
             .env("OPENSCIDESK_DATA_DIR", &data)
-            .env("OPENAI4S_HOST", &self.config.bind_host)
-            .env("OPENAI4S_PORT", port.to_string())
+            .env("OPENSCIDESK_WORKSPACE", &workspace)
+            .env("OPENSCIDESK_HOST", &self.config.bind_host)
+            .env("OPENSCIDESK_PORT", port.to_string())
             .env(config::SLIM_RUNTIME_ENV, config::slim_runtime_value())
             .env("NO_PROXY", &no_proxy)
             .env("no_proxy", &no_proxy)
@@ -83,9 +117,6 @@ impl PythonRuntime {
             .env("PYTHONPYCACHEPREFIX", data.join("pycache"))
             .env("MPLBACKEND", "Agg")
             .current_dir(&data);
-        if self.enforce_sandbox {
-            cmd.env("OPENAI4S_KERNEL_SANDBOX", "enforce");
-        }
         if let Some(nonce) = nonce {
             cmd.env("OPENSCIDESK_LAUNCH_NONCE", nonce);
         }
@@ -102,59 +133,99 @@ impl PythonRuntime {
         self.cli_with_timeout(port, sub, CLI_TIMEOUT)
     }
 
-    pub fn resolve_url(&self, port: u16) -> String {
-        if let Some(url) = config::build_direct_launch_url(
-            &self.config.data_dir,
-            &self.config.client_host,
-            port,
-        ) {
-            return url;
+    /// Consume the fresh `--token-file` written by a newly spawned v1 server,
+    /// falling back to minting via `run/server.json` if the file was absent.
+    pub fn take_or_mint_launch_url(
+        &self,
+        token_file: &Path,
+        port: u16,
+    ) -> Result<LaunchUrl, String> {
+        match launch::take_token_file(token_file, TOKEN_FILE_WAIT) {
+            Ok(raw) => LaunchUrl::parse(&raw, &self.config.client_host, port),
+            Err(file_err) => {
+                if let Some(st) = own_server_state(&self.config.v1_dir()) {
+                    if st.port == port {
+                        if let Ok(url) = launch::mint(&self.config.client_host, &st) {
+                            return Ok(url);
+                        }
+                    }
+                }
+                Err(file_err)
+            }
         }
-        self.cli(port, "url")
-            .filter(CmdOutput::success)
-            .and_then(|out| url_policy::extract_http_url(&out.stdout_lossy()))
-            .unwrap_or_else(|| {
-                format!(
-                    "http://{}:{port}/",
-                    url_policy::url_host(&self.config.client_host)
-                )
-            })
+    }
+
+    /// Mint a fresh one-time launch URL from the running server recorded in
+    /// `<v1_dir>/run/server.json`.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub fn mint_from_state(&self) -> Result<LaunchUrl, String> {
+        let st = own_server_state(&self.config.v1_dir())
+            .ok_or_else(|| "no running OpenSciDesk server state found".to_string())?;
+        launch::mint(&self.config.client_host, &st)
     }
 
     /// Reuse an already-healthy server of the same `version`, or stop our own
-    /// unhealthy/outdated instance and verify it stopped before spawning.
-    /// Never calls `stop` on another user's server.
+    /// outdated instance and verify it stopped before spawning.
+    /// Never stops a busy (`TimedOut`) or foreign server.
     pub fn try_reuse_or_stop_stale(&self, version: &str, logger: &Logger) -> ReuseOutcome {
         let preferred = self.config.preferred_port;
         let reuse_expected = HealthIdentity::expected(version.to_string(), None);
-        let own_port = own_server_port(&self.config.data_dir, preferred);
-        if let Some(port) = own_port {
-            if health::probe_identity(&self.config.client_host, port, &reuse_expected) {
-                config::save_last_port(&self.config.data_dir, port);
-                let url = self.resolve_url(port);
-                logger.log(&format!(
-                    "reusing running server at {}",
-                    logging::redact_url(&url)
-                ));
-                return ReuseOutcome::Reused(url);
-            }
-            logger.log(&format!(
-                "stopping unhealthy or outdated OpenSciDesk server on port {port}"
-            ));
-            let stop_out = self.cli(port, "stop");
-            match stop_out {
-                Some(ref out) if out.success() => {
-                    let _ = config::wait_port_free_on(
-                        &self.config.bind_host,
-                        port,
-                        Duration::from_secs(2),
+        let v1_dir = self.config.v1_dir();
+        if let Some(state) = launch::read_server_state(&v1_dir) {
+            let alive = pid_alive(state.pid);
+            let probe = if alive {
+                health::classify_identity(&self.config.client_host, state.port, &reuse_expected)
+            } else {
+                HealthProbeResult::Unreachable
+            };
+            match launch::judge_lock(Some(&state), alive, &probe) {
+                LockVerdict::Reuse(port) => {
+                    config::save_last_port(&self.config.data_dir, port);
+                    match launch::mint(&self.config.client_host, &state) {
+                        Ok(url) => {
+                            logger.log(&format!("reusing running server at {}", url.base()));
+                            return ReuseOutcome::Reused(url);
+                        }
+                        Err(err) => {
+                            logger.log(&format!(
+                                "failed to mint launch token for running server on port {port}: {err}"
+                            ));
+                            return ReuseOutcome::StopFailed(err);
+                        }
+                    }
+                }
+                LockVerdict::WaitBusy(port) => {
+                    logger.log(&format!(
+                        "existing OpenSciDesk server on port {port} is busy (timed out); leaving it running"
+                    ));
+                    return ReuseOutcome::Busy(port);
+                }
+                LockVerdict::Replace { port, .. } => {
+                    logger.log(&format!(
+                        "stopping outdated OpenSciDesk server on port {port}"
+                    ));
+                    let stop_out = self.cli(port, "stop");
+                    match stop_out {
+                        Some(ref out) if out.success() => {
+                            let _ = config::wait_port_free_on(
+                                &self.config.bind_host,
+                                port,
+                                Duration::from_secs(2),
+                            );
+                            return ReuseOutcome::NotRunning;
+                        }
+                        other => {
+                            let detail = describe_stop_failure(port, other.as_ref());
+                            logger.log(&detail);
+                            return ReuseOutcome::StopFailed(detail);
+                        }
+                    }
+                }
+                LockVerdict::Foreign(_) => {
+                    logger.log(
+                        "recorded server.json is stale or does not match a live OpenSciDesk server; not stopping",
                     );
                     return ReuseOutcome::NotRunning;
-                }
-                other => {
-                    let detail = describe_stop_failure(port, other.as_ref());
-                    logger.log(&detail);
-                    return ReuseOutcome::StopFailed(detail);
                 }
             }
         }
@@ -163,29 +234,63 @@ impl PythonRuntime {
                 logger.log("the preferred port belongs to another OpenSciDesk; starting our own");
                 ReuseOutcome::NotRunning
             }
-            HealthProbeResult::Foreign | HealthProbeResult::Unreachable => ReuseOutcome::NotRunning,
+            HealthProbeResult::Foreign
+            | HealthProbeResult::TimedOut
+            | HealthProbeResult::Unreachable => ReuseOutcome::NotRunning,
         }
     }
 
-    pub fn spawn_serve(&self, port: u16, nonce: &str) -> Result<(ManagedChild, PathBuf), String> {
+    pub fn spawn_serve(&self, port: u16, nonce: &str) -> Result<SpawnedServe, String> {
+        let v1_dir = self.config.v1_dir();
+        let run_dir = self.run_dir();
+        std::fs::create_dir_all(&run_dir)
+            .map_err(|e| format!("cannot create {}: {e}", run_dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let _ = std::fs::create_dir_all(&self.config.workspace_dir);
+
         let app_out = self.app_out();
         let _ = logging::rotate_if_larger(&app_out, logging::MAX_LOG_BYTES);
+        let log_offset = std::fs::metadata(&app_out).map(|m| m.len()).unwrap_or(0);
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&app_out)
             .map_err(|e| format!("cannot open {}: {e}", app_out.display()))?;
         let log_err = log.try_clone().map_err(|e| e.to_string())?;
+        let token_file = run_dir.join(format!("launch-{nonce}.url"));
         let port_text = port.to_string();
         let mut cmd = self.command(port, Some(nonce));
         cmd.env("OPENSCIDESK_LIFELINE", "stdin")
-            .args(["-u", "-P", "-m", "openscidesk", "serve", "--no-browser"])
-            .args(["--host", &self.config.bind_host, "--port", &port_text])
+            .args([
+                "-u",
+                "-P",
+                "-m",
+                "openscidesk.v1_app",
+                "--host",
+                &self.config.bind_host,
+                "--port",
+                &port_text,
+            ])
+            .arg("--data-dir")
+            .arg(&v1_dir)
+            .arg("--workspace")
+            .arg(&self.config.workspace_dir)
+            .arg("--token-file")
+            .arg(&token_file)
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(log_err));
         let child =
             spawn_managed(&mut cmd).map_err(|e| format!("cannot start the server: {e}"))?;
-        Ok((child, app_out))
+        Ok(SpawnedServe {
+            child,
+            log_path: app_out,
+            log_offset,
+            token_file,
+        })
     }
 }
 
@@ -229,15 +334,24 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
-    /// A server of the same version that answers `/health` on a free port.
+    /// A v1 server of version `9.9.9` that answers `/v2/health` and mints on
+    /// `POST /v2/auth/launch-token`.
     fn healthy_server() -> u16 {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
-                let mut request = [0u8; 1024];
-                let _ = stream.read(&mut request);
-                let body = r#"{"status":"ok","app":"openscidesk","version":"9.9.9"}"#;
+                let mut request = [0u8; 2048];
+                let n = stream.read(&mut request).unwrap_or(0);
+                let text = String::from_utf8_lossy(&request[..n]);
+                let body = if text.starts_with("POST /v2/auth/launch-token") {
+                    format!(
+                        r#"{{"token":"minted-tok","url":"http://127.0.0.1:{port}/#token=minted-tok"}}"#
+                    )
+                } else {
+                    r#"{"status":"ok","app":"openscidesk","version":"9.9.9","boot_id":"b-1"}"#
+                        .to_string()
+                };
                 let _ = write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
@@ -248,62 +362,109 @@ mod tests {
         port
     }
 
-    fn try_reuse(dir: &Path, port: u16) -> ReuseOutcome {
-        std::fs::write(dir.join("access-token"), "my-own-token").unwrap();
-        let runtime = PythonRuntime {
+    fn make_runtime(dir: &Path, port: u16) -> PythonRuntime {
+        PythonRuntime {
             python: dir.join("python3"),
             src: dir.join("src"),
             config: Config {
                 app_dir: dir.to_path_buf(),
                 data_dir: dir.to_path_buf(),
+                workspace_dir: dir.join("workspace"),
                 bind_host: "127.0.0.1".into(),
                 client_host: "127.0.0.1".into(),
                 preferred_port: port,
             },
-            enforce_sandbox: false,
-        };
+        }
+    }
+
+    fn try_reuse(dir: &Path, port: u16) -> ReuseOutcome {
+        let runtime = make_runtime(dir, port);
         runtime.try_reuse_or_stop_stale("9.9.9", &Logger::new(&dir.join("logs"), "t.log"))
     }
 
-    fn record(dir: &Path, pid: u32, port: u16) {
-        std::fs::write(dir.join("openai4s.pid"), format!("{pid}\n")).unwrap();
-        let state = serde_json::json!({"pid": pid, "port": port});
-        std::fs::write(dir.join("daemon.json"), state.to_string()).unwrap();
+    fn record_v1(dir: &Path, pid: u32, port: u16) {
+        let run = dir.join("v1").join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let state = serde_json::json!({
+            "pid": pid,
+            "port": port,
+            "boot_id": "b-1",
+            "version": "9.9.9",
+            "bearer": "test-bearer-xyz"
+        });
+        std::fs::write(run.join("server.json"), state.to_string()).unwrap();
     }
 
     #[test]
     fn reuses_the_server_of_this_data_dir() {
         let tmp = TempDir::new("reuse-own");
         let port = healthy_server();
-        record(tmp.path(), std::process::id(), port);
+        record_v1(tmp.path(), std::process::id(), port);
+        assert_eq!(own_server_port(&tmp.path().join("v1")), Some(port));
         let ReuseOutcome::Reused(url) = try_reuse(tmp.path(), port) else {
             panic!("our own server must be reused");
         };
-        assert_eq!(url, format!("http://127.0.0.1:{port}/?token=my-own-token"));
-        std::fs::remove_file(tmp.path().join("daemon.json")).unwrap();
-        assert!(matches!(try_reuse(tmp.path(), port), ReuseOutcome::Reused(_)));
+        assert_eq!(url.base(), format!("http://127.0.0.1:{port}/"));
+        assert_eq!(url.expose(), format!("http://127.0.0.1:{port}/#token=minted-tok"));
+
+        // Removing server.json prevents blind reuse on preferred port.
+        std::fs::remove_file(tmp.path().join("v1").join("run").join("server.json")).unwrap();
+        assert!(matches!(try_reuse(tmp.path(), port), ReuseOutcome::NotRunning));
     }
 
     #[test]
-    fn never_opens_the_server_of_another_user() {
+    fn never_opens_the_server_of_another_user_and_reads_legacy_server() {
         let port = healthy_server();
-        // First launch of this user: nothing recorded yet.
         let tmp = TempDir::new("reuse-foreign");
         assert!(matches!(try_reuse(tmp.path(), port), ReuseOutcome::NotRunning));
         assert_eq!(config::read_last_port(tmp.path()), None);
+
         // Our own server runs on another port: that one is opened.
         let own = healthy_server();
-        record(tmp.path(), std::process::id(), own);
+        record_v1(tmp.path(), std::process::id(), own);
         let ReuseOutcome::Reused(url) = try_reuse(tmp.path(), port) else {
             panic!("our own server must be found on its recorded port");
         };
-        assert_eq!(url, format!("http://127.0.0.1:{own}/?token=my-own-token"));
+        assert_eq!(url.base(), format!("http://127.0.0.1:{own}/"));
+
         // Our record is from a server that is gone.
         let mut gone = Command::new("true").spawn().unwrap();
         let pid = gone.id();
         gone.wait().unwrap();
-        record(tmp.path(), pid, port);
+        record_v1(tmp.path(), pid, port);
         assert!(matches!(try_reuse(tmp.path(), port), ReuseOutcome::NotRunning));
+
+        // Legacy server helper requires matching daemon.json.
+        std::fs::write(tmp.path().join("openai4s.pid"), format!("{}\n", std::process::id()))
+            .unwrap();
+        assert_eq!(legacy_server(tmp.path()), None);
+        std::fs::write(
+            tmp.path().join("daemon.json"),
+            serde_json::json!({"pid": std::process::id(), "port": 8769}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(legacy_server(tmp.path()), Some(8769));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn never_kills_timed_out_busy_server() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let busy_port = listener.local_addr().unwrap().port();
+        // Accept connections and stall longer than READ_TIMEOUT (2s) so probe times out.
+        let _server = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_secs(4));
+            }
+        });
+        let tmp = TempDir::new("busy-srv");
+        record_v1(tmp.path(), std::process::id(), busy_port);
+        match try_reuse(tmp.path(), busy_port) {
+            ReuseOutcome::Busy(p) => assert_eq!(p, busy_port),
+            ReuseOutcome::Reused(_) => panic!("timed out server must not be Reused"),
+            ReuseOutcome::NotRunning => panic!("timed out server must not be NotRunning"),
+            ReuseOutcome::StopFailed(e) => panic!("timed out server must never be stopped: {e}"),
+        }
     }
 
     #[cfg(unix)]
@@ -337,20 +498,23 @@ mod tests {
         let marker = tmp.path().join("stopped-port");
         write_fake_python(
             &py,
-            &format!("echo \"$OPENAI4S_PORT\" > '{}' && exit 0", marker.display()),
+            &format!(
+                "echo \"$OPENSCIDESK_PORT\" > '{}' && exit 0",
+                marker.display()
+            ),
         );
-        record(tmp.path(), std::process::id(), own);
+        record_v1(tmp.path(), std::process::id(), own);
         let runtime = PythonRuntime {
             python: py.clone(),
             src: tmp.path().to_path_buf(),
             config: Config {
                 app_dir: tmp.path().to_path_buf(),
                 data_dir: tmp.path().to_path_buf(),
+                workspace_dir: tmp.path().join("workspace"),
                 bind_host: "127.0.0.1".into(),
                 client_host: "127.0.0.1".into(),
                 preferred_port: 1, // different from own_port
             },
-            enforce_sandbox: false,
         };
         let logger = Logger::new(&tmp.path().join("logs"), "t.log");
         assert!(matches!(
@@ -371,7 +535,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn command_removes_pythonhome_and_spawn_sets_lifeline() {
+    fn command_removes_pythonhome_and_spawn_launches_v1_app() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = TempDir::new("py-env");
         let py = tmp.path().join("fake-py");
@@ -379,7 +543,8 @@ mod tests {
         std::fs::write(
             &py,
             format!(
-                "#!/bin/sh\necho \"LIFELINE=$OPENSCIDESK_LIFELINE\" > '{}'\necho \"PYHOME=${{PYTHONHOME-UNSET}}\" >> '{}'\necho \"DATADIR=$OPENSCIDESK_DATA_DIR\" >> '{}'\n",
+                "#!/bin/sh\necho \"ARGS=$*\" > '{}'\necho \"LIFELINE=$OPENSCIDESK_LIFELINE\" >> '{}'\necho \"PYHOME=${{PYTHONHOME-UNSET}}\" >> '{}'\necho \"DATADIR=$OPENSCIDESK_DATA_DIR\" >> '{}'\n",
+                marker.display(),
                 marker.display(),
                 marker.display(),
                 marker.display()
@@ -394,23 +559,30 @@ mod tests {
             config: Config {
                 app_dir: tmp.path().to_path_buf(),
                 data_dir: tmp.path().to_path_buf(),
+                workspace_dir: tmp.path().join("workspace"),
                 bind_host: "127.0.0.1".into(),
                 client_host: "127.0.0.1".into(),
                 preferred_port: 8760,
             },
-            enforce_sandbox: false,
         };
         let cmd = runtime.command(8760, None);
         assert!(cmd
             .get_envs()
             .any(|(k, v)| k == "PYTHONHOME" && v.is_none()));
+        assert!(!cmd
+            .get_envs()
+            .any(|(k, _)| k.to_string_lossy().starts_with("OPENAI4S_")));
         assert!(CLI_TIMEOUT >= Duration::from_secs(35));
 
         std::fs::create_dir_all(runtime.config.logs_dir()).unwrap();
-        let (mut child, _) = runtime.spawn_serve(8760, "test-nonce").unwrap();
-        let status = child.wait_timeout(Duration::from_secs(2)).unwrap();
+        let mut spawned = runtime.spawn_serve(8760, "test-nonce").unwrap();
+        let status = spawned.child.wait_timeout(Duration::from_secs(2)).unwrap();
         assert!(status.success());
         let recorded = std::fs::read_to_string(&marker).unwrap();
+        assert!(recorded.contains("-u -P -m openscidesk.v1_app"), "got: {recorded}");
+        assert!(recorded.contains("--data-dir"), "got: {recorded}");
+        assert!(recorded.contains("--workspace"), "got: {recorded}");
+        assert!(recorded.contains("--token-file"), "got: {recorded}");
         assert!(recorded.contains("LIFELINE=stdin"), "got: {recorded}");
         assert!(recorded.contains("PYHOME=UNSET"), "got: {recorded}");
         assert!(

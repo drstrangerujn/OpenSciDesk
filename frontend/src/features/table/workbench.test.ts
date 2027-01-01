@@ -228,7 +228,7 @@ describe("B-07 profile/export query contract", () => {
     expect(search!.get("q_n")).toBe("7");
     for (const name of PROFILE_FORBIDDEN) expect(search!.has(name)).toBe(false);
     const path = tableProfilePath("art-1", search!);
-    expect(path.startsWith("/artifacts/art-1/table/profile?")).toBe(true);
+    expect(path.startsWith("/osd/preview/table-profile?")).toBe(true);
     expect(path).toContain("version_id=v1");
     expect(path).not.toMatch(/[?&](sort|dir|offset|limit)=/);
   });
@@ -249,7 +249,7 @@ describe("B-07 profile/export query contract", () => {
     expect(search!.has("offset")).toBe(false);
     expect(search!.has("limit")).toBe(false);
     const path = tableExportPath("art-1", search!);
-    expect(path).toContain("/table/export.csv?");
+    expect(path).toContain("/osd/preview/table-export.csv?");
     expect(path).toContain("version_id=v1");
     expect(path).not.toMatch(/[?&](offset|limit)=/);
 
@@ -432,12 +432,12 @@ describe("flag=0 fallback + workbench profile fetch", () => {
     setArtifactsFetch(async (url) => {
       const u = String(url);
       calls.push(u);
-      if (u.includes("/table/profile")) {
+      if (u.includes("/osd/preview/table-profile")) {
         expect(u).toContain("version_id=v1");
         expect(u).not.toMatch(/[?&](sort|dir|offset|limit)=/);
         return jsonResponse(profileFixture({ approximate: true }));
       }
-      if (u.includes("/table?")) {
+      if (u.includes("/osd/preview/table?")) {
         return jsonResponse({
           artifact_id: "art-1",
           version_id: "v1",
@@ -458,12 +458,12 @@ describe("flag=0 fallback + workbench profile fetch", () => {
       { workbenchOn: true, capabilities: WORKBENCH_CAPS },
     );
     await flush();
-    expect(calls.some((u) => u.includes("/table/profile"))).toBe(true);
+    expect(calls.some((u) => u.includes("/osd/preview/table-profile"))).toBe(true);
     expect(calls.some((u) => u.includes("export.csv"))).toBe(false);
     expect(host.querySelector(".wb-table-schema")).toBeTruthy();
     expect(host.querySelector(".wb-table-distribution")).toBeTruthy();
     const link = host.querySelector("a.wb-table-export-link");
-    expect(link!.getAttribute("href")).toContain("/table/export.csv");
+    expect(link!.getAttribute("href")).toContain("/osd/preview/table-export.csv");
     expect(link!.getAttribute("href")).toContain("spreadsheet_safe=1");
     expect(link!.getAttribute("href")).toContain("version_id=v1");
     expect(host.querySelector(".wb-table-approx")).toBeTruthy();
@@ -493,7 +493,7 @@ describe("workbench paging (AUDIT A65)", () => {
     const profiles: string[] = [];
     setArtifactsFetch(async (url) => {
       const u = String(url);
-      if (u.includes("/table/profile")) {
+      if (u.includes("/osd/preview/table-profile")) {
         profiles.push(u);
         return profile();
       }

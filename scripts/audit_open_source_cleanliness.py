@@ -188,14 +188,8 @@ def _text_findings(
             ):
                 continue
             if rule == "private-domain" and (
-                path.startswith(("docs/", "openai4s/server/webui/", "frontend/src/features/timeline/"))
-                or path in {
-                    "openai4s/doctor.py",
-                    "openai4s/endpoint_identity.py",
-                    "openai4s/llm/capabilities.py",
-                    "openai4s/server/package_runtime.py",
-                    "openai4s/server/session_branching.py",
-                }
+                path.startswith(("docs/", "openai4s/server/webui/", "openscidesk/webui/", "frontend/src/features/timeline/"))
+                or path in _PRIVATE_DOMAIN_ALLOWLIST
             ):
                 continue
             if (
@@ -324,6 +318,7 @@ _PRIVATE_DOMAIN_ALLOWLIST = frozenset(
         "openai4s/llm/capabilities.py",
         "openai4s/server/package_runtime.py",
         "openai4s/server/session_branching.py",
+        "openscidesk/runtime/egress.py",
     }
 )
 _OCTET_RE = re.compile(r"[0-9]+(?:\.[0-9]+){3}")
@@ -339,7 +334,7 @@ def _rule_exempt(path: str, rule: str, revision: str | None) -> bool:
         return True
     if rule == "private-domain" and (
         path.startswith(
-            ("docs/", "openai4s/server/webui/", "frontend/src/features/timeline/")
+            ("docs/", "openai4s/server/webui/", "openscidesk/webui/", "frontend/src/features/timeline/")
         )
         or path in _PRIVATE_DOMAIN_ALLOWLIST
     ):

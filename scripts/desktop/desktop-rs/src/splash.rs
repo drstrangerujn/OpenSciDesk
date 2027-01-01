@@ -42,6 +42,8 @@ pub enum SplashAction {
     Retry,
     EnableWsl,
     RestartWsl,
+    MigrateStart,
+    MigrateSkip,
     OpenBrowser,
     OpenLogs,
     CopyDiagnostics,
@@ -54,6 +56,8 @@ impl SplashAction {
             SplashAction::Retry => "retry",
             SplashAction::EnableWsl => "enable_wsl",
             SplashAction::RestartWsl => "restart_wsl",
+            SplashAction::MigrateStart => "migrate_start",
+            SplashAction::MigrateSkip => "migrate_skip",
             SplashAction::OpenBrowser => "open_browser",
             SplashAction::OpenLogs => "open_logs",
             SplashAction::CopyDiagnostics => "copy_diagnostics",
@@ -65,6 +69,8 @@ impl SplashAction {
             "retry" => Some(SplashAction::Retry),
             "enable_wsl" => Some(SplashAction::EnableWsl),
             "restart_wsl" => Some(SplashAction::RestartWsl),
+            "migrate_start" => Some(SplashAction::MigrateStart),
+            "migrate_skip" => Some(SplashAction::MigrateSkip),
             "open_browser" => Some(SplashAction::OpenBrowser),
             "open_logs" => Some(SplashAction::OpenLogs),
             "copy_diagnostics" => Some(SplashAction::CopyDiagnostics),
@@ -78,10 +84,13 @@ pub struct Strings {
     pub lang: &'static str,
     pub title: &'static str,
     pub starting: &'static str,
+    pub recovering: &'static str,
     pub details: &'static str,
     pub retry: &'static str,
     pub enable_wsl: &'static str,
     pub restart_wsl: &'static str,
+    pub migrate_start: &'static str,
+    pub migrate_skip: &'static str,
     pub open_browser: &'static str,
     pub open_logs: &'static str,
     pub copy_diagnostics: &'static str,
@@ -93,10 +102,13 @@ pub fn strings(locale: Locale) -> Strings {
             lang: "en",
             title: "OpenSciDesk",
             starting: "Starting OpenSciDesk…",
+            recovering: "Recovering previous workspace…",
             details: "Technical details",
             retry: "Retry",
             enable_wsl: "Enable WSL2",
             restart_wsl: "Restart WSL",
+            migrate_start: "Migrate Data",
+            migrate_skip: "Start Fresh",
             open_browser: "Open in Browser",
             open_logs: "Open Logs",
             copy_diagnostics: "Copy Diagnostics",
@@ -105,10 +117,13 @@ pub fn strings(locale: Locale) -> Strings {
             lang: "zh-CN",
             title: "OpenSciDesk",
             starting: "正在启动 OpenSciDesk…",
+            recovering: "正在恢复工作区…",
             details: "技术详情",
             retry: "重试",
             enable_wsl: "启用 WSL2",
             restart_wsl: "重启 WSL",
+            migrate_start: "迁移旧数据",
+            migrate_skip: "全新开始",
             open_browser: "在浏览器中打开",
             open_logs: "打开日志",
             copy_diagnostics: "复制诊断信息",
@@ -124,6 +139,7 @@ pub struct SplashError {
     pub show_wsl: bool,
     pub show_browser: bool,
     pub show_restart_wsl: bool,
+    pub show_migrate: bool,
 }
 
 /// Pure reducer holding everything the splash page needs. Updates can arrive
@@ -182,6 +198,7 @@ impl SplashState {
                 error.show_wsl,
                 error.show_browser,
                 error.show_restart_wsl,
+                error.show_migrate,
             ));
         }
         parts.join("\n")
@@ -232,6 +249,8 @@ const TEMPLATE: &str = r#"<!doctype html>
   <p id="error-detail"></p>
   <div class="actions">
     <button class="primary" data-action="retry">{{RETRY}}</button>
+    <button class="primary" data-action="migrate_start" id="btn-migrate-start" hidden>{{MIGRATE_START}}</button>
+    <button data-action="migrate_skip" id="btn-migrate-skip" hidden>{{MIGRATE_SKIP}}</button>
     <button data-action="enable_wsl" id="btn-wsl" hidden>{{ENABLE_WSL}}</button>
     <button data-action="restart_wsl" id="btn-restart-wsl" hidden>{{RESTART_WSL}}</button>
     <button data-action="open_browser" id="btn-browser" hidden>{{OPEN_BROWSER}}</button>
@@ -247,16 +266,18 @@ const TEMPLATE: &str = r#"<!doctype html>
   document.querySelectorAll('button[data-action]').forEach(function (b) {
     b.addEventListener('click', function () { post(b.getAttribute('data-action')); });
   });
+  var ACTIVE_LOCALE = "{{LOCALE_KEY}}";
   var I18N = {{I18N_JSON}};
   function applyLocale() {
-    var lang = String((navigator.language || navigator.userLanguage || '')).toLowerCase();
-    var t = lang.indexOf('zh') === 0 ? I18N.zh : I18N.en;
+    var t = ACTIVE_LOCALE === 'zh' ? I18N.zh : I18N.en;
     document.documentElement.lang = t.lang;
     document.title = t.title;
     document.getElementById('title').textContent = t.title;
     var statusEl = document.getElementById('status');
     if (!statusEl.getAttribute('data-updated')) statusEl.textContent = t.starting;
     document.querySelector('[data-action="retry"]').textContent = t.retry;
+    document.getElementById('btn-migrate-start').textContent = t.migrate_start;
+    document.getElementById('btn-migrate-skip').textContent = t.migrate_skip;
     document.getElementById('btn-wsl').textContent = t.enable_wsl;
     document.getElementById('btn-restart-wsl').textContent = t.restart_wsl;
     document.getElementById('btn-browser').textContent = t.open_browser;
@@ -282,7 +303,7 @@ const TEMPLATE: &str = r#"<!doctype html>
     log.textContent += line + '\n';
     log.scrollTop = log.scrollHeight;
   };
-  window.osdShowError = function (title, detail, showWsl, showBrowser, showRestartWsl) {
+  window.osdShowError = function (title, detail, showWsl, showBrowser, showRestartWsl, showMigrate) {
     card.classList.add('error');
     document.getElementById('status').textContent = title;
     document.getElementById('status').setAttribute('data-updated', '1');
@@ -290,6 +311,8 @@ const TEMPLATE: &str = r#"<!doctype html>
     document.getElementById('btn-wsl').hidden = !showWsl;
     document.getElementById('btn-restart-wsl').hidden = !showRestartWsl;
     document.getElementById('btn-browser').hidden = !showBrowser;
+    document.getElementById('btn-migrate-start').hidden = !showMigrate;
+    document.getElementById('btn-migrate-skip').hidden = !showMigrate;
     setPercent(100);
   };
   var readySent = false;
@@ -315,10 +338,13 @@ fn i18n_json() -> String {
             "lang": s.lang,
             "title": s.title,
             "starting": s.starting,
+            "recovering": s.recovering,
             "details": s.details,
             "retry": s.retry,
             "enable_wsl": s.enable_wsl,
             "restart_wsl": s.restart_wsl,
+            "migrate_start": s.migrate_start,
+            "migrate_skip": s.migrate_skip,
             "open_browser": s.open_browser,
             "open_logs": s.open_logs,
             "copy_diagnostics": s.copy_diagnostics,
@@ -338,17 +364,24 @@ pub fn splash_html(locale: Locale) -> &'static str {
     static ZH_HTML: OnceLock<String> = OnceLock::new();
     let render = |loc: Locale| {
         let s = strings(loc);
+        let locale_key = match loc {
+            Locale::En => "en",
+            Locale::Zh => "zh",
+        };
         TEMPLATE
             .replace("{{LANG}}", s.lang)
             .replace("{{TITLE}}", s.title)
             .replace("{{STARTING}}", s.starting)
             .replace("{{RETRY}}", s.retry)
+            .replace("{{MIGRATE_START}}", s.migrate_start)
+            .replace("{{MIGRATE_SKIP}}", s.migrate_skip)
             .replace("{{ENABLE_WSL}}", s.enable_wsl)
             .replace("{{RESTART_WSL}}", s.restart_wsl)
             .replace("{{OPEN_BROWSER}}", s.open_browser)
             .replace("{{OPEN_LOGS}}", s.open_logs)
             .replace("{{COPY_DIAGNOSTICS}}", s.copy_diagnostics)
             .replace("{{DETAILS}}", s.details)
+            .replace("{{LOCALE_KEY}}", locale_key)
             .replace("{{I18N_JSON}}", &i18n_json())
     };
     match locale {
@@ -391,14 +424,16 @@ pub fn show_error_script(
     show_wsl: bool,
     show_browser: bool,
     show_restart_wsl: bool,
+    show_migrate: bool,
 ) -> String {
     format!(
-        "window.osdShowError && window.osdShowError({}, {}, {}, {}, {});",
+        "window.osdShowError && window.osdShowError({}, {}, {}, {}, {}, {});",
         js_string(title),
         js_string(detail),
         show_wsl,
         show_browser,
-        show_restart_wsl
+        show_restart_wsl,
+        show_migrate
     )
 }
 
@@ -411,14 +446,18 @@ mod tests {
         let en = splash_html(Locale::En);
         assert!(en.contains("lang=\"en\""));
         assert!(en.contains("Starting OpenSciDesk"));
+        assert!(en.contains("Recovering previous workspace"));
         assert!(en.contains("Enable WSL2"));
         assert!(en.contains("window.ipc.postMessage"));
-        assert!(en.contains("navigator.language"));
+        assert!(en.contains("ACTIVE_LOCALE = \"en\""));
+        assert!(!en.contains("navigator.language"));
         assert!(en.contains("splash_ready"));
         assert!(!en.contains("{{"));
         let zh = splash_html(Locale::Zh);
         assert!(zh.contains("lang=\"zh-CN\""));
         assert!(zh.contains("正在启动"));
+        assert!(zh.contains("正在恢复工作区"));
+        assert!(zh.contains("ACTIVE_LOCALE = \"zh\""));
         assert!(!zh.contains("{{"));
     }
 
@@ -429,6 +468,8 @@ mod tests {
             SplashAction::Retry,
             SplashAction::EnableWsl,
             SplashAction::RestartWsl,
+            SplashAction::MigrateStart,
+            SplashAction::MigrateSkip,
             SplashAction::OpenBrowser,
             SplashAction::OpenLogs,
             SplashAction::CopyDiagnostics,
@@ -454,8 +495,8 @@ mod tests {
             s,
             "window.osdUpdateStatus && window.osdUpdateStatus(\"a\\\"b\\u003c/script>\\n\", 100);"
         );
-        let e = show_error_script("T", "x\u{2028}y", true, false, true);
-        assert!(e.contains("\"T\", \"x\\u2028y\", true, false, true"));
+        let e = show_error_script("T", "x\u{2028}y", true, false, true, true);
+        assert!(e.contains("\"T\", \"x\\u2028y\", true, false, true, true"));
         assert!(append_log_script("line").contains("osdAppendLog(\"line\")"));
     }
 
@@ -475,6 +516,7 @@ mod tests {
             show_wsl: false,
             show_browser: true,
             show_restart_wsl: false,
+            show_migrate: false,
         });
         let script = state.replay_script();
         assert!(script.contains("Starting OpenSciDesk server"));

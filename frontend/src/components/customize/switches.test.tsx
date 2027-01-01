@@ -93,7 +93,7 @@ function find(node: unknown, match: (node: Node) => boolean): Node | null {
 
 function routes(table: Record<string, Route>) {
   mocks.fetch.mockImplementation((url: string, init?: RequestInit) => {
-    const key = `${init?.method || "GET"} ${url.replace(/^\/api\/v1/, "").split("?")[0]}`;
+    const key = `${init?.method || "GET"} ${url.replace(/^\/(?:osd|v2)/, "").split("?")[0]}`;
     const route = table[key];
     return route ? route() : Promise.resolve(response({}));
   });
@@ -150,7 +150,7 @@ describe("Network egress switch", () => {
 
     egress.props!.onClick!();
     await settle();
-    expect(writes()).toEqual([["/api/v1/network/status", JSON.stringify({ enabled: false })]]);
+    expect(writes()).toEqual([["/osd/network/status", JSON.stringify({ enabled: false })]]);
     expect(firstSwitch(render(NetworkTab)).props!.on).toBe(false);
   });
 });
@@ -175,7 +175,7 @@ describe("Memory switch", () => {
     firstSwitch(render(MemoryTab)).props!.onClick!();
     expect(firstSwitch(render(MemoryTab)).props!.on).toBe(true);
     firstSwitch(render(MemoryTab)).props!.onClick!();
-    expect(writes()).toEqual([["/api/v1/memory/enabled", JSON.stringify({ enabled: true })]]);
+    expect(writes()).toEqual([["/osd/memory/enabled", JSON.stringify({ enabled: true })]]);
 
     write.resolve(response({ error: "store is read-only" }, 500));
     await settle();
@@ -199,7 +199,7 @@ describe.each([
 
     firstSwitch(render(() => row(false))).props!.onClick!();
     firstSwitch(render(() => row(false))).props!.onClick!();
-    expect(writes()).toEqual([["/api/v1" + path, JSON.stringify({ enabled: true })]]);
+    expect(writes()).toEqual([["/osd" + path, JSON.stringify({ enabled: true })]]);
     write.resolve(response({ ok: true }));
     await settle();
     // The last read (off) is older than the write it did not see.

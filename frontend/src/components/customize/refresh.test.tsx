@@ -88,7 +88,7 @@ async function settle(): Promise<void> {
 function holdWrites(): { release: () => void } {
   const held: Array<() => void> = [];
   mocks.fetch.mockImplementation((_url: string, init?: RequestInit) => {
-    if (!init?.method) return Promise.resolve(response({}));
+    if (!init?.method || init.method.toUpperCase() === "GET") return Promise.resolve(response({}));
     return new Promise<Response>((resolve) => held.push(() => resolve(response({ ok: true }))));
   });
   return { release: () => held.splice(0).forEach((answer) => answer()) };
@@ -164,7 +164,7 @@ describe("a Settings write on the tab still shown", () => {
     };
     render();
     await settle();
-    const lists = () => mocks.fetch.mock.calls.filter(([url]) => String(url).startsWith("/api/v1/memory?")).length;
+    const lists = () => mocks.fetch.mock.calls.filter(([url]) => String(url).startsWith("/osd/memory?")).length;
     expect(lists()).toBe(1);
 
     find(render(), (node) => node.type === "input" && node.props?.placeholder === "cust.memory.contentPlaceholder")!

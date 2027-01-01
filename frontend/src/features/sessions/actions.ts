@@ -1,34 +1,57 @@
 /** Session title, menus, import/export, cancel. app.js:7411-7793 (share dialog: share.ts). */
 
 import { t } from "../../i18n";
-import { fetchWithTimeout } from "../../lib/http";
-import { validateSessionArtifacts } from "../artifacts/validation";
 import { openCustomize } from "../customize";
 import { nestedEditor, type SkillSeed } from "../customize/state";
 import { artifacts } from "../../stores/artifacts";
-import { defaultModelName } from "../../stores/customize";
-import { _openGen, _titleName, currentId, folders, project, sessions } from "../../stores/session";
-import { exploreMode, pendingExecutionId, planMode, running } from "../../stores/stream";
-import { API, ApiError, api, apiErrorText } from "./api";
+import { _openGen, _titleName, currentId, project, sessions } from "../../stores/session";
+import { pendingExecutionId, running } from "../../stores/stream";
+import { v2 } from "../../api/v2Client";
+import type { PagedList, ReportedValueRow, SessionRow, TurnRow } from "../../api/v2Types";
+import { apiErrorText } from "./api";
 import { hint, openMenu, reportFailure, type MenuItem } from "./chrome";
 import { consumeMenuToggle } from "./menuToggle";
-import { openRunLocationDialog } from "./compute";
 import { composerCopy } from "./copy";
 import { openConversation, resumeWatch } from "./conversation";
-// Imported, not reached through `callLane`. Neither name is ever assigned to
-// `window` (they are in neither CONTRACT_GLOBAL_NAMES nor SEND_CONTRACT_NAMES),
-// and `callLane` answers a missing name with `undefined` rather than throwing --
-// so Stop sent no request at all and `turnDone` never ran. `turnDone` is a
-// hoisted function declaration, so the sessions<->send cycle resolves at call time.
 import { turnDone } from "../send/turn";
-import { scopedExecutionRequest } from "../timeline/execution-request";
 import { $, clearConversationChrome, enableComposer, setTitle } from "./dom";
 import { callLane } from "./lane";
-import { assignFolder, invalidateFolders, loadProjects, loadSessions, renderSessions } from "./load";
+import { loadSessions, renderSessions } from "./load";
 import { fetchAllMessages, fetchRecentMessages } from "./messages";
-import { publicText } from "../scrub/scrub";
-import { openShareDialog } from "./share";
 import type { SessionLike } from "./paging";
+
+/** Search items across sessions via `GET /v2/search`. */
+export async function searchSessions(
+  q: string,
+  opts: { pid?: string; limit?: number } = {},
+): Promise<unknown> {
+  const params = new URLSearchParams();
+  params.set("q", q);
+  if (opts.pid) params.set("pid", opts.pid);
+  if (opts.limit != null) params.set("limit", String(opts.limit));
+  const res = await v2(`/v2/search?${params.toString()}`);
+  return res.data;
+}
+
+/** Redact sensitive text from specific session items via `POST /v2/sessions/{sid}/redact`. */
+export async function redactSession(
+  sid: string,
+  body: { seqs: number[]; text: string; replacement?: string },
+): Promise<unknown> {
+  const res = await v2(`/v2/sessions/${encodeURIComponent(sid)}/redact`, {
+    method: "POST",
+    body,
+  });
+  return res.data;
+}
+
+/** List reported statistical values recorded in a session via `GET /v2/sessions/{sid}/values`. */
+export async function listSessionValues(sid: string): Promise<ReportedValueRow[]> {
+  const res = await v2<PagedList<ReportedValueRow>>(
+    `/v2/sessions/${encodeURIComponent(sid)}/values`,
+  );
+  return Array.isArray(res.data?.items) ? res.data.items : [];
+}
 
 export async function commitTitle(): Promise<void> {
   if (!currentId.value) return;
@@ -38,7 +61,10 @@ export async function commitTitle(): Promise<void> {
     return;
   }
   try {
-    await api("/frames/" + currentId.value, { method: "PATCH", body: JSON.stringify({ name }) });
+    await v2<SessionRow>(`/v2/sessions/${encodeURIComponent(currentId.value)}`, {
+      method: "PATCH",
+      body: { title: name },
+    });
     _titleName.value = name;
     setTitle(name);
     void loadSessions();
@@ -67,32 +93,20 @@ export function addToMessageMenu(anchor: Element): void {
 
 export async function showContextUsage(): Promise<void> {
   if (!currentId.value) return;
-  let frame: Record<string, unknown>;
-  let steps: Array<Record<string, unknown>> = [];
+  const sid = currentId.value;
+  let turns: TurnRow[] = [];
   try {
-    const data = await Promise.all([
-      api(`/frames/${currentId.value}`),
-      api(`/frames/${currentId.value}/steps`).catch(() => ({ steps: [] })),
-    ]);
-    frame = data[0] as Record<string, unknown>;
-    steps = ((data[1] as { steps?: Array<Record<string, unknown>> }).steps || []) as Array<
-      Record<string, unknown>
-    >;
+    const res = await v2<PagedList<TurnRow>>(`/v2/sessions/${encodeURIComponent(sid)}/turns?limit=500`);
+    turns = Array.isArray(res.data?.items) ? res.data.items : [];
   } catch (e) {
     hint((e as Error).message, true);
     return;
   }
-  const input = Number(frame.input_tokens || 0);
-  const output = Number(frame.output_tokens || 0);
-  const reviewer = steps
-    .filter((s) => s.kind === "review")
-    .reduce((sum, s) => {
-      const outputRec = s.output as { usage?: { input_tokens?: number; output_tokens?: number } } | undefined;
-      const usage = outputRec && outputRec.usage;
-      return (
-        sum + Number((usage && ((usage.input_tokens || 0) + (usage.output_tokens || 0))) || 0)
-      );
-    }, 0);
+  const input = turns.reduce((sum, turn) => sum + Number(turn.tokens_in || 0), 0);
+  const output = turns.reduce((sum, turn) => sum + Number(turn.tokens_out || 0), 0);
+  const reviewer = turns
+    .filter((turn) => turn.origin === "review_fix")
+    .reduce((sum, turn) => sum + Number(turn.tokens_in || 0) + Number(turn.tokens_out || 0), 0);
   const title = $("#modal-title");
   if (title) title.textContent = t("composer.menu.contextUsage");
   const dl = $("#modal-download");
@@ -168,7 +182,10 @@ export async function requestReview(): Promise<void> {
   $("#cancel-btn")?.classList.remove("hidden");
   hint(composerCopy("reviewing"), false, true);
   try {
-    await api(`/frames/${currentId.value}/review`, { method: "POST", body: "{}" });
+    await v2(`/v2/sessions/${encodeURIComponent(currentId.value)}/reviews`, {
+      method: "POST",
+      body: {},
+    });
     resumeWatch(currentId.value, _openGen.value);
   } catch (e) {
     turnDone("failed");
@@ -178,61 +195,8 @@ export async function requestReview(): Promise<void> {
 
 export async function sessionOptionsMenu(anchor: Element): Promise<void> {
   if (consumeMenuToggle(anchor)) return;
-  const frameId = currentId.value;
-  if (!frameId) return;
-  const checked = (on: boolean) => (on ? "✓  " : "");
+  if (!currentId.value) return;
   openMenu(anchor, [
-    {
-      label: checked(!!planMode.value) + t("composer.planMode"),
-      icon: "grid",
-      onClick: () => $("#plan-toggle")?.click(),
-    },
-    {
-      label: checked(!!exploreMode.value) + t("composer.exploreMode"),
-      icon: "compass",
-      onClick: () => $("#explore-toggle")?.click(),
-    },
-    {
-      label: t("composer.option.compute") + " (Conda)…",
-      icon: "terminal",
-      onClick: async () => {
-        try {
-          const res = (await api(`/frames/${encodeURIComponent(frameId)}/environments`)) as {
-            current?: string;
-            environments?: Array<{ name: string; runnable?: boolean }>;
-          };
-          const runnableEnvs = (res.environments || []).filter(
-            (e) => e && e.name && e.runnable !== false,
-          );
-          if (!runnableEnvs.length) {
-            callLane("openCust", "compute");
-            return;
-          }
-          const curName = res.current || "";
-          openMenu(
-            anchor,
-            runnableEnvs.map((env) => ({
-              label: checked(env.name === curName) + env.name,
-              icon: "terminal",
-              onClick: async () => {
-                try {
-                  await api(`/frames/${encodeURIComponent(frameId)}/kernel/env`, {
-                    method: "POST",
-                    body: JSON.stringify({ env: env.name }),
-                  });
-                  hint(`${t("composer.option.compute")} · ${env.name}`);
-                } catch (e) {
-                  hint((e as Error).message, true);
-                }
-              },
-            })),
-          );
-        } catch {
-          callLane("openCust", "compute");
-        }
-      },
-    },
-    { sep: true },
     {
       label: "全局科研严谨性与设置…",
       icon: "sliders",
@@ -251,7 +215,7 @@ export function sessionMenu(anchor: Element, fid: string): void {
       icon: "stop",
       onClick: async () => {
         try {
-          const result = await scopedExecutionRequest(fid, "cancel", "session menu cancel");
+          const result = await cancelActiveTurnForSession(fid);
           if (cancelNamedTheRunningTurn(result)) markTurnStopping(fid);
         } catch (error) {
           hint(t("nb.action.failed", apiErrorText(error)), true);
@@ -262,16 +226,37 @@ export function sessionMenu(anchor: Element, fid: string): void {
   }
   items.push(
     { label: t("sessionMenu.exportMarkdown"), icon: "download", onClick: () => void exportSession(fid) },
-    { label: t("share.menu"), icon: "share", onClick: () => void openShareDialog(fid, frame) },
-    { label: t("sessionPackage.export"), icon: "archive", onClick: () => exportSessionPackage(fid, frame) },
     {
       label: t("sessionMenu.downloadArtifacts"),
       icon: "files",
-      onClick: () =>
-        downloadArtifactBundle(
-          `${API}/frames/${encodeURIComponent(fid)}/artifacts.zip`,
-          `${frame.name || frame.task_summary || "session"}-artifacts.zip`,
-        ),
+      onClick: () => {
+        const pid = frame.project_id || project.value || "";
+        if (!pid) return;
+        void (async () => {
+          try {
+            const pre = await v2<{ preflight_sha256?: string }>("/v2/exports/preflight", {
+              method: "POST",
+              body: { project_id: pid, session_id: fid, formats: ["zip"] },
+            });
+            const exp = await v2<{ id: string }>("/v2/exports", {
+              method: "POST",
+              body: {
+                spec: { project_id: pid, session_id: fid, formats: ["zip"] },
+                preflight_sha256: pre.data?.preflight_sha256 ?? "",
+                keep: [],
+              },
+            });
+            if (exp.data?.id) {
+              downloadArtifactBundle(
+                `/v2/exports/${encodeURIComponent(exp.data.id)}/file`,
+                `${frame.name || frame.task_summary || "session"}-artifacts.zip`,
+              );
+            }
+          } catch (error) {
+            hint(t("toast.exportFailed", apiErrorText(error)), true);
+          }
+        })();
+      },
     },
     {
       label: t("sessionMenu.viewNotebook"),
@@ -281,16 +266,8 @@ export function sessionMenu(anchor: Element, fid: string): void {
         callLane("setActiveTab", "notebook");
       },
     },
-    {
-      label: t("compute.menu.runLocation"),
-      icon: "server",
-      onClick: () => {
-        void openRunLocationDialog(fid);
-      },
-    },
     { sep: true },
     { label: t("sessionMenu.duplicate"), icon: "copy", onClick: () => void duplicateSession(fid) },
-    { label: t("sessionMenu.moveToFolder"), icon: "folder", onClick: () => moveToFolderAt(anchor, fid) },
     {
       label: t("common.delete"),
       icon: "trash-2",
@@ -305,66 +282,27 @@ export function sessionMenu(anchor: Element, fid: string): void {
 
 export function exportSessionPackage(fid: string, frame: SessionLike = {}): void {
   const label = frame.name || frame.task_summary || "session";
-  downloadArtifactBundle(
-    `${API}/frames/${encodeURIComponent(fid)}/session/export`,
-    label.replace(/[^\w一-龥-]+/g, "_") + ".openscidesk-session.zip",
-  );
+  void v2<{ id: string }>(`/v2/sessions/${encodeURIComponent(fid)}/export/bundle`, {
+    method: "POST",
+    body: {},
+  })
+    .then((res) => {
+      if (res.data?.id) {
+        downloadArtifactBundle(
+          `/v2/exports/${encodeURIComponent(res.data.id)}/file`,
+          label.replace(/[^\w一-龥-]+/g, "_") + ".openscidesk-session.zip",
+        );
+      }
+    })
+    .catch((e) => hint(t("toast.exportFailed", apiErrorText(e)), true));
 }
 
 export function chooseSessionPackage(): void {
-  $("#session-package-input")?.click();
+  hint(t("toast.importFailed", "Session package import is not supported in v1.0"), true);
 }
 
-export async function importSessionPackage(file: File | null | undefined): Promise<void> {
-  if (!file) return;
-  if (file.size > 128 * 1024 * 1024) {
-    hint(t("sessionPackage.tooLarge"), true);
-    return;
-  }
-  try {
-    const checked = await fetchWithTimeout(
-      API + "/sessions/verify",
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/vnd.openai4s.session+zip" },
-        body: file,
-      },
-      120_000,
-    );
-    const verdict = (await checked.json().catch(() => ({}))) as {
-      ok?: boolean;
-      problems?: string[];
-      error?: string;
-      files_verified?: unknown[];
-    };
-    if (!checked.ok || !verdict.ok) {
-      const first = (verdict.problems || [])[0] || verdict.error || "";
-      hint(t("sessionPackage.verifyFailed", publicText(first, 160)), true);
-      return;
-    }
-    hint(t("sessionPackage.verified", (verdict.files_verified || []).length));
-    const response = await fetchWithTimeout(
-      API + "/sessions/import",
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/vnd.openai4s.session+zip" },
-        body: file,
-      },
-      120_000,
-    );
-    const result = (await response.json().catch(() => ({}))) as {
-      root_frame_id?: string;
-      project_id?: string;
-    };
-    if (!response.ok || !result.root_frame_id || !result.project_id) {
-      throw new ApiError(result, response.status);
-    }
-    await loadProjects();
-    hint(t("sessionPackage.imported"));
-    await openConversation(result.root_frame_id, result.project_id);
-  } catch (error) {
-    hint(t("toast.importFailed", apiErrorText(error)), true);
-  }
+export async function importSessionPackage(_file: File | null | undefined): Promise<void> {
+  hint(t("toast.importFailed", "Session package import is not supported in v1.0"), true);
 }
 
 export function downloadArtifactBundle(url: string, filename: string): void {
@@ -376,48 +314,24 @@ export function downloadArtifactBundle(url: string, filename: string): void {
   link.remove();
 }
 
-export function moveToFolderAt(anchor: Element, fid: string): void {
-  const list = (folders.value || []) as Array<{ folder_id: string; name: string }>;
-  const items: MenuItem[] = [
-    { label: t("moveFolder.removeFromFolder"), icon: "x", onClick: () => void assignFolder(fid, null) },
-  ];
-  list.forEach((fo) =>
-    items.push({ label: fo.name, icon: "folder", onClick: () => void assignFolder(fid, fo.folder_id) }),
-  );
-  items.push({ sep: true });
-  items.push({
-    label: t("moveFolder.newFolderAndMove"),
-    icon: "plus",
-    onClick: async () => {
-      const n = prompt(t("folder.new.prompt"));
-      if (!n || !project.value) return;
-      let r: { folder_id: string };
-      try {
-        r = (await api(`/projects/${project.value}/folders`, {
-          method: "POST",
-          body: JSON.stringify({ name: n }),
-        })) as { folder_id: string };
-      } catch (e) {
-        hint(t("folder.create.failed", apiErrorText(e)), true);
-        return;
-      }
-      // The cached folder list predates this folder: without the invalidation
-      // the refresh behind assignFolder answered from that cache, so the new
-      // folder never appeared and the moved session fell under "ungrouped".
-      invalidateFolders();
-      await assignFolder(fid, r.folder_id);
-    },
-  });
-  openMenu(anchor, items);
+export function moveToFolderAt(_anchor: Element, _fid: string): void {
+  hint(t("folder.move.failed", "Session folders are not supported in v1.0"), true);
 }
 
 export async function exportSession(fid: string): Promise<void> {
   const frame = (sessions.value as SessionLike[]).find((x) => x.id === fid);
   const title = frame?.name || frame?.task_summary || t("conv.title.default");
+  const pid = frame?.project_id || project.value || "";
   try {
     const [d, arts] = await Promise.all([
       fetchAllMessages(fid),
-      api(`/frames/${encodeURIComponent(fid)}/artifacts`).then((value) => validateSessionArtifacts(value, fid)),
+      pid
+        ? v2<PagedList<{ path?: string; title?: string; mime?: string }>>(
+            `/v2/projects/${encodeURIComponent(pid)}/artifacts`,
+          )
+            .then((res) => (Array.isArray(res.data?.items) ? res.data.items : []))
+            .catch(() => [])
+        : Promise.resolve([]),
     ]);
     let md = "# " + title + "\n\n";
     if (d.complete === false) md += "> " + t("conv.exportTruncated") + "\n\n";
@@ -428,11 +342,10 @@ export async function exportSession(fid: string): Promise<void> {
         : (m.content as string) || "";
       md += `## ${who}\n\n${txt}\n\n`;
     });
-    const artList = arts;
-    if (artList.length) {
+    if (arts.length) {
       md += "## 产物 Artifacts\n\n";
-      artList.forEach((a) => {
-        md += `- ${a.filename} (${a.content_type || ""})\n`;
+      arts.forEach((a) => {
+        md += `- ${a.title || a.path || "artifact"} (${a.mime || ""})\n`;
       });
     }
     const blob = new Blob([md], { type: "text/markdown" });
@@ -456,9 +369,16 @@ export async function renameFrame(fid: string): Promise<void> {
   ct?.select();
 }
 
-export async function deleteSession(fid: string): Promise<void> {
+export async function deleteSession(fid: string, hard = false): Promise<void> {
   try {
-    await api("/frames/" + fid, { method: "DELETE" });
+    if (hard) {
+      await v2(`/v2/sessions/${encodeURIComponent(fid)}`, { method: "DELETE" });
+    } else {
+      await v2(`/v2/sessions/${encodeURIComponent(fid)}`, {
+        method: "PATCH",
+        body: { trash: true },
+      });
+    }
   } catch (e) {
     hint(t("toast.deleteFailed", apiErrorText(e)), true);
     return;
@@ -483,27 +403,55 @@ export async function deleteSession(fid: string): Promise<void> {
   }
 }
 
+export async function restoreSession(fid: string): Promise<void> {
+  await v2(`/v2/sessions/${encodeURIComponent(fid)}`, {
+    method: "PATCH",
+    body: { restore: true },
+  });
+  await loadSessions();
+}
+
 export async function duplicateSession(fid: string): Promise<void> {
   const f = (sessions.value as SessionLike[]).find((x) => x.id === fid) || {};
   try {
-    const nf = (await api("/frames", {
+    const res = await v2<SessionRow>(`/v2/sessions/${encodeURIComponent(fid)}/fork`, {
       method: "POST",
-      body: JSON.stringify({
-        project_id: f.project_id || project.value || undefined,
-        model: defaultModelName.value,
-      }),
-    })) as { id: string };
+      body: { through_seq: Number(f.last_seq ?? 0), plain_text: false },
+    });
+    const nf = res.data;
     const nm = (f.name || f.task_summary || t("conv.title.default")) + t("session.duplicateSuffix");
     try {
-      await api("/frames/" + nf.id, { method: "PATCH", body: JSON.stringify({ name: nm }) });
+      await v2<SessionRow>(`/v2/sessions/${encodeURIComponent(nf.id)}`, {
+        method: "PATCH",
+        body: { title: nm },
+      });
     } catch {
       /* title is best-effort */
     }
     await loadSessions();
-    void openConversation(nf.id, f.project_id);
+    void openConversation(nf.id, f.project_id || nf.project_id);
   } catch (e) {
     hint(t("toast.duplicateFailed", apiErrorText(e)), true);
   }
+}
+
+async function cancelActiveTurnForSession(
+  sid: string,
+): Promise<{ ok: boolean; execution_id?: string }> {
+  let turnId = sid === currentId.value && pendingExecutionId.value ? String(pendingExecutionId.value) : "";
+  if (!turnId) {
+    const res = await v2<PagedList<TurnRow>>(`/v2/sessions/${encodeURIComponent(sid)}/turns?limit=50`);
+    const active = (res.data?.items || []).find(
+      (turn) => turn.status === "running" || turn.status === "waiting",
+    );
+    if (!active) return { ok: false };
+    turnId = active.id;
+  }
+  await v2(`/v2/turns/${encodeURIComponent(turnId)}/cancel`, {
+    method: "POST",
+    body: {},
+  });
+  return { ok: true, execution_id: turnId };
 }
 
 /**
@@ -551,7 +499,7 @@ export async function cancelTurn(): Promise<void> {
   const fid = currentId.value;
   if (!fid) return;
   try {
-    const result = await scopedExecutionRequest(fid, "cancel", "composer cancel");
+    const result = await cancelActiveTurnForSession(fid);
     if (cancelNamedTheRunningTurn(result)) markTurnStopping(fid);
   } catch (error) {
     hint(t("nb.action.failed", apiErrorText(error)), true);

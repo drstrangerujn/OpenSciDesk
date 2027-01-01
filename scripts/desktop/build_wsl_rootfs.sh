@@ -107,7 +107,7 @@ if [ -n "$PAYLOAD" ]; then
         APP_DIR=\"\$(echo /tmp/osd-smoke/OpenSciDesk-*)\"
         \"\$APP_DIR/bin/openscidesk\" --version
         PYTHONPATH=\"\$APP_DIR/src\" \"\$APP_DIR/runtime/bin/python3\" -P -c \"
-import openscidesk, openai4s, jwt, cryptography, requests, httpx, openpyxl, pypdf, PIL, yaml
+import openscidesk, openscidesk.v1_app, openscidesk.cli, msgspec, starlette, uvicorn, websockets, truststore, jwt, cryptography, requests, httpx, openpyxl, pypdf, PIL, yaml
 from jwt.algorithms import has_crypto
 assert has_crypto
 print(\\\"ROOTFS_IMPORTS_OK\\\", openscidesk.__version__)

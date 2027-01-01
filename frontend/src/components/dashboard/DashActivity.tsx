@@ -1,12 +1,41 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { LANG, t } from "../../i18n/runtime";
 import { projects } from "../../stores/session";
-import { api, apiErrorText } from "../../features/sessions/api";
+import { osd } from "../../api/v2Client";
+import { apiErrorText } from "../../features/sessions/api";
 import { binds } from "../../features/sessions/binds";
 import { bytes, callWindow } from "../../features/artifacts/api";
 import { AnimatedNumber } from "../../features/motion/AnimatedNumber";
-import { activityClock, activityTimestampMs, type ActivityFile } from "../../features/sessions/activity";
 import { dashT } from "./copy";
+
+type ActivityFile = {
+  id?: string;
+  artifact_id?: string;
+  filename?: string | null;
+  size_bytes?: number | null;
+  created_at?: string | null;
+  [key: string]: unknown;
+};
+
+function activityTimestampMs(value: unknown): number | null {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return null;
+    return value >= 1e12 ? value : value * 1000;
+  }
+  if (typeof value === "string") {
+    const raw = value.trim();
+    if (!raw) return null;
+    if (/^-?\d+(\.\d+)?$/.test(raw)) return activityTimestampMs(Number(raw));
+    const parsed = Date.parse(raw);
+    return Number.isNaN(parsed) ? null : parsed;
+  }
+  return null;
+}
+
+function activityClock(ms: number): string {
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
 
 export const ALL_PROJECTS_SCOPE = "__all__";
 const HEATMAP_WEEKS = 52;
@@ -289,13 +318,13 @@ export function DashActivity() {
     const queryPid = currentScope === ALL_PROJECTS_SCOPE ? "all" : encodeURIComponent(currentScope);
     let alive = true;
     setRead({ status: "loading", scope: currentScope });
-    api(`/osd/activity/heatmap?project_id=${queryPid}&weeks=${HEATMAP_WEEKS}`)
-      .then((body) => {
+    osd(`/osd/activity/heatmap?project_id=${queryPid}&weeks=${HEATMAP_WEEKS}`)
+      .then((res) => {
         if (!alive) return;
         setRead({
           status: "ready",
           scope: currentScope,
-          data: (body || {}) as HeatmapPayload,
+          data: (res.data || {}) as HeatmapPayload,
         });
       })
       .catch((error: unknown) => {
@@ -322,10 +351,10 @@ export function DashActivity() {
     const queryPid = currentScope === ALL_PROJECTS_SCOPE ? "all" : encodeURIComponent(currentScope);
     let alive = true;
     setDayDetail({ status: "loading", scope: currentScope, day: forDay });
-    api(`/osd/activity/day?date=${encodeURIComponent(forDay)}&project_id=${queryPid}`)
-      .then((body) => {
+    osd(`/osd/activity/day?date=${encodeURIComponent(forDay)}&project_id=${queryPid}`)
+      .then((res) => {
         if (!alive) return;
-        const rec = (body || {}) as { sessions?: DaySessionRow[]; files?: ActivityFile[] };
+        const rec = (res.data || {}) as { sessions?: DaySessionRow[]; files?: ActivityFile[] };
         setDayDetail({
           status: "ready",
           scope: currentScope,

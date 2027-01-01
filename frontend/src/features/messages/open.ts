@@ -55,32 +55,6 @@ import {
   _streamEpoch,
   _replayGap,
 } from "../../stores/stream";
-import {
-  _branchActionLoading,
-  _branchConversationTimer,
-  _recoveryActionLoading,
-  _timelineHistoryLoading,
-  _timelineHistoryReq,
-  _timelineRestoreFocusGroupId,
-  _timelineView,
-  _workbenchLoading,
-  _workbenchReq,
-  _workbenchTimer,
-  actionTimeline,
-  actionTimelineSelectedBranchId,
-  actionTimelineSelectedGroupId,
-  branchState,
-  branchUndo,
-  computeStatus,
-  contextState,
-  delegationState,
-  executionIdentity,
-  executionQueue,
-  recoveryActions,
-  recoveryState,
-  securityState,
-  workbenchErrors,
-} from "../../stores/timeline";
 import { activeTab, openTabs, provMode } from "../../stores/ui";
 import {
   isRightDockCollapsed,
@@ -90,16 +64,9 @@ import {
 } from "../artifacts/ui";
 import { resetNotebookCellCaches } from "../notebook/chrome";
 import { invalidateKernelCache } from "../notebook/kernel";
-import { renderPlanCard } from "../send/plan";
 import { closeTurnTicket, resumeWatch } from "../send/ticket";
 import { failureHint, lastTerminalFailure } from "../send/turn";
-import {
-  destroyActionTimelineView,
-  renderActionTimeline,
-  resetComputeTasks,
-} from "../timeline/island";
 import { hint } from "../sessions/chrome";
-import { refreshComputeStatus } from "../sessions/compute";
 import { showWorkspace } from "../sessions/dashboard";
 import {
   enableComposer,
@@ -114,7 +81,6 @@ import { loadSessions, renderSessions } from "../sessions/load";
 import { projName, renderProjMenu } from "../sessions/projects";
 import { sub, unsub } from "../ws/connect";
 import {
-  apiGet,
   fetchRecentMessages,
   fetchRecentSteps,
   INITIAL_MESSAGE_PAGE_SIZE,
@@ -132,6 +98,8 @@ import {
   scheduleFramedRender,
   type StoredMessage,
 } from "./list";
+import { v2 } from "../../api/v2Client";
+import type { PagedList, TurnRow } from "../../api/v2Types";
 import { ApiError } from "../sessions/api";
 import {
   CHUNKED_RENDER_THRESHOLD,
@@ -173,27 +141,7 @@ function resetSessionScoped(): void {
   dockArtifact.value = null;
   callLane("resetViewerSessionUi");
   kernelFilter.value = null;
-  actionTimeline.value = null;
-  // C2: a session switch must not keep the previous session's remote tasks.
-  resetComputeTasks();
-  actionTimelineSelectedGroupId.value = null;
-  actionTimelineSelectedBranchId.value = null;
-  executionQueue.value = null;
-  executionIdentity.value = null;
-  recoveryState.value = null;
-  recoveryActions.value = null;
-  delegationState.value = null;
   execSources.value = null;
-  branchState.value = null;
-  branchUndo.value = null;
-  contextState.value = null;
-  securityState.value = null;
-  workbenchErrors.value = {};
-  _timelineHistoryReq.value = (_timelineHistoryReq.value || 0) + 1;
-  _timelineHistoryLoading.value = null;
-  _recoveryActionLoading.value = null;
-  _branchActionLoading.value = null;
-  _timelineRestoreFocusGroupId.value = null;
   variableInspector.value = {
     language: "python",
     results: {},
@@ -201,11 +149,6 @@ function resetSessionScoped(): void {
     error: "",
     request: 0,
   };
-  if (_workbenchTimer.value != null) {
-    clearTimeout(_workbenchTimer.value as ReturnType<typeof setTimeout>);
-  }
-  _workbenchReq.value = (_workbenchReq.value || 0) + 1;
-  _workbenchLoading.value = null;
   _tbl.value = {};
   openTabs.value = [];
   activeTab.value = "notebook";
@@ -218,29 +161,16 @@ function resetSessionScoped(): void {
   planStatus.value = null;
   planPending.value = false;
   planPendingTurn.value = null;
-  computeStatus.value = null;
   annotations.value = [];
   _editing.value = null;
-  // Destroyed before it is dropped: its document keydown listener and its
-  // ResizeObserver can only be released through the view object itself.
-  destroyActionTimelineView();
-  _timelineView.value = null;
 }
 
-/**
- * A same-frame reset (branch activate/revert/undo) keeps the dock on the pane
- * the user was using and repaints it. The reset closes every artifact tab, so
- * only the built-in panes can be kept. Switching `activeTab` to the Notebook
- * without touching the DOM left the Timeline on screen frozen: its renders are
- * all gated on `activeTab === "timeline"`.
- */
 function keepDockPane(tab: string): void {
-  const pane = tab === "timeline" || tab === "files" ? tab : "notebook";
+  const pane = tab === "files" ? tab : "notebook";
   activeTab.value = pane;
   renderDockTabs();
   showDockPane(pane);
-  if (pane === "timeline") renderActionTimeline();
-  else if (pane === "notebook") callLane("renderNotebook");
+  if (pane === "notebook") callLane("renderNotebook");
 }
 
 const incomplete = (): HistoryLoadResult => ({
@@ -276,13 +206,19 @@ async function fetchSteps(fid: string): Promise<Array<Record<string, unknown>>> 
   return fetchRecentSteps(fid, INITIAL_STEP_PAGE_SIZE);
 }
 async function fetchRunState(fid: string): Promise<{ running: boolean; status?: string }> {
-  const raw = await apiGet(`/frames/${encodeURIComponent(fid)}/status`);
-  if (!raw || typeof raw !== "object" || Array.isArray(raw) ||
-      typeof (raw as { running?: unknown }).running !== "boolean" ||
-      ("status" in raw && typeof raw.status !== "string")) {
-    throw new ApiError({ error: "Invalid running state", code: "invalid_history_response" }, 200);
+  const res = await v2<PagedList<TurnRow>>(
+    `/v2/sessions/${encodeURIComponent(fid)}/turns?limit=50`,
+  );
+  const items = Array.isArray(res.data?.items) ? res.data.items : null;
+  if (!items) {
+    throw new ApiError(200, "invalid_history_response", "Invalid running state");
   }
-  return raw as { running: boolean; status?: string };
+  const active = items.find((turn) => turn.status === "running" || turn.status === "waiting");
+  const last = items[items.length - 1];
+  return {
+    running: Boolean(active),
+    status: active?.status ?? last?.status ?? "idle",
+  };
 }
 function readError(error: unknown, fallback = "history.networkFailed"): string {
   const status = error instanceof ApiError ? error.status : 0;
@@ -291,7 +227,7 @@ function readError(error: unknown, fallback = "history.networkFailed"): string {
     : error instanceof ApiError ? "history.invalidResponse" : fallback;
   const detail = error instanceof Error && typeof error.message === "string"
     ? error.message.replace(/[\r\n]+/g, " ").slice(0, 180) : "";
-  const id = error instanceof ApiError ? error.requestId.slice(0, 96) : "";
+  const id = error instanceof ApiError && error.code ? error.code.slice(0, 96) : "";
   return [t(key), detail, id ? `[${id}]` : ""].filter(Boolean).join(" ");
 }
 
@@ -669,6 +605,33 @@ async function loadHistory(
     }
   }
   const complete = result.messagesLoaded && result.stepsLoaded && result.runStateLoaded;
+  if (page.status === "fulfilled" && !deferred) {
+    const pageMaxSeq =
+      typeof page.value.max_seq === "number" && Number.isFinite(page.value.max_seq)
+        ? Math.floor(page.value.max_seq)
+        : 0;
+    const msgMaxSeq = page.value.messages.reduce(
+      (max, row) =>
+        typeof row.seq === "number" && Number.isFinite(row.seq) && row.seq > max
+          ? Math.floor(row.seq)
+          : max,
+      0,
+    );
+    const stepMaxSeq =
+      steps.status === "fulfilled"
+        ? steps.value.reduce(
+            (max, row) =>
+              typeof row.seq === "number" && Number.isFinite(row.seq) && row.seq > max
+                ? Math.floor(row.seq)
+                : max,
+            0,
+          )
+        : 0;
+    const highSeq = Math.max(pageMaxSeq, msgMaxSeq, stepMaxSeq);
+    if (highSeq > (_seqSeen.value[fid] || 0)) {
+      _seqSeen.value[fid] = highSeq;
+    }
+  }
   historyLoad.value = { ...result, fid, generation: gen,
     // A deferred read failed nothing; it is waiting, which is "partial".
     status: complete ? "loaded" : deferred || result.messagesLoaded || cached ? "partial" : "error",
@@ -751,7 +714,6 @@ export async function openConversation(
     parallelDirectory?: boolean | "external";
   },
 ): Promise<HistoryLoadResult> {
-  if (_branchConversationTimer.value != null) clearTimeout(_branchConversationTimer.value as ReturnType<typeof setTimeout>);
   const previousFid = currentId.value;
   const switching = previousFid !== fid;
   // What is on screen can belong to another session even when `currentId`
@@ -921,38 +883,19 @@ export async function openConversation(
   const resolvedTitle = row?.name || row?.task_summary || immediateTitle || t("conv.title.default");
   _titleName.value = resolvedTitle;
   setTitle(resolvedTitle);
-  const feedbackRead = apiGet(`/frames/${encodeURIComponent(fid)}/feedback`);
-  feedbackRead.catch(() => {});
-  const result = await recoverConversation(fid, gen, { feedbackRead, rescoping });
+  const result = await recoverConversation(fid, gen, { rescoping });
   if (!current(fid, gen)) return obsolete();
   // Deliberately not awaited: run after initial history lands so HTTP/1.1 slots aren't contended.
-  void refreshComputeStatus(fid);
-  const planRead = apiGet(`/frames/${encodeURIComponent(fid)}/plan`).catch(() => null);
   callLane("loadArtifacts", fid);
   const dockCollapsed = typeof isRightDockCollapsed === "function" && isRightDockCollapsed();
   if (typeof resetDeferredDockLoads === "function") {
     resetDeferredDockLoads(fid, dockCollapsed);
   }
-  if (dockCollapsed) {
-    callLane("loadWorkbenchState", fid, false, ["branches"]);
-  } else {
+  if (!dockCollapsed) {
     callLane("loadExecutionLog", fid);
-    callLane("loadWorkbenchState", fid);
-  }
-  void (async () => {
-    try {
-      await Promise.resolve(callLane("loadAnnotations", fid));
-      if (current(fid, gen)) await Promise.resolve(callLane("reconcileLastAdmission", fid));
-    } catch { /* annotation restoration is optional */ }
-  })();
-  try {
-    const pj = (await planRead) as { plan?: unknown; status?: string } | null;
-    if (!current(fid, gen)) return obsolete();
-    if (pj?.plan && pj.status && pj.status !== "discarded") renderPlanCard(pj.plan, pj.status);
-  } catch {
-    if (!current(fid, gen)) return obsolete();
   }
   if (!current(fid, gen)) return obsolete();
-  try { sub(fid); } catch { /* no socket yet */ }
+  const maxSeq = _seqSeen.value[fid] || 0;
+  try { sub(fid, maxSeq); } catch { /* no socket yet */ }
   return result;
 }

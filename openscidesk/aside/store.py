@@ -7,7 +7,7 @@ import uuid
 from contextlib import closing
 from pathlib import Path
 
-from openai4s.security.permissions import harden_db
+from openscidesk.osd.files import harden_db
 
 
 def _text(value, name, limit, required=False):

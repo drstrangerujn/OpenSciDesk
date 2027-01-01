@@ -6,7 +6,11 @@ import { LANG, onLanguageChange } from "../../i18n/runtime";
 import { onDashPoll } from "../sessions/dashboard";
 import { refreshAttention } from "./api";
 import { readPollFlags, shouldFetchAttention } from "./poll";
-import { attentionCards } from "./state";
+import {
+  approvalActionError,
+  attentionCards,
+  standingGrants,
+} from "./state";
 
 let hostEffectBound = false;
 let booted = false;
@@ -33,7 +37,11 @@ function ensureHost(): HTMLElement | null {
 function syncHostVisibility(): void {
   const host = document.getElementById("dash-attention");
   if (!host) return;
-  host.classList.toggle("hidden", attentionCards.value.length === 0);
+  const empty =
+    attentionCards.value.length === 0 &&
+    standingGrants.value.length === 0 &&
+    !approvalActionError.value;
+  host.classList.toggle("hidden", empty);
 }
 
 function mountStream(): void {

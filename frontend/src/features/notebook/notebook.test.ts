@@ -28,7 +28,6 @@ import { bytes, PREVIEW_READ_MAX_BYTES } from "../artifacts/api";
 import { filesT } from "../artifacts/copy";
 import { resetStoreFields } from "../../stores/signal-field";
 import { running } from "../../stores/stream";
-import { branchState, securityState } from "../../stores/timeline";
 import { activeTab, dock } from "../../stores/ui";
 import { t } from "../../i18n/runtime";
 import { copyFailedText } from "../chrome/clipboard";
@@ -408,28 +407,6 @@ describe("F-14 Notebook", () => {
       expectInvalidated();
     });
 
-    it("stores a kernel_status sandbox scrubbed, keeping the permission state", () => {
-      securityState.value = {
-        sandbox: { state: "old" },
-        permission: { mode: "ask", pending_count: 2, unattended: "deny" },
-      };
-      onEvent({
-        type: "kernel_status",
-        frame_id: "frame-1",
-        status: "restarted",
-        sandbox: { state: "enforced", mode: 7, runtimes: "not-a-list", detail: "x".repeat(900) },
-      });
-      const state = securityState.value as {
-        sandbox: { state: string; mode: string; runtimes: unknown[]; detail: string };
-        permission: { mode: string; pending_count: number };
-      };
-      expect(state.sandbox.state).toBe("enforced");
-      expect(state.sandbox.mode).toBe("7");
-      expect(state.sandbox.runtimes).toEqual([]);
-      expect(state.sandbox.detail.length).toBeLessThanOrEqual(500);
-      expect(state.permission).toEqual({ mode: "ask", pending_count: 2, unattended: "deny" });
-    });
-
     it("does not invalidate kernel_status for another session", () => {
       seedCache();
       onEvent({ type: "kernel_status", frame_id: "other", status: "stopped" });
@@ -472,7 +449,7 @@ describe("F-14 Notebook", () => {
       invalidateKernelCache();
       currentId.value = "frame-b";
       void refreshKernelState();
-      expect(pending.map((p) => p.path)).toEqual(["/frames/frame-a/kernel", "/frames/frame-b/kernel"]);
+      expect(pending.map((p) => p.path)).toEqual(["/v2/sessions/frame-a/runs", "/v2/sessions/frame-b/runs"]);
       pending[1]!.answer({ alive: true, state: "running" });
       pending[0]!.answer({ alive: false, state: "stopped" });
       await settle();
@@ -532,7 +509,7 @@ describe("F-14 Notebook", () => {
       activeTab.value = "notebook";
       syncKernel(true);
       await settle();
-      expect(paths).toEqual(["/frames/frame-1/kernel", "/frames/frame-1/environments"]);
+      expect(paths).toEqual(["/v2/sessions/frame-1/runs", "/osd/compute/local-host"]);
       syncKernel(true);
       await settle();
       expect(paths).toHaveLength(2);
@@ -553,43 +530,43 @@ describe("F-14 Notebook", () => {
       // A double click on Rerun: each POST carried a new execution_id, and
       // the server's FIFO ran code with side effects twice.
       const second = executeNotebookCode("print(1)", "python");
-      expect(posts).toEqual(["/frames/frame-1/kernel/execute"]);
+      expect(posts).toEqual(["/v2/sessions/frame-1/runs"]);
       expect(await second).toBe(false);
       answer({ status: "accepted" });
       expect(await first).toBe(true);
     });
 
-    it("Fork sends one request while one is out, and says when the branch exists", async () => {
-      branchState.value = { capabilities: { fork_from_cell: true } };
+    it("Fork sends one v2 fork request while one is out, and says when the branch exists", async () => {
       const hints: string[] = [];
       vi.stubGlobal("hint", (message: string) => hints.push(message));
       const posts: string[] = [];
-      let answer: (response: Response) => void = () => undefined;
-      vi.stubGlobal("fetch", (url: string) => {
-        posts.push(url);
-        return new Promise<Response>((resolve) => {
+      let answer: (value: Record<string, unknown> | null) => void = () => undefined;
+      setNotebookApi(async (path: string) => {
+        posts.push(path);
+        return new Promise<Record<string, unknown> | null>((resolve) => {
           answer = resolve;
         });
       });
       const cell = { producing_cell_id: "c7", fork_checkpoint_id: "ckpt-0123456789" };
       const first = forkNotebookCell(cell);
       const second = forkNotebookCell(cell);
-      expect(posts).toEqual(["/api/v1/frames/frame-1/branches/fork"]);
+      expect(posts).toEqual(["/v2/sessions/frame-1/fork"]);
       await second;
-      answer(new Response(JSON.stringify({ branch_id: "b2" }), { status: 200 }));
+      answer({ id: "sid-fork" });
       await first;
-      expect(hints).toEqual([t("branch.forked", shortRuntime("ckpt-0123456789"))]);
+      expect(hints).toEqual([t("branch.forked", shortRuntime("c7"))]);
       expect(forkPending.value).toBeNull();
     });
 
     it("Fork shows the server's refusal, not a success", async () => {
-      branchState.value = { capabilities: { fork_from_cell: true } };
       const hints: string[] = [];
       vi.stubGlobal("hint", (message: string) => hints.push(message));
       const sentence = "historical source has no exact cursor checkpoint";
-      vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ error: sentence }), { status: 409 }));
+      setNotebookApi(async () => {
+        throw new Error(sentence);
+      });
       await forkNotebookCell({ producing_cell_id: "c7", fork_checkpoint_id: "ckpt-1" });
-      expect(hints).toEqual([t("branch.actionFailed", sentence)]);
+      expect(hints).toEqual([t("nb.action.failed", sentence)]);
       expect(forkPending.value).toBeNull();
     });
 
@@ -742,7 +719,7 @@ describe("F-14 Notebook", () => {
       const sources = NOTEBOOK_EXPORTS.find((o) => o.suffix === "sources.zip");
       expect(sources).toBeTruthy();
       expect(notebookExportHref("f-exec-root", sources!)).toBe(
-        "/api/v1/frames/f-exec-root/execution-sources/export",
+        "/v2/sessions/f-exec-root/export/bundle",
       );
     });
   });

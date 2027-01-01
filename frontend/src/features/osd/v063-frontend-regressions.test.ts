@@ -2,16 +2,14 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { i18nReady, t } from "../../i18n";
+import { i18nReady } from "../../i18n";
 import { resetStoreFields } from "../../stores/signal-field";
 import { currentId } from "../../stores/session";
 import { PAL, palPick, resetPalette } from "../chrome/palette";
 import { clearToasts } from "../chrome/toast";
-import { api as execApi, setExecutionFetch } from "../execution/api";
 import { notebookFetch, setNotebookApi } from "../notebook/cells";
 import { downloadDiagnosticsBundle } from "../customize/api";
 import { hint } from "../sessions/chrome";
-import { openShareDialog } from "../sessions/share";
 import { installIslands } from "../../islands";
 import { resetViewerSessionUi } from "../../islands/viewer";
 
@@ -33,7 +31,6 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  setExecutionFetch(null);
   setNotebookApi(null);
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -50,74 +47,6 @@ describe("v0.6.3 Branch 6 frontend regressions", () => {
     document.body.appendChild(anchor);
     await sessionOptionsMenu(anchor);
     expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it("Bug #3: share dialog refuses to show Revoked/Updated or close on HTTP 500", async () => {
-    vi.stubGlobal("confirm", () => true);
-    const fetchMock = vi.fn(async (input: unknown, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/share/status")) {
-        return new Response(JSON.stringify({ state: "ready", configured: true }));
-      }
-      if (url.endsWith("/frames/f-1/shares") && (!init?.method || init.method === "GET")) {
-        return new Response(
-          JSON.stringify({
-            shares: [{ status: "ready", url: "https://share.example/s/s1", share_id: "s1" }],
-          }),
-        );
-      }
-      if (init?.method === "DELETE") {
-        return new Response(JSON.stringify({ error: "boom" }), { status: 500 });
-      }
-      return new Response(JSON.stringify({}));
-    });
-    vi.stubGlobal("fetch", fetchMock);
-    await openShareDialog("f-1");
-    const overlay = document.querySelector(".share-overlay");
-    expect(overlay).not.toBeNull();
-    const revokeBtn = [...document.querySelectorAll("button")].find(
-      (b) => b.textContent === t("share.revoke"),
-    );
-    expect(revokeBtn).toBeTruthy();
-    revokeBtn!.click();
-    await vi.waitFor(() => {
-      const toast = document.getElementById("workbench-toast");
-      expect(toast?.textContent).toContain("boom");
-    });
-    expect(document.querySelector(".share-overlay")).not.toBeNull();
-    expect(document.getElementById("workbench-toast")?.textContent).not.toContain(t("share.revoked"));
-  });
-
-  it("Bug #3: share dialog initial load checks HTTP status and createBtn stays open on failure", async () => {
-    const fetchFail = vi.fn(async () => new Response(JSON.stringify({ error: "down" }), { status: 503 }));
-    vi.stubGlobal("fetch", fetchFail);
-    await openShareDialog("f-2");
-    expect(document.querySelector(".share-overlay")).toBeNull();
-    expect(document.getElementById("workbench-toast")?.textContent).toContain("down");
-
-    document.body.innerHTML = "";
-    clearToasts();
-    const fetchCreateFail = vi.fn(async (input: unknown, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/share/status")) {
-        return new Response(JSON.stringify({ state: "ready", configured: true }));
-      }
-      if (url.endsWith("/frames/f-2/shares") && (!init?.method || init.method === "GET")) {
-        return new Response(JSON.stringify({ shares: [] }));
-      }
-      return new Response(JSON.stringify({ error: "cannot create" }), { status: 500 });
-    });
-    vi.stubGlobal("fetch", fetchCreateFail);
-    await openShareDialog("f-2");
-    const createBtn = [...document.querySelectorAll("button")].find(
-      (b) => b.textContent === t("share.create"),
-    );
-    expect(createBtn).toBeTruthy();
-    createBtn!.click();
-    await vi.waitFor(() => {
-      expect(document.getElementById("workbench-toast")?.textContent).toContain("cannot create");
-    });
-    expect(document.querySelector(".share-overlay")).not.toBeNull();
   });
 
   it("Bug #5: palPick closes the palette overlay even when item.run omits closePalette()", () => {
@@ -177,15 +106,7 @@ describe("v0.6.3 Branch 6 frontend regressions", () => {
     expect(annotSrc).toContain("openAnnotDraft(stage, currentArt(), pin.rel_x, pin.rel_y, pin);");
   });
 
-  it("Bug #12: execution/api, notebook/cells, and customize bundle enforce request timeouts", async () => {
-    let seenSignal: AbortSignal | null | undefined;
-    setExecutionFetch(async (_url, init) => {
-      seenSignal = init?.signal;
-      return new Response(JSON.stringify({ ok: true }));
-    });
-    await execApi("/frames/f1");
-    expect(seenSignal).toBeInstanceOf(AbortSignal);
-
+  it("Bug #12: notebook/cells and customize bundle enforce request timeouts", async () => {
     let nbSignal: AbortSignal | null | undefined;
     vi.stubGlobal(
       "fetch",

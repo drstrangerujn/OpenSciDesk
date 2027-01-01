@@ -11,7 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
  */
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const BOOTSTRAP = join(HERE, "../../../openai4s/server/webui/theme-bootstrap.js");
+const BOOTSTRAP = join(HERE, "../../../openscidesk/webui/theme-bootstrap.js");
 
 const original = {
   localStorage: Object.getOwnPropertyDescriptor(globalThis, "localStorage"),

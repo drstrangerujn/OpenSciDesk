@@ -15,6 +15,8 @@ DESKTOP_DIR = ROOT / "scripts" / "desktop"
 from scripts.desktop import verify_bundles as verify  # noqa: E402
 
 V060_MODULES = (
+    "openscidesk/v1_app.py",
+    "openscidesk/cli.py",
     "openscidesk/usage_stats.py",
     "openscidesk/lab_profile.py",
     "openscidesk/env_doctor.py",
@@ -23,8 +25,6 @@ V060_MODULES = (
     "openscidesk/compute/ssh_bootstrap.py",
     "openscidesk/compute/mirror_presets.py",
     "openscidesk/documents/text_match.py",
-    "openai4s/storage/recipe_parts.py",
-    "openai4s/storage/blob_batch.py",
     "openscidesk/research_templates.py",
     "openscidesk/mcp_registry/lab_templates.py",
     "openscidesk/documents/journal_specs.py",
@@ -117,6 +117,8 @@ def test_empty_bundled_skill_rejected(minimal_src: Path, rel: str) -> None:
 
 def test_required_runtime_imports_cover_v060_stdlib_modules() -> None:
     assert verify.OSD_STDLIB_SMOKE_IMPORTS == (
+        "openscidesk.v1_app",
+        "openscidesk.cli",
         "openscidesk.usage_stats",
         "openscidesk.lab_profile",
         "openscidesk.env_doctor",
@@ -177,7 +179,7 @@ def test_slim_desktop_builds_exclude_ketcher_and_full_builds_keep_it() -> None:
     for script in ("build_macos_app.sh", "build_linux_bundle.sh"):
         text = (DESKTOP_DIR / script).read_text(encoding="utf-8")
         assert 'if [ "${BUNDLE_PROFILE:-slim}" != "full" ]; then' in text, script
-        assert "--exclude '/openai4s/server/webui/vendor/ketcher'" in text, script
+        assert "--exclude '/openscidesk/webui/vendor/ketcher'" in text, script
         assert '"${EXTRA_RSYNC_EXCLUDES[@]}"' in text, script
 
 

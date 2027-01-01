@@ -248,7 +248,7 @@ export function openAdmin(): void {
   void loadAdmin();
 }
 
-function probeTeamFiles(): void {
+export function probeTeamFiles(): void {
   fetchWithTimeout(API + "/files")
     .then((r) => (r.ok ? r.json() : null))
     .then((d: { roots?: TeamFilesRoot[] } | null) => {
@@ -503,6 +503,5 @@ export function bootTeam(): void {
   ensureTeamDom();
   bindTeamChrome();
   if (import.meta.env.MODE === "test") return;
-  void probeTeamAuth();
-  probeTeamFiles();
+  // v1.0 is single-user local-only; skip legacy /auth/me and /files probes.
 }

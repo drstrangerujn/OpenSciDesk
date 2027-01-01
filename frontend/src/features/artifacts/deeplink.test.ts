@@ -142,7 +142,7 @@ describe("M-03 default version fetch (no silent latest)", () => {
     for (const versionId of ["v-old", "v-missing", null]) {
       reads.length = 0;
       await resolveArtifactVersion({ artifactId: "art-1", versionId });
-      expect(reads).toEqual(["/api/v1/artifacts/art-1/versions"]);
+      expect(reads).toEqual(["/v2/artifacts/art-1/versions"]);
     }
   });
 

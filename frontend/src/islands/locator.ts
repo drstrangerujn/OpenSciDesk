@@ -2,7 +2,7 @@
  * PDF / HTML locator comments. Port of app.js:10835-10897.
  */
 
-import { currentId } from "../stores/session";
+import { annotations, currentId } from "../stores/session";
 import { api, apiErrorText, previewReadSignal } from "../features/artifacts/api";
 import type { ArtifactLocator, ArtifactRow } from "../features/artifacts/types";
 import { artifactBinding, artifactRendererVersion, artifactTabKey } from "../features/artifacts/cache";
@@ -13,7 +13,7 @@ import { rememberMolView } from "./mol";
 import { hint } from "../features/sessions/chrome";
 import { el } from "./dom";
 import { callWindow, translate } from "./host";
-import { loadAnnotations, verifyAnnotationBinding, type Annotation } from "./annot";
+import { loadAnnotations, type Annotation } from "./annot";
 
 type Reveal = ArtifactLocator & { jump: number; session: string | null };
 let reveal: Reveal | undefined;
@@ -165,20 +165,22 @@ export function renderLocatorComments(
     save.disabled = true;
     try {
       const fid = currentId.value;
-      const result = await api(`/frames/${encodeURIComponent(fid)}/annotations`, {
-        method: "POST",
-        body: JSON.stringify({
-          ...artifactBinding(a),
-          artifact_name: a.filename,
-          kind,
-          body: comment.value,
-          locator:
-            kind === "pdf"
-              ? { page: Math.max(1, currentPage?.() || selectPdfPage(pdfPage && pdfPage.value)), quote: quote.value }
-              : { selector: selector.value, quote: quote.value },
-        }),
-      }) as { annotation?: Annotation };
-      if (result.annotation) await verifyAnnotationBinding(result.annotation, a);
+      const existing = (annotations.value as Annotation[] | null) || [];
+      const nextNumber = existing.reduce((max, item) => Math.max(max, Number(item.number) || 0), 0) + 1;
+      const next: Annotation = {
+        id: `local-${Date.now()}-${nextNumber}`,
+        number: nextNumber,
+        ...artifactBinding(a),
+        artifact_name: a.filename || "",
+        kind,
+        body: comment.value,
+        status: "open",
+        locator:
+          kind === "pdf"
+            ? { page: Math.max(1, currentPage?.() || selectPdfPage(pdfPage && pdfPage.value)), quote: quote.value }
+            : { selector: selector.value, quote: quote.value },
+      };
+      annotations.value = existing.concat([next]);
       comment.value = "";
       hint(translate("wb.locator.saved"));
       if (fid === currentId.value) void loadAnnotations(fid);

@@ -16,7 +16,8 @@ import {
   running,
   turnTicket,
 } from "../../stores/stream";
-import { api } from "../sessions/api";
+import { v2 } from "../../api/v2Client";
+import type { PagedList, TurnRow } from "../../api/v2Types";
 import { callLane } from "./host";
 
 export function openTurnTicket(): number {
@@ -102,8 +103,11 @@ export function resumeWatch(fid: string, gen: number): void {
     if (stale()) return;
     let still = true;
     try {
-      const stt = (await api(`/frames/${fid}/status`)) as { running?: boolean };
-      still = !!(stt && stt.running);
+      const res = await v2<PagedList<TurnRow>>(
+        `/v2/sessions/${encodeURIComponent(fid)}/turns?limit=50`,
+      );
+      const items = Array.isArray(res.data?.items) ? res.data.items : [];
+      still = items.some((turn) => turn.status === "running" || turn.status === "waiting");
     } catch {
       still = true;
     }

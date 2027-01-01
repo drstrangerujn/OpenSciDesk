@@ -1,14 +1,13 @@
 /**
- * Message page helpers. Port of app.js:6926-6961.
+ * Session item/message paging helpers backed by `/v2/sessions/{sid}/items`.
  *
- * F-10's openConversation loop (7166-7181) needs the newest page. F-13
- * (load-earlier / export) should import these rather than re-fetch.
+ * Adapts the v2 `Item` envelope + `ItemPayload` discriminated union into the
+ * `HistoryMessage` and step row shapes consumed by the transcript renderer.
  */
 
-import { fetchWithTimeout } from "../../lib/http";
-import { API } from "../ws/connect";
+import { ApiError, osd, v2 } from "../../api/v2Client";
+import type { Item, PagedList } from "../../api/v2Types";
 import { candidateIdentity } from "./identity";
-import { ApiError } from "../sessions/api";
 
 export const MESSAGE_PAGE_SIZE = 300;
 export const INITIAL_MESSAGE_PAGE_SIZE = 30;
@@ -37,6 +36,7 @@ export type MessagePage = {
   next_before_seq?: unknown;
   has_earlier?: unknown;
   complete?: boolean;
+  max_seq?: number;
   [key: string]: unknown;
 };
 
@@ -48,18 +48,13 @@ function assertApiPath(p: string): void {
 
 export async function apiGet(p: string, timeoutMs?: number): Promise<unknown> {
   assertApiPath(p);
-  const r = await fetchWithTimeout(API + p, {
-    headers: { "content-type": "application/json" },
-  }, timeoutMs);
-  const raw = await r.text();
-  let body: unknown = null;
-  try {
-    body = raw ? JSON.parse(raw) : null;
-  } catch {
-    body = raw;
+  if (p.startsWith("/osd/")) {
+    const res = await osd(p as `/osd/${string}`, { timeoutMs });
+    return res.data;
   }
-  if (!r.ok) throw new ApiError(body, r.status);
-  return body;
+  const path = p.startsWith("/v2/") ? (p as `/v2/${string}`) : (`/v2${p}` as `/v2/${string}`);
+  const res = await v2(path, { timeoutMs });
+  return res.data;
 }
 
 export function messageIdentity(row: Record<string, unknown>): string {
@@ -67,6 +62,7 @@ export function messageIdentity(row: Record<string, unknown>): string {
   return identity.messageId ? `id:${identity.messageId}`
     : typeof row.seq === "number" && Number.isFinite(row.seq) ? `seq:${row.seq}` : "";
 }
+
 export function uniqueMessages(rows: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
   const seen = new Set<string>();
   return rows.filter((row) => {
@@ -83,56 +79,290 @@ export function recordRows(value: unknown, field: string): Array<Record<string, 
     ? value as Record<string, unknown> : null;
   const rows = record?.[field];
   if (!Array.isArray(rows) || rows.some((row) => !row || typeof row !== "object" || Array.isArray(row))) {
-    throw new ApiError({ error: `Invalid ${field} response`, code: "invalid_history_response" }, 200);
+    throw new ApiError(200, "invalid_history_response", `Invalid ${field} response`);
   }
   return rows;
 }
 
-function messagePage(value: unknown): MessagePage {
-  const rows = recordRows(value, "messages");
-  const record = value as Record<string, unknown>;
-  if (rows.some((row) => typeof row.role !== "string" || !row.role ||
-      !(typeof row.content === "string" || Array.isArray(row.content) &&
-        row.content.every((block) => block && typeof block === "object" && !Array.isArray(block))))) {
-    throw new ApiError({ error: "Invalid message record", code: "invalid_history_response" }, 200);
+/** Return the highest `seq` observed across a list of v2 `Item` records. */
+export function maxItemSeq(items: ReadonlyArray<Pick<Item, "seq">>): number {
+  let max = 0;
+  for (const it of items) {
+    if (typeof it?.seq === "number" && Number.isFinite(it.seq) && it.seq > max) {
+      max = it.seq;
+    }
   }
-  if (record.has_earlier != null && typeof record.has_earlier !== "boolean") {
-    throw new ApiError({ error: "Invalid message paging response", code: "invalid_history_response" }, 200);
-  }
-  const messages = ([...rows] as HistoryMessage[]).sort(
-    (a, b) => Number(a.seq || 0) - Number(b.seq || 0),
-  );
-  return { ...(value as MessagePage), messages };
+  return max;
 }
 
-/** Newest page, then sorted back into reading order. app.js:6928-6932. */
+/** Fetch a page of durable v2 `Item` records from `GET /v2/sessions/{sid}/items`. */
+export async function fetchSessionItems(
+  fid: string,
+  opts: { after?: number; limit?: number } = {},
+): Promise<PagedList<Item>> {
+  const params = new URLSearchParams();
+  params.set("after", String(Math.max(0, Math.floor(opts.after ?? 0))));
+  params.set("limit", String(Math.max(1, Math.min(500, Math.floor(opts.limit ?? MESSAGE_PAGE_SIZE)))));
+  const res = await v2<PagedList<Item>>(
+    `/v2/sessions/${encodeURIComponent(fid)}/items?${params.toString()}`,
+  );
+  const data = res.data;
+  if (!data || !Array.isArray(data.items)) {
+    throw new ApiError(200, "invalid_history_response", "Invalid items response");
+  }
+  return data;
+}
+
+function itemTimestampIso(ts: number | undefined): string {
+  if (typeof ts === "number" && Number.isFinite(ts) && ts > 0) {
+    return new Date(ts).toISOString();
+  }
+  return new Date(0).toISOString();
+}
+
+function inferStepKind(toolName: string): string {
+  const low = (toolName || "").toLowerCase();
+  if (low === "run_python" || low === "run_r" || low === "execute_cell" || low === "code") return "code";
+  if (low === "run_bash" || low === "bash" || low === "shell") return "bash";
+  if (low === "read_file" || low === "read") return "read";
+  if (low === "write_file" || low === "write") return "write";
+  if (low === "edit_file" || low === "edit") return "edit";
+  if (low === "list_files" || low === "glob" || low === "grep" || low === "files") return "files";
+  if (low.includes("search")) return "search";
+  if (low.includes("fetch")) return "fetch";
+  if (low.includes("artifact")) return "artifact";
+  if (low === "ask_user") return "ask_user";
+  if (low.includes("delegate") || low.includes("subagent")) return "delegate";
+  if (low.startsWith("mcp")) return "mcp";
+  return toolName || "code";
+}
+
+function mapToolStatus(status: "ok" | "error" | "denied" | "interrupted"): string {
+  if (status === "ok") return "done";
+  if (status === "error") return "error";
+  return "warning";
+}
+
+/** Convert v2 `Item` records into transcript `HistoryMessage` rows. */
+export function itemsToHistoryMessages(items: ReadonlyArray<Item>): HistoryMessage[] {
+  const messages: HistoryMessage[] = [];
+  for (const item of items) {
+    const data = item?.data;
+    if (!data || typeof data !== "object") continue;
+    if (data.kind === "user_msg") {
+      messages.push({
+        role: "user",
+        content: item.text ?? "",
+        seq: item.seq,
+        message_id: String(item.id),
+        created_at: itemTimestampIso(item.ts),
+        artifact_refs: Array.isArray(data.attachments) ? data.attachments : [],
+      });
+    } else if (data.kind === "assistant_msg") {
+      messages.push({
+        role: "assistant",
+        content: item.text ?? "",
+        seq: item.seq,
+        message_id: String(item.id),
+        created_at: itemTimestampIso(item.ts),
+        metadata: {
+          bindings: data.bindings ?? [],
+          partial: Boolean(data.partial),
+          fixes_item: data.fixes_item ?? null,
+        },
+      });
+    } else if (data.kind === "compaction") {
+      messages.push({
+        role: "system",
+        content: item.text ?? "",
+        seq: item.seq,
+        message_id: String(item.id),
+        created_at: itemTimestampIso(item.ts),
+        metadata: { compaction: true, through_seq: data.through_seq },
+      });
+    }
+  }
+  return messages.sort((a, b) => Number(a.seq || 0) - Number(b.seq || 0));
+}
+
+/** Convert v2 `Item` records into step card rows, pairing tool calls with results. */
+export function itemsToStepRows(items: ReadonlyArray<Item>): Array<Record<string, unknown>> {
+  const byCallId = new Map<string, Record<string, unknown>>();
+  const rows: Array<Record<string, unknown>> = [];
+
+  for (const item of items) {
+    const data = item?.data;
+    if (!data || typeof data !== "object") continue;
+    const tsMs = typeof item.ts === "number" && Number.isFinite(item.ts) ? Math.floor(item.ts) : 0;
+
+    if (data.kind === "tool_call") {
+      const row: Record<string, unknown> = {
+        step_id: data.call_id,
+        kind: inferStepKind(data.name),
+        title: data.name,
+        summary: null,
+        status: "running",
+        seq: item.seq,
+        created_at: tsMs,
+        input: data.args ?? {},
+        output: {},
+      };
+      byCallId.set(data.call_id, row);
+      rows.push(row);
+    } else if (data.kind === "tool_result") {
+      const existing = byCallId.get(data.call_id);
+      const output: Record<string, unknown> = {
+        preview: data.preview ?? "",
+        text: item.text ?? data.preview ?? "",
+        sources: data.sources ?? [],
+      };
+      if (data.status === "error") {
+        output.error = data.preview || item.text || "Tool execution failed";
+      }
+      if (existing) {
+        existing.status = mapToolStatus(data.status);
+        existing.summary = data.preview || null;
+        existing.output = output;
+      } else {
+        rows.push({
+          step_id: data.call_id,
+          kind: "code",
+          title: data.call_id,
+          summary: data.preview || null,
+          status: mapToolStatus(data.status),
+          seq: item.seq,
+          created_at: tsMs,
+          input: {},
+          output,
+        });
+      }
+    } else if (data.kind === "code") {
+      const stepId = item.run_id ?? data.call_id ?? `code-${item.seq}`;
+      const row: Record<string, unknown> = {
+        step_id: stepId,
+        kind: "code",
+        title: data.lang,
+        summary: null,
+        status: "running",
+        seq: item.seq,
+        created_at: tsMs,
+        input: { lang: data.lang, code: item.text ?? "", target: data.target ?? "local" },
+        output: {},
+      };
+      byCallId.set(stepId, row);
+      rows.push(row);
+    } else if (data.kind === "code_result") {
+      const stepId = item.run_id ?? data.call_id ?? `code-${item.seq}`;
+      const existing = byCallId.get(stepId);
+      const status =
+        data.status === "ok" ? "done" : data.status === "error" ? "error" : "warning";
+      const output: Record<string, unknown> = {
+        stdout: item.text ?? "",
+        error: data.error ?? "",
+        ms: data.ms,
+        outputs: data.outputs ?? [],
+        reported: data.reported ?? [],
+      };
+      if (existing) {
+        existing.status = status;
+        existing.output = output;
+      } else {
+        rows.push({
+          step_id: stepId,
+          kind: "code",
+          title: "code",
+          summary: null,
+          status,
+          seq: item.seq,
+          created_at: tsMs,
+          input: {},
+          output,
+        });
+      }
+    }
+  }
+
+  return rows.sort((a, b) => Number(a.seq || 0) - Number(b.seq || 0));
+}
+
+async function fetchAllRawItems(fid: string, maxPages = MESSAGE_WALK_MAX_PAGES): Promise<{ items: Item[]; complete: boolean }> {
+  let all: Item[] = [];
+  let after = 0;
+  let pages = 0;
+  let complete = true;
+  while (pages < maxPages) {
+    const page = await fetchSessionItems(fid, { after, limit: MESSAGE_PAGE_SIZE });
+    pages += 1;
+    if (!page.items.length) break;
+    all = all.concat(page.items);
+    if (page.next == null) break;
+    const nextAfter = Number(page.next);
+    if (!Number.isFinite(nextAfter) || nextAfter <= after) break;
+    after = nextAfter;
+    if (pages >= maxPages) {
+      complete = false;
+      break;
+    }
+  }
+  return { items: all, complete };
+}
+
+/** Newest page in reading order (seq ascending), backed by `/v2/sessions/{sid}/items`. */
 export async function fetchRecentMessages(
   fid: string,
   limit: number = MESSAGE_PAGE_SIZE,
 ): Promise<MessagePage> {
-  const data = (await apiGet(
-    `/frames/${encodeURIComponent(fid)}/messages?newest_first=1&limit=${limit}`,
-  )) as MessagePage | null;
-  return messagePage(data);
+  const { items } = await fetchAllRawItems(fid);
+  const allMessages = itemsToHistoryMessages(items);
+  const maxSeq = maxItemSeq(items);
+  if (allMessages.length <= limit) {
+    return {
+      messages: allMessages,
+      has_earlier: false,
+      next_before_seq: null,
+      max_seq: maxSeq,
+    };
+  }
+  const slice = allMessages.slice(allMessages.length - limit);
+  const earliest = slice[0]?.seq ?? null;
+  return {
+    messages: slice,
+    has_earlier: true,
+    next_before_seq: earliest,
+    max_seq: maxSeq,
+  };
 }
 
-/** One page older than `beforeSeq`. app.js:6939-6943. */
+/** One page older than `beforeSeq`. */
 export async function fetchOlderMessages(
   fid: string,
   beforeSeq: unknown,
   limit: number = MESSAGE_PAGE_SIZE,
 ): Promise<MessagePage> {
-  const data = (await apiGet(
-    `/frames/${encodeURIComponent(fid)}/messages?limit=${limit}&before_seq=${encodeURIComponent(String(beforeSeq))}`,
-  )) as MessagePage | null;
-  return messagePage(data);
+  const cutoff = Number(beforeSeq);
+  const { items } = await fetchAllRawItems(fid);
+  const older = itemsToHistoryMessages(items).filter(
+    (m) => !Number.isFinite(cutoff) || Number(m.seq || 0) < cutoff,
+  );
+  if (older.length <= limit) {
+    return {
+      messages: older,
+      has_earlier: false,
+      next_before_seq: null,
+      max_seq: maxItemSeq(items),
+    };
+  }
+  const slice = older.slice(older.length - limit);
+  return {
+    messages: slice,
+    has_earlier: true,
+    next_before_seq: slice[0]?.seq ?? null,
+    max_seq: maxItemSeq(items),
+  };
 }
 
 export function validateStepRows(raw: unknown): Array<Record<string, unknown>> {
   const rows = recordRows(raw, "steps");
-  // list_steps projects these identity/order fields from every stored row.
-  // Nullable descriptive fields and unknown kind/status values remain valid
-  // for old records and extensions; input/output keep their existing payloads.
   if (
     rows.some(
       (row) =>
@@ -143,7 +373,7 @@ export function validateStepRows(raw: unknown): Array<Record<string, unknown>> {
         ["title", "summary", "status"].some((key) => row[key] != null && typeof row[key] !== "string"),
     )
   ) {
-    throw new ApiError({ error: "Invalid step record", code: "invalid_history_response" }, 200);
+    throw new ApiError(200, "invalid_history_response", "Invalid step record");
   }
   return rows;
 }
@@ -153,9 +383,9 @@ export async function fetchRecentSteps(
   fid: string,
   limit: number = INITIAL_STEP_PAGE_SIZE,
 ): Promise<Array<Record<string, unknown>>> {
-  return validateStepRows(
-    await apiGet(`/frames/${encodeURIComponent(fid)}/steps?newest_first=1&limit=${limit}`),
-  );
+  const { items } = await fetchAllRawItems(fid);
+  const steps = itemsToStepRows(items);
+  return steps.length <= limit ? steps : steps.slice(steps.length - limit);
 }
 
 /** Windowed activity steps aligned with an older transcript page. */
@@ -163,35 +393,24 @@ export async function fetchStepsWindow(
   fid: string,
   opts: { sinceTs?: number | null; beforeTs?: number | null; limit?: number } = {},
 ): Promise<Array<Record<string, unknown>>> {
-  const params = new URLSearchParams();
-  params.set("newest_first", "1");
-  params.set("limit", String(opts.limit ?? OLDER_STEP_PAGE_SIZE));
+  const { items } = await fetchAllRawItems(fid);
+  let steps = itemsToStepRows(items);
   if (opts.sinceTs != null && Number.isFinite(opts.sinceTs)) {
-    params.set("since_ts", String(Math.floor(opts.sinceTs)));
+    const floor = Math.floor(opts.sinceTs);
+    steps = steps.filter((s) => Number(s.created_at || 0) >= floor);
   }
   if (opts.beforeTs != null && Number.isFinite(opts.beforeTs)) {
-    params.set("before_ts", String(Math.floor(opts.beforeTs)));
+    const ceil = Math.floor(opts.beforeTs);
+    steps = steps.filter((s) => Number(s.created_at || 0) <= ceil);
   }
-  return validateStepRows(
-    await apiGet(`/frames/${encodeURIComponent(fid)}/steps?${params.toString()}`),
-  );
+  const lim = opts.limit ?? OLDER_STEP_PAGE_SIZE;
+  return steps.length <= lim ? steps : steps.slice(steps.length - lim);
 }
 
-/** Whole conversation, newest-page-first walk, oldest-first result. app.js:6952-6961. */
+/** Whole conversation, oldest-first result. */
 export async function fetchAllMessages(
   fid: string,
 ): Promise<{ messages: Array<Record<string, unknown>>; complete: boolean }> {
-  const first = await fetchRecentMessages(fid, MESSAGE_PAGE_SIZE);
-  let rows = first.messages || [];
-  let cursor = first.next_before_seq;
-  let earlier = !!first.has_earlier;
-  let pages = 1;
-  while (earlier && cursor != null && pages < MESSAGE_WALK_MAX_PAGES) {
-    const older = await fetchOlderMessages(fid, cursor, MESSAGE_PAGE_SIZE);
-    rows = (older.messages || []).concat(rows);
-    cursor = older.next_before_seq;
-    earlier = !!older.has_earlier;
-    pages += 1;
-  }
-  return { messages: rows, complete: !earlier };
+  const { items, complete } = await fetchAllRawItems(fid);
+  return { messages: itemsToHistoryMessages(items), complete };
 }

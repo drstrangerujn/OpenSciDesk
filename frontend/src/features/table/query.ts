@@ -1,4 +1,3 @@
-import { API } from "../artifacts/api";
 import type { ArtifactRow, TableWorkbenchState } from "./types";
 
 export const PROFILE_FORBIDDEN = ["sort", "dir", "offset", "limit"] as const;
@@ -70,13 +69,17 @@ export function tableExportSearch(input: ExportQueryInput): URLSearchParams | nu
 export function tableProfilePath(artifactId: string, search: URLSearchParams): string {
   if (!search.get("version_id")) throw new Error("version_id is required");
   assertForbidden(search, PROFILE_FORBIDDEN, "profile");
-  return `/artifacts/${encodeURIComponent(artifactId)}/table/profile?${search}`;
+  const next = new URLSearchParams(search);
+  next.set("artifact_id", artifactId);
+  return `/osd/preview/table-profile?${next}`;
 }
 
 export function tableExportPath(artifactId: string, search: URLSearchParams): string {
   if (!search.get("version_id")) throw new Error("version_id is required");
   assertForbidden(search, EXPORT_FORBIDDEN, "export");
-  return `/artifacts/${encodeURIComponent(artifactId)}/table/export.csv?${search}`;
+  const next = new URLSearchParams(search);
+  next.set("artifact_id", artifactId);
+  return `/osd/preview/table-export.csv?${next}`;
 }
 
 /**
@@ -84,7 +87,7 @@ export function tableExportPath(artifactId: string, search: URLSearchParams): st
  * `fetch().text()` / `blob()` the body (that would materialize the file).
  */
 export function tableExportHref(artifactId: string, search: URLSearchParams): string {
-  return `${API}${tableExportPath(artifactId, search)}`;
+  return tableExportPath(artifactId, search);
 }
 
 export function exportHrefFromState(

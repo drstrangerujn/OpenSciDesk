@@ -7,10 +7,62 @@ import { showToast } from "../chrome/toast";
 import { asyncReviewEnabled } from "../../stores/capabilities";
 import { currentId } from "../../stores/session";
 import { running } from "../../stores/stream";
-import { osd, type ModelProfile, type ModelSlots, type ReviewMode, type SessionSpecialistPayload, type SlotResponse } from "./api";
+import {
+  osd,
+  type EffortLevel,
+  type ModelProfile,
+  type ModelSlots,
+  type ReviewMode,
+  type SessionSpecialistPayload,
+  type SlotResponse,
+  type SpeedTier,
+} from "./api";
 import { plainCopy } from "./plain-copy";
 import { useRead } from "./ui";
 import { UsagePill, type SessionUsagePayload } from "./UsagePanel";
+
+export const EFFORT_LEVEL_OPTIONS: readonly EffortLevel[] = [
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
+export const SPEED_TIER_OPTIONS: readonly SpeedTier[] = [
+  "standard",
+  "fast",
+  "priority",
+  "flex",
+];
+
+/** Reactive turn execution preferences synced with `PATCH /v2/settings`. */
+export const llmEffort = signal<EffortLevel | null>(null);
+export const llmThinking = signal<boolean | null>(null);
+export const llmSpeed = signal<SpeedTier | null>(null);
+
+/** Cleanly expose current effort/thinking/speed preferences for outgoing `/v2/sessions/{sid}/turns`. */
+export function getOutgoingTurnOptions(): {
+  effort?: EffortLevel;
+  thinking?: boolean;
+  speed?: SpeedTier;
+} {
+  const out: { effort?: EffortLevel; thinking?: boolean; speed?: SpeedTier } = {};
+  if (llmEffort.value) out.effort = llmEffort.value;
+  if (typeof llmThinking.value === "boolean") out.thinking = llmThinking.value;
+  if (llmSpeed.value) out.speed = llmSpeed.value;
+  return out;
+}
+
+function syncLlmOptionSignals(resp?: SlotResponse | null): void {
+  const slots = resp?.slots;
+  if (!slots) return;
+  if (slots.effort !== undefined) llmEffort.value = slots.effort ?? null;
+  if (slots.thinking !== undefined) llmThinking.value = slots.thinking ?? null;
+  if (slots.speed !== undefined) llmSpeed.value = slots.speed ?? null;
+}
 
 /** Labels resolve through plainCopy at call time, so a language switch repaints them. */
 export function reviewModeLabels(): Record<ReviewMode, string> {
@@ -31,7 +83,11 @@ export function reviewerSelectionLabel(selection?: string): string {
 
 export function useSlots() {
   const read = useRead(osd.models.slots, revision.value);
-  return { ...read, data: read.data?.slots ? read.data : saved.value ?? undefined };
+  const resolved = read.data?.slots ? read.data : saved.value ?? undefined;
+  useEffect(() => {
+    if (read.data?.slots) syncLlmOptionSignals(read.data);
+  }, [read.data]);
+  return { ...read, data: resolved };
 }
 
 type SlotsRead = ReturnType<typeof useSlots>;
@@ -39,6 +95,7 @@ type SlotsRead = ReturnType<typeof useSlots>;
 export async function saveSlots(patch: Partial<ModelSlots>) {
   const result = await osd.models.setSlots(patch);
   saved.value = result;
+  syncLlmOptionSignals(result);
   revision.value += 1;
   return result;
 }
@@ -81,6 +138,126 @@ export function ProfileOptions({ profiles, reviewer = false }: { profiles: Model
   );
 }
 
+function effortLabel(level: string): string {
+  switch (level) {
+    case "none": return "None";
+    case "minimal": return "Minimal";
+    case "low": return "Low";
+    case "medium": return "Medium";
+    case "high": return "High";
+    case "xhigh": return "XHigh";
+    case "max": return "Max";
+    default: return level;
+  }
+}
+
+function speedLabel(tier: string): string {
+  switch (tier) {
+    case "standard": return LANG === "en" ? "Standard" : "标准";
+    case "fast": return "Fast";
+    case "priority": return "Priority";
+    case "flex": return "Flex";
+    default: return tier;
+  }
+}
+
+/** Effort + Thinking + Speed bar pills synced to `PATCH /v2/settings` (`llm.*`). */
+export function LlmOptionsControls({ slots }: { slots: SlotsRead }) {
+  const [busy, setBusy] = useState(false);
+  const effortLevels = slots.data?.effort_levels?.length
+    ? slots.data.effort_levels
+    : EFFORT_LEVEL_OPTIONS;
+  const speedTiers = slots.data?.speed_tiers?.length
+    ? slots.data.speed_tiers
+    : SPEED_TIER_OPTIONS;
+  const currentEffort = llmEffort.value ?? slots.data?.slots.effort ?? "";
+  const currentThinking = llmThinking.value ?? slots.data?.slots.thinking ?? false;
+  const currentSpeed = llmSpeed.value ?? slots.data?.slots.speed ?? "standard";
+
+  async function updatePatch(patch: Partial<ModelSlots>) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await saveSlots(patch);
+    } catch (error) {
+      showToast(String((error as Error)?.message ?? error), true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <label
+        class="osd-pill osd-effort-pill"
+        title={LANG === "en" ? "Reasoning effort" : "推理强度"}
+      >
+        <span class="osd-pill-label">{LANG === "en" ? "Effort" : "推理"}</span>
+        <select
+          class="osd-effort-select"
+          aria-label={LANG === "en" ? "Reasoning effort" : "推理强度"}
+          value={currentEffort}
+          disabled={busy}
+          onClick={(e) => e.stopPropagation()}
+          onChange={(e) => {
+            const val = (e.currentTarget as HTMLSelectElement).value;
+            const next = (val || null) as EffortLevel | null;
+            llmEffort.value = next;
+            void updatePatch({ effort: next });
+          }}
+        >
+          <option value="">{LANG === "en" ? "Auto" : "默认"}</option>
+          {effortLevels.map((level) => (
+            <option key={level} value={level}>
+              {effortLabel(level)}
+            </option>
+          ))}
+        </select>
+      </label>
+      <button
+        type="button"
+        class="osd-pill osd-thinking-pill"
+        aria-pressed={Boolean(currentThinking)}
+        disabled={busy}
+        title={LANG === "en" ? "Toggle extended thinking" : "切换深度思考"}
+        onClick={(e) => {
+          e.stopPropagation();
+          const next = !currentThinking;
+          llmThinking.value = next;
+          void updatePatch({ thinking: next });
+        }}
+      >
+        <span class="osd-pill-dot" data-state={currentThinking ? "active" : "off"} aria-hidden="true" />
+        {LANG === "en" ? "Thinking" : "思考"}
+      </button>
+      <label
+        class="osd-pill osd-speed-pill"
+        title={LANG === "en" ? "Speed tier" : "响应速度档位"}
+      >
+        <span class="osd-pill-label">{LANG === "en" ? "Speed" : "速度"}</span>
+        <select
+          class="osd-speed-select"
+          aria-label={LANG === "en" ? "Speed tier" : "响应速度"}
+          value={currentSpeed}
+          disabled={busy}
+          onClick={(e) => e.stopPropagation()}
+          onChange={(e) => {
+            const next = (e.currentTarget as HTMLSelectElement).value as SpeedTier;
+            llmSpeed.value = next;
+            void updatePatch({ speed: next });
+          }}
+        >
+          {speedTiers.map((tier) => (
+            <option key={tier} value={tier}>
+              {speedLabel(tier)}
+            </option>
+          ))}
+        </select>
+      </label>
+    </>
+  );
+}
+
 /** Whether the review summary card is currently shown (native popover or fallback). */
 const reviewPopoverOpen = signal(false);
 const REVIEW_POPOVER_ID = "osd-review-popover";
@@ -96,12 +273,6 @@ function reviewPopoverNode(): PopoverElement | null {
   return document.getElementById(REVIEW_POPOVER_ID) as PopoverElement | null;
 }
 
-/**
- * Toggle the review summary card. The button carries `popovertarget`, and its
- * click handler calls `togglePopover()` on the card (real browsers) with a
- * manual state flip as the fallback for engines without the Popover API
- * (jsdom, older browsers) where the card degrades to a plain positioned box.
- */
 export function toggleReviewPopover(): void {
   const node = reviewPopoverNode();
   if (node && typeof node.togglePopover === "function") {
@@ -130,8 +301,6 @@ export function closeReviewPopover(): void {
 function FastReviewPillContent({ slots }: { slots: SlotsRead }) {
   const payload = slots.data;
   const mode = payload?.slots.review_mode;
-  // A reviewer the backend actually resolves: the informative effective ID when
-  // present, otherwise the explicit binding (older payloads).
   const effective = payload && "effective_reviewer_profile_id" in payload
     ? payload.effective_reviewer_profile_id
     : payload?.reviewer?.id || payload?.slots.reviewer_profile_id;
@@ -165,8 +334,6 @@ function FastReviewPillContent({ slots }: { slots: SlotsRead }) {
         aria-haspopup="dialog"
         onClick={(event) => {
           event.stopPropagation();
-          // Native popovertarget toggles automatically when supported; run
-          // fallback toggle only when Popover API is unavailable (e.g. jsdom).
           if (typeof reviewPopoverNode()?.togglePopover !== "function") {
             reviewPopoverOpen.value = !reviewPopoverOpen.value;
           }
@@ -231,19 +398,11 @@ const specialistRevision = signal(0);
 const savedSpecialist = signal<SessionSpecialistPayload | null>(null);
 
 const asyncConfigRevision = signal(0);
-/** In-flight click state; null once the server answer settles it. */
 const asyncOptimistic = signal<boolean | null>(null);
 
-/**
- * The one-click background-review toggle. Server config wins once its read
- * lands; until then the state is the capability seed (default ON), so a
- * delivery-first daemon never shows a stale OFF.
- */
 export function AsyncReviewPill() {
   const read = useRead((sig) => osd.review.getAsyncConfig(sig), asyncConfigRevision.value);
   const server = read.data;
-  // A config body without a real boolean (older daemon, empty mock) keeps the
-  // capability seed rather than reading as off.
   const enabled =
     asyncOptimistic.value ??
     (typeof server?.enabled === "boolean" ? server.enabled : asyncReviewEnabled.value);
@@ -355,7 +514,6 @@ async function loadSessionUsage(sessionId: string): Promise<SessionUsagePayload>
   };
 }
 
-/** Goes up when a turn ends and when a background review of `sessionId` reports. */
 function useUsageRevision(sessionId: string | null | undefined): number {
   const [revision, setRevision] = useState(0);
   const busy = running.value;
@@ -388,6 +546,7 @@ export function DualSlotBar() {
   if (!showReviewControls && !sessionId) return null;
   return (
     <div class="osd osd-dual-slot" onClick={(event) => event.stopPropagation()}>
+      <LlmOptionsControls slots={slots} />
       {showReviewControls ? (
         <>
           <SpecialistPill />

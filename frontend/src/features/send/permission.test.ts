@@ -130,38 +130,34 @@ function card(): { card: El; allow: El; deny: El } {
 }
 
 async function settle(): Promise<void> {
-  for (let i = 0; i < 10; i++) await Promise.resolve();
+  for (let i = 0; i < 40; i++) await Promise.resolve();
 }
 
 describe("permission card decisions", () => {
   it("a 202 decision_resolving keeps the decision down until permission_resolved settles it", async () => {
     vi.stubGlobal("fetch", () =>
-      Promise.resolve({
-        ok: true,
-        status: 202,
-        text: () =>
-          Promise.resolve(
-            JSON.stringify({
-              ok: false,
-              decision_id: "d-1",
-              error: "the decision was accepted and is still being committed; re-read the request to see its final state",
-              code: "decision_resolving",
-            }),
-          ),
-      }),
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            ok: false,
+            decision_id: "d-1",
+            error: "the decision was accepted and is still being committed; re-read the request to see its final state",
+            code: "decision_resolving",
+          }),
+          { status: 202, headers: { "content-type": "application/json" } },
+        ),
+      ),
     );
-    renderPermissionCard({ decision_id: "d-1", frame_id: "f-1", tool: "bash", input: { command: "ls" } });
+    renderPermissionCard({ decision_id: "d-1", frame_id: "f-1", tool: "bash", action_sha256: "sha1", input: { command: "ls" } });
     const { card: node, allow, deny } = card();
     allow.onclick!();
     await settle();
-    // Not offered again: a second submit would be refused as in flight.
     expect(allow.disabled).toBe(true);
     expect(deny.disabled).toBe(true);
     expect(hintBox.textContent).not.toContain(t("toast.submitFailed", ""));
     expect(node.querySelector(".perm-status")!.textContent).not.toBe("");
     expect(node.classes.has("resolved")).toBe(false);
 
-    // The tool thread commits and says so.
     resolvePermissionCard({ decision_id: "d-1", allow: true, scope: "once" });
     expect(node.classes.has("resolved")).toBe(true);
     expect(node.classes.has("allowed")).toBe(true);
@@ -170,13 +166,14 @@ describe("permission card decisions", () => {
 
   it("a real refusal still offers the buttons again", async () => {
     vi.stubGlobal("fetch", () =>
-      Promise.resolve({
-        ok: false,
-        status: 410,
-        text: () => Promise.resolve(JSON.stringify({ ok: false, error: "approval request expired", code: "decision_expired" })),
-      }),
+      Promise.resolve(
+        new Response(
+          JSON.stringify({ error: { code: "decision_expired", message: "approval request expired" } }),
+          { status: 410, headers: { "content-type": "application/json" } },
+        ),
+      ),
     );
-    renderPermissionCard({ decision_id: "d-2", frame_id: "f-1", tool: "bash", input: { command: "ls" } });
+    renderPermissionCard({ decision_id: "d-2", frame_id: "f-1", tool: "bash", action_sha256: "sha2", input: { command: "ls" } });
     const { allow, deny } = card();
     allow.onclick!();
     await settle();
@@ -184,18 +181,66 @@ describe("permission card decisions", () => {
     expect(deny.disabled).toBe(false);
     expect(hintBox.textContent).toContain("approval request expired");
   });
+
+  it("refetches approval on 409 action_changed and re-renders with updated sha256", async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith("/decide")) {
+        return new Response(
+          JSON.stringify({ error: { code: "action_changed", message: "action changed" } }),
+          { status: 409, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          items: [
+            {
+              id: "d-chg",
+              project_id: "p1",
+              session_id: "f-1",
+              turn_id: "t1",
+              trigger: "file_delete",
+              rule: "del",
+              summary: "Delete updated.txt",
+              action: "updated.txt",
+              action_sha256: "sha-new",
+              status: "pending",
+              scope: "once",
+            },
+          ],
+          next: null,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderPermissionCard({
+      decision_id: "d-chg",
+      frame_id: "f-1",
+      tool: "bash",
+      action_sha256: "sha-old",
+      input: { command: "rm old.txt" },
+    });
+    card().allow.onclick!();
+    await settle();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0]![0]).toBe("/v2/approvals/d-chg/decide");
+    expect(fetchMock.mock.calls[1]![0]).toBe("/v2/approvals?sid=f-1");
+    expect(card().card.textContent).toContain("Delete updated.txt");
+  });
 });
 
 describe("pick-one permission cards", () => {
-  function captureDecision(): { bodies: Record<string, unknown>[] } {
-    const seen = { bodies: [] as Record<string, unknown>[] };
-    vi.stubGlobal("fetch", (_url: string, init: { body?: string }) => {
+  function captureDecision(): { urls: string[]; bodies: Record<string, unknown>[] } {
+    const seen = { urls: [] as string[], bodies: [] as Record<string, unknown>[] };
+    vi.stubGlobal("fetch", (url: string, init: { body?: string }) => {
+      seen.urls.push(String(url));
       seen.bodies.push(JSON.parse(String(init.body || "{}")));
-      return Promise.resolve({
-        ok: true,
-        status: 200,
-        text: () => Promise.resolve(JSON.stringify({ ok: true, allow: true })),
-      });
+      return Promise.resolve(
+        new Response(JSON.stringify({ id: "d", status: "approved" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
     });
     return seen;
   }
@@ -204,6 +249,7 @@ describe("pick-one permission cards", () => {
     decision_id: "d-3",
     frame_id: "f-1",
     tool: "web_search_fallback",
+    action_sha256: "sha-choice",
     input: { query: "crispr" },
     choices: [
       { id: "you", label: "You.com" },
@@ -211,7 +257,7 @@ describe("pick-one permission cards", () => {
     ],
   };
 
-  it("sends the chosen engine as the decision pattern", async () => {
+  it("sends the chosen engine as answer with action_sha256 and session scope", async () => {
     const seen = captureDecision();
     renderPermissionCard(fallbackEvent);
     const { card: node, allow } = card();
@@ -220,7 +266,13 @@ describe("pick-one permission cards", () => {
     choices[1]!.onclick!();
     allow.onclick!();
     await settle();
-    expect(seen.bodies[0]).toMatchObject({ decision_id: "d-3", allow: true, pattern: "builtin" });
+    expect(seen.urls[0]).toBe("/v2/approvals/d-3/decide");
+    expect(seen.bodies[0]).toMatchObject({
+      decision: "approved",
+      action_sha256: "sha-choice",
+      scope: "session",
+      answer: "builtin",
+    });
   });
 
   it("carries the choice even when nothing is remembered", async () => {
@@ -235,6 +287,11 @@ describe("pick-one permission cards", () => {
     once.onclick!();
     allow.onclick!();
     await settle();
-    expect(seen.bodies[0]).toMatchObject({ scope: "once", pattern: "you" });
+    expect(seen.bodies[0]).toMatchObject({
+      decision: "approved",
+      action_sha256: "sha-choice",
+      scope: "once",
+      answer: "you",
+    });
   });
 });

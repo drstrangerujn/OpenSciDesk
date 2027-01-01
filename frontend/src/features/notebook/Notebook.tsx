@@ -19,7 +19,6 @@ import {
 } from "../../stores/notebook";
 import { currentId } from "../../stores/session";
 import { running } from "../../stores/stream";
-import { executionQueue } from "../../stores/timeline";
 import { activeTab, dock } from "../../stores/ui";
 import { openAside } from "../aside/state";
 import { insertContextReference } from "../send/composer-context";
@@ -594,7 +593,7 @@ function OwnerChips() {
   return (
     <div class="nb-owners">
       {kinds.map((kind) => {
-        const active = identityForOwner(executionQueue.value, kind);
+        const active = kind === "agent" && running.value ? { execution_id: currentId.value || "agent" } : identityForOwner(null, kind);
         return (
           <span
             key={kind}

@@ -203,7 +203,7 @@ export function resetDeferredDockLoads(frameId: string | null, deferred = true):
   deferredWorkbenchFor = deferred && frameId ? frameId : null;
 }
 
-export function hydrateDockForTab(tab: string, fromSetActiveTab = false): void {
+export function hydrateDockForTab(tab: string, _fromSetActiveTab = false): void {
   const fid = currentId.value;
   if (!fid) return;
   if (deferredExecutionLogFor === fid && tab === "notebook") {
@@ -218,9 +218,6 @@ export function hydrateDockForTab(tab: string, fromSetActiveTab = false): void {
     tab === "osd-lineage";
   if (deferredWorkbenchFor === fid && needsWorkbench) {
     deferredWorkbenchFor = null;
-    if (!(fromSetActiveTab && tab === "timeline")) {
-      callWindow("loadWorkbenchState", fid);
-    }
   }
 }
 
@@ -266,10 +263,7 @@ export function setActiveTab(tab: string, selectArtifact = true): void {
   showDockPane(pane);
   hydrateDockForTab(tab, true);
   if (tab === "notebook") callWindow("renderNotebook");
-  else if (tab === "timeline") {
-    callWindow("loadWorkbenchState", currentId.value);
-    callWindow("renderActionTimeline");
-  } else if (tab === "files") {
+  else if (tab === "files") {
     void (async () => {
       if (filesScope.value === "project") await loadProjectArtifacts();
       else if (currentId.value) await loadArtifacts(currentId.value);

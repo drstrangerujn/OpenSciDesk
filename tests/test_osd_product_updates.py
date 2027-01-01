@@ -1,7 +1,6 @@
 """Local product release selection and update admission."""
 import json
 import subprocess
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -114,16 +113,17 @@ def test_unconfigured_install_does_not_contact_any_source(tmp_path, monkeypatch)
     assert updates.status(SimpleNamespace(data_dir=tmp_path), refresh=True)['status'] == 'unconfigured'
 
 
-def test_member_can_read_status_and_cannot_apply(release, monkeypatch):
+def test_route_reads_status_and_rejects_nonempty_apply_body(release):
     cfg, _, _, _ = release
     response = []
-    handler = SimpleNamespace(_team_identity=SimpleNamespace(is_admin=False),
-                              _body=lambda: {}, _json=lambda data, code: response.append((data, code)))
-    monkeypatch.setattr(updates.team_policy, 'may_change_instance_config', lambda h: False)
+    handler = SimpleNamespace(
+        _body=lambda: {"unexpected": True},
+        _json=lambda data, code: response.append((data, code)),
+    )
     assert updates.handle(handler, 'GET', '/status', {}, cfg, None, None)
     assert response[-1][1] == 200
     assert updates.handle(handler, 'POST', '/apply', {}, cfg, None, None)
-    assert response[-1][1] == 403
+    assert response[-1][1] == 400
 
 
 @pytest.mark.parametrize('old_status', ['updated', 'failed'])
@@ -153,9 +153,9 @@ def test_same_version_different_commit_is_development_checkout(release):
 def test_active_work_refuses_update_before_request(release):
     import sqlite3
     cfg, _, _, _ = release
-    with sqlite3.connect(cfg.data_dir / 'openai4s.db') as conn:
-        conn.execute('CREATE TABLE frames(status TEXT)')
-        conn.execute("INSERT INTO frames VALUES ('running')")
+    with sqlite3.connect(cfg.data_dir / 'openscidesk.db') as conn:
+        conn.execute('CREATE TABLE turn(status TEXT)')
+        conn.execute("INSERT INTO turn VALUES ('running')")
     with pytest.raises(updates.UpdateError, match='work_in_progress'):
         updates.apply(cfg)
     assert not (cfg.data_dir / 'updates/product-request.json').exists()

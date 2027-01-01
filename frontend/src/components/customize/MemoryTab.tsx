@@ -1,5 +1,4 @@
 import { EvidenceMemoryManager } from "../../features/osd/EvidenceMemory";
-import { OperonImporter } from "../../features/osd/OperonImport";
 import { useState } from "preact/hooks";
 import { t } from "../../i18n";
 import { api, apiErrorText } from "../../features/customize/api";
@@ -77,7 +76,6 @@ export function MemoryTab() {
     <div>
       <Hdr title={t("cust.memory.title")} sub={t("cust.memory.desc")} />
       <EvidenceMemoryManager />
-      <OperonImporter />
       <div class="cust-row">
         <div class="info">
           <div class="nm">{t("cust.memory.enableName")}</div>

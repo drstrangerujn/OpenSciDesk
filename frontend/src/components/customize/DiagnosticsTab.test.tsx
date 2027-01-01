@@ -153,7 +153,7 @@ describe("DiagnosticsTab", () => {
     await vi.waitFor(() => expect(mocks.passive).toHaveBeenCalledTimes(1));
     render(); flushEffects();
     expect(mocks.fetch.mock.calls.map(([url, init]) => [url, init.method || "GET"]))
-      .toEqual([["/api/v1/diagnostics/status", "GET"]]);
+      .toEqual([["/osd/diagnostics/status", "GET"]]);
   });
 
   it("renders each status, detail and remedy with the verified per-check setting", async () => {
@@ -278,7 +278,7 @@ describe("DiagnosticsTab", () => {
     vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:diagnostics");
     const tree = render(); expect(mocks.fetch).not.toHaveBeenCalled();
     click(tree, "data-diagnostics-bundle"); await settled();
-    expect(mocks.fetch.mock.calls.map(([url]) => url)).toEqual(["/api/v1/diagnostics/bundle"]);
+    expect(mocks.fetch.mock.calls.map(([url]) => url)).toEqual(["/osd/diagnostics/bundle"]);
     expect(anchor.click).toHaveBeenCalledTimes(1);
     expect(diagnosticsAttempt.value).toBe(0);
   });

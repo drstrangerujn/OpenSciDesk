@@ -11,7 +11,7 @@ afterEach(async () => { await act(() => render(null, root)); root.remove(); vi.u
 it("shows the real product version, applies only on click, and reconnects after restart", async () => {
   let applied = false;
   const fetch = vi.fn(async (url: string, options?: RequestInit) => {
-    expect(url.startsWith("/api/v1/osd/updates/")).toBe(true);
+    expect(url.startsWith("/osd/updates/")).toBe(true);
     if (url.endsWith("/apply")) {
       expect(options?.method).toBe("POST");
       expect(options?.body).toBe("{}");

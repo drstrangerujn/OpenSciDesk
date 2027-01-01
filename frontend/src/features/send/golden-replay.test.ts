@@ -24,6 +24,7 @@ import { syncMessagesReadingNav, resetReadingNavs } from "../md/reading-nav";
 import { setCustomizeExpertMode } from "../customize/state";
 import { DualSlotBar } from "../osd/DualSlotBar";
 import { clearConversationChrome } from "../sessions/dom";
+import { setLoadedStepWindowStart } from "../messages/open";
 import { loadEarlierMessages, yieldToMain } from "../sessions/messages";
 import { handleReviewStatusEvent } from "./review-event";
 import { registerSendHandlers, resetSendHandlers } from "./handlers";
@@ -394,6 +395,7 @@ describe("Golden replay, research overlay cleanup, DualSlot popover, and yield h
     host.appendChild(earlierBar);
     msgCursor.value = 50;
     msgHasEarlier.value = true;
+    setLoadedStepWindowStart("f-golden-1", Date.parse("2026-09-14T00:01:00Z"));
 
     let releaseYield!: () => void;
     const yieldSpy = vi.fn(
@@ -404,33 +406,46 @@ describe("Golden replay, research overlay cleanup, DualSlot popover, and yield h
     );
     vi.stubGlobal("scheduler", { yield: yieldSpy });
 
-    const msgs = Array.from({ length: 42 }, (_, idx) => ({
-      message_id: `old-m-${idx}`,
-      role: idx % 2 === 0 ? "user" : "assistant",
-      content: `Old message ${idx}`,
-      created_at: `2026-09-14T00:00:${String(idx % 60).padStart(2, "0")}Z`,
-      seq: idx + 1,
-    }));
-    const steps = [
+    const items = [
       {
-        step_id: "s-chunk-1",
-        kind: "search",
-        title: "Old search step",
-        status: "completed",
-        created_at: Date.parse("2026-09-14T00:00:01Z"),
-        seq: 0,
+        id: 1000,
+        session_id: "frame-1",
+        seq: 1,
+        turn_id: "t-old",
+        run_id: null,
+        ts: Date.parse("2026-09-14T00:00:10Z"),
+        data: { kind: "tool_call", call_id: "s-chunk-1", name: "search", args: {} },
+        text: null,
       },
+      {
+        id: 1001,
+        session_id: "frame-1",
+        seq: 2,
+        turn_id: "t-old",
+        run_id: null,
+        ts: Date.parse("2026-09-14T00:00:11Z"),
+        data: { kind: "tool_call", call_id: "s-chunk-2", name: "search", args: {} },
+        text: null,
+      },
+      ...Array.from({ length: 42 }, (_, idx) => ({
+        id: idx + 1,
+        session_id: "frame-1",
+        seq: idx + 3,
+        turn_id: "t-old",
+        run_id: null,
+        ts: Date.parse(`2026-09-14T00:00:${String(idx % 60).padStart(2, "0")}Z`),
+        data: idx % 2 === 0
+          ? { kind: "user_msg", attachments: [] }
+          : { kind: "assistant_msg", bindings: [], partial: false, fixes_item: null },
+        text: `Old message ${idx}`,
+      })),
     ];
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (url: string) =>
+      vi.fn(async () =>
         new Response(
-          JSON.stringify(
-            String(url).includes("/steps")
-              ? { steps }
-              : { messages: msgs, next_before_seq: 1, has_earlier: true },
-          ),
-          { status: 200 },
+          JSON.stringify({ items, next: null }),
+          { status: 200, headers: { "content-type": "application/json" } },
         ),
       ),
     );

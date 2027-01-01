@@ -31,12 +31,14 @@ export const SIMPLE_CUST_TABS: readonly CustTab[] = [
 export const EXPERT_ONLY_TABS: readonly CustTab[] = [
   "connectors",
   "review",
-  "skills",
   "specialists",
   "memory",
   "network",
   "diagnostics",
 ];
+
+/** Tabs hidden per v1.0 G11 until their backend loader is wired into create_app(). */
+export const HIDDEN_CUST_TABS: ReadonlySet<CustTab> = new Set(["skills"]);
 
 export function isExpertOnlyTab(tab: CustTab): boolean {
   return (EXPERT_ONLY_TABS as readonly string[]).includes(tab);
@@ -66,10 +68,10 @@ export function isCustTab(value: string): value is CustTab {
   return TAB_SET.has(value);
 }
 
-/** `tab || "general"`, then the agents alias, else general. */
+/** `tab || "general"`, then the agents alias, else general. Hidden tabs redirect to general. */
 export function normalizeTab(tab: unknown): CustTab {
   const raw = typeof tab === "string" && tab ? tab : "general";
-  if (isCustTab(raw)) return raw;
+  if (isCustTab(raw)) return HIDDEN_CUST_TABS.has(raw) ? "general" : raw;
   const aliased = CUST_TAB_ALIASES[raw];
-  return aliased ?? "general";
+  return aliased && !HIDDEN_CUST_TABS.has(aliased) ? aliased : "general";
 }

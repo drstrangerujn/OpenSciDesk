@@ -7,7 +7,8 @@
  */
 
 import { signal, type Signal } from "@preact/signals";
-import { fetchWithTimeout } from "../../lib/http";
+import { osd as osdFetch, v2 } from "../../api/v2Client";
+import type { RunRow } from "../../api/v2Types";
 import { artUrl } from "../artifacts/cache";
 import { dockArtifact } from "../../stores/artifacts";
 import {
@@ -27,7 +28,6 @@ import { running } from "../../stores/stream";
 import { provMode } from "../../stores/ui";
 import { publicText } from "../scrub/scrub";
 import { LIVE_OUTPUT_TRUNCATION, appendLiveOutput, liveOutputIncrement } from "../stream/cap";
-import { API } from "../ws/connect";
 import type { WsMessage } from "../ws/types";
 import { nbRender } from "./scroll";
 import type { NotebookCell, NotebookOutputArtifact } from "./types";
@@ -556,35 +556,73 @@ export async function notebookFetch(
   if (typeof path !== "string" || path[0] !== "/" || path[1] === "/") {
     throw new Error("invalid api path");
   }
-  const r = await fetchWithTimeout(
-    API + path,
-    {
-      headers: { "content-type": "application/json" },
-      ...init,
-    },
-    timeoutMs,
-  );
-  const text = await r.text();
-  let j: unknown = null;
-  try {
-    j = text ? JSON.parse(text) : null;
-  } catch {
-    j = text;
+  const method = (init?.method || "GET").toUpperCase();
+  let parsedBody: unknown = undefined;
+  let rawBody: BodyInit | undefined = undefined;
+  if (typeof init?.body === "string") {
+    try {
+      parsedBody = JSON.parse(init.body);
+    } catch {
+      rawBody = init.body;
+    }
+  } else if (init?.body != null) {
+    rawBody = init.body;
   }
-  if (!r.ok) {
-    const body = j && typeof j === "object" ? (j as { error?: string; request_id?: string }) : null;
-    const err = new Error((body && body.error) || "HTTP " + r.status) as Error & {
-      status?: number;
-      requestId?: string;
-    };
-    err.status = r.status;
-    if (body?.request_id) err.requestId = String(body.request_id);
+  const reqInit = {
+    method,
+    headers: init?.headers,
+    body: parsedBody,
+    raw: rawBody,
+    signal: init?.signal ?? undefined,
+    timeoutMs,
+  };
+  let res;
+  try {
+    res = path.startsWith("/osd/")
+      ? await osdFetch<unknown>(path as `/osd/${string}`, reqInit)
+      : await v2<unknown>((path.startsWith("/v2/") ? path : `/v2${path}`) as `/v2/${string}`, reqInit);
+  } catch (err) {
+    const body = (err as { body?: unknown } | null)?.body;
+    if (body && typeof body === "object" && "request_id" in body && (body as { request_id?: unknown }).request_id) {
+      (err as Error & { requestId?: string }).requestId = String((body as { request_id?: unknown }).request_id);
+    }
     throw err;
   }
+  const j = res.data;
   return j && typeof j === "object" ? (j as Record<string, unknown>) : null;
 }
 
-/** Equal JSON-shaped values, a few levels deep; anything deeper counts as changed. */
+function runRowToCell(run: RunRow): NotebookCell {
+  return {
+    producing_cell_id: run.id,
+    cell_id: run.id,
+    cell_index: run.ledger_no,
+    kernel_id: run.kernel_id || run.lang || "python",
+    language: run.lang || "python",
+    origin: run.turn_id ? "agent" : "user_repl",
+    source: run.code ?? "",
+    stdout: run.output ?? "",
+    stderr: "",
+    error: run.error_name ?? "",
+    status: run.status,
+    figures: [],
+    files_written: [],
+    files_read: [],
+    live: run.status === "running" || run.status === "queued",
+    draft: false,
+    _artifactBindingsPending: false,
+  };
+}
+
+export async function loadRunDetail(rid: string): Promise<RunRow | null> {
+  try {
+    const d = await notebookFetch(`/v2/runs/${encodeURIComponent(rid)}`);
+    return d as unknown as RunRow | null;
+  } catch {
+    return null;
+  }
+}
+
 function sameRecord(a: unknown, b: unknown, depth = 4): boolean {
   if (a === b) return true;
   if (!a || !b || typeof a !== "object" || typeof b !== "object" || depth <= 0) return false;
@@ -598,20 +636,33 @@ function sameRecord(a: unknown, b: unknown, depth = 4): boolean {
   );
 }
 
-/** app.js:9746-9763 */
+/** Load session runs from `GET /v2/sessions/{sid}/runs` (with detail hydration via `/v2/runs/{rid}`). */
 export async function loadExecutionLog(id: string): Promise<void> {
   const request = (_executionLoadReq.value = (_executionLoadReq.value || 0) + 1);
   let d: Record<string, unknown> | null = null;
   try {
-    d = await notebookFetch(`/frames/${id}/execution-log`);
+    d = await notebookFetch(`/v2/sessions/${encodeURIComponent(id)}/runs`);
   } catch {
     d = null;
   }
   if (id !== currentId.value || request !== _executionLoadReq.value) return;
-  // A record the server sends back unchanged keeps the object already held,
-  // so its projection and memoized view are reused after every reload.
   const held = new Map(asCells(cells.value).map((cell) => [nbCellKey(cell), cell] as const));
-  const serverCells = ((d && (d.entries as NotebookCell[])) || []).map((cell) => {
+  let rawCells: NotebookCell[] = [];
+  if (d && Array.isArray(d.items)) {
+    const runs = d.items as RunRow[];
+    const hydrated = await Promise.all(
+      runs.map(async (run) => {
+        if (run.code !== undefined || !run.id) return run;
+        const detail = await loadRunDetail(run.id);
+        return detail ? { ...run, ...detail } : run;
+      }),
+    );
+    if (id !== currentId.value || request !== _executionLoadReq.value) return;
+    rawCells = hydrated.map(runRowToCell);
+  } else if (d && Array.isArray(d.entries)) {
+    rawCells = d.entries as NotebookCell[];
+  }
+  const serverCells = rawCells.map((cell) => {
     const next = { ...cell, _artifactBindingsPending: false };
     const known = held.get(nbCellKey(next));
     return known && sameRecord(known, next) ? known : next;

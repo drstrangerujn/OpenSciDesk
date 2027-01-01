@@ -11,6 +11,7 @@ fi
 shift
 
 DATA_DIR="${OPENAI4S_DATA_DIR:-${OPENSCIDESK_DATA_DIR:-$HOME/.openscidesk}}"
+V1_DATA_DIR="$DATA_DIR/v1"
 APP_ROOT="$DATA_DIR/app"
 NETWORK_DIR="$DATA_DIR/network"
 MIN_BWRAP_VERSION="0.8.0"
@@ -259,6 +260,22 @@ select_install() {
 }
 
 running_pid() {
+  for SERVER_JSON in "$V1_DATA_DIR/run/server.json" "$DATA_DIR/run/server.json"; do
+    if [ -r "$SERVER_JSON" ]; then
+      CAND_PID="$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$SERVER_JSON" 2>/dev/null | head -n 1)"
+      case "$CAND_PID" in
+        ''|*[!0-9]*) ;;
+        *)
+          if [ -r "/proc/$CAND_PID/cmdline" ]; then
+            CMDLINE="$(tr '\0' ' ' < "/proc/$CAND_PID/cmdline" 2>/dev/null || true)"
+            case "$CMDLINE" in
+              *python*|*openscidesk*|*openai4s*) printf '%s\n' "$CAND_PID"; return 0 ;;
+            esac
+          fi
+          ;;
+      esac
+    fi
+  done
   PIDFILE="$DATA_DIR/openai4s.pid"
   [ -r "$PIDFILE" ] || return 0
   CAND_PID="$(cat "$PIDFILE" 2>/dev/null || true)"
@@ -417,46 +434,13 @@ prepare-launch)
 
 fast-url)
   DIRNAME="${1:?fast-url needs the bundle directory name}"
-  HOST="${2:-127.0.0.1}"
-  PORT="${3:-8760}"
-  USE_FAST=1
-  if is_truthy_sh "${OPENAI4S_TEAM_MODE:-}"; then
-    USE_FAST=0
-  fi
-  if [ "$USE_FAST" = "1" ] && [ -r "$DATA_DIR/daemon.json" ]; then
-    if grep -Eq '"team_mode"[[:space:]]*:[[:space:]]*true' "$DATA_DIR/daemon.json" 2>/dev/null; then
-      USE_FAST=0
-    fi
-  fi
-  case "$PORT" in
-    ''|*[!0-9]*) USE_FAST=0 ;;
-    *) [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || USE_FAST=0 ;;
-  esac
-  if [ "$USE_FAST" = "1" ] && [ -r "$DATA_DIR/access-token" ]; then
-    TOKEN="$(tr -d '\r\n' < "$DATA_DIR/access-token" 2>/dev/null || true)"
-    case "$TOKEN" in
-      ''|*[!A-Za-z0-9._~-]*) ;;
-      *)
-        case "$HOST" in
-          ''|0.0.0.0) URL_HOST="127.0.0.1" ;;
-          ::|'[::]') URL_HOST="[::1]" ;;
-          \[*\]) URL_HOST="$HOST" ;;
-          *:*) URL_HOST="[$HOST]" ;;
-          *) URL_HOST="$HOST" ;;
-        esac
-        printf 'http://%s:%s/?token=%s\n' "$URL_HOST" "$PORT" "$TOKEN"
-        exit 0
-        ;;
-    esac
-  fi
   APP="$(resolve_app "$DIRNAME")"
   if [ ! -x "$APP/bin/openscidesk" ]; then
     echo "not installed: $APP" >&2
     exit 1
   fi
-  export OPENAI4S_DATA_DIR="$DATA_DIR"
-  export OPENSCIDESK_DATA_DIR="$DATA_DIR"
-  exec "$APP/bin/openscidesk" url
+  export OPENSCIDESK_DATA_DIR="$V1_DATA_DIR"
+  exec "$APP/bin/openscidesk" url --data-dir "$V1_DATA_DIR"
   ;;
 
 probe-local)
@@ -497,18 +481,17 @@ serve)
   fi
   configure_fake_ip_dns
 
-  OPENAI4S_DATA_DIR="$DATA_DIR"
-  OPENSCIDESK_DATA_DIR="$DATA_DIR"
+  OPENSCIDESK_DATA_DIR="$V1_DATA_DIR"
   OPENAI4S_HOST="$HOST"
   OPENAI4S_PORT="$PORT"
   OPENAI4S_KERNEL_SANDBOX="${OPENAI4S_KERNEL_SANDBOX:-enforce}"
   OPENAI4S_NO_OPEN=1
-  export OPENAI4S_DATA_DIR OPENSCIDESK_DATA_DIR OPENAI4S_HOST OPENAI4S_PORT OPENAI4S_KERNEL_SANDBOX OPENAI4S_NO_OPEN
+  export OPENSCIDESK_DATA_DIR OPENAI4S_HOST OPENAI4S_PORT OPENAI4S_KERNEL_SANDBOX OPENAI4S_NO_OPEN
   OPENAI4S_BUNDLE_ID="$(cat "$APP/.installed")"
   export OPENAI4S_BUNDLE_ID
 
   exec "$APP/bin/openscidesk" serve \
-    --host "$HOST" --port "$PORT" --no-browser
+    --data-dir "$V1_DATA_DIR" --host "$HOST" --port "$PORT"
   ;;
 
 cli)
@@ -523,8 +506,7 @@ cli)
     status|url|stop|--help|-h|help) ;;
     *) configure_fake_ip_dns ;;
   esac
-  export OPENAI4S_DATA_DIR="$DATA_DIR"
-  export OPENSCIDESK_DATA_DIR="$DATA_DIR"
+  export OPENSCIDESK_DATA_DIR="$V1_DATA_DIR"
   exec "$APP/bin/openscidesk" "$@"
   ;;
 

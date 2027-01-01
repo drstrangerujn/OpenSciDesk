@@ -1,9 +1,7 @@
-"""Smoke-test 18 listed core entrypoints under ``python -I -S``.
+"""Smoke-test pure-stdlib OpenSciDesk toolkit modules under ``python -I -S``.
 
-CI installs optional extras and test dependencies into the active environment,
-which would otherwise hide an accidental top-level third-party import in core
-modules. Running ``python -I -S`` disables site-packages completely so only the
-Python standard library and the repository tree are importable.
+Running ``python -I -S`` disables site-packages completely so only the Python
+standard library and the repository tree are importable.
 """
 
 from __future__ import annotations
@@ -16,23 +14,25 @@ REPO = Path(__file__).resolve().parents[1]
 
 CORE_MODULES = (
     "openscidesk",
-    "openscidesk.cli",
-    "openscidesk.router",
-    "openscidesk.prompt_synthesis",
-    "openscidesk.conda_isolation",
-    "openscidesk.dual_slot.profiles",
-    "openscidesk.review.bridge",
-    "openscidesk.review.fast_auditor",
-    "openscidesk.review.turn_loop",
+    "openscidesk.osd.conda",
+    "openscidesk.env_doctor",
+    "openscidesk.lab_profile",
+    "openscidesk.usage_stats",
+    "openscidesk.repro_audit",
+    "openscidesk.sample_size",
+    "openscidesk.stat_advisor",
+    "openscidesk.research_templates",
+    "openscidesk.documents.bib_audit",
+    "openscidesk.documents.journal_specs",
+    "openscidesk.documents.deliverable_bundle",
+    "openscidesk.preview.data_health",
+    "openscidesk.compute.mirror_presets",
+    "openscidesk.compute.ssh_bootstrap",
+    "openscidesk.review.writing_profile",
+    "openscidesk.review.reporting_checklists",
+    "openscidesk.review.style_lint",
     "openscidesk.connectors.extended_catalog",
-    "openai4s",
-    "openai4s.agent.engine",
-    "openai4s.kernel.manager",
-    "openai4s.host_dispatch",
-    "openai4s.store",
-    "openai4s.server.gateway",
-    "openai4s.llm",
-    "openai4s.tools.registry",
+    "openscidesk.mcp_registry.lab_templates",
 )
 
 
@@ -57,8 +57,8 @@ def test_core_modules_import_without_third_party_packages() -> None:
         timeout=30,
     )
     assert result.returncode == 0, (
-        f"The {len(CORE_MODULES)} listed core entrypoints must import cleanly "
-        "under python -I -S without third-party packages.\n"
+        f"The {len(CORE_MODULES)} listed pure-stdlib OpenSciDesk modules must import "
+        "cleanly under python -I -S without third-party packages.\n"
         + result.stdout
         + result.stderr
     )

@@ -153,22 +153,27 @@ describe("M-02 six-kind state → card mapping", () => {
   });
 });
 
-describe("M-02 retry/approve/restore stay on existing mutation routes", () => {
-  it("names the existing decision and recovery action routes and no others", () => {
-    expect(mutationRouteForHint("approve", "f1", "dec-1")).toEqual({
+describe("M-02 / v2 mutation route descriptors", () => {
+  it("names v2 approval decide, grant revoke, and legacy recovery routes", () => {
+    expect(mutationRouteForHint("approve", "f1", "ap-1")).toEqual({
       kind: "approve",
       method: "POST",
-      path: "/frames/f1/decision",
+      path: "/v2/approvals/ap-1/decide",
+    });
+    expect(mutationRouteForHint("revoke", "f1", "g-1")).toEqual({
+      kind: "revoke",
+      method: "DELETE",
+      path: "/v2/grants/g-1",
     });
     expect(mutationRouteForHint("restore", "f1")).toEqual({
       kind: "restore",
       method: "POST",
-      path: "/frames/f1/recovery/actions/restore",
+      path: "/v2/sessions/f1",
     });
     expect(mutationRouteForHint("retry", "f1")).toEqual({
       kind: "retry",
       method: "POST",
-      path: "/frames/f1/recovery/actions/retry",
+      path: "/v2/sessions/f1",
     });
     expect(mutationRouteForHint("watch", "f1")).toBeNull();
     expect(mutationRouteForHint("inspect", "f1")).toBeNull();

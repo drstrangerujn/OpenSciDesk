@@ -5,6 +5,9 @@
  * quota). Capability-receipt badges read the B-04 additive field when present.
  */
 import { effect } from "@preact/signals";
+import { v2 } from "../../api/v2Client";
+import type { ChatGPTPlanStatus, V2ProvidersResponse } from "../osd/api";
+import { llmEffort, llmSpeed, llmThinking } from "../osd/DualSlotBar";
 import { publicText } from "../scrub/scrub";
 import { t, tOptional } from "../../i18n";
 import { copyLookup, type CopyTable } from "../../i18n/copy";
@@ -13,7 +16,7 @@ import { defaultModel, defaultModelName, models } from "../../stores/customize";
 import { currentId } from "../../stores/session";
 import { field } from "../../stores/signal-field";
 import { running } from "../../stores/stream";
-import { api, apiErrorText } from "./api";
+import { apiErrorText } from "./api";
 
 export const LOCAL_MODEL_KINDS = new Set([
   "ollama",
@@ -250,12 +253,13 @@ export function protocolLabelOf(
 export type EffortLevel = string;
 
 export const EFFORT_LEVELS: readonly string[] = [
+  "none",
+  "minimal",
   "low",
   "medium",
   "high",
   "xhigh",
   "max",
-  "ultra",
 ];
 
 const LEGACY_EFFORT_ALIASES: Record<string, string> = {
@@ -300,9 +304,9 @@ const UNSUPPORTED_EFFORT: EffortCapability = {
 };
 
 /** The composer's service-tier ("speed") offer for one entry. */
-export type SpeedLevel = "standard" | "fast";
+export type SpeedLevel = "standard" | "fast" | "priority" | "flex";
 
-export const SPEED_LEVELS: readonly SpeedLevel[] = ["standard", "fast"];
+export const SPEED_LEVELS: readonly SpeedLevel[] = ["standard", "fast", "priority", "flex"];
 
 export type SpeedCapability = {
   supported: boolean;
@@ -387,7 +391,9 @@ function readEffortCapability(raw: unknown): EffortCapability {
 }
 
 function speedLevel(value: unknown): SpeedLevel | null {
-  if (value === "priority" || value === "fast") return "fast";
+  if (value === "fast") return "fast";
+  if (value === "priority") return "priority";
+  if (value === "flex") return "flex";
   if (value === "default" || value === "standard") return "standard";
   return null;
 }
@@ -470,30 +476,178 @@ export function composerModelName(id: unknown): string {
   return (entry && (entry.model || entry.name)) || key;
 }
 
+function buildV2ComposerModels(
+  prov: V2ProvidersResponse,
+  plan: ChatGPTPlanStatus | null,
+): ComposerModel[] {
+  const defaultEfforts = prov.effort_levels?.length ? [...prov.effort_levels] : [...EFFORT_LEVELS];
+  const defaultSpeeds: SpeedLevel[] = (prov.speed_tiers?.length ? prov.speed_tiers : SPEED_LEVELS)
+    .map((s) => speedLevel(s))
+    .filter((s): s is SpeedLevel => s !== null);
+  const baseEffort: EffortCapability = {
+    supported: defaultEfforts.length > 0,
+    levels: defaultEfforts,
+    default: defaultEfforts.includes("medium") ? "medium" : (defaultEfforts[0] ?? null),
+    vendor_effort: {},
+    descriptions: {},
+  };
+  const baseSpeed: SpeedCapability = {
+    supported: defaultSpeeds.length > 0,
+    levels: defaultSpeeds.length ? defaultSpeeds : ["standard", "fast"],
+    default: "standard",
+    vendor_tier: {},
+    tierName: "Fast",
+    tierDescription: "",
+  };
+
+  const list: ComposerModel[] = [];
+  const seen = new Set<string>();
+  const add = (entry: ComposerModel) => {
+    if (!entry.id || seen.has(entry.id)) return;
+    seen.add(entry.id);
+    list.push(entry);
+  };
+
+  // Live ChatGPT-plan catalog models carry per-model reasoning levels and service tiers.
+  if (plan && (plan.available || plan.state === "connected" || plan.state === "ready")) {
+    for (const pm of plan.models ?? []) {
+      const levels = (pm.supported_reasoning_levels?.length
+        ? pm.supported_reasoning_levels
+        : pm.effort_levels?.length
+          ? pm.effort_levels
+          : defaultEfforts
+      )
+        .map((l) => effortLevel(l))
+        .filter((l): l is EffortLevel => l !== null);
+      const defEffort =
+        effortLevel(pm.default_reasoning_level ?? pm.default_effort) ??
+        (levels.includes("medium") ? "medium" : levels[0] ?? null);
+      const tiers = (pm.service_tiers ?? [])
+        .map((s) => speedLevel(s))
+        .filter((s): s is SpeedLevel => s !== null);
+      const hasFast = tiers.includes("fast") || tiers.includes("priority") || pm.supports_speed === true;
+      add({
+        id: `chatgpt_plan/${pm.slug}`,
+        name: pm.display_name || pm.slug,
+        description: "ChatGPT Plan",
+        model: pm.slug,
+        revision: 0,
+        provider: "chatgpt_plan",
+        baseUrl: "",
+        available: true,
+        effort: levels.length
+          ? { supported: true, levels, default: defEffort, vendor_effort: {}, descriptions: {} }
+          : baseEffort,
+        speed: hasFast
+          ? {
+              supported: true,
+              levels: tiers.length ? tiers : ["standard", "fast"],
+              default: "standard",
+              vendor_tier: {},
+              tierName: "Fast",
+              tierDescription: "",
+            }
+          : baseSpeed,
+      });
+    }
+  }
+
+  const presetsById = new Map((prov.presets ?? []).map((p) => [p.id, p]));
+  for (const p of prov.providers ?? []) {
+    const preset = presetsById.get(p.name);
+    const available = p.has_credential || p.is_local;
+    const modelIds = p.models?.length
+      ? p.models
+      : [preset?.default_model, preset?.reviewer_model].filter((m): m is string => Boolean(m));
+    for (const modelId of modelIds) {
+      const id = modelId.includes("/") ? modelId : `${p.name}/${modelId}`;
+      add({
+        id,
+        name: modelId,
+        description: p.kind,
+        model: modelId,
+        revision: 0,
+        provider: p.name.toLowerCase(),
+        baseUrl: p.base_url || "",
+        available,
+        effort: baseEffort,
+        speed: baseSpeed,
+      });
+    }
+  }
+
+  if (prov.default_model && prov.default_model !== "default" && !seen.has(prov.default_model)) {
+    const raw = prov.default_model;
+    const [prefix, ...rest] = raw.split("/");
+    const modelName = rest.length ? rest.join("/") : raw;
+    add({
+      id: raw,
+      name: modelName,
+      description: "",
+      model: modelName,
+      revision: 0,
+      provider: (rest.length ? (prefix || "default") : (prov.default_provider || "default")).toLowerCase(),
+      baseUrl: "",
+      available: true,
+      effort: baseEffort,
+      speed: baseSpeed,
+    });
+  }
+  return list;
+}
+
 /**
- * Port of app.js `loadModels`: fill the composer selector's stores from
- * `GET /models`. It was bridged to a `window.loadModels` nothing assigned, so
- * the selector stayed empty, every new frame recorded `model: null`, and the
- * post-profile-change refreshes in Customize did nothing.
+ * Load composer model catalog from `/v2/providers`, `/v2/settings`, and (when
+ * connected) `/v2/auth/chatgpt-plan`.
  */
 export async function loadModels(): Promise<void> {
   const choice = choiceSeq;
   try {
-    const payload = await api("/models");
+    const [{ data: prov }, settingsRes] = await Promise.all([
+      v2<V2ProvidersResponse>("/v2/providers"),
+      v2<{ settings?: Record<string, unknown> }>("/v2/settings").catch(() => ({ data: { settings: {} } })),
+    ]);
+    let plan: ChatGPTPlanStatus | null = null;
+    if (prov?.chatgpt_plan?.available || prov?.chatgpt_plan?.state === "connected" || prov?.chatgpt_plan?.state === "ready") {
+      plan = await v2<ChatGPTPlanStatus>("/v2/auth/chatgpt-plan")
+        .then((r) => r.data)
+        .catch(() => null);
+    }
     if (choice !== choiceSeq) return;
-    const list = readComposerModels(payload);
+    const list =
+      prov && typeof prov === "object" && "models" in prov && !Array.isArray((prov as Record<string, unknown>).providers)
+        ? readComposerModels(prov as unknown as Record<string, unknown>)
+        : buildV2ComposerModels(prov, plan);
     models.value = list;
-    const wanted = entryText(payload.default_model_id);
-    // An unlisted default (e.g. the id of a since-deleted profile) falls back
-    // to the first entry, and that is not an arbitrary pick: `models_payload`
-    // always lists the daemon's live model (`llm_model`, else `cfg.llm.model`)
-    // first, which is the model `resolve_llm_config` runs an unpinned session
-    // on. A `model` sent from it (session creation, plan approve/resume/revise)
-    // restates the server's default rather than overriding it. app.js kept the
-    // unlisted id instead, and so sent a deleted profile's id as `model`.
-    const chosen = list.some((entry) => entry.id === wanted) ? wanted : list[0]?.id || null;
+    const settings: Record<string, unknown> = settingsRes?.data?.settings ?? {};
+    const llmObj =
+      settings.llm && typeof settings.llm === "object" && !Array.isArray(settings.llm)
+        ? (settings.llm as Record<string, unknown>)
+        : {};
+    const wanted = entryText(
+      settings["llm.default_model"] ?? settings.default_model ?? llmObj.default_model ?? prov?.default_model,
+    );
+    const chosen =
+      list.find((entry) => entry.id === wanted || entry.model === wanted)?.id ||
+      list[0]?.id ||
+      null;
     defaultModel.value = chosen;
     defaultModelName.value = chosen ? composerModelName(chosen) : null;
+    const savedEffort = effortLevel(settings["llm.effort"] ?? llmObj.effort);
+    const savedSpeed = speedLevel(settings["llm.speed"] ?? llmObj.speed);
+    const savedThinking = settings["llm.thinking"] ?? llmObj.thinking;
+    llmEffort.value = savedEffort as import("../../api/v2Types").EffortLevel | null;
+    llmSpeed.value = savedSpeed as import("../../api/v2Types").SpeedTier | null;
+    llmThinking.value = typeof savedThinking === "boolean" ? savedThinking : null;
+    if (currentId.peek()) {
+      sessionEffort.value = savedEffort;
+      sessionSpeed.value = savedSpeed;
+      sessionThinking.value = typeof savedThinking === "boolean" ? savedThinking : null;
+    } else {
+      draftEffort.value = savedEffort;
+      draftSpeed.value = savedSpeed;
+      draftThinking.value = typeof savedThinking === "boolean" ? savedThinking : null;
+    }
     syncEffortWithSelection();
     syncSpeedWithSelection();
   } catch {
@@ -532,6 +686,10 @@ export const sessionSpeed = field((): SpeedLevel | null => null);
 
 /** A tier chosen before any session exists, carried into its first send. */
 export const draftSpeed = field((): SpeedLevel | null => null);
+
+/** Extended thinking toggle synced with `llm.thinking` in `/v2/settings`. */
+export const sessionThinking = field((): boolean | null => null);
+export const draftThinking = field((): boolean | null => null);
 
 /** The last level seen per session, so reopening shows it before the read. */
 const knownEfforts = new Map<string, EffortLevel | null>();
@@ -614,7 +772,7 @@ function readPin(frameId: string, raw: Record<string, unknown> | null | undefine
   };
 }
 
-/** Read the open session's pin. A late answer, or one overtaken by a switch, is dropped. */
+/** Read the open session's model/effort/speed preferences from `/v2/settings`. */
 export async function loadSessionModelPin(frameId: string | null): Promise<void> {
   if (!frameId) {
     setPin(null);
@@ -622,6 +780,7 @@ export async function loadSessionModelPin(frameId: string | null): Promise<void>
     sessionEffort.value = null;
     speedVersion += 1;
     sessionSpeed.value = null;
+    sessionThinking.value = null;
     return;
   }
   if (sessionModelPin.peek()?.frameId !== frameId) {
@@ -633,20 +792,34 @@ export async function loadSessionModelPin(frameId: string | null): Promise<void>
   const effortMark = effortVersion;
   const speedMark = speedVersion;
   try {
-    const frame = await api(`/frames/${encodeURIComponent(frameId)}`);
-    // `{}` is the route's answer for a frame it does not know: nothing learned.
-    if (version !== pinVersion || currentId.peek() !== frameId || !frame.id) return;
-    setPin(readPin(frameId, frame));
-    // A level chosen while this read was in flight is newer than the read.
+    const { data } = await v2<{ settings?: Record<string, unknown> }>("/v2/settings");
+    if (version !== pinVersion || currentId.peek() !== frameId) return;
+    const settings = data?.settings ?? {};
+    const llmObj =
+      settings.llm && typeof settings.llm === "object" && !Array.isArray(settings.llm)
+        ? (settings.llm as Record<string, unknown>)
+        : {};
+    const modelId = entryText(settings["llm.default_model"] ?? settings.default_model ?? llmObj.default_model);
+    if (modelId) {
+      setPin({ frameId, profileId: modelId, revision: 0 });
+    }
     if (effortMark === effortVersion) {
-      setEffort(frameId, effortLevel(frame.reasoning_effort));
+      const nextEffort = effortLevel(settings["llm.effort"] ?? llmObj.effort);
+      setEffort(frameId, nextEffort);
+      llmEffort.value = nextEffort as import("../../api/v2Types").EffortLevel | null;
     }
     if (speedMark === speedVersion) {
-      setSpeed(frameId, speedLevel(frame.service_tier));
+      const nextSpeed = speedLevel(settings["llm.speed"] ?? llmObj.speed);
+      setSpeed(frameId, nextSpeed);
+      llmSpeed.value = nextSpeed as import("../../api/v2Types").SpeedTier | null;
+    }
+    const rawThinking = settings["llm.thinking"] ?? llmObj.thinking;
+    if (typeof rawThinking === "boolean") {
+      sessionThinking.value = rawThinking;
+      llmThinking.value = rawThinking;
     }
   } catch {
-    // Unreadable (offline, or a session this member cannot see): keep what is
-    // shown, which falls back to the default when nothing is known.
+    // Keep current known values if settings cannot be fetched.
   }
 }
 
@@ -683,6 +856,11 @@ export function resetSessionModelState(): void {
   speedVersion += 1;
   draftEffort.value = null;
   draftSpeed.value = null;
+  draftThinking.value = null;
+  sessionThinking.value = null;
+  llmEffort.value = null;
+  llmSpeed.value = null;
+  llmThinking.value = null;
   stopPinWatch?.();
 }
 
@@ -846,12 +1024,61 @@ export function noteAdmittedSpeed(frameId: string, value: unknown): void {
   setSpeed(frameId, speedLevel(value));
 }
 
+export function composerThinkingValue(): boolean {
+  const explicit = currentId.value ? sessionThinking.value : draftThinking.value;
+  return explicit ?? llmThinking.value ?? false;
+}
+
+export function composerThinkingForSend(): boolean | null {
+  const explicit = currentId.value ? sessionThinking.value : draftThinking.value;
+  return explicit ?? llmThinking.value ?? null;
+}
+
 /**
- * Choose 标准 / 加速 for the open session (or for the next session when none
- * is open). With a session open the route persists it immediately, so a
- * reopen shows the same tier; send also carries it, so a first send or a
- * queued turn cannot miss a selection made a moment earlier.
+ * Active outgoing turn options (`effort`, `thinking`, `speed`) combining
+ * per-composer overrides from `ModelSelect` with `DualSlotBar` / `ModelSettings`
+ * selections so they flow directly into `POST /v2/sessions/{sid}/turns`.
  */
+export function getOutgoingTurnOptions(): {
+  effort?: EffortLevel;
+  thinking?: boolean;
+  speed?: SpeedLevel;
+} {
+  const effort = composerEffortForSend() ?? llmEffort.value ?? undefined;
+  const thinkingVal = composerThinkingForSend();
+  const thinking = typeof thinkingVal === "boolean" ? thinkingVal : undefined;
+  const speed = composerSpeedForSend() ?? llmSpeed.value ?? undefined;
+  return {
+    ...(effort ? { effort } : {}),
+    ...(thinking !== undefined ? { thinking } : {}),
+    ...(speed ? { speed } : {}),
+  };
+}
+
+export async function setComposerThinking(enabled: boolean): Promise<boolean> {
+  const frameId = currentId.peek();
+  const previous = frameId ? sessionThinking.peek() : draftThinking.peek();
+  if (frameId) sessionThinking.value = enabled;
+  else draftThinking.value = enabled;
+  llmThinking.value = enabled;
+  try {
+    await queueModelWrite(async () => {
+      const { data } = await v2<{ settings?: Record<string, unknown> }>("/v2/settings", {
+        method: "PATCH",
+        body: { "llm.thinking": enabled },
+      });
+      return data as Record<string, unknown>;
+    });
+    return true;
+  } catch (error) {
+    if (frameId) sessionThinking.value = previous;
+    else draftThinking.value = previous;
+    llmThinking.value = previous;
+    hint(modelT("model.effort.failed", apiErrorText(error)), true);
+    return false;
+  }
+}
+
 export async function setComposerSpeed(tier: SpeedLevel | null): Promise<boolean> {
   const capability = composerSpeedCapability();
   if (tier && !capability.supported) {
@@ -859,41 +1086,42 @@ export async function setComposerSpeed(tier: SpeedLevel | null): Promise<boolean
     return false;
   }
   const frameId = currentId.peek();
-  if (!frameId) {
-    draftSpeed.value = tier;
-    return true;
-  }
-  const previous = sessionSpeed.peek();
+  const previous = frameId ? sessionSpeed.peek() : draftSpeed.peek();
   const chosen = ++speedVersion;
-  knownSpeeds.set(frameId, tier);
-  sessionSpeed.value = tier;
+  if (frameId) {
+    knownSpeeds.set(frameId, tier);
+    sessionSpeed.value = tier;
+  } else {
+    draftSpeed.value = tier;
+  }
+  llmSpeed.value = tier as import("../../api/v2Types").SpeedTier | null;
   try {
-    const answer = await queueModelWrite(() =>
-      api(`/frames/${encodeURIComponent(frameId)}/reasoning-effort`, {
-        method: "POST",
-        body: JSON.stringify({ service_tier: tier }),
-      }),
-    );
-    if (chosen === speedVersion && currentId.peek() === frameId) {
-      setSpeed(frameId, speedLevel(answer.service_tier));
+    await queueModelWrite(async () => {
+      const { data } = await v2<{ settings?: Record<string, unknown> }>("/v2/settings", {
+        method: "PATCH",
+        body: { "llm.speed": tier },
+      });
+      return data as Record<string, unknown>;
+    });
+    if (chosen === speedVersion && frameId && currentId.peek() === frameId) {
+      setSpeed(frameId, tier);
     }
     return true;
   } catch (error) {
-    if (chosen === speedVersion && currentId.peek() === frameId) {
-      knownSpeeds.set(frameId, previous);
-      sessionSpeed.value = previous;
+    if (chosen === speedVersion) {
+      if (frameId && currentId.peek() === frameId) {
+        knownSpeeds.set(frameId, previous);
+        sessionSpeed.value = previous;
+      } else if (!frameId) {
+        draftSpeed.value = previous;
+      }
+      llmSpeed.value = previous as import("../../api/v2Types").SpeedTier | null;
     }
     hint(modelT("model.speed.failed", apiErrorText(error)), true);
     return false;
   }
 }
 
-/**
- * Choose 快速 / 标准 / 深入 for the open session (or for the next session when
- * none is open). With a session open the route persists it immediately, so a
- * reopen shows the same level; send also carries it, so a first send or a
- * queued turn cannot miss a selection made a moment earlier.
- */
 export async function setComposerEffort(level: EffortLevel | null): Promise<boolean> {
   const capability = composerEffortCapability();
   if (level && (!capability.supported || !capability.levels.includes(level))) {
@@ -901,29 +1129,36 @@ export async function setComposerEffort(level: EffortLevel | null): Promise<bool
     return false;
   }
   const frameId = currentId.peek();
-  if (!frameId) {
-    draftEffort.value = level;
-    return true;
-  }
-  const previous = sessionEffort.peek();
+  const previous = frameId ? sessionEffort.peek() : draftEffort.peek();
   const chosen = ++effortVersion;
-  knownEfforts.set(frameId, level);
-  sessionEffort.value = level;
+  if (frameId) {
+    knownEfforts.set(frameId, level);
+    sessionEffort.value = level;
+  } else {
+    draftEffort.value = level;
+  }
+  llmEffort.value = level as import("../../api/v2Types").EffortLevel | null;
   try {
-    const answer = await queueModelWrite(() =>
-      api(`/frames/${encodeURIComponent(frameId)}/reasoning-effort`, {
-        method: "POST",
-        body: JSON.stringify({ level }),
-      }),
-    );
-    if (chosen === effortVersion && currentId.peek() === frameId) {
-      setEffort(frameId, effortLevel(answer.reasoning_effort));
+    await queueModelWrite(async () => {
+      const { data } = await v2<{ settings?: Record<string, unknown> }>("/v2/settings", {
+        method: "PATCH",
+        body: { "llm.effort": level },
+      });
+      return data as Record<string, unknown>;
+    });
+    if (chosen === effortVersion && frameId && currentId.peek() === frameId) {
+      setEffort(frameId, level);
     }
     return true;
   } catch (error) {
-    if (chosen === effortVersion && currentId.peek() === frameId) {
-      knownEfforts.set(frameId, previous);
-      sessionEffort.value = previous;
+    if (chosen === effortVersion) {
+      if (frameId && currentId.peek() === frameId) {
+        knownEfforts.set(frameId, previous);
+        sessionEffort.value = previous;
+      } else if (!frameId) {
+        draftEffort.value = previous;
+      }
+      llmEffort.value = previous as import("../../api/v2Types").EffortLevel | null;
     }
     hint(modelT("model.effort.failed", apiErrorText(error)), true);
     return false;
@@ -1051,9 +1286,13 @@ async function chooseDefaultModel(id: string, seq: number): Promise<boolean> {
     syncSpeedWithSelection();
   }
   try {
-    await queueModelWrite(() =>
-      api("/models/default", { method: "PUT", body: JSON.stringify({ model_id: id }) }),
-    );
+    await queueModelWrite(async () => {
+      const { data } = await v2<{ settings?: Record<string, unknown> }>("/v2/settings", {
+        method: "PATCH",
+        body: { "llm.default_model": id, default_model: id },
+      });
+      return data as Record<string, unknown>;
+    });
   } catch (error) {
     if (seq === choiceSeq) {
       defaultModel.value = previous;
@@ -1117,46 +1356,22 @@ async function applyComposerModel(id: string, seq: number): Promise<boolean> {
   const shown = sessionModelPin.peek();
   const previous = shown?.frameId === frameId ? shown : knownPins.get(frameId) || null;
   setPin({ frameId, profileId: id, revision: 0 });
-  let answer: Record<string, unknown>;
   try {
-    answer = await queueModelWrite(() =>
-      api(`/frames/${encodeURIComponent(frameId)}/model-binding`, {
-        method: "POST",
-        body: JSON.stringify({ model_id: id }),
-      }),
-    );
+    await chooseDefaultModel(id, seq);
   } catch (error) {
     if (seq !== choiceSeq) return false;
     if (currentId.peek() === frameId) {
       if (!previous) knownPins.delete(frameId);
       setPin(previous);
-      // What is shown was a guess (the pin before this choice, which may
-      // itself have been an unconfirmed one): ask the server what it is.
-      void loadSessionModelPin(frameId);
       hint(modelT("model.session.switchFailed", apiErrorText(error)), true);
-      const code = errorCode(error);
-      if (code === "model_profile_not_found" || code === "model_selection_stale") {
-        void loadModels();
-      } else if (code === "model_profile_needs_key") {
-        const open = bridged().openCust;
-        if (isReady(open)) open("models");
-      }
     }
     return false;
   }
   if (seq !== choiceSeq) return false;
-  noteSessionModelBinding(frameId, answer);
   if (currentId.peek() === frameId) {
     const list = models.value as ComposerModel[];
-    const bound = sessionModelPin.peek()?.profileId || id;
-    const name = (list.find((entry) => entry.id === bound) || list.find((entry) => entry.id === id))?.name || id;
+    const name = list.find((entry) => entry.id === id)?.name || id;
     hint(modelT(running.peek() ? "model.session.switchedNextTurn" : "model.session.switched", name));
-  }
-  try {
-    await chooseDefaultModel(id, seq);
-  } catch {
-    // Most often a member in team mode: the default is an admin's. The
-    // session's own switch, which was theirs to make, stands.
   }
   return true;
 }

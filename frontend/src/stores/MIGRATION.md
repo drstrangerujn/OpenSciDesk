@@ -92,36 +92,6 @@ Do not edit the table by hand independently of `S_FIELD_META` in
 | `_replDrafts` | `notebook._replDrafts` | dynamic | 10430 | yes |
 | `_replLanguage` | `notebook._replLanguage` | dynamic | 10431 | no |
 
-## `timeline`
-
-| Original | Store path | Origin | app.js | Identity |
-| --- | --- | --- | --- | --- |
-| `actionTimeline` | `timeline.actionTimeline` | declared | 124 | yes |
-| `executionQueue` | `timeline.executionQueue` | declared | 124 | yes |
-| `executionIdentity` | `timeline.executionIdentity` | declared | 124 | yes |
-| `recoveryState` | `timeline.recoveryState` | declared | 124 | yes |
-| `actionTimelineSelectedGroupId` | `timeline.actionTimelineSelectedGroupId` | declared | 125 | no |
-| `actionTimelineSelectedBranchId` | `timeline.actionTimelineSelectedBranchId` | declared | 125 | no |
-| `recoveryActions` | `timeline.recoveryActions` | declared | 126 | yes |
-| `branchState` | `timeline.branchState` | declared | 126 | yes |
-| `branchUndo` | `timeline.branchUndo` | declared | 126 | yes |
-| `contextState` | `timeline.contextState` | declared | 126 | yes |
-| `securityState` | `timeline.securityState` | declared | 126 | yes |
-| `computeTasks` | `timeline.computeTasks` | declared | 126 | yes |
-| `delegationState` | `timeline.delegationState` | declared | 127 | yes |
-| `workbenchErrors` | `timeline.workbenchErrors` | declared | 129 | yes |
-| `_workbenchReq` | `timeline._workbenchReq` | declared | 129 | no |
-| `_timelineHistoryReq` | `timeline._timelineHistoryReq` | declared | 129 | no |
-| `_timelineHistoryLoading` | `timeline._timelineHistoryLoading` | declared | 129 | yes |
-| `_timelineView` | `timeline._timelineView` | declared | 129 | yes |
-| `_recoveryActionLoading` | `timeline._recoveryActionLoading` | declared | 130 | no |
-| `_branchActionLoading` | `timeline._branchActionLoading` | declared | 130 | no |
-| `_timelineRestoreFocusGroupId` | `timeline._timelineRestoreFocusGroupId` | declared | 130 | no |
-| `_workbenchLoading` | `timeline._workbenchLoading` | dynamic | 3356 | no |
-| `_workbenchTimer` | `timeline._workbenchTimer` | dynamic | 3387 | no |
-| `_branchConversationTimer` | `timeline._branchConversationTimer` | dynamic | 3391 | no |
-| `computeStatus` | `timeline.computeStatus` | dynamic | 7153 | yes |
-
 ## `artifacts`
 
 | Original | Store path | Origin | app.js | Identity |

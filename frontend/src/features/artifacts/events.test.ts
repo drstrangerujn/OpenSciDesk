@@ -147,7 +147,7 @@ describe("project-scope artifact_created refresh (AUDIT P07)", () => {
     expect(reads).toEqual([]);
     await vi.advanceTimersByTimeAsync(PROJECT_REFRESH_DELAY_MS);
     expect(reads).toHaveLength(1);
-    expect(reads[0]).toContain("/projects/p/artifact-index?");
+    expect(reads[0]).toContain("/v2/projects/p/artifacts?");
   });
 });
 
@@ -174,7 +174,7 @@ describe("confirmed capture attribution", () => {
     emit("c2");
     emit("c2");
     for (const cell of cells.value as { output_artifacts: unknown[] }[]) {
-      expect(cell.output_artifacts).toEqual([{ filename: "plot.png", artifact_id: "a", version_id: "v1", url: "/api/v1/artifacts/versions/v1" }]);
+      expect(cell.output_artifacts).toEqual([{ filename: "plot.png", artifact_id: "a", version_id: "v1", url: "/v2/artifacts/a/versions?version_id=v1" }]);
     }
   });
 

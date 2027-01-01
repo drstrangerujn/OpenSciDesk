@@ -1,4 +1,4 @@
-"""Repository boundaries for the OpenSciDesk foundation."""
+"""Repository boundaries for the OpenSciDesk v1.0 foundation."""
 
 from __future__ import annotations
 
@@ -15,14 +15,14 @@ REMOVED_MODULES = {"mhs_lab", "mhs_lab_routes", "rl", "rl_runs", "judgment", "ty
 
 
 @pytest.mark.parametrize("module", ["mhs_lab", "rl", "judgment"])
-def test_removed_modules_are_not_importable(module):
-    with pytest.raises(ModuleNotFoundError, match=rf"openai4s\.{module}"):
-        importlib.import_module(f"openai4s.{module}")
+def test_removed_modules_are_not_importable(module: str) -> None:
+    with pytest.raises(ModuleNotFoundError, match=rf"openscidesk\.{module}"):
+        importlib.import_module(f"openscidesk.{module}")
 
 
-def test_source_does_not_import_removed_modules():
-    failures = []
-    for path in (ROOT / "openai4s").rglob("*.py"):
+def test_source_does_not_import_removed_modules() -> None:
+    failures: list[str] = []
+    for path in (ROOT / "openscidesk").rglob("*.py"):
         for node in ast.walk(ast.parse(path.read_bytes())):
             if isinstance(node, ast.Import):
                 names = [alias.name for alias in node.names]
@@ -43,7 +43,7 @@ def test_source_does_not_import_removed_modules():
     assert failures == []
 
 
-def test_licenses_and_tracked_files_have_no_credentials():
+def test_licenses_and_tracked_files_have_no_credentials() -> None:
     assert (ROOT / "LICENSE").is_file()
     assert (ROOT / "NOTICE").is_file()
     pattern = (
@@ -60,11 +60,9 @@ def test_licenses_and_tracked_files_have_no_credentials():
     assert result.stdout.splitlines() == []
 
 
-def test_retired_legacy_ui_and_experiments_are_absent():
+def test_retired_legacy_ui_and_experiments_are_absent() -> None:
     for rel in (
         "experiments",
-        "openai4s/server/webui/app.js",
-        "openai4s/server/webui/index.html",
         "frontend/src/components/customize/UpdateCheck.tsx",
         "frontend/src/i18n/extract-i18n.mjs",
         "scripts/extract_webui_contract.mjs",

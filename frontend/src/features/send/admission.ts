@@ -7,7 +7,6 @@
  */
 
 import { currentId } from "../../stores/session";
-import { api } from "../sessions/api";
 import { callLane } from "./host";
 
 export const ADMISSION_LEGACY_KEY = (fid: string): string =>
@@ -169,38 +168,14 @@ export function scheduleAdmissionRetry(fid: string): void {
   );
 }
 
+/** Server-side annotation admissions are removed in v1.0; clear local reservations cleanly. */
 export async function reconcileLastAdmission(fid: string): Promise<unknown> {
   const outstanding = outstandingAdmissions(fid);
-  if (!outstanding.length) return null;
-  const records: unknown[] = [];
   for (const reservation of outstanding) {
-    let record: unknown = null;
-    try {
-      record = await api(
-        `/frames/${fid}/admissions/${encodeURIComponent(reservation)}`,
-      );
-    } catch (e) {
-      // 404 means this session has no such admission. That is true both for a
-      // stale id and for one whose POST has not left another tab yet, and the
-      // second must not be deleted — see ADMISSION_GRACE_MS. Within the lease
-      // the key is kept and re-asked; past it, taken at face value. Anything
-      // else (offline, 5xx) always leaves it for the next attempt rather than
-      // dropping the only handle on the comments.
-      const err = e as { status?: number } | null;
-      if (err && err.status === 404) {
-        if (admissionWithinGrace(fid, reservation)) scheduleAdmissionRetry(fid);
-        else forgetAdmission(fid, reservation);
-      }
-      continue;
-    }
-    records.push(record);
-    const rec = record && typeof record === "object" ? (record as { state?: unknown }) : null;
-    if (admissionSettled(rec && rec.state)) forgetAdmission(fid, reservation);
+    forgetAdmission(fid, reservation);
   }
   await callLane("loadAnnotations", fid);
   callLane("refreshAllStages");
   callLane("updateAnnotBadge");
-  // The most recent decided record, for callers that want one answer; every
-  // record was acted on above regardless.
-  return records.length ? records[records.length - 1] : null;
+  return [];
 }

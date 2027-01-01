@@ -1,18 +1,21 @@
-"""OpenSciDesk document and handoff HTTP routes."""
+"""OpenSciDesk document inspection, editing, rendering, and deliverable HTTP routes."""
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import re
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-from openai4s.server import team_policy
-from openai4s.server.artifacts import ArtifactOperationError, PromotionTarget
-from openai4s.server.errors import GatewayError
-from openai4s.server.notebook_export import NotebookExportService
-from openai4s.server.preview_engine import (
+from openscidesk.api.http_util import assert_resolved_not_sensitive
+from openscidesk.api.security import ApiHttpError
+from openscidesk.osd import compute_states as team_policy
+from openscidesk.osd.errors import GatewayError
+from openscidesk.osd.preview_engine import (
     PreviewCache,
     PreviewExecutor,
     PreviewKey,
@@ -20,10 +23,8 @@ from openai4s.server.preview_engine import (
     file_identity,
     if_none_match,
 )
-from openai4s.server.urls import artifact_version_url
 
 from .docx_service import edit_docx_paragraphs, inspect_docx, render_docx_preview_html
-from .handoff_export import export_rocrate_package
 from .pdf_anchor import extract_pdf_pages, search_pdf_quote
 from .render_tools import (
     compile_latex_sandboxed,
@@ -40,7 +41,6 @@ _ROUTES = {
     "/pdf/pages",
     "/pdf/find-quote",
     "/latex/compile",
-    "/export-rocrate",
     "/export-deliverable",
 }
 
@@ -52,13 +52,28 @@ _MAX_PDF_RENDER_SOURCE_BYTES = 64 * 1024 * 1024
 _MAX_TEX_SOURCE_BYTES = 500_000
 
 
+class ArtifactOperationError(RuntimeError):
+    """Raised when registering or persisting a document artifact fails."""
+
+
+@dataclass(frozen=True, slots=True)
+class PromotionTarget:
+    """Minimal artifact promotion target accepted by ``OsdRunner.artifacts``."""
+
+    root_frame_id: str
+    project_id: str
+    workspace: Path
+
+    @property
+    def session_id(self) -> str:
+        return self.root_frame_id
+
+
 def _session(handler, body, store, *, require_control: bool = True):
     session_id = body.get("session_id")
     identity = getattr(handler, "_team_identity", None)
-    if session_id is None:
-        if identity is not None:
-            raise GatewayError(400, "session_id is required in team mode")
-        return None
+    if session_id is None or (isinstance(session_id, str) and not session_id.strip()):
+        raise GatewayError(400, "session_id is required", "session_id_required")
     if not isinstance(session_id, str) or not re.fullmatch(
         r"[A-Za-z0-9_-]+", session_id
     ):
@@ -81,12 +96,17 @@ def _session(handler, body, store, *, require_control: bool = True):
 
 
 def _roots(cfg, runner, session_id: str | None) -> tuple[Path, ...]:
-    if session_id:
-        return (Path(runner.active_workspace_for(session_id)).resolve(),)
-    return (
-        (Path(cfg.data_dir) / "agent-workspaces").resolve(),
-        Path(cfg.artifacts_dir).resolve(),
-    )
+    del cfg
+    if not session_id:
+        raise GatewayError(400, "session_id is required", "session_id_required")
+    return (Path(runner.active_workspace_for(session_id)).resolve(),)
+
+
+def _assert_not_sensitive(root: Path, candidate: Path, raw_rel: str = "") -> None:
+    try:
+        assert_resolved_not_sensitive(str(root), candidate, raw_rel)
+    except ApiHttpError as exc:
+        raise GatewayError(exc.status_code, exc.message, exc.code) from None
 
 
 def _within(raw: str, roots: tuple[Path, ...], *, writable: bool = False) -> Path:
@@ -95,22 +115,50 @@ def _within(raw: str, roots: tuple[Path, ...], *, writable: bool = False) -> Pat
     path = Path(raw)
     bases = [path] if path.is_absolute() else [root / path for root in roots]
     candidates = [base.resolve() for base in bases]
-    allowed = [
-        candidate
-        for candidate in candidates
-        if any(candidate != root and candidate.is_relative_to(root) for root in roots)
-    ]
-    if not allowed:
+    matched: list[tuple[Path, Path]] = []
+    for candidate in candidates:
+        for root in roots:
+            if candidate != root and candidate.is_relative_to(root):
+                matched.append((root, candidate))
+                break
+    if not matched:
         raise ValueError("path is outside the document workspace")
+    for root, candidate in matched:
+        _assert_not_sensitive(root, candidate, candidate.relative_to(root).as_posix())
     if writable:
-        return allowed[0]
-    for candidate in allowed:
+        return matched[0][1]
+    for _root, candidate in matched:
         if candidate.is_file():
             return candidate
     raise FileNotFoundError("document")
 
 
-def _artifact_path(store, cfg, roots, session_id, artifact_id=None, version_id=None):
+def _artifact_belongs_to_session(store, artifact: dict, session_id: str | None) -> bool:
+    if not session_id:
+        return True
+    art_project = artifact.get("project_id")
+    if art_project is not None:
+        session = store.get_frame(session_id)
+        return bool(session and str(session.get("project_id")) == str(art_project))
+    return artifact.get("root_frame_id") == session_id
+
+
+def _artifact_allowed_roots(cfg, roots: tuple[Path, ...]) -> tuple[Path, ...]:
+    extra: list[Path] = []
+    data_dir = getattr(cfg, "data_dir", None)
+    if data_dir is not None:
+        extra.append((Path(data_dir) / "osd-cache").resolve())
+        extra.append((Path(data_dir) / "artifact-versions").resolve())
+    artifacts_dir = getattr(cfg, "artifacts_dir", None)
+    if artifacts_dir is not None:
+        extra.append(Path(artifacts_dir).resolve())
+    return (*roots, *extra)
+
+
+def _artifact_path_and_meta(
+    store, cfg, roots, session_id, artifact_id=None, version_id=None
+) -> tuple[Path, dict[str, Any] | None]:
+    version: dict[str, Any] | None = None
     if version_id is not None:
         if not isinstance(version_id, str):
             raise ValueError("version_id must be a string")
@@ -121,18 +169,33 @@ def _artifact_path(store, cfg, roots, session_id, artifact_id=None, version_id=N
     elif not isinstance(artifact_id, str):
         raise ValueError("artifact_id must be a string")
     artifact = store.get_artifact(artifact_id)
-    if artifact is None or (session_id and artifact.get("root_frame_id") != session_id):
+    if artifact is None or not _artifact_belongs_to_session(store, artifact, session_id):
         raise FileNotFoundError("artifact")
-    raw = store.resolve_artifact_path(version_id or artifact_id)
+    if version is None and artifact.get("latest_version_id"):
+        version = store.version_meta(str(artifact["latest_version_id"]))
+    raw = (
+        str(version["snapshot_path"])
+        if version is not None and version.get("snapshot_path")
+        else store.resolve_artifact_path(version_id or artifact_id)
+    )
     if raw is None:
         raise FileNotFoundError("artifact")
-    versions = (Path(cfg.data_dir) / "artifact-versions").resolve()
-    return _within(raw, (*roots, versions))
+    return _within(raw, _artifact_allowed_roots(cfg, roots)), version
 
 
-def _source(body, store, cfg, roots, suffix):
+def _artifact_path(store, cfg, roots, session_id, artifact_id=None, version_id=None):
+    path, _ = _artifact_path_and_meta(
+        store, cfg, roots, session_id, artifact_id, version_id
+    )
+    return path
+
+
+def _source_with_meta(
+    body, store, cfg, roots, suffix
+) -> tuple[Path, dict[str, Any] | None]:
+    version_meta: dict[str, Any] | None = None
     if body.get("artifact_id") or body.get("version_id"):
-        source = _artifact_path(
+        source, version_meta = _artifact_path_and_meta(
             store,
             cfg,
             roots,
@@ -144,7 +207,62 @@ def _source(body, store, cfg, roots, suffix):
         source = _within(body.get("path", body.get("src_path")), roots)
     if source.suffix.lower() != suffix:
         raise ValueError(f"selected document must have a {suffix} extension")
+    return source, version_meta
+
+
+def _source(body, store, cfg, roots, suffix):
+    source, _ = _source_with_meta(body, store, cfg, roots, suffix)
     return source
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _branch_cells(store: Any, session_id: str) -> list[dict[str, Any]]:
+    """Query v1 ``run`` rows for *session_id* to supply deliverable methods cells."""
+    raw_store = getattr(store, "raw_store", None)
+    if raw_store is None and hasattr(store, "fetchall"):
+        raw_store = store
+    if raw_store is None:
+        return []
+    try:
+        rows = raw_store.fetchall(
+            """SELECT id, title, lang, code_sha256, status, ledger_no, created_at
+               FROM run
+               WHERE session_id = ?
+               ORDER BY ledger_no ASC""",
+            (str(session_id),),
+        )
+    except Exception:  # noqa: BLE001
+        return []
+    cells: list[dict[str, Any]] = []
+    for row in rows:
+        code = ""
+        code_sha = row["code_sha256"]
+        if code_sha and hasattr(raw_store, "get_blob"):
+            try:
+                raw_bytes = raw_store.get_blob(str(code_sha), verify=False)
+                code = raw_bytes.decode("utf-8", errors="replace")
+            except Exception:  # noqa: BLE001
+                code = ""
+        cells.append(
+            {
+                "producing_cell_id": str(row["id"]),
+                "run_id": str(row["id"]),
+                "title": str(row["title"] or ""),
+                "language": str(row["lang"] or "python"),
+                "code": code,
+                "status": str(row["status"] or ""),
+                "ledger_no": int(row["ledger_no"]),
+                "created_at": int(row["created_at"]),
+            }
+        )
+    return cells
 
 
 def _publish(runner, target: PromotionTarget | None, path: Path, sha256=None) -> dict:
@@ -159,144 +277,14 @@ def _publish(runner, target: PromotionTarget | None, path: Path, sha256=None) ->
     )
     if artifact is None:
         raise OSError("could not register document artifact")
+    sha = artifact.get("sha256") or artifact.get("checksum") or ""
+    download_url = (
+        f"/v2/blobs/{sha}" if sha else f"/v2/artifacts/{artifact['artifact_id']}"
+    )
     return {
         "artifact_id": artifact["artifact_id"],
         "version_id": artifact["version_id"],
-        "download_url": artifact_version_url(artifact["version_id"]),
-    }
-
-
-def _session_artifacts(store, cfg, target, cells, roots) -> list[dict]:
-    visible_cells = {cell.get("producing_cell_id") for cell in cells}
-    artifacts = []
-    for artifact in store.list_artifacts({"root_frame_id": target.root_frame_id}):
-        name = artifact["filename"]
-        if (artifact.get("priority") or 0) < 0 or name.endswith(".science.zip"):
-            continue
-        # Cell records follow the active branch projection. A file without a
-        # producer belongs in the export if it is present in that workspace.
-        for version in store.list_versions(artifact["artifact_id"]):
-            producer = version.get("producing_cell_id")
-            if producer:
-                if producer not in visible_cells:
-                    continue
-            else:
-                try:
-                    _within(name, roots)
-                except FileNotFoundError:
-                    continue
-            path = _artifact_path(
-                store,
-                cfg,
-                roots,
-                target.root_frame_id,
-                artifact["artifact_id"],
-                version["version_id"],
-            )
-            artifacts.append(
-                {"name": name, "path": path, "sha256": version.get("checksum")}
-            )
-            break
-    return artifacts
-
-
-def _export(body, session, target, roots, cfg, store, runner):
-    directory = target.workspace if target else roots[-1]
-    output = _within(
-        body.get(
-            "out_zip_path",
-            body.get("output_path", str(directory / "session.science.zip")),
-        ),
-        roots,
-        writable=True,
-    )
-    if not output.name.endswith(".science.zip"):
-        raise ValueError("output filename must end in .science.zip")
-    project_meta = body.get("project_meta", {})
-    session_meta = body.get("session_meta", {})
-    artifacts = body.get("artifacts")
-    cells = body.get("cells")
-    frozen_plan = body.get("frozen_plan")
-    if target:
-        branch = store.active_session_branch(target.root_frame_id)
-        if cells is None:
-            cells = NotebookExportService(store)._branch_cells(
-                target.root_frame_id, branch
-            )
-        if "project_meta" not in body:
-            project = store.get_project(target.project_id) or {}
-            project_meta = {
-                key: project[key]
-                for key in ("project_id", "name", "description", "created_at")
-                if key in project
-            }
-            project_meta.setdefault("project_id", target.project_id)
-        if "session_meta" not in body:
-            session_meta = {
-                key: session[key]
-                for key in ("frame_id", "name", "title", "description", "created_at")
-                if key in session
-            }
-            session_meta["branch_id"] = branch
-        if not isinstance(cells, list) or any(
-            not isinstance(cell, dict) for cell in cells
-        ):
-            raise ValueError("cells must be a list of execution records")
-        if artifacts is None:
-            artifacts = _session_artifacts(store, cfg, target, cells, roots)
-        if frozen_plan is None:
-            try:
-                from openscidesk.review.plan_freeze import (
-                    list_analysis_plans,
-                    verify_plan_chain,
-                )
-            except ModuleNotFoundError as error:
-                if error.name != "openscidesk.review.plan_freeze":
-                    raise
-            else:
-                plans = list_analysis_plans(
-                    store, target.project_id, target.root_frame_id
-                )
-                if plans and not verify_plan_chain(
-                    plans,
-                    project_id=target.project_id,
-                    session_id=target.root_frame_id,
-                ):
-                    raise GatewayError(
-                        409, "stored analysis plan chain failed verification"
-                    )
-                frozen_plan = plans[-1] if plans else None
-    if "artifacts" in body:
-        if not isinstance(artifacts, list) or any(
-            not isinstance(item, dict) for item in artifacts
-        ):
-            raise ValueError("artifacts must be a list of file records")
-        artifacts = [
-            {**item, "path": _within(item["path"], roots)} if item.get("path") else item
-            for item in artifacts
-        ]
-    include = body.get("include")
-    aside_store = None
-    if isinstance(include, dict) and include.get("aside") and getattr(cfg, "data_dir", None):
-        from openscidesk.aside.store import AsideStore
-
-        aside_store = AsideStore(Path(cfg.data_dir) / "osd_aside.db")
-    result = export_rocrate_package(
-        project_meta,
-        session_meta,
-        cells if cells is not None else [],
-        artifacts if artifacts is not None else [],
-        body.get("review_receipt"),
-        frozen_plan,
-        output,
-        include=include,
-        store=store,
-        aside_store=aside_store,
-    )
-    return {
-        **result,
-        "filename": output.name,
-        **_publish(runner, target, output, result["sha256"]),
+        "download_url": download_url,
     }
 
 
@@ -329,7 +317,7 @@ def _resolve_artifact_record(store, session_id, artifact_id=None, version_id=Non
     if not resolved_artifact_id:
         return None, None
     artifact = store.get_artifact(resolved_artifact_id)
-    if artifact is None or (session_id and artifact.get("root_frame_id") != session_id):
+    if artifact is None or not _artifact_belongs_to_session(store, artifact, session_id):
         return None, None
     return artifact, resolved_version_id
 
@@ -353,15 +341,58 @@ def _edit_docx(body, source: Path, roots: tuple[Path, ...], store, runner, targe
         body.get("artifact_id"),
         body.get("version_id"),
     )
-    if artifact is None and expected_version_id is not None and not (
-        body.get("artifact_id") or body.get("version_id")
-    ):
-        artifact, _ = _resolve_artifact_record(
-            store, session_id, None, expected_version_id
-        )
+
     if expected_version_id is not None:
-        if artifact is not None and artifact.get("latest_version_id") != expected_version_id:
-            raise GatewayError(409, "artifact version changed", "artifact_version_conflict")
+        expected_ver = store.version_meta(expected_version_id)
+        if expected_ver is None:
+            raise GatewayError(
+                409, "expected artifact version not found", "artifact_version_conflict"
+            )
+        expected_art = store.get_artifact(expected_ver["artifact_id"])
+        if expected_art is None or not _artifact_belongs_to_session(
+            store, expected_art, session_id
+        ):
+            raise GatewayError(
+                409,
+                "expected artifact version does not belong to this project",
+                "artifact_version_conflict",
+            )
+        if artifact is not None:
+            if str(expected_ver["artifact_id"]) != str(artifact["artifact_id"]):
+                raise GatewayError(
+                    409,
+                    "expected_version_id belongs to a different artifact",
+                    "artifact_version_conflict",
+                )
+        else:
+            # Source was selected via workspace path: ensure expected_version_id
+            # refers to that exact file, never another artifact's file.
+            expected_name = expected_art.get("filename") or expected_art.get("path")
+            if not isinstance(expected_name, str) or not expected_name:
+                raise GatewayError(
+                    409,
+                    "expected_version_id does not match the selected document",
+                    "artifact_version_conflict",
+                )
+            try:
+                expected_path = _within(expected_name, roots, writable=True)
+            except (ValueError, GatewayError):
+                raise GatewayError(
+                    409,
+                    "expected_version_id belongs to a different artifact",
+                    "artifact_version_conflict",
+                ) from None
+            if expected_path.resolve() != source.resolve():
+                raise GatewayError(
+                    409,
+                    "expected_version_id belongs to a different artifact",
+                    "artifact_version_conflict",
+                )
+            artifact = expected_art
+        if artifact.get("latest_version_id") != expected_version_id:
+            raise GatewayError(
+                409, "artifact version changed", "artifact_version_conflict"
+            )
 
     if not in_place:
         default = source.with_name(source.stem + ".revised.docx")
@@ -446,8 +477,13 @@ def _compile_latex(body, session_id: str | None, target, roots, cfg, store, runn
                     store, session_id, body.get("artifact_id"), body.get("version_id")
                 )
                 if artifact and artifact.get("filename"):
-                    tex_name = Path(artifact["filename"]).name
-            pdf_dst = _within(Path(tex_name).with_suffix(".pdf").name, roots, writable=True)
+                    art_name = Path(artifact["filename"]).name
+                    if Path(art_name).suffix.lower() != ".tex":
+                        raise ValueError("selected document must have a .tex extension")
+                    tex_name = art_name
+            pdf_dst = _within(
+                Path(tex_name).with_suffix(".pdf").name, roots, writable=True
+            )
     else:
         src_file = _source(body, store, cfg, roots, ".tex")
         if src_file.stat().st_size > _MAX_TEX_SOURCE_BYTES:
@@ -456,6 +492,8 @@ def _compile_latex(body, session_id: str | None, target, roots, cfg, store, runn
         tex_name = src_file.name
         if isinstance(raw_path, str) and raw_path.strip():
             candidate = _within(raw_path, roots, writable=True)
+            if candidate.suffix.lower() != ".tex":
+                raise ValueError("selected document must have a .tex extension")
             asset_dir = candidate.parent if candidate.parent.is_dir() else roots[0]
             pdf_dst = candidate.with_suffix(".pdf")
         else:
@@ -540,7 +578,9 @@ def _handle_pdf_page_image(handler, query, cfg, store, runner) -> bool:
         try:
             scale = float(str(raw_scale))
         except (TypeError, ValueError):
-            raise ValueError("scale must be a finite number between 0.5 and 3.0") from None
+            raise ValueError(
+                "scale must be a finite number between 0.5 and 3.0"
+            ) from None
         if not math.isfinite(scale) or scale < 0.5 or scale > 3.0:
             raise ValueError("scale must be between 0.5 and 3.0")
         dpi = max(72, min(288, int(round(96 * scale))))
@@ -552,25 +592,26 @@ def _handle_pdf_page_image(handler, query, cfg, store, runner) -> bool:
 
         session_id = params.get("session_id")
         roots = _roots(cfg, runner, session_id)
-        source = _source(params, store, cfg, roots, ".pdf")
+        source, version_meta = _source_with_meta(params, store, cfg, roots, ".pdf")
         size = int(source.stat().st_size)
         if size <= 0 or size > _MAX_PDF_RENDER_SOURCE_BYTES:
             raise ValueError("PDF file is empty or exceeds render size limit")
 
         version_id = params.get("version_id")
-        artifact_id = params.get("artifact_id")
-        version_meta = None
-        if artifact_id or version_id:
-            art, ver_id = _resolve_artifact_record(
-                store, session_id, artifact_id, version_id
-            )
-            eff_ver_id = ver_id or (art.get("latest_version_id") if art else None)
-            if eff_ver_id:
-                version_meta = store.version_meta(eff_ver_id)
         if version_meta and version_meta.get("version_id"):
-            cache_source = f"ver:{version_meta['version_id']}"
+            # Key by the exact resolved version's SHA-256 (O21 §2.4 Medium #5)
+            # so differing bytes can never collide under the same cache key.
+            snap = version_meta.get("snapshot_path")
+            same_snap = bool(snap and Path(snap).resolve() == source.resolve())
+            ver_sha = (
+                (version_meta.get("sha256") or version_meta.get("checksum"))
+                if same_snap
+                else None
+            )
+            if not ver_sha:
+                ver_sha = _file_sha256(source)
+            cache_source = f"ver:{version_meta['version_id']}:sha256:{ver_sha}"
             stamp = 0
-            size = int(version_meta.get("size_bytes") or size)
             cache_control = (
                 "private, max-age=31536000, immutable"
                 if version_id
@@ -661,19 +702,13 @@ def handle(handler, method, rest, query, cfg, store, runner) -> bool:
         session = _session(handler, body, store)
         session_id = body.get("session_id")
         roots = _roots(cfg, runner, session_id)
-        target = (
-            PromotionTarget(
-                session_id, session.get("project_id") or "default", roots[0]
-            )
-            if session
-            else None
+        target = PromotionTarget(
+            session_id, session.get("project_id") or "default", roots[0]
         )
-        if rest == "/export-rocrate":
-            result = _export(body, session, target, roots, cfg, store, runner)
-        elif rest == "/export-deliverable":
+        if rest == "/export-deliverable":
             from .deliverable_bundle import export_deliverable_bundle
 
-            workspace_dir = target.workspace if target else roots[0]
+            workspace_dir = target.workspace
             bundle_name = body.get("bundle_name") or "deliverables"
             if not isinstance(bundle_name, str) or not re.fullmatch(
                 r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", bundle_name
@@ -681,11 +716,8 @@ def handle(handler, method, rest, query, cfg, store, runner) -> bool:
                 raise ValueError("invalid bundle_name")
             out_dir = workspace_dir / f".{bundle_name}_bundle"
             cells = body.get("cells")
-            if cells is None and target is not None:
-                branch = store.active_session_branch(target.root_frame_id)
-                cells = NotebookExportService(store)._branch_cells(
-                    target.root_frame_id, branch
-                )
+            if cells is None:
+                cells = _branch_cells(store, target.root_frame_id)
             make_zip = body.get("make_zip", True)
             if not isinstance(make_zip, bool):
                 raise ValueError("make_zip must be a boolean")
@@ -709,7 +741,7 @@ def handle(handler, method, rest, query, cfg, store, runner) -> bool:
             )
             published = (
                 _publish(runner, target, Path(bundle_res["zip_path"]))
-                if target is not None and bundle_res.get("zip_path")
+                if bundle_res.get("zip_path")
                 else {}
             )
             result = {**bundle_res, **published}

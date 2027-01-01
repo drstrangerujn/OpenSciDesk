@@ -1,8 +1,8 @@
 import { LANG, tOptional } from "../../i18n/runtime";
 
 /**
- * M-02 copy. New dashboard attention strings live here so we do not
- * rewrite the generated F-07 `i18n/en.ts` / `zh.ts` extract.
+ * M-02 / v2 Attention & Approvals copy. Feature-local so the generated
+ * `i18n/en.ts` / `zh.ts` extract is not rewritten.
  */
 const COPY: Record<"zh" | "en", Record<string, string>> = {
   zh: {
@@ -25,6 +25,21 @@ const COPY: Record<"zh" | "en", Record<string, string>> = {
     "attention.severity.high": "高",
     "attention.severity.medium": "中",
     "attention.severity.low": "低",
+
+    "attention.approval.approve": "批准",
+    "attention.approval.deny": "拒绝",
+    "attention.approval.scope": "授权范围",
+    "attention.approval.scope.once": "仅本次",
+    "attention.approval.scope.session": "本会话",
+    "attention.approval.scope.project": "本课题",
+    "attention.approval.answerPlaceholder": "可选回复或拒绝原因…",
+    "attention.approval.actionChanged": "待审批操作内容已变更，已自动刷新最新内容，请核对后再决定。",
+    "attention.approval.alreadyDecided": "该审批已被处理，列表已刷新。",
+    "attention.approval.failed": "审批操作失败：{0}",
+    "attention.grants.title": "常驻授权",
+    "attention.grants.revoke": "撤销",
+    "attention.grants.scope.session": "会话授权",
+    "attention.grants.scope.project": "课题授权",
   },
   en: {
     "attention.title": "Needs attention",
@@ -46,6 +61,21 @@ const COPY: Record<"zh" | "en", Record<string, string>> = {
     "attention.severity.high": "High",
     "attention.severity.medium": "Medium",
     "attention.severity.low": "Low",
+
+    "attention.approval.approve": "Approve",
+    "attention.approval.deny": "Deny",
+    "attention.approval.scope": "Scope",
+    "attention.approval.scope.once": "Once",
+    "attention.approval.scope.session": "Session",
+    "attention.approval.scope.project": "Project",
+    "attention.approval.answerPlaceholder": "Optional answer or reason…",
+    "attention.approval.actionChanged": "The pending action changed since it was displayed. Refreshed — please review before deciding.",
+    "attention.approval.alreadyDecided": "This approval was already decided. List refreshed.",
+    "attention.approval.failed": "Approval failed: {0}",
+    "attention.grants.title": "Standing grants",
+    "attention.grants.revoke": "Revoke",
+    "attention.grants.scope.session": "Session grant",
+    "attention.grants.scope.project": "Project grant",
   },
 };
 

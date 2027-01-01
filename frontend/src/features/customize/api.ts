@@ -7,7 +7,16 @@ import { fetchWithTimeout } from "../../lib/http";
 import { invalidateDiagnostics } from "./state";
 import { CUST_LOAD_TIMEOUT_MS } from "./load";
 
-export const API = "/api/v1";
+export const API = "/osd";
+
+const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+function resolveCustomizeUrl(p: string): string {
+  if (p.startsWith("/v2/") || p === "/v2" || p.startsWith("/osd/") || p === "/osd") {
+    return p;
+  }
+  return API + p;
+}
 
 export class ApiError extends Error {
   code: string;
@@ -44,14 +53,24 @@ export async function api(
   if (typeof p !== "string" || p[0] !== "/" || p[1] === "/") {
     throw new Error("invalid api path");
   }
-  const init: RequestInit = {
-    headers: { "content-type": "application/json" },
-    ...o,
+  const method = String(o.method || "GET").toUpperCase();
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    ...(MUTATING_METHODS.has(method) ? { "X-OSD": "1" } : {}),
+    ...(o.headers && !(o.headers instanceof Headers) && !Array.isArray(o.headers)
+      ? (o.headers as Record<string, string>)
+      : {}),
   };
+  const init: RequestInit = {
+    credentials: "same-origin",
+    ...o,
+    headers,
+  };
+  const url = resolveCustomizeUrl(p);
   const r =
     o.signal && timeoutMs === undefined
-      ? await fetch(API + p, init)
-      : await fetchWithTimeout(API + p, init, timeoutMs);
+      ? await fetch(url, init)
+      : await fetchWithTimeout(url, init, timeoutMs);
   const text = await r.text();
   let j: unknown = null;
   try {

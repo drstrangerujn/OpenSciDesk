@@ -6,6 +6,7 @@
  * code blocks use F-08 `mdHighlight` (documented F-08 visible change).
  */
 
+import { v2 } from "../../api/v2Client";
 import { t } from "../../i18n/runtime";
 import { currentId } from "../../stores/session";
 import { stepEls, stream as liveStream } from "../../stores/stream";
@@ -18,13 +19,12 @@ import { renderMd } from "../md/render";
 import { el } from "../messages/dom";
 import { down } from "../messages/scroll";
 import { ensure, sealText, type LiveStream } from "../messages/stream";
-import { osd } from "../osd/api";
 import { plainCopy } from "../osd/plain-copy";
 import { shortRuntime } from "../notebook/kernel";
 import { publicText } from "../scrub/scrub";
 import { apiErrorText } from "../sessions/api";
 import { hint } from "../sessions/chrome";
-import { publicList } from "../timeline/sanitize";
+import { publicList } from "../scrub/lists";
 import { sendCopy } from "./copy";
 import { icon, iconEl } from "./icon";
 
@@ -112,15 +112,15 @@ function openArt(meta: Record<string, unknown>): void {
  * `review_status` event on the producing turn.
  */
 async function reviewArtifact(meta: Record<string, unknown>): Promise<void> {
+  const sid = String(meta.root_frame_id || currentId.value || "");
+  const versionId = typeof meta.version_id === "string" ? meta.version_id : "";
   const artifactId = String(meta.artifact_id || "");
-  if (!artifactId) return;
+  if (!sid || (!versionId && !artifactId)) return;
   hint(plainCopy("osd.asyncReview.running"), false, true);
   try {
-    await osd.review.run({
-      session_id: String(meta.root_frame_id || currentId.value || ""),
-      project_id: typeof meta.project_id === "string" ? meta.project_id : undefined,
-      artifact_id: artifactId,
-      version_id: typeof meta.version_id === "string" ? meta.version_id : undefined,
+    await v2(`/v2/sessions/${encodeURIComponent(sid)}/reviews`, {
+      method: "POST",
+      body: { artifact_version_id: versionId || artifactId },
     });
     hint(plainCopy("osd.asyncReview.started"));
   } catch (error) {

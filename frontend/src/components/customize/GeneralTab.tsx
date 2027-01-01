@@ -1,7 +1,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { t, LANG, langPreference, setLang, type LangPreference } from "../../i18n";
 import { getTheme, setTheme, type ThemeMode } from "../../features/theme/theme";
-import { api } from "../../features/customize/api";
+import { isPlanConnected, osd } from "../../features/osd/api";
 import { custTab } from "../../features/customize/actions";
 import { getLayout, setLayout, type LayoutName } from "../../features/customize/layout";
 import { useAlive } from "./use-timer-lease";
@@ -33,22 +33,27 @@ export function GeneralTab({ expert = true }: { expert?: boolean } = {}) {
 
   useEffect(() => {
     void (async () => {
-      let conf: Record<string, unknown> = {};
       try {
-        conf = await api("/config/llm");
+        const prov = await osd.providers.list();
+        if (!alive()) return;
+        markCustomizeLoaded();
+        const defProv = (prov.providers ?? []).find((p) => p.name === prov.default_provider);
+        const planReady = isPlanConnected(prov.chatgpt_plan as never);
+        if (defProv?.kind === "chatgpt_plan" || (!defProv && planReady)) {
+          setKeyLine(t(planReady ? "cust.general.planConfigured" : "cust.general.planUnavailable"));
+        } else if (defProv?.has_credential || defProv?.is_local || (prov.providers ?? []).some((p) => p.has_credential || p.is_local)) {
+          setKeyLine(
+            t("cust.general.apiKeyConfigured") +
+              (prov.default_model ? "（" + String(prov.default_model) + "）" : ""),
+          );
+        } else {
+          setKeyLine(t("cust.general.apiKeyMissing"));
+        }
       } catch {
-        conf = {};
+        if (!alive()) return;
+        markCustomizeLoaded();
+        setKeyLine(t("cust.general.apiKeyMissing"));
       }
-      if (!alive()) return;
-      markCustomizeLoaded();
-      setKeyLine(
-        conf.provider === "chatgpt_plan"
-          ? t(conf.chatgpt_plan_state === "ready" ? "cust.general.planConfigured" : "cust.general.planUnavailable")
-          : conf.has_api_key
-          ? t("cust.general.apiKeyConfigured") +
-              (conf.model ? "（" + String(conf.model) + "）" : "")
-          : t("cust.general.apiKeyMissing"),
-      );
     })();
   }, [alive]);
 

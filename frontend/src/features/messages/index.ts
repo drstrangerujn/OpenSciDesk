@@ -37,7 +37,21 @@ export {
   fetchAllMessages,
   fetchOlderMessages,
   fetchRecentMessages,
+  fetchRecentSteps,
+  fetchSessionItems,
+  fetchStepsWindow,
+  itemsToHistoryMessages,
+  itemsToStepRows,
+  maxItemSeq,
 } from "./fetch";
+export {
+  addLocalAnnotationDraft,
+  clearLocalAnnotationDrafts,
+  foldAnnotationsIntoMessage,
+  listLocalAnnotationDrafts,
+  removeLocalAnnotationDraft,
+} from "./annotations";
+export type { LocalAnnotationDraft } from "./annotations";
 export { registerMessageHandlers } from "./handlers";
 export {
   INITIAL_RENDER_BATCH,

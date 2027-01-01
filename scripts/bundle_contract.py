@@ -40,18 +40,16 @@ MANIFEST = _HERE / "bundled_packages.txt"
 #: blank browser tab, a missing r_worker.R is a dead R channel — long after
 #: release.
 REQUIRED_SOURCES = (
-    "openai4s/__init__.py",
-    "openai4s/cli/main.py",
-    "openai4s/kernel/worker.py",
-    "openai4s/kernel/r_worker.R",
-    "openai4s/compute/templates/run.sh.tmpl",
-    "openai4s/compute/templates/wrapper.sh.tmpl",
-    "openai4s/server/webui/dist/index.html",
-    "openai4s/server/webui/theme-bootstrap.js",
-    "openai4s/server/webui/style.css",
-    "openai4s/server/webui/vendor/3Dmol-min.js",
-    "openai4s_compute_provider/__init__.py",
-    "openai4s_worker_runtime/__init__.py",
+    "openscidesk/__init__.py",
+    "openscidesk/cli.py",
+    "openscidesk/v1_app.py",
+    "openscidesk/store/schema.sql",
+    "openscidesk/store/v063_plan.toml",
+    "openscidesk/review/prompt.txt",
+    "openscidesk/webui/dist/index.html",
+    "openscidesk/webui/theme-bootstrap.js",
+    "openscidesk/webui/style.css",
+    "openscidesk/webui/vendor/3Dmol-min.js",
     "envs/python.yml",
     "envs/r.yml",
     "skills/bioskills/COLLECTION.json",
@@ -86,12 +84,7 @@ _RUNTIME_SENTINELS = {
 MIN_PYC = 500
 
 #: Our own packages. Every module in them needs bytecode of its present source.
-PROJECT_PACKAGES = (
-    "openai4s",
-    "openai4s_compute_provider",
-    "openai4s_worker_runtime",
-    "openscidesk",
-)
+PROJECT_PACKAGES = ("openscidesk",)
 
 #: A scan that silently enumerated nothing reports the same "clean" as one that
 #: actually looked, so the sample size is part of the assertion.
@@ -106,19 +99,28 @@ class BundleCheckError(RuntimeError):
 
 def check_web_assets(src: Path) -> None:
     """Check the default page's local resources, including hashed Vite assets."""
-    web = src / "openai4s/server/webui"
+    web = src / "openscidesk/webui"
+    dist = web / "dist"
 
     class Resources(HTMLParser):
         def handle_starttag(self, tag, attrs):
             field = "src" if tag == "script" else "href" if tag == "link" else None
             url = dict(attrs).get(field, "")
-            if not url or not url.startswith("/static/"):
+            if not url:
                 return
-            path = web / unquote(urlsplit(url).path).removeprefix("/static/")
-            if not path.resolve().is_relative_to(web.resolve()) or not path.is_file():
+            parsed = unquote(urlsplit(url).path)
+            if parsed.startswith("/static/"):
+                path = web / parsed.removeprefix("/static/")
+                base = web.resolve()
+            elif parsed.startswith("/assets/"):
+                path = dist / parsed.lstrip("/")
+                base = dist.resolve()
+            else:
+                return
+            if not path.resolve().is_relative_to(base) or not path.is_file():
                 raise BundleCheckError(f"default Web UI resource is missing: {url}")
 
-    Resources().feed((web / "dist/index.html").read_text("utf-8"))
+    Resources().feed((dist / "index.html").read_text("utf-8"))
 
 
 def check_python_scripts(runtime: Path) -> None:
@@ -179,8 +181,8 @@ def bundled_imports(arch: str | None = None) -> list[str]:
 
 
 def declared_version(src: Path) -> str:
-    """``openai4s.__version__`` as the *bundled* source tree declares it."""
-    tree = ast.parse((src / "openai4s" / "__init__.py").read_text("utf-8"))
+    """``openscidesk.__version__`` as the *bundled* source tree declares it."""
+    tree = ast.parse((src / "openscidesk" / "__init__.py").read_text("utf-8"))
     for node in tree.body:
         if isinstance(node, ast.Assign) and len(node.targets) == 1:
             target = node.targets[0]
@@ -189,7 +191,7 @@ def declared_version(src: Path) -> str:
                     node.value.value, str
                 ):
                     return node.value.value
-    raise BundleCheckError("bundled openai4s.__version__ is not a literal string")
+    raise BundleCheckError("bundled openscidesk.__version__ is not a literal string")
 
 
 def _check_bioskills_payload(root: Path) -> None:

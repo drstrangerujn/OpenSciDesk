@@ -412,7 +412,7 @@ describe("preview read budget in the real preview paths (R1)", () => {
     await vi.waitFor(() => expect(fallbackCards(container)).toHaveLength(1), { timeout: 2000 });
     const card = fallbackCards(container)[0]!;
     const link = walk(card).find((node) => node.tagName === "a")!;
-    expect(link.href).toBe("/api/v1/artifacts/versions/v7");
+    expect(link.href).toBe("/v2/artifacts/pinned/versions?version_id=v7");
     expect(attrs(link, "download")).toBe("paper.md");
   });
 
@@ -420,7 +420,7 @@ describe("preview read budget in the real preview paths (R1)", () => {
     let aborted = 0;
     const reads: string[] = [];
     setArtifactsFetch(async (url, init) => {
-      if (url === "/api/v1/renderers") {
+      if (url === "/v2/renderers") {
         return new Response(JSON.stringify({ renderers: [] }));
       }
       if (url.endsWith("/renderer") || url.includes("/renderer?")) {
@@ -451,7 +451,7 @@ describe("preview read budget in the real preview paths (R1)", () => {
     viewer.page = true;
     const body = viewer.appendChild(new Dom("div"));
     renderArtifactBody(host(body), { id: "A", filename: "a.txt" });
-    await vi.waitFor(() => expect(reads).toContain("/api/v1/artifacts/A"), { timeout: 2000 });
+    await vi.waitFor(() => expect(reads).toContain("/v2/artifacts/A"), { timeout: 2000 });
     renderArtifactBody(host(body), { id: "B", filename: "b.txt" });
     await vi.waitFor(() => expect(aborted).toBe(1), { timeout: 2000 });
     await vi.waitFor(
@@ -465,7 +465,7 @@ describe("preview read budget in the real preview paths (R1)", () => {
     const pendingDock = new Promise<string>((resolve) => { finishDock = resolve; });
     let dockSignal: AbortSignal | null | undefined;
     setArtifactsFetch(async (url, init) => {
-      if (url === "/api/v1/renderers") return new Response(JSON.stringify({ renderers: [] }));
+      if (url === "/v2/renderers") return new Response(JSON.stringify({ renderers: [] }));
       if (url.includes("/renderer")) return new Response(JSON.stringify({
         matched_by: "extension", renderer: { renderer_id: "text" },
       }));
@@ -493,7 +493,7 @@ describe("preview read budget in the real preview paths (R1)", () => {
     const pendingDescriptor = new Promise<void>((resolve) => { finishDescriptor = resolve; });
     const reads: string[] = [];
     setArtifactsFetch(async (url) => {
-      if (url === "/api/v1/renderers") return new Response(JSON.stringify({ renderers: [] }));
+      if (url === "/v2/renderers") return new Response(JSON.stringify({ renderers: [] }));
       if (url.includes("/renderer")) {
         await pendingDescriptor;
         return new Response(JSON.stringify({
@@ -654,7 +654,7 @@ describe("visible truncation and frozen preview version (A3)", () => {
     const last = order.indexOf(notices[1]!);
     expect(first).toBeLessThan(md);
     expect(md).toBeLessThan(last);
-    expect(links(root).map((node) => node.href)).toEqual(["/api/v1/artifacts/versions/v1"]);
+    expect(links(root).map((node) => node.href)).toEqual(["/v2/artifacts/a/versions?version_id=v1"]);
   });
 
   it("keeps exactly the limit on a markdown cut and never splits an emoji", async () => {
@@ -693,7 +693,7 @@ describe("visible truncation and frozen preview version (A3)", () => {
       expect(notices[0]!.textContent).toBe(
         filesT("viewer.preview.partial", CHEMISTRY_SOURCE_PREVIEW_CHARACTERS.toLocaleString()),
       );
-      expect(links(root).map((node) => node.href)).toContain("/api/v1/artifacts/versions/v1");
+      expect(links(root).map((node) => node.href)).toContain("/v2/artifacts/a/versions?version_id=v1");
     } else {
       expect(links(root)).toHaveLength(0);
     }
@@ -708,7 +708,7 @@ describe("visible truncation and frozen preview version (A3)", () => {
       expect(notices[0]!.textContent).toBe(
         filesT("viewer.preview.partial", LATEX_SOURCE_PREVIEW_CHARACTERS.toLocaleString()),
       );
-      expect(links(root).map((node) => node.href)).toContain("/api/v1/artifacts/versions/v1");
+      expect(links(root).map((node) => node.href)).toContain("/v2/artifacts/a/versions?version_id=v1");
     } else {
       expect(links(root)).toHaveLength(0);
     }
@@ -722,7 +722,7 @@ describe("visible truncation and frozen preview version (A3)", () => {
       expect(notices[0]!.textContent).toBe(
         filesT("viewer.preview.partial", MOLECULE_FALLBACK_PREVIEW_CHARACTERS.toLocaleString()),
       );
-      expect(links(root).map((node) => node.href)).toContain("/api/v1/artifacts/versions/v1");
+      expect(links(root).map((node) => node.href)).toContain("/v2/artifacts/a/versions?version_id=v1");
     } else {
       expect(links(root)).toHaveLength(0);
     }
@@ -752,7 +752,7 @@ describe("visible truncation and frozen preview version (A3)", () => {
         (node) => node.tagName === "BUTTON" && node.textContent === filesT("viewer.text.expand"),
       ),
     ).toBe(true);
-    expect(links(root).map((node) => node.href)).toContain("/api/v1/artifacts/versions/v1");
+    expect(links(root).map((node) => node.href)).toContain("/v2/artifacts/a/versions?version_id=v1");
   });
 
   it("freezes the preview and download to the row's version, not the descriptor's", async () => {
@@ -768,7 +768,7 @@ describe("visible truncation and frozen preview version (A3)", () => {
     );
     await vi.waitFor(() => expect(links(root)).toHaveLength(1), { timeout: 3000 });
     const firstDownload = links(root)[0]!;
-    expect(firstDownload.href).toBe("/api/v1/artifacts/versions/v1");
+    expect(firstDownload.href).toBe("/v2/artifacts/a/versions?version_id=v1");
     const version = walk(root).find((node) => (node.className || "") === "renderer-version");
     expect(version?.textContent).toBe(translate("viewer.renderer.version", "v1"));
     // A new version published later does not move this paint's download.
@@ -778,10 +778,10 @@ describe("visible truncation and frozen preview version (A3)", () => {
       descriptor("markdown", "v2"),
     );
     await vi.waitFor(
-      () => expect(links(root)[0]?.href).toBe("/api/v1/artifacts/versions/v2"),
+      () => expect(links(root)[0]?.href).toBe("/v2/artifacts/a/versions?version_id=v2"),
       { timeout: 3000 },
     );
-    expect(firstDownload.href).toBe("/api/v1/artifacts/versions/v1");
+    expect(firstDownload.href).toBe("/v2/artifacts/a/versions?version_id=v1");
   });
 
   it("reads latest and says so for a row with no version identity", async () => {
@@ -793,7 +793,7 @@ describe("visible truncation and frozen preview version (A3)", () => {
     await vi.waitFor(() => expect(links(root)).toHaveLength(1), { timeout: 3000 });
     const version = walk(root).find((node) => (node.className || "") === "renderer-version");
     expect(version?.textContent).toBe(filesT("viewer.preview.latest"));
-    expect(links(root)[0]!.href).toBe("/api/v1/artifacts/a");
+    expect(links(root)[0]!.href).toBe("/v2/artifacts/a");
   });
 
   it("does not paint a late markdown result into the replaced preview", async () => {
@@ -909,7 +909,7 @@ describe("notebook artifact routing (A3)", () => {
       () => expect(walk3(body).some((node) => (node.className || "").includes("notebook-preview"))).toBe(true),
       { timeout: 3000 },
     );
-    expect(calls).toEqual(["/api/v1/artifacts/versions/v1"]);
+    expect(calls).toEqual(["/v2/artifacts/nb/versions?version_id=v1"]);
     expect(calls.some((url) => /kernel|execute|\/host|\.ipynb\?/.test(url))).toBe(false);
     const markdown = walk3(body).find((node) => (node.className || "").includes("notebook-markdown"));
     expect(markdown?.innerHTML).toContain("<h1>Saved report</h1>");
@@ -1230,7 +1230,7 @@ describe("every preview entry fails visibly and retries (A1)", () => {
     const failure = card(root);
     expect(failure, `${id} has no failure card`).toBeTruthy();
     expect(texts(failure!)).toContain(filesT("viewer.read.timeout"));
-    expect(downloadHref(root)).toBe("/api/v1/artifacts/versions/v1");
+    expect(downloadHref(root)).toBe("/v2/artifacts/a/versions?version_id=v1");
     const retry = retryButton(root);
     expect(retry, `${id} has no retry`).toBeTruthy();
     setArtifactsFetch(async () => new Response(body));
@@ -1261,7 +1261,7 @@ describe("every preview entry fails visibly and retries (A1)", () => {
     expect(texts(failure!)).toContain(
       filesT("viewer.read.limit", bytes(PREVIEW_READ_MAX_BYTES)),
     );
-    expect(downloadHref(root)).toBe("/api/v1/artifacts/versions/v1");
+    expect(downloadHref(root)).toBe("/v2/artifacts/a/versions?version_id=v1");
     const retry = retryButton(root);
     expect(retry, `${id} has no retry`).toBeTruthy();
     setArtifactsFetch(async () => new Response(body));
@@ -1396,7 +1396,7 @@ describe("renderer catalog recovery in the viewer (A2)", () => {
     let descriptorCalls = 0;
     let catalogDown = true;
     setArtifactsFetch(async (url) => {
-      if (url === "/api/v1/renderers") {
+      if (url === "/v2/renderers") {
         catalogCalls += 1;
         if (catalogDown) return new Response(JSON.stringify({ error: "unavailable" }), { status: 503 });
         return new Response(
@@ -1405,7 +1405,7 @@ describe("renderer catalog recovery in the viewer (A2)", () => {
           }),
         );
       }
-      if (url === "/api/v1/artifacts/A/renderer?version=v1") {
+      if (url === "/v2/artifacts/A/renderer?version=v1") {
         descriptorCalls += 1;
         return new Response(
           JSON.stringify({
@@ -1416,7 +1416,7 @@ describe("renderer catalog recovery in the viewer (A2)", () => {
           }),
         );
       }
-      if (url === "/api/v1/artifacts/versions/v1") {
+      if (url === "/v2/artifacts/A/versions?version_id=v1") {
         return new Response(">a\nACD\n");
       }
       throw new Error(`unexpected ${url}`);
@@ -1482,7 +1482,7 @@ describe("renderer catalog recovery in the viewer (A2)", () => {
       ],
     };
     setArtifactsFetch(async (url) => {
-      if (url === "/api/v1/renderers") {
+      if (url === "/v2/renderers") {
         if (catalogDown) return new Response(JSON.stringify({ error: "unavailable" }), { status: 503 });
         return new Response(
           JSON.stringify({
@@ -1496,7 +1496,7 @@ describe("renderer catalog recovery in the viewer (A2)", () => {
           }),
         );
       }
-      if (url === "/api/v1/artifacts/T/renderer?version=v1") {
+      if (url === "/v2/artifacts/T/renderer?version=v1") {
         return new Response(
           JSON.stringify({
             artifact_id: "T",
@@ -1506,10 +1506,10 @@ describe("renderer catalog recovery in the viewer (A2)", () => {
           }),
         );
       }
-      if (url.includes("/artifacts/T/table/profile?")) {
+      if (url.includes("/osd/preview/table-profile?")) {
         return new Response(JSON.stringify(profile));
       }
-      if (new URL(url, "http://localhost").pathname === "/api/v1/artifacts/T/table") {
+      if (new URL(url, "http://localhost").pathname === "/osd/preview/table") {
         return new Response(
           JSON.stringify({
             artifact_id: "T",
@@ -1873,7 +1873,7 @@ describe("optimistic local paint (B2)", () => {
   it("paints a known local renderer at once and keeps it when the server descriptor matches", async () => {
     let descriptorCalls = 0;
     setArtifactsFetch(async (url: string) => {
-      if (url === "/api/v1/renderers") return new Response(JSON.stringify({ renderers: [] }));
+      if (url === "/v2/renderers") return new Response(JSON.stringify({ renderers: [] }));
       if (url.includes("/renderer")) {
         descriptorCalls += 1;
         return descriptorResponse("legacy-doc");
@@ -1888,7 +1888,7 @@ describe("optimistic local paint (B2)", () => {
     expect(shell).toBeTruthy();
     expect(shell.dataset.rendererId).toBe("legacy-doc");
     const link = walkPaint(body).find((node) => node.tagName === "A")!;
-    expect(link.href).toBe("/api/v1/artifacts/versions/v1");
+    expect(link.href).toBe("/v2/artifacts/D/versions?version_id=v1");
     expect(walkPaint(body).some((node) => node.className === "renderer-loading")).toBe(false);
     await vi.waitFor(() => expect(descriptorCalls).toBe(1), { timeout: 3000 });
     for (let i = 0; i < 5; i++) await settle();
@@ -1902,7 +1902,7 @@ describe("optimistic local paint (B2)", () => {
   it("keeps the optimistic paint when the server descriptor names another renderer", async () => {
     let descriptorCalls = 0;
     setArtifactsFetch(async (url: string) => {
-      if (url === "/api/v1/renderers") return new Response(JSON.stringify({ renderers: [] }));
+      if (url === "/v2/renderers") return new Response(JSON.stringify({ renderers: [] }));
       if (url.includes("/renderer")) {
         descriptorCalls += 1;
         return descriptorResponse("download");
@@ -1928,7 +1928,7 @@ describe("optimistic local paint (B2)", () => {
   it("repaints when the server table descriptor brings workbench capabilities", async () => {
     artifactWorkbench.value = true;
     setArtifactsFetch(async (url: string) => {
-      if (url === "/api/v1/renderers") {
+      if (url === "/v2/renderers") {
         return new Response(JSON.stringify({
           renderers: [
             { renderer_id: "table", label: "Data table", capabilities: ["view", "sort", "filter", "profile", "export"] },
@@ -1943,8 +1943,8 @@ describe("optimistic local paint (B2)", () => {
           renderer: { renderer_id: "table", label: "Data table" },
         }));
       }
-      if (url.includes("/table/profile")) return new Response(JSON.stringify(tableProfile));
-      if (new URL(url, "http://localhost").pathname === "/api/v1/artifacts/X/table") {
+      if (url.includes("/osd/preview/table-profile")) return new Response(JSON.stringify(tableProfile));
+      if (new URL(url, "http://localhost").pathname === "/osd/preview/table") {
         return new Response(JSON.stringify({
           artifact_id: "X",
           version_id: "v1",

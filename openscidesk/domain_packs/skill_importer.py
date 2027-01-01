@@ -131,10 +131,25 @@ def _now_iso() -> str:
 
 
 def _default_fetcher(url: str) -> bytes:
-    from openai4s import webtools
+    from openscidesk.osd import egress_sync
+    from openscidesk.runtime.egress import EgressClient
 
-    data, _url, _content_type = webtools._http_get(url, timeout=30)
-    return data
+    async def _get() -> bytes:
+        async with EgressClient(max_redirects=0) as client:
+            reply = await client.fetch(
+                "GET",
+                url,
+                purpose="skill_import",
+                max_bytes=_MAX_TAR_BYTES,
+                timeout_s=30.0,
+            )
+            if reply.status >= 400:
+                raise egress_sync.HttpStatusError(
+                    reply.status, reply.body, reply.headers, reply.url
+                )
+            return reply.body
+
+    return egress_sync._run_sync(_get())
 
 
 def _read_folder_files(folder: Path) -> dict[str, bytes]:
@@ -464,7 +479,7 @@ class SkillImporter:
             raise ValueError("a saved personal Skill already uses this directory")
 
     def set_enabled(self, name: str, enabled: bool) -> dict:
-        from openai4s.skills_loader.versions import (
+        from openscidesk.osd.skills_versions import (
             SkillVersionService,
             _MATERIALIZE_LOCK,
         )
@@ -532,7 +547,7 @@ class SkillImporter:
         return records
 
     def _install(self, skill: FoundSkill, *, overwrite: bool = True) -> dict:
-        from openai4s.skills_loader.versions import (
+        from openscidesk.osd.skills_versions import (
             SkillVersionService,
             _MATERIALIZE_LOCK,
         )

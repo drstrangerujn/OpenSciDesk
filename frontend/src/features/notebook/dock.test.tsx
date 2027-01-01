@@ -20,7 +20,6 @@ import { i18nReady, t } from "../../i18n/runtime";
 import { cells, liveCells, pendingReplIdentity } from "../../stores/notebook";
 import { currentId } from "../../stores/session";
 import { running } from "../../stores/stream";
-import { actionTimeline, branchState } from "../../stores/timeline";
 import { resetStoreFields } from "../../stores/signal-field";
 import { notebookDisplayEntries } from "./cells";
 import { forkPending, invalidateKernelCache, kernelView } from "./kernel";
@@ -164,30 +163,10 @@ describe("Notebook subscriptions", () => {
     return { count: () => count, dispose };
   }
 
-  it("a cell's action row follows what it shows, not every Timeline refresh or kernel read", () => {
-    currentId.value = "frame-1";
-    branchState.value = { capabilities: { fork_from_cell: true, promote: true } };
-    kernelView.value = { sid: "frame-1", st: { repl_enabled: true }, envs: null, cur: null };
-    const cell = { producing_cell_id: "c", source: "x = 1", fork_checkpoint_id: "cp1" };
-    const row = renders(() => CellActions({ cell }));
-    try {
-      branchState.value = { capabilities: { fork_from_cell: true, promote: true }, branch_id: "b2" };
-      actionTimeline.value = { branch_id: "b2" };
-      kernelView.value = { sid: "frame-1", st: { repl_enabled: true, generation: 3 }, envs: null, cur: null };
-      expect(row.count()).toBe(1);
-      branchState.value = { capabilities: { promote: true } };
-      expect(row.count()).toBe(2);
-    } finally {
-      row.dispose();
-    }
-  });
-
-  it("the kernel chips follow the badge, not branch, Timeline or cell refreshes", () => {
+  it("the kernel chips follow the badge, not cell refreshes", () => {
     currentId.value = "frame-1";
     const chips = renders(() => KernelChips({ entries: [] }));
     try {
-      branchState.value = { branch_id: "b1" };
-      actionTimeline.value = { branch_id: "b1" };
       cells.value = [{ producing_cell_id: "x", state_revision: 4 }];
       expect(chips.count()).toBe(1);
       running.value = true;
@@ -211,24 +190,21 @@ describe("Notebook cell actions", () => {
     return found;
   }
 
-  it("Rerun and Fork are disabled while their request is out", () => {
+  it("Rerun is disabled while a REPL request is out", () => {
     currentId.value = "frame-1";
     kernelView.value = { sid: "frame-1", st: { repl_enabled: true }, envs: null, cur: null };
-    branchState.value = { capabilities: { fork_from_cell: true, promote: true } };
     const cell = { producing_cell_id: "c", source: "x = 1", fork_checkpoint_id: "cp1" };
     const row = (): VNode[] => buttons(CellActions({ cell }));
-    const [, rerun, fork] = row();
+    const [, rerun] = row();
     expect(rerun!.props?.disabled).toBe(false);
-    expect(fork!.props?.disabled).toBe(false);
     pendingReplIdentity.value = {
       frame_id: "frame-1",
       execution_id: "repl-1",
       owner: { kind: "user_repl", id: "repl-1" },
     };
     forkPending.value = "frame-1";
-    const [, rerunBusy, forkBusyButton] = row();
+    const [, rerunBusy] = row();
     expect(rerunBusy!.props?.disabled).toBe(true);
-    expect(forkBusyButton!.props?.disabled).toBe(true);
   });
 });
 

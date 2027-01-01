@@ -232,7 +232,7 @@ def _hdf(path, fmt, *, embedding, color, seed, cap, format=None):
                 # Same sampled points, encoded column-wise: one x/y/color
                 # array triple instead of a list of per-point objects, which
                 # roughly halves the JSON size of a large scatter.
-                from openai4s.server.preview_engine import encode_columnar_points
+                from openscidesk.osd.preview_engine import encode_columnar_points
 
                 columnar = encode_columnar_points(
                     [v for v in coords[:, 0]],

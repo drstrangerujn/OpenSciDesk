@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # injected into the trees themselves.
 EXCLUDED_PREFIXES = (
     PurePosixPath("openai4s/server/webui/vendor"),
+    PurePosixPath("openscidesk/webui/vendor"),
     PurePosixPath("tests/fixtures"),
 )
 # Pinned, mechanically imported third-party resource collections. Their root

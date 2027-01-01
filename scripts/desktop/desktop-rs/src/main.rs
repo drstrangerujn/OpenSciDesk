@@ -13,6 +13,7 @@ mod downloads;
 mod health;
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 mod ipc_policy;
+mod launch;
 mod logging;
 #[cfg(any(target_os = "windows", test))]
 mod manifest;

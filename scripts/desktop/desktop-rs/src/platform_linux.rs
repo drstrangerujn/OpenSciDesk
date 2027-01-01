@@ -2,12 +2,15 @@
 //! Python runtime and opens the default browser when a display is present.
 
 use crate::config::{self, Config};
-use crate::health::{self, HealthIdentity, ProgressDeadline};
+use crate::health::{self, HealthIdentity, HealthProbeResult, ProgressDeadline, ReadyState};
+use crate::launch::{self, LaunchUrl, LockVerdict, StartupExit};
 use crate::logging::{self, Logger};
 use crate::process_util::send_sigterm;
-use crate::unix_runtime::{PythonRuntime, ReuseOutcome};
+use crate::unix_runtime::{self, PythonRuntime, ReuseOutcome};
 use crate::url_policy;
+use std::net::TcpListener;
 use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -49,19 +52,45 @@ fn usage() -> &'static str {
      OPENSCIDESK_SLIM_RUNTIME (and the legacy OPENAI4S_* equivalents)."
 }
 
-fn present_url(url: &str, no_browser: bool, logger: &Logger) {
-    logger.log(&format!(
-        "OpenSciDesk is available at {}",
-        logging::redact_url(url)
-    ));
-    eprintln!("OpenSciDesk is available at {url}");
+fn stdout_is_tty() -> bool {
+    unsafe { libc::isatty(libc::STDOUT_FILENO) == 1 }
+}
+
+fn present_url(url: &LaunchUrl, run_dir: &Path, no_browser: bool, logger: &Logger) {
+    logger.log(&format!("OpenSciDesk is available at {}", url.base()));
+    eprintln!("OpenSciDesk is available at {}", url.base());
+    let redirect = match launch::write_redirect(run_dir, url) {
+        Ok(path) => path,
+        Err(err) => {
+            logger.log(&format!("cannot write redirect file: {err}"));
+            if stdout_is_tty() {
+                println!("{}", url.expose());
+            } else {
+                eprintln!("Run `openscidesk url` in a terminal to obtain a sign-in URL.");
+            }
+            return;
+        }
+    };
     if no_browser || !config::has_graphical_display() {
-        println!("{url}");
+        if stdout_is_tty() {
+            println!("{}", url.expose());
+        } else {
+            println!("{}", redirect.display());
+        }
         return;
     }
-    if let Err(err) = url_policy::open_external(url) {
-        eprintln!("Could not open a browser ({err}); open the URL above manually.");
+    if let Err(err) = url_policy::open_local_redirect(&redirect, run_dir) {
+        logger.log(&format!("cannot open redirect in browser: {err}"));
+        eprintln!(
+            "Could not open a browser ({err}); open {} or run `openscidesk url` in a terminal.",
+            redirect.display()
+        );
     }
+}
+
+fn port_is_free(bind_host: &str, port: u16) -> bool {
+    let host = config::client_host_for(bind_host);
+    TcpListener::bind((host.as_str(), port)).is_ok()
 }
 
 fn exit_code_for(status: ExitStatus, shutdown_requested: bool) -> i32 {
@@ -106,7 +135,6 @@ pub fn run() -> i32 {
     let runtime = PythonRuntime {
         python: config.app_dir.join("runtime").join("bin").join("python3"),
         src: config.app_dir.join("src"),
-        enforce_sandbox: false,
         config,
     };
     if let Err(err) = runtime.validate() {
@@ -123,12 +151,20 @@ pub fn run() -> i32 {
     logging::rotate_logs(&runtime.config.logs_dir());
     let logger = Logger::new(&runtime.config.logs_dir(), "launcher.log");
     let _ = std::fs::create_dir_all(runtime.config.data_dir.join("pycache"));
+    let run_dir = runtime.run_dir();
+    launch::cleanup_old_redirects(&run_dir, Duration::from_secs(60));
 
     let version = config::app_version(&runtime.config.app_dir);
     match runtime.try_reuse_or_stop_stale(&version, &logger) {
         ReuseOutcome::Reused(url) => {
-            present_url(&url, opts.no_browser, &logger);
+            present_url(&url, &run_dir, opts.no_browser, &logger);
             return 0;
+        }
+        ReuseOutcome::Busy(port) => {
+            eprintln!(
+                "OpenSciDesk is already running on port {port} but is busy. Wait for running work to finish."
+            );
+            return 1;
         }
         ReuseOutcome::StopFailed(err) => {
             eprintln!("OpenSciDesk: {err}");
@@ -155,54 +191,203 @@ pub fn run() -> i32 {
         return 0;
     }
 
-    let nonce = health::generate_nonce();
-    let spawn_expected = HealthIdentity::expected(version, Some(&nonce));
-    let port = config::allocate_port(&runtime.config.bind_host, runtime.config.preferred_port);
-    let (mut child, log_path) = match runtime.spawn_serve(port, &nonce) {
-        Ok(pair) => pair,
-        Err(err) => {
-            eprintln!("OpenSciDesk: {err}");
-            return 1;
-        }
-    };
-    logger.log(&format!(
-        "started server pid {} on {}:{}",
-        child.id(),
-        runtime.config.bind_host,
-        port
-    ));
+    let mut retried_once = false;
+    let mut attempt_port =
+        config::allocate_port(&runtime.config.bind_host, runtime.config.preferred_port);
+    let (mut child, log_path, token_file, port, spawn_expected, mut ready) = loop {
+        let nonce = health::generate_nonce();
+        let spawn_expected = HealthIdentity::expected(version.clone(), Some(&nonce));
+        let mut spawned = match runtime.spawn_serve(attempt_port, &nonce) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("OpenSciDesk: {err}");
+                return 1;
+            }
+        };
+        logger.log(&format!(
+            "started server pid {} on {}:{}",
+            spawned.child.id(),
+            runtime.config.bind_host,
+            attempt_port
+        ));
 
-    let start = Instant::now();
-    let mut deadline = ProgressDeadline::new(HEALTH_DEADLINE, HEALTH_HARD_DEADLINE);
-    let mut ready = false;
-    let mut slow_notice = false;
-    while !shutdown.load(Ordering::SeqCst) {
-        if let Ok(Some(status)) = child.try_wait() {
-            eprintln!(
-                "OpenSciDesk: server exited during startup ({status}); see {}",
-                log_path.display()
-            );
-            return exit_code_for(status, false).max(1);
+        let start = Instant::now();
+        let mut deadline = ProgressDeadline::new(HEALTH_DEADLINE, HEALTH_HARD_DEADLINE);
+        let mut healthy = false;
+        let mut ready = false;
+        let mut slow_notice = false;
+        let mut recovering_logged = false;
+        let mut retry_reason: Option<u16> = None;
+
+        while !shutdown.load(Ordering::SeqCst) {
+            if let Ok(Some(status)) = spawned.child.try_wait() {
+                let is_free = port_is_free(&runtime.config.bind_host, attempt_port);
+                match launch::classify_exit(
+                    status.code(),
+                    &spawned.log_path,
+                    spawned.log_offset,
+                    is_free,
+                ) {
+                    StartupExit::LockHeld => {
+                        let st = launch::read_server_state(&runtime.config.v1_dir());
+                        let alive = st.as_ref().is_some_and(|s| unix_runtime::pid_alive(s.pid));
+                        let reuse_exp = HealthIdentity::expected(version.clone(), None);
+                        let probe = match (&st, alive) {
+                            (Some(s), true) => health::classify_identity(
+                                &runtime.config.client_host,
+                                s.port,
+                                &reuse_exp,
+                            ),
+                            _ => HealthProbeResult::Unreachable,
+                        };
+                        match launch::judge_lock(st.as_ref(), alive, &probe) {
+                            LockVerdict::Reuse(reused_port) => {
+                                if let Some(s) = st.as_ref() {
+                                    config::save_last_port(&runtime.config.data_dir, reused_port);
+                                    match launch::mint(&runtime.config.client_host, s) {
+                                        Ok(url) => {
+                                            present_url(&url, &run_dir, opts.no_browser, &logger);
+                                            return 0;
+                                        }
+                                        Err(err) => {
+                                            eprintln!("OpenSciDesk: {err}");
+                                            return 1;
+                                        }
+                                    }
+                                }
+                                eprintln!("OpenSciDesk: lock held without readable server state.");
+                                return 1;
+                            }
+                            LockVerdict::WaitBusy(busy_port) => {
+                                eprintln!(
+                                    "OpenSciDesk is already running on port {busy_port} but is busy. Wait for running work to finish."
+                                );
+                                return 1;
+                            }
+                            LockVerdict::Replace { port: old_port, .. } if !retried_once => {
+                                retried_once = true;
+                                logger.log(&format!(
+                                    "stopping outdated lock-holding server on port {old_port}"
+                                ));
+                                match runtime.cli(old_port, "stop") {
+                                    Some(ref out) if out.success() => {
+                                        let _ = config::wait_port_free_on(
+                                            &runtime.config.bind_host,
+                                            old_port,
+                                            Duration::from_secs(2),
+                                        );
+                                        retry_reason = Some(config::allocate_port(
+                                            &runtime.config.bind_host,
+                                            old_port,
+                                        ));
+                                        break;
+                                    }
+                                    _ => {
+                                        eprintln!(
+                                            "OpenSciDesk: could not stop outdated server on port {old_port}; see {}",
+                                            spawned.log_path.display()
+                                        );
+                                        return 1;
+                                    }
+                                }
+                            }
+                            LockVerdict::Replace { port: old_port, .. } => {
+                                eprintln!(
+                                    "OpenSciDesk: outdated server on port {old_port} still holds the lock; see {}",
+                                    spawned.log_path.display()
+                                );
+                                return 1;
+                            }
+                            LockVerdict::Foreign(msg) => {
+                                eprintln!(
+                                    "OpenSciDesk: {msg} See {}.",
+                                    spawned.log_path.display()
+                                );
+                                return 1;
+                            }
+                        }
+                    }
+                    StartupExit::PortTaken if !retried_once => {
+                        retried_once = true;
+                        let next_port = config::allocate_port(&runtime.config.bind_host, 0);
+                        logger.log(&format!(
+                            "port {attempt_port} was taken during startup; retrying on {next_port}"
+                        ));
+                        retry_reason = Some(next_port);
+                        break;
+                    }
+                    StartupExit::PortTaken => {
+                        eprintln!(
+                            "OpenSciDesk: port {attempt_port} is already in use; see {}",
+                            spawned.log_path.display()
+                        );
+                        return 1;
+                    }
+                    StartupExit::Crashed(tail) => {
+                        eprintln!(
+                            "OpenSciDesk: server exited during startup ({status}):\n{tail}\nSee {}",
+                            spawned.log_path.display()
+                        );
+                        return exit_code_for(status, false).max(1);
+                    }
+                }
+            }
+            if !healthy
+                && health::probe_identity(&runtime.config.client_host, attempt_port, &spawn_expected)
+            {
+                healthy = true;
+            }
+            if healthy {
+                match health::probe_ready(&runtime.config.client_host, attempt_port) {
+                    ReadyState::Ready => {
+                        ready = true;
+                        break;
+                    }
+                    ReadyState::Recovering => {
+                        if !recovering_logged {
+                            recovering_logged = true;
+                            logger.log("Server is recovering previous workspace…");
+                        }
+                    }
+                    ReadyState::Unreachable => {}
+                }
+            }
+            if !slow_notice && start.elapsed() >= Duration::from_secs(10) {
+                slow_notice = true;
+                logger.log("First launch can take a minute…");
+            }
+            let log_size = std::fs::metadata(&spawned.log_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if deadline.expired(Instant::now(), log_size) {
+                break;
+            }
+            std::thread::sleep(health::poll_interval(start.elapsed()));
         }
-        if health::probe_identity(&runtime.config.client_host, port, &spawn_expected) {
-            ready = true;
-            break;
+        if let Some(next_port) = retry_reason {
+            attempt_port = next_port;
+            continue;
         }
-        if !slow_notice && start.elapsed() >= Duration::from_secs(10) {
-            slow_notice = true;
-            logger.log("First launch can take a minute…");
-        }
-        let log_size = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
-        if deadline.expired(Instant::now(), log_size) {
-            break;
-        }
-        std::thread::sleep(health::poll_interval(start.elapsed()));
-    }
+        break (
+            spawned.child,
+            spawned.log_path,
+            spawned.token_file,
+            attempt_port,
+            spawn_expected,
+            ready,
+        );
+    };
+
     if ready {
         config::save_last_port(&runtime.config.data_dir, port);
         crate::startup_trace::mark("server_ready");
-        let url = runtime.resolve_url(port);
-        present_url(&url, opts.no_browser, &logger);
+        match runtime.take_or_mint_launch_url(&token_file, port) {
+            Ok(url) => present_url(&url, &run_dir, opts.no_browser, &logger),
+            Err(err) => {
+                logger.log(&format!("failed to read launch URL: {err}"));
+                eprintln!("OpenSciDesk: server is ready, but could not obtain sign-in URL: {err}");
+            }
+        }
     } else if !shutdown.load(Ordering::SeqCst) {
         eprintln!(
             "OpenSciDesk: server did not become healthy within {}s; still waiting (logs: {}).",
@@ -231,12 +416,16 @@ pub fn run() -> i32 {
             && last_late_probe.elapsed() >= Duration::from_secs(1)
         {
             last_late_probe = Instant::now();
-            if health::probe_identity(&runtime.config.client_host, port, &spawn_expected) {
+            if health::probe_identity(&runtime.config.client_host, port, &spawn_expected)
+                && health::probe_ready(&runtime.config.client_host, port) == ReadyState::Ready
+            {
                 ready = true;
                 config::save_last_port(&runtime.config.data_dir, port);
                 crate::startup_trace::mark("server_ready");
-                let url = runtime.resolve_url(port);
-                present_url(&url, opts.no_browser, &logger);
+                match runtime.take_or_mint_launch_url(&token_file, port) {
+                    Ok(url) => present_url(&url, &run_dir, opts.no_browser, &logger),
+                    Err(err) => logger.log(&format!("failed to read late launch URL: {err}")),
+                }
             }
         }
         if shutdown.load(Ordering::SeqCst) {

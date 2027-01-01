@@ -175,7 +175,7 @@ def handle(
             return True
         data_dir = _data_dir(cfg, store)
         removed = bool(uninstall_tooluniverse_runtime(data_dir)) if data_dir else False
-        from openai4s.mcp_client import manager as native_manager
+        from ._client import manager as native_manager
 
         native_manager().disconnect(f"osd-mcp-{preset_id}")
         runtime = detect_tooluniverse_runtime(data_dir)

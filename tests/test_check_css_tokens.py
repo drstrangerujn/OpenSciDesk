@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-STYLE = ROOT / "openai4s" / "server" / "webui" / "style.css"
+STYLE = ROOT / "openscidesk" / "webui" / "style.css"
 
 
 def _load():

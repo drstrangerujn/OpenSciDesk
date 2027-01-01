@@ -14,7 +14,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Mapping
 
-from openai4s.host.science import ScienceConnectorError
+from openscidesk.osd.compute_states import (
+    may_change_instance_config,
+    may_control_session,
+    may_read_project,
+)
+from openscidesk.osd.science import ScienceConnectorError
 
 from . import ConnectorError
 from .literature_ledger import LiteratureLedger
@@ -88,8 +93,6 @@ def _scope_path(store: Any, scope: str) -> Path | None:
 
 def _may_use_ledger(handler: Any, store: Any, project: str, session: str) -> bool:
     """A review shows the whole ledger of its scope, and adds to it."""
-    from openai4s.server.team_policy import may_control_session, may_read_project
-
     identity = getattr(handler, "_team_identity", None)
     if project:
         return may_read_project(store, identity, project)
@@ -162,8 +165,6 @@ def handle(
     # search and what the catalog renders, so the write is the group's --
     # the same class as the web-pool credentials below. Reads stay open.
     if sub == "/preferences" and method == "PUT":
-        from openai4s.server.team_policy import may_change_instance_config
-
         if not may_change_instance_config(handler):
             _error(handler, "administrator permission required", 403, "forbidden")
             return True
@@ -230,7 +231,7 @@ def handle(
             requested = body.get("databases") or list(_DEFAULT_REVIEW_SOURCES)
             if not isinstance(requested, (list, tuple)):
                 raise ConnectorError("databases must be a list")
-        except ConnectorError as error:
+        except (ConnectorError, ValueError) as error:
             _error(handler, str(error), 400, "invalid_request")
             return True
 
@@ -252,7 +253,7 @@ def handle(
         def _query_one(index: int, name: str) -> tuple[int, str, dict[str, Any] | None, str | None]:
             try:
                 return index, name, connector.search(name, text, limit=limit), None
-            except (ConnectorError, ScienceConnectorError) as error:
+            except (ConnectorError, ScienceConnectorError, ValueError) as error:
                 return index, name, None, str(error)
 
         if len(names) > 1:
@@ -310,8 +311,6 @@ def handle(
             return True
         body = _body(handler)
         candidate = body.get("web_pool", body)
-        from openai4s.server.team_policy import may_change_instance_config
-
         if not may_change_instance_config(handler):
             _error(handler, "administrator permission required", 403, "forbidden")
             return True

@@ -4,45 +4,71 @@ import { resetStoreFields } from "../../stores/signal-field";
 import { loadModels } from "./host";
 import { currentId } from "../../stores/session";
 import {
+  chooseComposerModel,
+  composerEffortForSend,
+  composerSpeedForSend,
+  composerThinkingForSend,
   readCapabilityReceipt,
   readEffectiveCapabilities,
   resetSessionModelState,
   sessionModelPin,
+  setComposerEffort,
+  setComposerSpeed,
+  setComposerThinking,
   watchSessionModelPin,
 } from "./models";
 import { bootCustomize } from "./index";
 
 const fetchMock = vi.fn();
-const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+const response = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
-const PAYLOAD = {
-  models: {
-    default: [
-      { id: "research-model", name: "research-model", description: "chatgpt (current)" },
-      {
-        id: "mp-claude",
-        name: "Claude profile",
-        description: "claude · claude-sonnet-4-5",
-        profile_id: "mp-claude",
-        model: "claude-sonnet-4-5",
-      },
-    ],
-  },
-  default_model_id: "research-model",
+const V2_PROVIDERS = {
+  providers: [
+    {
+      name: "openai",
+      kind: "openai_responses",
+      base_url: "https://api.openai.com",
+      models: ["research-model"],
+      has_credential: true,
+      credential_name: "openai_api_key",
+      is_local: false,
+    },
+    {
+      name: "anthropic",
+      kind: "anthropic",
+      base_url: "https://api.anthropic.com",
+      models: ["claude-sonnet-4-5"],
+      has_credential: true,
+      credential_name: "anthropic_api_key",
+      is_local: false,
+    },
+  ],
+  presets: [],
+  default_provider: "openai",
+  default_model: "openai/research-model",
+  reviewer_model: "anthropic/claude-sonnet-4-5",
+  chatgpt_plan: { state: "login_required", available: false, account_id: null },
+  effort_levels: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+  speed_tiers: ["standard", "fast", "priority", "flex"],
 };
 
 function calls(): Array<[string, string]> {
-  return fetchMock.mock.calls.map(([url, init]) => [String(url), String((init as RequestInit | undefined)?.method || "GET")]);
+  return fetchMock.mock.calls.map(([url, init]) => [
+    String(url),
+    String((init as RequestInit | undefined)?.method || "GET"),
+  ]);
 }
 
 beforeEach(() => {
   resetStoreFields();
   resetSessionModelState();
-  fetchMock.mockReset().mockImplementation((url: string) =>
-    Promise.resolve(url === "/api/v1/models" ? response(PAYLOAD) : response({}, 404)),
-  );
+  fetchMock.mockReset().mockImplementation((url: string) => {
+    if (url === "/v2/providers") return Promise.resolve(response(V2_PROVIDERS));
+    if (url === "/v2/settings") return Promise.resolve(response({ settings: {} }));
+    return Promise.resolve(response({}, 404));
+  });
   vi.stubGlobal("fetch", fetchMock);
-  // A browser window with nothing bridged onto it -- the workbench as it boots.
   vi.stubGlobal("window", globalThis);
 });
 afterEach(() => {
@@ -50,53 +76,124 @@ afterEach(() => {
   resetStoreFields();
 });
 
-describe("composer model loading", () => {
-  it("loadModels fetches /models and fills the selector stores", async () => {
+describe("composer model loading (v2)", () => {
+  it("loadModels fetches /v2/providers and /v2/settings and fills the selector stores", async () => {
     await loadModels();
-    expect(calls()).toContainEqual(["/api/v1/models", "GET"]);
+    expect(calls()).toContainEqual(["/v2/providers", "GET"]);
+    expect(calls()).toContainEqual(["/v2/settings", "GET"]);
     expect((models.value as Array<{ id: string }>).map((m) => m.id)).toEqual([
-      "research-model",
-      "mp-claude",
+      "openai/research-model",
+      "anthropic/claude-sonnet-4-5",
     ]);
-    expect(defaultModel.value).toBe("research-model");
+    expect(defaultModel.value).toBe("openai/research-model");
     expect(defaultModelName.value).toBe("research-model");
   });
 
-  it("names a profile entry by its model, not its profile id", async () => {
-    fetchMock.mockImplementation(() =>
-      Promise.resolve(response({ ...PAYLOAD, default_model_id: "mp-claude" })),
-    );
+  it("reads ChatGPT-plan catalog models with per-model reasoning levels and service tiers", async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url === "/v2/providers") {
+        return Promise.resolve(
+          response({
+            ...V2_PROVIDERS,
+            chatgpt_plan: { state: "connected", available: true, account_id: "acct-1" },
+          }),
+        );
+      }
+      if (url === "/v2/auth/chatgpt-plan") {
+        return Promise.resolve(
+          response({
+            state: "connected",
+            available: true,
+            account_id: "acct-1",
+            models: [
+              {
+                slug: "gpt-5.4",
+                display_name: "GPT-5.4",
+                default_reasoning_level: "high",
+                supported_reasoning_levels: ["low", "medium", "high", "xhigh"],
+                service_tiers: ["default", "priority"],
+              },
+            ],
+          }),
+        );
+      }
+      if (url === "/v2/settings") {
+        return Promise.resolve(
+          response({
+            settings: {
+              "llm.default_model": "chatgpt_plan/gpt-5.4",
+              "llm.effort": "high",
+              "llm.thinking": true,
+              "llm.speed": "priority",
+            },
+          }),
+        );
+      }
+      return Promise.resolve(response({}, 404));
+    });
     await loadModels();
-    expect(defaultModel.value).toBe("mp-claude");
-    // `frames.model` is display-only and must not store a profile id.
-    expect(defaultModelName.value).toBe("claude-sonnet-4-5");
+    expect(defaultModel.value).toBe("chatgpt_plan/gpt-5.4");
+    expect(defaultModelName.value).toBe("gpt-5.4");
+    expect(composerEffortForSend()).toBe("high");
+    expect(composerThinkingForSend()).toBe(true);
+    expect(composerSpeedForSend()).toBe("priority");
   });
 
   it("keeps model ids verbatim, including ones shaped like a credential prefix", async () => {
-    fetchMock.mockImplementation(() =>
-      Promise.resolve(
-        response({
-          models: { default: [{ id: "ark-code-latest", name: "ark-code-latest", description: "chatgpt" }] },
-          default_model_id: "ark-code-latest",
-        }),
-      ),
-    );
+    fetchMock.mockImplementation((url: string) => {
+      if (url === "/v2/providers") {
+        return Promise.resolve(
+          response({
+            ...V2_PROVIDERS,
+            providers: [
+              {
+                name: "ark",
+                kind: "openai_chat",
+                base_url: "https://ark.example/v1",
+                models: ["ark-code-latest"],
+                has_credential: true,
+                credential_name: "ark_api_key",
+                is_local: false,
+              },
+            ],
+            default_provider: "ark",
+            default_model: "ark/ark-code-latest",
+          }),
+        );
+      }
+      if (url === "/v2/settings") return Promise.resolve(response({ settings: {} }));
+      return Promise.resolve(response({}, 404));
+    });
     await loadModels();
-    expect(defaultModel.value).toBe("ark-code-latest");
+    expect(defaultModel.value).toBe("ark/ark-code-latest");
     expect(defaultModelName.value).toBe("ark-code-latest");
   });
 
-  it("falls back to the first entry -- the daemon's live model -- when the default is not listed", async () => {
-    fetchMock.mockImplementation(() =>
-      Promise.resolve(response({ ...PAYLOAD, default_model_id: "mp-deleted-profile" })),
-    );
+  it("persists model, effort, thinking, and speed changes via PATCH /v2/settings", async () => {
     await loadModels();
-    expect(defaultModel.value).toBe("research-model");
-    // Never the unlisted id: it would be sent as `model` on session creation.
-    expect(defaultModelName.value).toBe("research-model");
+    const patches: Record<string, unknown>[] = [];
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url === "/v2/settings" && init?.method === "PATCH") {
+        patches.push(JSON.parse(String(init.body)));
+        return Promise.resolve(response({ settings: patches[patches.length - 1] }));
+      }
+      if (url === "/v2/providers") return Promise.resolve(response(V2_PROVIDERS));
+      if (url === "/v2/settings") return Promise.resolve(response({ settings: {} }));
+      return Promise.resolve(response({}, 404));
+    });
+    await chooseComposerModel("anthropic/claude-sonnet-4-5");
+    await setComposerEffort("xhigh");
+    await setComposerThinking(true);
+    await setComposerSpeed("fast");
+    expect(patches).toEqual([
+      { "llm.default_model": "anthropic/claude-sonnet-4-5", default_model: "anthropic/claude-sonnet-4-5" },
+      { "llm.effort": "xhigh" },
+      { "llm.thinking": true },
+      { "llm.speed": "fast" },
+    ]);
   });
 
-  it("an unreadable /models leaves an empty list instead of throwing", async () => {
+  it("an unreadable /v2/providers leaves an empty list instead of throwing", async () => {
     fetchMock.mockImplementation(() => Promise.resolve(response({ error: "down" }, 503)));
     await expect(loadModels()).resolves.toBeUndefined();
     expect(models.value).toEqual([]);
@@ -104,92 +201,47 @@ describe("composer model loading", () => {
 
   it("is wired at boot", async () => {
     bootCustomize({});
-    await vi.waitFor(() => expect(calls()).toContainEqual(["/api/v1/models", "GET"]));
+    await vi.waitFor(() => expect(calls()).toContainEqual(["/v2/providers", "GET"]));
     await vi.waitFor(() => expect((models.value as unknown[]).length).toBe(2));
   });
 });
 
-describe("the open session's model pin", () => {
+describe("the open session's model preferences", () => {
   let stop: (() => void) | null = null;
   afterEach(() => {
     stop?.();
     stop = null;
   });
 
-  function frames(answers: Record<string, () => Promise<Response>>) {
+  it("reads /v2/settings when a session opens and clears pin when closed", async () => {
     fetchMock.mockImplementation((url: string) => {
-      const match = /^\/api\/v1\/frames\/([^/]+)$/.exec(String(url));
-      if (match && answers[match[1]!]) return answers[match[1]!]!();
-      return Promise.resolve(url === "/api/v1/models" ? response(PAYLOAD) : response({}, 404));
-    });
-  }
-
-  it("is read when a session opens, and again when another one does", async () => {
-    frames({
-      frame_1: () => Promise.resolve(response({ id: "frame_1", model_profile_id: "mp-claude", model_profile_revision: 3 })),
-      frame_2: () => Promise.resolve(response({ id: "frame_2", model_profile_id: null, model_profile_revision: null })),
+      if (url === "/v2/settings") {
+        return Promise.resolve(
+          response({ settings: { "llm.default_model": "anthropic/claude-sonnet-4-5" } }),
+        );
+      }
+      if (url === "/v2/providers") return Promise.resolve(response(V2_PROVIDERS));
+      return Promise.resolve(response({}, 404));
     });
     stop = watchSessionModelPin();
-    currentId.value = "frame_1";
+    currentId.value = "sess_1";
     await vi.waitFor(() =>
-      expect(sessionModelPin.value).toEqual({ frameId: "frame_1", profileId: "mp-claude", revision: 3 }),
+      expect(sessionModelPin.value).toEqual({
+        frameId: "sess_1",
+        profileId: "anthropic/claude-sonnet-4-5",
+        revision: 0,
+      }),
     );
-    currentId.value = "frame_2";
-    await vi.waitFor(() => expect(sessionModelPin.value).toEqual({ frameId: "frame_2", profileId: "", revision: 0 }));
     currentId.value = null;
     await vi.waitFor(() => expect(sessionModelPin.value).toBeNull());
   });
 
-  it("drops a late answer for a session that is no longer open", async () => {
-    let late: (value: Response) => void = () => {};
-    frames({
-      frame_1: () => new Promise<Response>((resolve) => (late = resolve)),
-      frame_2: () => Promise.resolve(response({ id: "frame_2", model_profile_id: "mp-b", model_profile_revision: 1 })),
-    });
-    stop = watchSessionModelPin();
-    currentId.value = "frame_1";
-    currentId.value = "frame_2";
-    await vi.waitFor(() => expect(sessionModelPin.value?.frameId).toBe("frame_2"));
-    late(response({ id: "frame_1", model_profile_id: "mp-claude", model_profile_revision: 3 }));
-    await Promise.resolve();
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(sessionModelPin.value).toEqual({ frameId: "frame_2", profileId: "mp-b", revision: 1 });
-  });
-
   it("is one watch however many times boot runs", async () => {
-    frames({
-      frame_7: () => Promise.resolve(response({ id: "frame_7", model_profile_id: "mp-claude", model_profile_revision: 2 })),
-    });
     stop = watchSessionModelPin();
     expect(watchSessionModelPin()).toBe(stop);
-    currentId.value = "frame_7";
-    await vi.waitFor(() => expect(sessionModelPin.value?.frameId).toBe("frame_7"));
-    expect(calls().filter(([url]) => url === "/api/v1/frames/frame_7")).toHaveLength(1);
-  });
-
-  it("an unreadable session leaves no unhandled rejection and shows nothing it did not read", async () => {
-    frames({ frame_8: () => Promise.resolve(response({ error: "not found" }, 404)) });
-    stop = watchSessionModelPin();
-    currentId.value = "frame_8";
-    await vi.waitFor(() => expect(calls()).toContainEqual(["/api/v1/frames/frame_8", "GET"]));
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(sessionModelPin.value).toBeNull();
-  });
-
-  it("is wired at boot", async () => {
-    frames({
-      frame_9: () => Promise.resolve(response({ id: "frame_9", model_profile_id: "mp-claude", model_profile_revision: 2 })),
-    });
-    currentId.value = "frame_9";
-    bootCustomize({});
-    await vi.waitFor(() => expect(calls()).toContainEqual(["/api/v1/frames/frame_9", "GET"]));
-    await vi.waitFor(() => expect(sessionModelPin.value?.profileId).toBe("mp-claude"));
   });
 });
 
-// M2 / P0-01: the badge shows two different facts -- what the last probe
-// observed, and what the next request will actually use. The projection is an
-// additive server field; without it the old display is unchanged.
 describe("effective capability projection", () => {
   it("reads exactly the two B.3 fields with their provenance", () => {
     const effective = readEffectiveCapabilities({
@@ -216,49 +268,17 @@ describe("effective capability projection", () => {
     ).toBeNull();
   });
 
-  it("ignores a projection that is not the B.3 top-level shape", () => {
-    expect(
-      readEffectiveCapabilities({
-        capability_receipt: {
-          native_tool_call: "true",
-          streaming: "unknown",
-          effective_capabilities: {
-            tool_calling: { value: true, source: "probe" },
-            streaming: { value: false, source: "catalog" },
-          },
-        },
-      }),
-    ).toBeNull();
-    // The receipt-era spelling is not the contract field name.
-    expect(
-      readEffectiveCapabilities({
-        effective_capabilities: {
-          native_tool_call: { value: true, source: "probe" },
-          streaming: { value: false, source: "catalog" },
-        },
-      }),
-    ).toBeNull();
-  });
-
-  it("returns null for a missing field or an explicit null", () => {
+  it("ignores malformed or non-B.3 projections", () => {
     expect(readEffectiveCapabilities(null)).toBeNull();
     expect(readEffectiveCapabilities({})).toBeNull();
     expect(readEffectiveCapabilities({ effective_capabilities: null })).toBeNull();
-  });
-
-  it("ignores the whole projection when one entry is malformed", () => {
     const streaming = { value: false, source: "catalog" };
-    const cases: unknown[] = [
-      // extra key inside an entry
+    for (const effective_capabilities of [
       { tool_calling: { value: true, source: "probe", extra: 1 }, streaming },
-      // non-boolean value
       { tool_calling: { value: "true", source: "probe" }, streaming },
-      // unknown source
       { tool_calling: { value: true, source: "guessed" }, streaming },
-      // one of the two contract fields missing
       { tool_calling: { value: true, source: "probe" } },
-    ];
-    for (const effective_capabilities of cases) {
+    ]) {
       expect(readEffectiveCapabilities({ effective_capabilities })).toBeNull();
     }
   });

@@ -1,6 +1,6 @@
+import { extractStrongEtag, formatIfMatch } from "../../api/v2Client";
 import { isReady } from "../../compat/stub";
 import { t } from "../../i18n/runtime";
-import { API } from "../ws/connect";
 import {
   FILES_MAX_PAGE_SIZE,
   FILES_PAGE_SIZE,
@@ -9,7 +9,9 @@ import {
   type ArtifactVersionRow,
 } from "./types";
 
-export { API };
+export const API = "/v2";
+
+const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
 export type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -25,19 +27,39 @@ export function artifactsFetch(input: string, init?: RequestInit): Promise<Respo
   return impl(input, init);
 }
 
-/** app.js:93-101 */
+/** Structured HTTP error supporting `/v2` `{error:{code,message,detail}}` and `/osd` `{error,code}`. */
 export class ApiError extends Error {
   code: string;
   status: number;
   requestId: string;
+  detail: Record<string, unknown> | undefined;
   body: unknown;
   constructor(body: unknown, httpStatus: number) {
-    const rec = body && typeof body === "object" ? (body as Record<string, unknown>) : null;
-    super(String((rec && (rec.error || rec.detail)) || "HTTP " + httpStatus));
+    const rec = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : null;
+    const nested =
+      rec && rec.error && typeof rec.error === "object" && !Array.isArray(rec.error)
+        ? (rec.error as Record<string, unknown>)
+        : null;
+    const message =
+      (nested && typeof nested.message === "string" && nested.message) ||
+      (rec && typeof rec.error === "string" && rec.error) ||
+      (rec && typeof rec.detail === "string" && rec.detail) ||
+      (rec && typeof rec.message === "string" && rec.message) ||
+      "HTTP " + httpStatus;
+    super(String(message));
     this.name = "ApiError";
-    this.code = rec && rec.code != null ? String(rec.code) : "";
-    this.status = rec && rec.status != null ? Number(rec.status) : httpStatus;
+    this.code =
+      nested && nested.code != null
+        ? String(nested.code)
+        : rec && rec.code != null
+          ? String(rec.code)
+          : "";
+    this.status = rec && typeof rec.status === "number" ? Number(rec.status) : httpStatus;
     this.requestId = rec && rec.request_id != null ? String(rec.request_id) : "";
+    this.detail =
+      nested && nested.detail && typeof nested.detail === "object" && !Array.isArray(nested.detail)
+        ? (nested.detail as Record<string, unknown>)
+        : undefined;
     this.body = body;
   }
 }
@@ -56,6 +78,13 @@ export const API_TIMEOUT_MS = 20_000;
  * A caller-provided signal owns cancellation; otherwise requests get a default
  * 20 s timeout so a stalled daemon cannot leave the UI waiting forever.
  */
+function resolveApiUrl(p: string): string {
+  if (p.startsWith("/v2/") || p === "/v2" || p.startsWith("/osd/") || p === "/osd") {
+    return p;
+  }
+  return API + p;
+}
+
 export async function api(p: string, o: RequestInit = {}): Promise<unknown> {
   if (typeof p !== "string" || p[0] !== "/" || p[1] === "/") {
     throw new Error("invalid api path");
@@ -76,10 +105,19 @@ export async function api(p: string, o: RequestInit = {}): Promise<unknown> {
       signal = controller.signal;
     }
   }
+  const method = String(o.method || "GET").toUpperCase();
+  const headers = new Headers(o.headers);
+  if (!headers.has("content-type") && o.body !== undefined) {
+    headers.set("content-type", "application/json");
+  }
+  if (MUTATING_METHODS.has(method)) {
+    headers.set("X-OSD", "1");
+  }
   try {
-    const r = await artifactsFetch(API + p, {
-      headers: { "content-type": "application/json" },
+    const r = await artifactsFetch(resolveApiUrl(p), {
+      credentials: "same-origin",
       ...o,
+      headers,
       ...(signal ? { signal } : {}),
     });
     const text = await r.text();
@@ -96,80 +134,264 @@ export async function api(p: string, o: RequestInit = {}): Promise<unknown> {
   }
 }
 
+export function normalizeArtifactRow(rec: Record<string, unknown>): ArtifactRow | null {
+  const id = rec.id || rec.artifact_id;
+  if (id == null || id === "") return null;
+  const verObj =
+    rec.version && typeof rec.version === "object" && !Array.isArray(rec.version)
+      ? (rec.version as Record<string, unknown>)
+      : null;
+  const filename =
+    (typeof rec.filename === "string" && rec.filename) ||
+    (typeof rec.path === "string" && rec.path) ||
+    (typeof rec.title === "string" && rec.title) ||
+    null;
+  const versionId =
+    (typeof rec.version_id === "string" && rec.version_id) ||
+    (typeof rec.latest_version_id === "string" && rec.latest_version_id) ||
+    (verObj && typeof verObj.id === "string" ? verObj.id : null);
+  const checksum =
+    (typeof rec.checksum === "string" && rec.checksum) ||
+    (typeof rec.latest_sha256 === "string" && rec.latest_sha256) ||
+    (verObj && typeof verObj.sha256 === "string" ? verObj.sha256 : null);
+  const contentType =
+    (typeof rec.content_type === "string" && rec.content_type) ||
+    (typeof rec.latest_mime === "string" && rec.latest_mime) ||
+    (verObj && typeof verObj.mime === "string" ? verObj.mime : null);
+  const producingCellId =
+    (typeof rec.producing_cell_id === "string" && rec.producing_cell_id) ||
+    (typeof rec.latest_run_id === "string" && rec.latest_run_id) ||
+    (verObj && typeof verObj.run_id === "string" ? verObj.run_id : null);
+  return {
+    ...rec,
+    id: String(id),
+    ...(filename != null ? { filename } : {}),
+    ...(versionId != null ? { version_id: versionId, latest_version_id: (rec.latest_version_id as string | undefined) ?? versionId } : {}),
+    ...(checksum != null ? { checksum } : {}),
+    ...(contentType != null ? { content_type: contentType } : {}),
+    ...(producingCellId != null ? { producing_cell_id: producingCellId } : {}),
+  } as ArtifactRow;
+}
+
 export function asArtifactList(value: unknown): ArtifactRow[] {
-  if (!Array.isArray(value)) return [];
+  const source = Array.isArray(value)
+    ? value
+    : value && typeof value === "object" && Array.isArray((value as { items?: unknown }).items)
+      ? ((value as { items: unknown[] }).items)
+      : value && typeof value === "object" && Array.isArray((value as { artifacts?: unknown }).artifacts)
+        ? ((value as { artifacts: unknown[] }).artifacts)
+        : [];
   const rows: ArtifactRow[] = [];
-  for (const item of value) {
+  for (const item of source) {
     if (!item || typeof item !== "object") continue;
-    const rec = item as Record<string, unknown>;
-    const id = rec.id || rec.artifact_id;
-    if (id == null || id === "") continue;
-    rows.push({ ...rec, id: String(id) } as ArtifactRow);
+    const normalized = normalizeArtifactRow(item as Record<string, unknown>);
+    if (normalized) rows.push(normalized);
   }
   return rows;
 }
 
 export type ArtifactIndexQuery = {
-  /** Filename substring. Omitted when empty — the page is then the most recent rows. */
   q?: string;
   contentType?: string;
   origin?: string;
   cursor?: string | null;
-  /** Clamped to 1…100. Omitted uses the Files page size (50). */
   limit?: number;
   signal?: AbortSignal;
 };
 
-/** Page size for artifact-index. Empty, non-finite, or <1 falls back to the Files page. */
 export function clampIndexLimit(limit: number | undefined): number {
   if (limit == null || !Number.isFinite(limit) || limit < 1) return FILES_PAGE_SIZE;
   return Math.min(Math.max(1, Math.floor(limit)), FILES_MAX_PAGE_SIZE);
 }
 
 /**
- * One page of `GET /projects/{pid}/artifact-index`. The only URL builder and
- * DTO parse for that route: Files and composer autocomplete both call it.
- * `pid` is encoded. An empty `q` is left off the query string.
+ * Fetch project artifacts via `GET /v2/projects/{pid}/artifacts` and apply
+ * optional search/type/origin filtering + cursor slicing.
  */
 export async function fetchArtifactIndexPage(
   pid: string,
   query: ArtifactIndexQuery = {},
 ): Promise<ArtifactIndexPage> {
+  const limit = clampIndexLimit(query.limit);
   const params = new URLSearchParams();
   if (query.q) params.set("q", query.q);
   if (query.contentType) params.set("content_type", query.contentType);
   if (query.origin) params.set("origin", query.origin);
   if (query.cursor) params.set("cursor", query.cursor);
-  params.set("limit", String(clampIndexLimit(query.limit)));
+  params.set("limit", String(limit));
   const init: RequestInit = {};
   if (query.signal) init.signal = query.signal;
-  const body = await api(
-    `/projects/${encodeURIComponent(pid)}/artifact-index?${params.toString()}`,
-    init,
-  );
+  const body = await api(`/v2/projects/${encodeURIComponent(pid)}/artifacts?${params.toString()}`, init);
   if (!body || typeof body !== "object") {
     return { artifacts: [], next_cursor: null, has_more: false };
   }
   const rec = body as Record<string, unknown>;
+  const hasServerPagination =
+    rec.next_cursor !== undefined ||
+    rec.has_more !== undefined ||
+    (rec.next !== undefined && rec.next !== null);
+  let rows = asArtifactList(rec);
+  if (!hasServerPagination) {
+    const q = (query.q || "").trim().toLowerCase();
+    const ct = (query.contentType || "").trim().toLowerCase();
+    if (q || ct || query.origin) {
+      rows = rows.filter((row) => {
+        if (q && !String(row.filename || row.id).toLowerCase().includes(q)) return false;
+        if (ct && !String(row.content_type || "").toLowerCase().includes(ct)) return false;
+        if (query.origin === "uploaded" && !row.is_user_upload) return false;
+        if (query.origin === "generated" && row.is_user_upload) return false;
+        return true;
+      });
+    }
+    const offset = query.cursor ? Math.max(0, Number.parseInt(query.cursor, 10) || 0) : 0;
+    const slice = rows.slice(offset, offset + limit);
+    const hasMore = offset + slice.length < rows.length;
+    return {
+      artifacts: slice,
+      next_cursor: hasMore ? String(offset + slice.length) : null,
+      has_more: hasMore,
+    };
+  }
+  const serverNext = rec.next_cursor ?? rec.next ?? null;
   return {
-    artifacts: asArtifactList(rec.artifacts),
-    next_cursor: rec.next_cursor == null ? null : String(rec.next_cursor),
-    has_more: !!rec.has_more,
+    artifacts: rows,
+    next_cursor: serverNext == null ? null : String(serverNext),
+    has_more: typeof rec.has_more === "boolean" ? rec.has_more : serverNext != null,
   };
 }
 
 export function asVersionList(value: unknown): ArtifactVersionRow[] {
   if (!value || typeof value !== "object") return [];
-  const raw = (value as { versions?: unknown }).versions;
-  if (!Array.isArray(raw)) return [];
+  const recObj = value as { items?: unknown; versions?: unknown };
+  const raw = Array.isArray(recObj.items)
+    ? recObj.items
+    : Array.isArray(recObj.versions)
+      ? recObj.versions
+      : null;
+  if (!raw) return [];
   const rows: ArtifactVersionRow[] = [];
+  let maxVersionNo = -1;
   for (const item of raw) {
     if (!item || typeof item !== "object") continue;
     const rec = item as Record<string, unknown>;
-    if (typeof rec.version_id !== "string" || !rec.version_id) continue;
-    rows.push(rec as ArtifactVersionRow);
+    const vid =
+      typeof rec.version_id === "string" && rec.version_id
+        ? rec.version_id
+        : typeof rec.id === "string" && rec.id
+          ? rec.id
+          : "";
+    if (!vid) continue;
+    const ordinal =
+      typeof rec.ordinal === "number"
+        ? rec.ordinal
+        : typeof rec.version_no === "number"
+          ? rec.version_no
+          : undefined;
+    if (ordinal != null && ordinal > maxVersionNo) maxVersionNo = ordinal;
+    const row: ArtifactVersionRow = { version_id: vid };
+    if (typeof rec.filename === "string") row.filename = rec.filename;
+    else if (rec.filename === null) row.filename = null;
+    if (ordinal != null) row.ordinal = ordinal;
+    if (typeof rec.is_latest === "boolean") row.is_latest = rec.is_latest;
+    if (typeof rec.size_bytes === "number") row.size_bytes = rec.size_bytes;
+    else if (rec.size_bytes === null) row.size_bytes = null;
+    if (typeof rec.content_type === "string") row.content_type = rec.content_type;
+    else if (typeof rec.mime === "string") row.content_type = rec.mime;
+    if (typeof rec.checksum === "string") row.checksum = rec.checksum;
+    else if (typeof rec.sha256 === "string") row.checksum = rec.sha256;
+    if (typeof rec.producing_cell_id === "string") row.producing_cell_id = rec.producing_cell_id;
+    else if (typeof rec.run_id === "string") row.producing_cell_id = rec.run_id;
+    if (rec.created_at != null) row.created_at = String(rec.created_at);
+    rows.push(row);
+  }
+  if (rows.length && rows.every((r) => r.is_latest === undefined)) {
+    const latestIdx =
+      maxVersionNo >= 0
+        ? rows.findIndex((r) => r.ordinal === maxVersionNo)
+        : rows.length - 1;
+    if (latestIdx >= 0) {
+      rows.forEach((r, idx) => {
+        r.is_latest = idx === latestIdx;
+      });
+    }
   }
   return rows;
+}
+
+export async function restoreArtifactVersion(aid: string, versionNo: number): Promise<ArtifactVersionRow> {
+  const res = await api(`/v2/artifacts/${encodeURIComponent(aid)}/restore`, {
+    method: "POST",
+    body: JSON.stringify({ version_no: versionNo }),
+  });
+  const list = asVersionList({ items: [res] });
+  if (!list[0]) throw new Error("invalid restored artifact version");
+  return list[0];
+}
+
+export async function readProjectFile(
+  pid: string,
+  path: string,
+  signal?: AbortSignal,
+): Promise<{ text: string; etag: string | null }> {
+  const response = await artifactsFetch(
+    `/v2/projects/${encodeURIComponent(pid)}/file?path=${encodeURIComponent(path)}`,
+    { credentials: "same-origin", signal },
+  );
+  const text = await response.text();
+  if (!response.ok) {
+    let parsed: unknown = text;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {
+      /* keep raw text */
+    }
+    throw new ApiError(parsed, response.status);
+  }
+  const etag = extractStrongEtag(response.headers) || response.headers.get("x-file-sha256") || null;
+  return { text, etag };
+}
+
+/**
+ * Write a workspace file via `PUT /v2/projects/{pid}/file?path=...` with strong
+ * `If-Match`. NEVER auto-retries 412 precondition_failed.
+ */
+export async function writeProjectFile(
+  pid: string,
+  path: string,
+  content: string,
+  ifMatch?: string,
+): Promise<{ path: string; size: number; sha256: string; etag: string | null }> {
+  const headers = new Headers({ "X-OSD": "1", "Content-Type": "text/plain; charset=utf-8" });
+  if (ifMatch !== undefined) {
+    headers.set("If-Match", formatIfMatch(ifMatch));
+  }
+  const response = await artifactsFetch(
+    `/v2/projects/${encodeURIComponent(pid)}/file?path=${encodeURIComponent(path)}`,
+    {
+      method: "PUT",
+      credentials: "same-origin",
+      headers,
+      body: content,
+    },
+  );
+  const text = await response.text();
+  let parsed: unknown = null;
+  try {
+    parsed = text ? JSON.parse(text) : null;
+  } catch {
+    parsed = text;
+  }
+  if (!response.ok) {
+    throw new ApiError(parsed, response.status);
+  }
+  const rec = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+  const etag = extractStrongEtag(response.headers) || (typeof rec.sha256 === "string" ? rec.sha256 : null);
+  return {
+    path: typeof rec.path === "string" ? rec.path : path,
+    size: typeof rec.size === "number" ? rec.size : new TextEncoder().encode(content).byteLength,
+    sha256: typeof rec.sha256 === "string" ? rec.sha256 : etag || "",
+    etag,
+  };
 }
 
 /** app.js:12919 */

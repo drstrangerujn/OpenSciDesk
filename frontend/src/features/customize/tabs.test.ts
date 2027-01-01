@@ -41,17 +41,17 @@ describe("F-19 tab state machine", () => {
     ]);
   });
 
-  it("promotes Permissions to Simple and moves Review, Connectors and Diagnostics to Expert", () => {
+  it("hides the Skills tab per G11 and keeps 6 Expert-only tabs", () => {
     expect([...SIMPLE_CUST_TABS]).toEqual(["general", "models", "compute", "permissions"]);
     expect([...EXPERT_ONLY_TABS]).toEqual([
       "connectors",
       "review",
-      "skills",
       "specialists",
       "memory",
       "network",
       "diagnostics",
     ]);
+    expect(normalizeTab("skills")).toBe("general");
   });
 
   it("openCust() with no argument lands on general", () => {

@@ -374,10 +374,10 @@ describe("LabMcpTemplatesCard", () => {
 
   it("uses same-origin intake endpoints by default", async () => {
     const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
-      if (input === "/api/v1/osd/mcp/lab-templates") {
+      if (input === "/osd/mcp/lab-templates") {
         return Response.json(templatesResponse());
       }
-      if (input === "/api/v1/osd/mcp/lab-templates/export") {
+      if (input === "/osd/mcp/lab-templates/export") {
         expect(init?.method).toBe("POST");
         return Response.json({
           ok: true,
@@ -391,7 +391,7 @@ describe("LabMcpTemplatesCard", () => {
     await act(() => render(<LabMcpTemplatesCard lang="zh" />, root));
     await vi.waitFor(() => expect(root.textContent).toContain("PubVerify 引文核验"));
     expect(fetchMock).toHaveBeenCalledWith(
-      "/api/v1/osd/mcp/lab-templates",
+      "/osd/mcp/lab-templates",
       expect.objectContaining({ credentials: "same-origin" }),
     );
 
@@ -403,7 +403,7 @@ describe("LabMcpTemplatesCard", () => {
     });
     await vi.waitFor(() =>
       expect(fetchMock).toHaveBeenCalledWith(
-        "/api/v1/osd/mcp/lab-templates/export",
+        "/osd/mcp/lab-templates/export",
         expect.objectContaining({
           method: "POST",
           credentials: "same-origin",

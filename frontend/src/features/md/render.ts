@@ -104,7 +104,7 @@ export function mdCodeBlock(code: string, lang: string, options: MdCodeBlockOpti
  * written.
  */
 const LEGACY_ARTIFACT_HREF = /^\/api\/artifacts\/([^/?#]+)$/;
-const ARTIFACT_READER = "/api/v1/artifacts/";
+const ARTIFACT_READER = "/v2/artifacts/";
 
 function mdHref(href: string): string {
   const m = LEGACY_ARTIFACT_HREF.exec(href);

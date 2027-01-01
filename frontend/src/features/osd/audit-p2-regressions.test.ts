@@ -44,23 +44,9 @@ describe("2026-12-29 Wave 1 P1/P2 frontend audit regressions", () => {
     const src = readSrc("features/sessions/project-files.ts");
     expect(src).toContain('from "./api"');
     expect(src).not.toContain('from "../artifacts/api"');
-    expect(new SessionsApiError({ code: "local_project_folders_only" }, 403)).toBeInstanceOf(
+    expect(new SessionsApiError(403, "local_project_folders_only", "Local project folders only")).toBeInstanceOf(
       SessionsApiError,
     );
-  });
-
-  it("share dialog aborts hint and close when enable/update/revoke calls fail", () => {
-    const src = readSrc("features/sessions/share.ts");
-    expect(src).toMatch(/const res = await shareCall\("PUT", `\$\{API\}\/share\/settings`[\s\S]{0,120}if \(!res\) return;/);
-    expect(src).toMatch(/const res = await shareCall\("PUT", `\$\{API\}\/shares\/[\s\S]{0,120}if \(!res\) return;/);
-    expect(src).toMatch(/const res = await shareCall\("DELETE", `\$\{API\}\/shares\/[\s\S]{0,120}if \(!res\) return;/);
-  });
-
-  it("actions conda switcher targets frame-scoped routes instead of missing /kernel/switch", () => {
-    const src = readSrc("features/sessions/actions.ts");
-    expect(src).toContain("/frames/${encodeURIComponent(frameId)}/environments");
-    expect(src).toContain("/frames/${encodeURIComponent(frameId)}/kernel/env");
-    expect(src).not.toContain('"/kernel/switch"');
   });
 
   it("DocxViewerEditor preserves source.path on in_place saves", () => {

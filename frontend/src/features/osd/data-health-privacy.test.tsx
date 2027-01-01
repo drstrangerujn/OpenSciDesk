@@ -70,7 +70,21 @@ async function open(anonymized: object, author: object | null) {
       const url = String(input);
       if (url.includes("/preview/data-health")) return Response.json(report);
       if (url.includes("/preview/anonymize")) return Response.json(anonymized);
-      if (url.includes("/models/slots") && author) return Response.json({ author });
+      if (url.includes("/v2/providers") && author) {
+        const rec = author as { provider?: string; base_url?: string };
+        const pname = rec.provider || "local";
+        return Response.json({
+          providers: [{ name: pname, kind: "openai_chat", base_url: rec.base_url || "", models: ["m1"], has_credential: true, credential_name: null, is_local: String(rec.base_url || "").includes("localhost") }],
+          presets: [],
+          default_provider: pname,
+          default_model: `${pname}/m1`,
+          reviewer_model: null,
+          chatgpt_plan: { state: "login_required", available: false, account_id: null },
+          effort_levels: ["low", "medium", "high"],
+          speed_tiers: ["standard", "fast"],
+        });
+      }
+      if (url.includes("/v2/settings") && author) return Response.json({ settings: {} });
       return Response.json({ error: "unavailable" }, { status: 500 });
     }),
   );

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 try:  # stdlib-only helper; keep import failures from breaking diagnostics
-    from openscidesk.conda_isolation import discover_conda_exe
+    from openscidesk.osd.conda import discover_conda_exe
 except Exception:  # pragma: no cover - defensive fallback
 
     def discover_conda_exe(data_dir: Any = None) -> tuple[None, str]:

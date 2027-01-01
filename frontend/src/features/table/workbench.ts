@@ -3,7 +3,6 @@ import { artifactWorkbench, _kc } from "../../stores/notebook";
 import {
   api,
   apiErrorText,
-  isApiStatus,
   svgElement,
   el,
   fetchArtifactText,
@@ -236,7 +235,6 @@ export function renderWorkbenchTable(
   const tabs = el("div", "renderer-controls");
   const diagnostics = el("div", "table-diagnostics");
   let metadata: TableMetadata | undefined;
-  let usingPreview = options.previewOnly || false;
   let latest: TablePagePayload | undefined;
   let pageRead: AbortController | undefined;
   const summary = (payload: TablePagePayload) =>
@@ -316,15 +314,16 @@ export function renderWorkbenchTable(
       if (value) query.set("q_" + key, value);
     });
     const readPage = async (): Promise<TablePagePayload> => {
-      if (!usingPreview) {
-        try { return await api(`/artifacts/${encodeURIComponent(a.id)}/table?${query}`, { signal }) as TablePagePayload; }
-        catch (error) {
-          if (stale() || !serverTableOnly(a) || ![403, 404, 415].some((status) => isApiStatus(error, status))) throw error;
-          usingPreview = true;
-        }
-      }
-      const previewQuery = new URLSearchParams({ offset: query.get("offset")!, limit: query.get("limit")! });
+      const previewQuery = new URLSearchParams({
+        offset: query.get("offset")!,
+        limit: query.get("limit")!,
+      });
+      if (state.sort) previewQuery.set("sort", state.sort);
+      if (state.dir) previewQuery.set("dir", state.dir);
       if (sheetId) previewQuery.set("sheet_id", sheetId);
+      Object.entries(state.filters).forEach(([key, value]) => {
+        if (value) previewQuery.set("q_" + key, value);
+      });
       return await api(previewTablePath("table", a, previewQuery), { signal }) as TablePagePayload;
     };
     let payload: TablePagePayload;
@@ -341,7 +340,7 @@ export function renderWorkbenchTable(
       return;
     }
     if (enhanced) {
-      filter.disabled = usingPreview;
+      filter.disabled = false;
       if (payload.sheet_id != null) state.sheetId = String(payload.sheet_id);
       paintSheets(payload.sheets ?? metadata?.sheets);
     }
@@ -361,7 +360,7 @@ export function renderWorkbenchTable(
     const head = el("tr");
     (payload.columns || []).forEach((name) => {
       const th = el("th", payload.sorted_by === name ? "wb-sorted" : "", name);
-      if (!usingPreview) th.onclick = () => {
+      th.onclick = () => {
         state.sort = name;
         state.dir = payload.sorted_by === name && state.dir === "asc" ? "desc" : "asc";
         state.offset = 0;
@@ -392,7 +391,7 @@ export function renderWorkbenchTable(
 
     const versionId = resolvedTableVersionId(a, payload.version_id);
     zonesHost.replaceChildren();
-    if (usingPreview || !plan.schema && !plan.distribution && !plan.export) return;
+    if (options.previewOnly || (!plan.schema && !plan.distribution && !plan.export)) return;
 
     const exportHref = plan.export && payload.sample_scope !== "sampled" ? exportHrefFromState(a.id, versionId, state) : null;
     const zoneOpts = {

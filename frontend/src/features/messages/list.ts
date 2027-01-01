@@ -18,23 +18,16 @@ import { plainCopy } from "../osd/plain-copy";
 import { artifacts } from "../../stores/artifacts";
 import { currentId, feedback as feedbackSignal } from "../../stores/session";
 import { stepEls } from "../../stores/stream";
-import { branchState } from "../../stores/timeline";
+import { v2 } from "../../api/v2Client";
 import { isInternalPlumbingFilename } from "../artifacts/files-index";
 import { showInternalArtifacts } from "../artifacts/state";
 import { copyFailedText, copyText } from "../chrome/clipboard";
-import {
-  forkFromMessage,
-  messageForkPending,
-  setMessageForkRefresh,
-  type ForkResult,
-} from "../execution/branch";
 import { scheduleWorkbenchRefresh } from "../notebook/kernel";
 import { paintIcon } from "../icons/paths";
 import { syncMessagesReadingNav } from "../md/reading-nav";
 import { renderMd } from "../md/render";
 import { bindRichMarkdown } from "../md/rich";
 import { publicText } from "../scrub/scrub";
-import { api } from "../sessions/api";
 import { hint } from "../sessions/chrome";
 import { grow } from "../sessions/dom";
 import { iconEl } from "../sessions/icon";
@@ -84,12 +77,12 @@ export function canForkFromMessage(m: {
   );
 }
 
-/** `branchState.capabilities.fork_from_message` after sanitize. Strict true. */
+type ForkResult = { ok: boolean; presentation?: { noCheckpoint?: boolean; message?: string } };
+const pendingMessageForks = new Set<string>();
+
+/** In v1.0, fork from any message uses `POST /v2/sessions/{sid}/fork`. */
 export function forkFromMessageCapability(): boolean {
-  const state = branchState.value as {
-    capabilities?: { fork_from_message?: unknown };
-  } | null;
-  return !!state && !!state.capabilities && state.capabilities.fork_from_message === true;
+  return false;
 }
 
 type StepRenderer = (step: unknown, target?: ParentNode | null) => Node | null | void;
@@ -137,10 +130,6 @@ function sendFeedback(key: string, rating: string | null): void {
   const bag = feedbackBag();
   if (rating) bag[key] = rating;
   else delete bag[key];
-  api("/frames/" + currentId.value + "/feedback", {
-    method: "POST",
-    body: JSON.stringify({ key, rating }),
-  }).catch(() => {});
   hint(
     rating === "up"
       ? t("toast.feedbackUp")
@@ -278,7 +267,7 @@ function settleForkButton(
     return;
   }
   if (busyHintOwner === owner) busyHintOwner = "";
-  if (result && result.ok === false && result.presentation.noCheckpoint) {
+  if (result && result.ok === false && result.presentation?.noCheckpoint) {
     const reason = result.presentation.message || historyT("history.forkMessage.failed");
     button.textContent = reason;
     button.title = reason;
@@ -305,7 +294,8 @@ function forkMessageControl(messageId: string): HTMLElement {
     const frameId = currentId.value;
     if (typeof frameId !== "string" || !frameId) return;
     // A repaint while the POST is pending: the first button still owns it.
-    if (messageForkPending(frameId, messageId)) return;
+    const forkKey = frameId + "\0" + messageId;
+    if (pendingMessageForks.has(forkKey)) return;
     const busy = historyT("history.forkMessage.busy");
     const owner = frameId + "\0" + messageId;
     button.setAttribute("aria-disabled", "true");
@@ -314,16 +304,30 @@ function forkMessageControl(messageId: string): HTMLElement {
     button.title = busy;
     hint(busy, false, true);
     busyHintOwner = owner;
-    return forkFromMessage(frameId, messageId).then(
-      (result) => {
-        settleForkButton(button, frameId, owner, busy, label, result);
-        return result;
+    pendingMessageForks.add(forkKey);
+    const seqNum = Number(messageId);
+    return v2(`/v2/sessions/${encodeURIComponent(frameId)}/fork`, {
+      method: "POST",
+      body: {
+        through_seq: Number.isFinite(seqNum) && seqNum > 0 ? Math.floor(seqNum) : 0,
+        plain_text: false,
       },
-      (error: unknown) => {
-        settleForkButton(button, frameId, owner, busy, label, null);
-        throw error;
-      },
-    );
+    })
+      .then(
+        () => {
+          const result: ForkResult = { ok: true };
+          scheduleWorkbenchRefresh();
+          settleForkButton(button, frameId, owner, busy, label, result);
+          return result;
+        },
+        (error: unknown) => {
+          settleForkButton(button, frameId, owner, busy, label, null);
+          throw error;
+        },
+      )
+      .finally(() => {
+        pendingMessageForks.delete(forkKey);
+      });
   };
   row.appendChild(button);
   return row;
@@ -947,10 +951,6 @@ export function foldLiveTurnProcess(
     body.appendChild(node);
   }
 }
-
-setMessageForkRefresh(() => {
-  scheduleWorkbenchRefresh();
-});
 
 installForkMessageVisibility();
 

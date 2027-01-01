@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import threading
 import time
@@ -49,37 +50,90 @@ _POOL_SCOPE = "web_search"
 _SETTINGS_LOCK = threading.RLock()
 
 
-def _persist(store: Any, pool: WebSearchPool) -> str:
-    from openai4s.security.secret_broker import is_ref
+def _is_ref(value: object) -> bool:
+    return isinstance(value, str) and value.startswith(("secret://v1/", "secret://v2/"))
 
+
+def _accepts_scope(fn: Any) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "scope" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+def _get_secret_setting(store: Any, key: str, *, scope: str | None = None) -> Any:
+    getter = getattr(store, "get_secret_setting", None)
+    if not callable(getter):
+        return None
+    if scope is not None and _accepts_scope(getter):
+        return getter(key, scope=scope)
+    return getter(key)
+
+
+def _set_secret_setting(
+    store: Any, key: str, value: str | None, *, scope: str | None = None
+) -> None:
+    setter = getattr(store, "set_secret_setting", None)
+    if not callable(setter):
+        raise WebSearchPoolError("web search credential store unavailable")
+    if scope is not None and _accepts_scope(setter):
+        setter(key, value, scope=scope)
+    else:
+        setter(key, value)
+
+
+def _persist(store: Any, pool: WebSearchPool) -> str:
     config = pool.to_config()
     serialized = json.dumps(config)
-    if is_ref(store.get_setting(_POOL_KEY)) or any(row["keys"] for row in config["providers"]):
+    existing_setting = store.get_setting(_POOL_KEY)
+    if _is_ref(existing_setting) or any(row["keys"] for row in config["providers"]):
         try:
-            store.set_secret_setting(_POOL_KEY, serialized, scope=_POOL_SCOPE)
+            _set_secret_setting(store, _POOL_KEY, serialized, scope=_POOL_SCOPE)
         except Exception as exc:
             raise WebSearchPoolError("web search credential store unavailable") from exc
+        if not _is_ref(store.get_setting(_POOL_KEY)):
+            store.set_setting(_POOL_KEY, "")
     else:
         store.set_setting(_POOL_KEY, serialized)
+        if callable(getattr(store, "set_secret_setting", None)):
+            try:
+                _set_secret_setting(store, _POOL_KEY, None, scope=_POOL_SCOPE)
+            except Exception:
+                pass
     return serialized
 
 
 def configured_pool(store: Any) -> WebSearchPool | None:
     """Resolve the saved pool; a store with no pool keeps the core search chain."""
-    from openai4s.security.secret_broker import is_ref
-
     with _SETTINGS_LOCK:
         raw = store.get_setting(_POOL_KEY) if store is not None else None
-        if not raw:
-            return None
-        protected = is_ref(raw)
-        if protected:
+        protected = False
+        if _is_ref(raw):
+            protected = True
             try:
-                raw = store.get_secret_setting(_POOL_KEY, scope=_POOL_SCOPE)
+                raw = _get_secret_setting(store, _POOL_KEY, scope=_POOL_SCOPE)
             except Exception as exc:
                 raise WebSearchPoolError("web search credential store unavailable") from exc
             if not raw:
                 raise WebSearchPoolError("saved web search credentials unavailable")
+        elif not raw:
+            if store is not None and callable(getattr(store, "get_secret_setting", None)):
+                try:
+                    secret_raw = _get_secret_setting(store, _POOL_KEY, scope=_POOL_SCOPE)
+                except Exception as exc:
+                    raise WebSearchPoolError(
+                        "web search credential store unavailable"
+                    ) from exc
+                if secret_raw:
+                    raw = secret_raw
+                    protected = True
+            if not raw:
+                return None
+        if not isinstance(raw, str):
+            raw = json.dumps(raw)
         digest = hashlib.sha256(raw.encode()).digest()
         cached = getattr(store, "_osd_web_pool_cache", None)
         if cached and cached[0] == digest:
@@ -89,7 +143,7 @@ def configured_pool(store: Any) -> WebSearchPool | None:
         except (ValueError, TypeError) as exc:
             raise WebSearchPoolError("invalid saved web search configuration") from exc
         if not protected and any(row["keys"] for row in pool.to_config()["providers"]):
-            # set_secret_setting verifies the broker write before replacing the
+            # set_secret_setting verifies the credential write before replacing the
             # old settings row. A failed migration leaves the original intact.
             serialized = _persist(store, pool)
             digest = hashlib.sha256(serialized.encode()).digest()

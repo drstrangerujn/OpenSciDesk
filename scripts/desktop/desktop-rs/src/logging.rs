@@ -85,23 +85,56 @@ const SECRET_PREFIXES: &[(&str, usize)] = &[
     ("AIza", 30),
     ("hf_", 30),
     ("nvapi-", 20),
+    ("AKIA", 16),
+    ("xoxb-", 12),
+    ("glpat-", 12),
+    ("gsk_", 16),
+    ("xai-", 16),
+    ("eyJ", 16),
 ];
 
-/// Replace every API key inside `token`, also one between quotes, after `=`
-/// or in an unspaced JSON line.
+/// Replace every API key or JWT inside `token`, also one between quotes, after
+/// `=` or in an unspaced JSON line.
 fn redact_bare_secrets(token: &str) -> String {
     let in_key = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
     let mut out = String::with_capacity(token.len());
     let mut rest = token;
     while let Some(start) = rest.find(in_key) {
-        let word = &rest[start..];
-        let word = &word[..word.find(|c| !in_key(c)).unwrap_or(word.len())];
+        let after_start = &rest[start..];
+        let word_len = after_start.find(|c| !in_key(c)).unwrap_or(after_start.len());
+        let word = &after_start[..word_len];
         out.push_str(&rest[..start]);
+
+        // Detect full 3-part base64url JWTs (`eyJ... . ... . ...`) so payload
+        // and signature segments are redacted together.
+        if word.starts_with("eyJ") && word.len() >= 10 {
+            let tail = &after_start[word_len..];
+            if let Some(rest_after_dot1) = tail.strip_prefix('.') {
+                let seg2_len = rest_after_dot1
+                    .find(|c| !in_key(c))
+                    .unwrap_or(rest_after_dot1.len());
+                let after_seg2 = &rest_after_dot1[seg2_len..];
+                if seg2_len > 0 {
+                    if let Some(rest_after_dot2) = after_seg2.strip_prefix('.') {
+                        let seg3_len = rest_after_dot2
+                            .find(|c| !in_key(c))
+                            .unwrap_or(rest_after_dot2.len());
+                        if seg3_len > 0 {
+                            let consumed = word_len + 1 + seg2_len + 1 + seg3_len;
+                            out.push_str("***");
+                            rest = &after_start[consumed..];
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
         let secret = SECRET_PREFIXES.iter().any(|(prefix, min)| {
             word.strip_prefix(prefix).is_some_and(|key| key.len() >= *min)
         });
         out.push_str(if secret { "***" } else { word });
-        rest = &rest[start + word.len()..];
+        rest = &after_start[word_len..];
     }
     out.push_str(rest);
     out
@@ -121,6 +154,7 @@ fn is_secret_key(key: &str) -> bool {
         "apikey",
         "authorization",
         "cookie",
+        "osd_session",
     ]
     .iter()
     .any(|needle| cleaned.contains(needle))
@@ -133,39 +167,28 @@ fn redact_quoted_kv_secrets(line: &str) -> String {
         let before = &rest[..colon];
         let after_colon = &rest[colon + 1..];
         let trimmed_before = before.trim_end();
-        let matched_key = ['"', '\''].into_iter().find_map(|quote| {
-            let stripped = trimmed_before.strip_suffix(quote)?;
-            let start = stripped.rfind(quote)?;
-            is_secret_key(&stripped[start + 1..]).then_some(())
+        let matched_key = ["\\\"", "\\'", "\"", "'"].into_iter().find_map(|delim| {
+            let stripped = trimmed_before.strip_suffix(delim)?;
+            let start = stripped.rfind(delim)?;
+            is_secret_key(&stripped[start + delim.len()..]).then_some(())
         });
         let ws_len = after_colon.len() - after_colon.trim_start().len();
         let val_part = &after_colon[ws_len..];
-        let val_quote = val_part.chars().next().filter(|c| *c == '"' || *c == '\'');
+        let val_delim = ["\\\"", "\\'", "\"", "'"]
+            .into_iter()
+            .find(|delim| val_part.starts_with(delim));
         if matched_key.is_some() {
-            if let Some(q) = val_quote {
-                let inner = &val_part[q.len_utf8()..];
-                let mut end_quote = None;
-                let mut escaped = false;
-                for (i, ch) in inner.char_indices() {
-                    if escaped {
-                        escaped = false;
-                        continue;
-                    }
-                    if ch == '\\' {
-                        escaped = true;
-                    } else if ch == q {
-                        end_quote = Some(i);
-                        break;
-                    }
-                }
+            if let Some(delim) = val_delim {
+                let inner = &val_part[delim.len()..];
+                let end_quote = find_closing_delim(inner, delim);
                 if let Some(end_idx) = end_quote {
                     out.push_str(before);
                     out.push(':');
                     out.push_str(&after_colon[..ws_len]);
-                    out.push(q);
+                    out.push_str(delim);
                     out.push_str("***");
-                    out.push(q);
-                    rest = &inner[end_idx + q.len_utf8()..];
+                    out.push_str(delim);
+                    rest = &inner[end_idx + delim.len()..];
                     continue;
                 }
             }
@@ -178,6 +201,41 @@ fn redact_quoted_kv_secrets(line: &str) -> String {
     out
 }
 
+fn find_closing_delim(inner: &str, delim: &str) -> Option<usize> {
+    if delim.len() == 1 {
+        let q = delim.chars().next()?;
+        let mut escaped = false;
+        for (i, ch) in inner.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                return Some(i);
+            }
+        }
+        None
+    } else {
+        // Escaped quote delimiter such as `\"` or `\'`.
+        let q = delim.as_bytes()[1];
+        let bytes = inner.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                if i + 1 < bytes.len() && bytes[i + 1] == q {
+                    return Some(i);
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
 fn is_header_name(key: &str) -> bool {
     !key.is_empty()
         && key
@@ -185,16 +243,60 @@ fn is_header_name(key: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+fn redact_kv_pair(seg: &str) -> String {
+    if let Some(eq) = seg.find('=') {
+        let key = &seg[..eq];
+        let val = &seg[eq + 1..];
+        if is_secret_key(key) {
+            return format!("{key}=***");
+        }
+        return format!("{key}={}", redact_bare_secrets(val));
+    }
+    redact_bare_secrets(seg)
+}
+
+fn redact_delimited_params(params: &str) -> String {
+    let mut out = String::with_capacity(params.len());
+    let mut start = 0usize;
+    for (idx, ch) in params.char_indices() {
+        if ch == '&' || ch == ';' {
+            out.push_str(&redact_kv_pair(&params[start..idx]));
+            out.push(ch);
+            start = idx + ch.len_utf8();
+        }
+    }
+    out.push_str(&redact_kv_pair(&params[start..]));
+    out
+}
+
 fn redact_token(token: &str) -> String {
     let lower = token.to_ascii_lowercase();
     if lower.contains("://") || lower.starts_with("mailto:") {
         return redact_url(token);
     }
-    if let Some(eq) = token.find('=') {
-        let key = &token[..eq];
-        if is_secret_key(key) {
-            return format!("{key}=***");
+    // Relative paths with query/fragment parameters (e.g. `/x?a=1&token=S` or `/#token=S`).
+    if let Some(split_at) = token.find(['?', '#']) {
+        let prefix = &token[..split_at];
+        let delim = &token[split_at..split_at + 1];
+        let rest = &token[split_at + 1..];
+        if rest.contains('=') {
+            // Also handle `#...` after `?` cleanly.
+            if delim == "?" {
+                if let Some(hash) = rest.find('#') {
+                    let query = &rest[..hash];
+                    let frag = &rest[hash + 1..];
+                    return format!(
+                        "{prefix}?{}#{}",
+                        redact_delimited_params(query),
+                        redact_delimited_params(frag)
+                    );
+                }
+            }
+            return format!("{prefix}{delim}{}", redact_delimited_params(rest));
         }
+    }
+    if token.contains('=') {
+        return redact_delimited_params(token);
     }
     if let Some(colon) = token.find(':') {
         let key = &token[..colon];
@@ -206,45 +308,75 @@ fn redact_token(token: &str) -> String {
     redact_bare_secrets(token)
 }
 
+fn is_full_line_secret_header(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.contains("cookie")
+        || lower.contains("authorization")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("secret")
+}
+
 /// Redact URLs, auth/token headers, JSON and Python-repr secret fields, and
 /// common secret tokens in a log line.
 pub fn redact_line(line: &str) -> String {
     let kv_redacted = redact_quoted_kv_secrets(line);
+    let mut out: Vec<String> = Vec::new();
     let mut redact_next = false;
     let mut expect_auth_scheme = false;
-    kv_redacted
-        .split_whitespace()
-        .map(|tok| {
-            if redact_next {
-                redact_next = false;
-                return "***".to_string();
-            }
-            if expect_auth_scheme {
-                expect_auth_scheme = false;
-                if tok.eq_ignore_ascii_case("bearer") || tok.eq_ignore_ascii_case("basic") {
-                    redact_next = true;
-                    return tok.to_string();
-                }
-                return "***".to_string();
-            }
+    let mut redact_rest_of_line = false;
+    for tok in kv_redacted.split_whitespace() {
+        if redact_rest_of_line {
+            continue;
+        }
+        if redact_next {
+            redact_next = false;
+            out.push("***".to_string());
+            continue;
+        }
+        if expect_auth_scheme {
+            expect_auth_scheme = false;
             if tok.eq_ignore_ascii_case("bearer") || tok.eq_ignore_ascii_case("basic") {
-                redact_next = true;
-                return tok.to_string();
+                out.push(tok.to_string());
+                out.push("***".to_string());
+                redact_rest_of_line = true;
+            } else {
+                out.push("***".to_string());
+                redact_rest_of_line = true;
             }
-            if let Some(key) = tok.strip_suffix(':') {
-                if is_header_name(key) && is_secret_key(key) {
-                    if key.eq_ignore_ascii_case("authorization") {
-                        expect_auth_scheme = true;
-                    } else {
-                        redact_next = true;
-                    }
-                    return tok.to_string();
+            continue;
+        }
+        if tok.eq_ignore_ascii_case("bearer") || tok.eq_ignore_ascii_case("basic") {
+            redact_next = true;
+            out.push(tok.to_string());
+            continue;
+        }
+        if let Some(key) = tok.strip_suffix(':') {
+            if is_header_name(key) && is_secret_key(key) {
+                out.push(tok.to_string());
+                if key.eq_ignore_ascii_case("authorization") {
+                    expect_auth_scheme = true;
+                } else if is_full_line_secret_header(key) {
+                    out.push("***".to_string());
+                    redact_rest_of_line = true;
+                } else {
+                    redact_next = true;
                 }
+                continue;
             }
-            redact_token(tok)
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+        }
+        if let Some(colon) = tok.find(':') {
+            let key = &tok[..colon];
+            let val = &tok[colon + 1..];
+            if !val.is_empty() && is_header_name(key) && is_full_line_secret_header(key) {
+                out.push(format!("{key}:***"));
+                redact_rest_of_line = true;
+                continue;
+            }
+        }
+        out.push(redact_token(tok));
+    }
+    out.join(" ")
 }
 
 /// [`redact_line`] for each line of a longer text.
@@ -484,5 +616,78 @@ mod tests {
         let nv = key("nvapi-", 30);
         assert_eq!(redact_line(&format!("key={nv}")), "key=***");
         assert_eq!(redact_line(&format!("using {nv}")), "using ***");
+    }
+
+    #[test]
+    fn fixes_all_o21_redaction_leaks() {
+        // 1. Query/param splitting on & and ;
+        assert_eq!(redact_line("/x?a=1&token=SECRET_VAL"), "/x?a=1&token=***");
+        assert_eq!(
+            redact_line("theme=dark;osd_session=SECRET_COOKIE;lang=en"),
+            "theme=dark;osd_session=***;lang=en"
+        );
+        assert_eq!(
+            redact_line("/app?x=1#token=FRAG_SECRET"),
+            "/app?x=1#token=***"
+        );
+
+        // 2. Full-line redaction for Cookie: headers
+        assert_eq!(
+            redact_line("Cookie: theme=dark; osd_session=SECRET_VAL"),
+            "Cookie: ***"
+        );
+        assert_eq!(
+            redact_line("Set-Cookie: osd_session_8760=SECRET_VAL; HttpOnly; SameSite=Strict"),
+            "Set-Cookie: ***"
+        );
+
+        // 3. Full-line redaction for Authorization: headers regardless of scheme
+        assert_eq!(
+            redact_line("Authorization: Token SECRET_TOK"),
+            "Authorization: ***"
+        );
+        assert_eq!(
+            redact_line(r#"Authorization: Digest username="u", response="SECRET_HASH""#),
+            "Authorization: ***"
+        );
+        assert_eq!(
+            redact_line("Authorization: Bearer tok1 extra_part"),
+            "Authorization: Bearer ***"
+        );
+
+        // 4. osd_session and osd_session_<port> keys
+        assert_eq!(redact_line("osd_session=SECRET_SESS"), "osd_session=***");
+        assert_eq!(
+            redact_line("osd_session_8760=SECRET_SESS"),
+            "osd_session_8760=***"
+        );
+
+        // 5. JSON escaped quotes
+        assert_eq!(
+            redact_line(r#"{\"token\": \"SECRET_ESC\", \"ok\": true}"#),
+            r#"{\"token\": \"***\", \"ok\": true}"#
+        );
+
+        // 6. Full-line redaction for multi-word password/passwd/secret headers
+        assert_eq!(redact_line("password: two words secret"), "password: ***");
+        assert_eq!(redact_line("passwd: alpha beta gamma"), "passwd: ***");
+        assert_eq!(redact_line("secret: very secret phrase"), "secret: ***");
+
+        // 7. New secret prefixes: AKIA, xoxb-, glpat-, gsk_, xai-, eyJ (JWT)
+        for (prefix, len) in [
+            ("AKIA", 16),
+            ("xoxb-", 20),
+            ("glpat-", 20),
+            ("gsk_", 24),
+            ("xai-", 24),
+        ] {
+            let k = key(prefix, len);
+            let out = redact_line(&format!("found {k} here"));
+            assert_eq!(out, "found *** here", "failed to redact prefix {prefix}");
+        }
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0In0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let jwt_out = redact_line(&format!("jwt={jwt}"));
+        assert_eq!(jwt_out, "jwt=***");
+        assert!(!jwt_out.contains("SflKxw"));
     }
 }

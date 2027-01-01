@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
-from openai4s import egress, webtools
-from openai4s.server.errors import GatewayError
-from openai4s.skills_loader.scopes import personal_data_dir
 from openscidesk.domain_packs.registry import request_owner
+from openscidesk.osd import egress_sync
+from openscidesk.osd.errors import OsdError
+from openscidesk.runtime.egress import EgressBlockedError
 
 from .github_import import (
     check_github_updates,
@@ -46,9 +47,10 @@ def handle(
 
     try:
         owner = request_owner(handler, cfg)
-        data_dir = personal_data_dir(cfg, owner)
-        if data_dir is None:
-            raise GatewayError(401, "login required")
+        base_data_dir = getattr(cfg, "data_dir", None) if cfg is not None else None
+        if owner is None or not base_data_dir:
+            raise OsdError(401, "login required")
+        data_dir = Path(base_data_dir) / "skills"
         body = handler._body() if method == "POST" else {}
         if route == ("GET", "/github/bundles"):
             payload = {"ok": True, "bundles": list_github_bundles(data_dir)}
@@ -86,10 +88,10 @@ def handle(
                 data_dir,
                 repo=_optional_string(body, "repo"),
             )
-    except GatewayError as exc:
+    except OsdError as exc:
         handler._json({"ok": False, "error": exc.message}, exc.code)
         return True
-    except (egress.EgressBlocked, webtools.SSRFBlocked) as exc:
+    except (egress_sync.EgressBlocked, EgressBlockedError) as exc:
         handler._json({"ok": False, "error": str(exc)}, 403)
         return True
     except PermissionError:

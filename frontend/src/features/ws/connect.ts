@@ -1,20 +1,29 @@
-import { currentId } from "../../stores/session";
+import { currentId, project } from "../../stores/session";
 import { _seqSeen, _streamEpoch, ws as wsSignal } from "../../stores/stream";
 import { scheduleLoadArtifacts } from "./handlers";
 import { onEvent } from "./registry";
 import type { WsMessage } from "./types";
+import { createV2Bridge, type V2Bridge } from "./v2Bridge";
+import {
+  DEFAULT_HB_MS,
+  DEFAULT_INITIAL_BACKOFF_MS,
+  DEFAULT_MAX_BACKOFF_MS,
+  V2Socket,
+  WATCHDOG_MULTIPLIER,
+  defaultV2WsUrl,
+  type V2WsLike,
+} from "./v2Socket";
 
-export const API = "/api/v1";
-export const WS_PING_MS = 25000;
-export const WS_PONG_TIMEOUT_MS = 15_000;
-export const WS_RECONNECT_MS = 1500;
-export const WS_RECONNECT_MAX_MS = 30_000;
+export const WS_PING_MS = DEFAULT_HB_MS;
+export const WS_PONG_TIMEOUT_MS = Math.round(DEFAULT_HB_MS * WATCHDOG_MULTIPLIER);
+export const WS_RECONNECT_MS = DEFAULT_INITIAL_BACKOFF_MS;
+export const WS_RECONNECT_MAX_MS = DEFAULT_MAX_BACKOFF_MS;
 export const WS_RECONNECT_JITTER_MS = 500;
 
 export type WsSocket = {
   readyState: number;
   send: (data: string) => void;
-  close?: () => void;
+  close?: (code?: number, reason?: string) => void;
   onopen: ((ev?: unknown) => void) | null;
   onclose: ((ev?: unknown) => void) | null;
   onmessage: ((ev: { data: unknown }) => void) | null;
@@ -23,12 +32,33 @@ export type WsSocket = {
 
 export type WsConstructor = new (url: string) => WsSocket;
 
-type ConnectWS = (() => void) & { _p?: ReturnType<typeof setInterval> };
+export interface ConnectWsOptions {
+  url?: string;
+  onAuthLost?: () => void;
+  onFatal?: (code: number, reason: string) => void;
+  isSignedOut?: () => Promise<boolean>;
+}
+
+type ConnectWS = ((opts?: ConnectWsOptions) => void) & {
+  _p?: ReturnType<typeof setInterval>;
+};
 
 let wsCtor: WsConstructor | undefined;
+let activeSocket: V2Socket | null = null;
+let activeBridge: V2Bridge | null = null;
+let hasConnected = false;
+let removeWakeListeners: (() => void) | null = null;
 
 export function setWebSocketImpl(ctor: WsConstructor | undefined): void {
   wsCtor = ctor;
+}
+
+export function getV2Socket(): V2Socket | null {
+  return activeSocket;
+}
+
+export function getV2Bridge(): V2Bridge | null {
+  return activeBridge;
 }
 
 function pageLocation(): { protocol: string; host: string } {
@@ -36,16 +66,10 @@ function pageLocation(): { protocol: string; host: string } {
   return { protocol: "http:", host: "127.0.0.1:8760" };
 }
 
-export function wsUrl(loc: { protocol: string; host: string } = pageLocation()): string {
-  return (loc.protocol === "https:" ? "wss:" : "ws:") + "//" + loc.host + API + "/ws";
-}
-
-function resolveWsCtor(): WsConstructor {
-  if (wsCtor) return wsCtor;
-  if (typeof WebSocket === "function") {
-    return WebSocket as unknown as WsConstructor;
-  }
-  throw new Error("WebSocket is not available");
+export function wsUrl(
+  loc: { protocol: string; host: string } = pageLocation(),
+): string {
+  return defaultV2WsUrl(loc);
 }
 
 function conn(on: boolean): void {
@@ -57,18 +81,48 @@ function conn(on: boolean): void {
   }
 }
 
-/** app.js:5181 — subscribe with since_seq + epoch so the server can resume. */
-export function sub(f: string): void {
+function triggerSessionRefetch(sessionId: string): void {
+  const host = globalThis as Record<string, unknown>;
+  const recover = host.recoverConversation;
+  if (typeof recover === "function") {
+    void (recover as (sid: string) => unknown)(sessionId);
+    return;
+  }
+  const open = host.openConversation;
+  if (typeof open === "function") {
+    void (open as (sid: string, pid?: string | null) => unknown)(
+      sessionId,
+      project.value,
+    );
+  }
+}
+
+/**
+ * Subscribe a session on the v2 multiplexed WebSocket starting from `after`
+ * (or the highest `seq` already seen for `sessionId`).
+ */
+export function sub(sessionId: string, after?: number): void {
+  if (!sessionId) return;
+  const seen = _seqSeen.value;
+  const existing = typeof seen[sessionId] === "number" && Number.isFinite(seen[sessionId])
+    ? seen[sessionId]
+    : 0;
+  const cursor =
+    after !== undefined && Number.isFinite(after) && after >= 0
+      ? Math.max(existing, Math.floor(after))
+      : existing;
+  if (cursor > existing) {
+    seen[sessionId] = cursor;
+  }
+  if (activeSocket) {
+    activeSocket.sub(sessionId, cursor);
+    return;
+  }
   try {
     const socket = wsSignal.value as WsSocket | null;
-    if (socket && socket.readyState === 1) {
+    if (socket && socket.readyState === 1 && typeof socket.send === "function") {
       socket.send(
-        JSON.stringify({
-          type: "view_session",
-          root_frame_id: f,
-          since_seq: _seqSeen.value[f] || 0,
-          epoch: _streamEpoch.value || undefined,
-        }),
+        JSON.stringify({ t: "sub", session_id: sessionId, after: cursor }),
       );
     }
   } catch {
@@ -76,38 +130,32 @@ export function sub(f: string): void {
   }
 }
 
-/** app.js:5182 */
-export function unsub(f: string): void {
+/** Unsubscribe a session from the v2 multiplexed WebSocket. */
+export function unsub(sessionId: string): void {
+  if (!sessionId) return;
+  if (activeSocket) {
+    activeSocket.unsub(sessionId);
+    return;
+  }
   try {
     const socket = wsSignal.value as WsSocket | null;
-    if (socket && socket.readyState === 1 && f) {
-      socket.send(JSON.stringify({ type: "unview_session", root_frame_id: f }));
+    if (socket && socket.readyState === 1 && typeof socket.send === "function") {
+      socket.send(JSON.stringify({ t: "unsub", session_id: sessionId }));
     }
   } catch {
     /* closed / mid-handshake */
   }
 }
 
-/**
- * Messages that are handed over as state rather than read as stream
- * positions, so a `seq` on one never marks it as already applied. Replay
- * control frames are unsequenced by contract. A pending approval card is
- * re-sent on every `view_session` with the `seq` its first broadcast stamped
- * into the broker's stored payload, which is always at or below the cursor;
- * the card renderer is idempotent per `decision_id`.
- */
-const UNSEQUENCED_TYPES = new Set(["replay_begin", "replay_end", "await_permission"]);
+const UNSEQUENCED_TYPES = new Set([
+  "replay_begin",
+  "replay_end",
+  "await_permission",
+]);
 
 /**
- * Apply one parsed event, then record the cursor. Port of app.js:5162-5169.
- *
- * A sequenced event at or below its root's cursor was already applied, so it
- * is dropped before dispatch: a reconnect replay must not let an older event
- * overwrite an outcome the client has already processed.
- *
- * Record the cursor only AFTER onEvent has applied it: advancing first
- * would let a handler that throws leave the client claiming an event it
- * never rendered, and the resume would then skip it for good.
+ * Apply one parsed legacy or bridged WsMessage and record its cursor after
+ * dispatch. Used directly by unit tests that inject synthetic frames.
  */
 export function handleIncomingMessage(data: unknown): void {
   let m: WsMessage;
@@ -118,185 +166,159 @@ export function handleIncomingMessage(data: unknown): void {
   }
   const rid = m && m.root_frame_id;
   const raw = m && m.seq;
-  // One definition of a usable position for the gate and the writer alike: a
-  // non-finite seq recorded as the cursor would drop every later event.
-  const sq = typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : 0;
-  if (rid && sq && !UNSEQUENCED_TYPES.has(String(m.type)) && sq <= (_seqSeen.value[rid] || 0)) return;
+  const sq =
+    typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : 0;
+  if (
+    rid &&
+    sq &&
+    !UNSEQUENCED_TYPES.has(String(m.type)) &&
+    sq <= (_seqSeen.value[rid] || 0)
+  ) {
+    return;
+  }
   onEvent(m);
-  // Written in place on purpose. `_seqSeen` is a resume cursor and duplicate
-  // gate, not state anything renders: its readers (`sub`, the gate above, a
-  // history read comparing before and after) sample it, none subscribes, and
-  // this runs for every event, where a copy per event would be pure churn.
-  // The E2E contract relies on the same object staying in `S._seqSeen` across
-  // nested writes.
   const seen = _seqSeen.value;
   if (rid && sq > (seen[rid] || 0)) seen[rid] = sq;
 }
 
-let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-let pongTimer: ReturnType<typeof setTimeout> | null = null;
-let reconnectAttempt = 0;
-let hasConnected = false;
-let removeReconnectListeners: (() => void) | null = null;
-
-function clearReconnectTimer(): void {
-  if (reconnectTimer != null) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-  }
-}
-
-function clearPongTimer(): void {
-  if (pongTimer != null) {
-    clearTimeout(pongTimer);
-    pongTimer = null;
-  }
-}
-
-function reconnectDelay(attempt: number): number {
-  // The first retry stays deterministic; consecutive failed reconnects back
-  // off exponentially with a small positive jitter.
-  if (attempt <= 0) return WS_RECONNECT_MS;
-  const base = Math.min(WS_RECONNECT_MAX_MS, WS_RECONNECT_MS * 2 ** attempt);
-  const jitter = Math.floor(Math.random() * (WS_RECONNECT_JITTER_MS + 1));
-  return base + jitter;
-}
-
-function scheduleReconnect(socket: WsSocket): void {
-  if (reconnectTimer != null) return;
-  const attempt = reconnectAttempt;
-  reconnectAttempt += 1;
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null;
-    if (wsSignal.value !== socket) return;
-    connectWS();
-  }, reconnectDelay(attempt));
-}
-
-function reconnectNow(): void {
-  const socket = wsSignal.value as WsSocket | null;
-  if (socket && (socket.readyState === 0 || socket.readyState === 1)) return;
-  if (typeof navigator !== "undefined" && navigator.onLine === false) return;
-  clearReconnectTimer();
-  connectWS();
-}
-
-function ensureReconnectListeners(): void {
-  if (removeReconnectListeners) return;
+function ensureWakeListeners(): void {
+  if (removeWakeListeners) return;
   const offs: Array<() => void> = [];
-  const onOnline = () => {
-    reconnectAttempt = 0;
-    reconnectNow();
+  const wake = () => {
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+    activeSocket?.wake();
   };
-  const onPageshow = () => reconnectNow();
   const onVisibility = () => {
-    const state = typeof document !== "undefined" ? document.visibilityState : undefined;
+    const state =
+      typeof document !== "undefined" ? document.visibilityState : undefined;
     if (state === "hidden") return;
-    reconnectNow();
+    wake();
   };
   const win = typeof window !== "undefined" ? window : null;
   const doc = typeof document !== "undefined" ? document : null;
   if (
-    win && typeof win.addEventListener === "function" &&
+    win &&
+    typeof win.addEventListener === "function" &&
     typeof win.removeEventListener === "function"
   ) {
-    win.addEventListener("online", onOnline);
-    win.addEventListener("pageshow", onPageshow);
+    win.addEventListener("online", wake);
+    win.addEventListener("pageshow", wake);
     offs.push(() => {
-      win.removeEventListener("online", onOnline);
-      win.removeEventListener("pageshow", onPageshow);
+      win.removeEventListener("online", wake);
+      win.removeEventListener("pageshow", wake);
     });
   }
   if (
-    doc && typeof doc.addEventListener === "function" &&
+    doc &&
+    typeof doc.addEventListener === "function" &&
     typeof doc.removeEventListener === "function"
   ) {
     doc.addEventListener("visibilitychange", onVisibility);
     offs.push(() => doc.removeEventListener("visibilitychange", onVisibility));
   }
-  removeReconnectListeners = offs.length ? () => offs.forEach((off) => off()) : () => {};
+  removeWakeListeners = offs.length
+    ? () => offs.forEach((off) => off())
+    : () => {};
 }
 
-export const connectWS: ConnectWS = () => {
-  clearReconnectTimer();
-  clearPongTimer();
-  ensureReconnectListeners();
-  const previous = wsSignal.value as WsSocket | null;
-  if (previous) {
-    // A superseded socket must not deliver events or open a duplicate loop.
-    previous.onopen = null;
-    previous.onclose = null;
-    previous.onmessage = null;
-    previous.onerror = null;
-    try {
-      previous.close?.();
-    } catch {
-      /* already closed */
-    }
+export const connectWS: ConnectWS = (opts: ConnectWsOptions = {}) => {
+  if (activeSocket) {
+    activeSocket.stop();
+    activeSocket = null;
   }
-  const socket = new (resolveWsCtor())(wsUrl());
-  wsSignal.value = socket;
-  socket.onopen = () => {
-    if (wsSignal.value !== socket) return;
-    const reconnected = hasConnected;
-    hasConnected = true;
-    reconnectAttempt = 0;
-    conn(true);
-    if (currentId.value) sub(currentId.value);
-    if (reconnected && currentId.value) scheduleLoadArtifacts();
-  };
-  socket.onerror = () => {
-    if (wsSignal.value !== socket) return;
-    conn(false);
-  };
-  socket.onclose = () => {
-    if (wsSignal.value !== socket) return;
-    conn(false);
-    clearPongTimer();
-    clearInterval(connectWS._p);
-    connectWS._p = undefined;
-    scheduleReconnect(socket);
-  };
-  socket.onmessage = (e) => {
-    if (wsSignal.value !== socket) return;
-    clearPongTimer();
-    handleIncomingMessage(e.data);
-  };
-  clearInterval(connectWS._p);
-  connectWS._p = setInterval(() => {
-    try {
-      if (socket.readyState !== 1) return;
-      socket.send('{"type":"ping"}');
-      if (pongTimer == null) {
-        pongTimer = setTimeout(() => {
-          pongTimer = null;
-          if (wsSignal.value !== socket) return;
-          conn(false);
-          clearInterval(connectWS._p);
-          connectWS._p = undefined;
-          try {
-            socket.close?.();
-          } catch {
-            /* already closed */
-          }
-          scheduleReconnect(socket);
-        }, WS_PONG_TIMEOUT_MS);
+  activeBridge?.reset();
+  ensureWakeListeners();
+
+  const bridge = createV2Bridge({
+    dispatch: onEvent,
+    commitLive: (sid, stream) => activeSocket?.commitLive(sid, stream),
+    onRefetchSession: (sid) => triggerSessionRefetch(sid),
+  });
+  activeBridge = bridge;
+
+  const customCtor = wsCtor;
+  const socket = new V2Socket({
+    url: opts.url ?? wsUrl(),
+    wsFactory: customCtor
+      ? (url: string) => new customCtor(url) as unknown as V2WsLike
+      : undefined,
+    isSignedOut: opts.isSignedOut,
+    onWelcome: (frame) => {
+      const reconnected = hasConnected;
+      hasConnected = true;
+      _streamEpoch.value = frame.boot_id;
+      if (currentId.value && socket.getCursor(currentId.value) === undefined) {
+        socket.sub(currentId.value, _seqSeen.value[currentId.value] || 0);
       }
-    } catch {
-      /* ignore ping failure */
-    }
-  }, WS_PING_MS);
+      if (reconnected && currentId.value) {
+        scheduleLoadArtifacts();
+      }
+    },
+    onBootChange: (nextBootId) => {
+      _streamEpoch.value = nextBootId;
+      bridge.reset();
+      if (currentId.value) {
+        scheduleLoadArtifacts();
+      }
+    },
+    onConnectionChange: (connected) => {
+      conn(connected);
+    },
+    onItem: (item, frame) => {
+      bridge.handleItem(item);
+      const seen = _seqSeen.value;
+      if (
+        frame.session_id &&
+        typeof frame.seq === "number" &&
+        Number.isFinite(frame.seq) &&
+        frame.seq > (seen[frame.session_id] || 0)
+      ) {
+        seen[frame.session_id] = frame.seq;
+      }
+    },
+    onLive: (update) => {
+      bridge.handleLive(update);
+    },
+    onState: (state) => {
+      bridge.handleState(state);
+    },
+    onAuthLost: () => {
+      conn(false);
+      opts.onAuthLost?.();
+    },
+    onFatal: (code, reason) => {
+      conn(false);
+      opts.onFatal?.(code, reason);
+    },
+  });
+
+  activeSocket = socket;
+  wsSignal.value = socket;
+  if (currentId.value) {
+    socket.sub(currentId.value, _seqSeen.value[currentId.value] || 0);
+  }
+  socket.start();
 };
+
+export function disconnectWS(): void {
+  if (activeSocket) {
+    activeSocket.stop();
+    activeSocket = null;
+  }
+  if (activeBridge) {
+    activeBridge.reset();
+    activeBridge = null;
+  }
+  wsSignal.value = null;
+  hasConnected = false;
+  if (removeWakeListeners) {
+    removeWakeListeners();
+    removeWakeListeners = null;
+  }
+}
 
 export function clearWsPing(): void {
   clearInterval(connectWS._p);
   connectWS._p = undefined;
-  clearPongTimer();
-  clearReconnectTimer();
-  reconnectAttempt = 0;
-  hasConnected = false;
-  if (removeReconnectListeners) {
-    removeReconnectListeners();
-    removeReconnectListeners = null;
-  }
+  disconnectWS();
 }

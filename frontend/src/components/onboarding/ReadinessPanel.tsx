@@ -125,7 +125,7 @@ function NetworkCard({
 }
 
 /**
- * The first-run readiness step's own re-read of `GET /api/v1/onboarding`.
+ * The first-run readiness step's own re-read of onboarding status.
  *
  * `refreshing` is deliberately separate from the wizard's `busy`: this is a
  * local read, and Skip/Continue must stay usable while it waits. The action

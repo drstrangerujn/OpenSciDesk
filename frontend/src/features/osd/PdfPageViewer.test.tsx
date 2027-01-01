@@ -52,7 +52,7 @@ describe("PdfPageViewer upgrades", () => {
     await vi.waitFor(() => expect(host.querySelector(".osd-pdf-page-img")).toBeTruthy());
     const image = host.querySelector<HTMLImageElement>(".osd-pdf-page-img")!;
     const url = new URL(image.getAttribute("src")!, "http://localhost");
-    expect(url.pathname).toBe("/api/v1/osd/docs/pdf/page-image");
+    expect(url.pathname).toBe("/osd/docs/pdf/page-image");
     expect(url.searchParams.get("path")).toBe("paper.pdf");
     expect(url.searchParams.get("page")).toBe("1");
     expect(url.searchParams.get("artifact_id")).toBe("a1");

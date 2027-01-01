@@ -9,6 +9,13 @@ import {
   readCapabilityReceipt,
 } from "../../features/customize/models";
 import {
+  isPlanConnected,
+  osd,
+  type ChatGPTPlanLoginStart,
+  type ChatGPTPlanLoginStatus,
+  type ChatGPTPlanStatus,
+} from "../../features/osd/api";
+import {
   activateExistingModelProfile,
   activateModelProfile,
   completeOnboarding,
@@ -107,12 +114,90 @@ function PathStep({
   const [modelOptions, setModelOptions] = useState<string[]>([]);
   const [discovering, setDiscovering] = useState(false);
   const [discoveryError, setDiscoveryError] = useState("");
+  const [planStatus, setPlanStatus] = useState<ChatGPTPlanStatus | null>(null);
+  const [planLogin, setPlanLogin] = useState<ChatGPTPlanLoginStart | null>(null);
+  const [planLoginState, setPlanLoginState] = useState<ChatGPTPlanLoginStatus | null>(null);
+  const [planCallback, setPlanCallback] = useState("");
+  const [planBusy, setPlanBusy] = useState(false);
+  const [planError, setPlanError] = useState("");
   const discoveryRun = useRef(0);
   const discoveryPending = useRef(false);
   const autoModel = useRef("");
   const locals = status.local_model_catalog.endpoints;
 
-  useEffect(() => () => { discoveryRun.current += 1; }, []);
+  useEffect(() => {
+    const controller = new AbortController();
+    void osd.models.chatgptPlan(controller.signal).then(
+      (res) => { if (!controller.signal.aborted) setPlanStatus(res); },
+      () => undefined,
+    );
+    return () => {
+      controller.abort();
+      discoveryRun.current += 1;
+    };
+  }, []);
+
+  const startPlanSignIn = async () => {
+    setPlanBusy(true);
+    setPlanError("");
+    try {
+      const started = await osd.models.startChatGPTPlanLogin({ mode: "loopback" });
+      setPlanLogin(started);
+      setPlanLoginState({
+        active: true,
+        attempt_id: started.attempt_id,
+        mode: started.mode,
+        state: "pending",
+        error: null,
+      });
+      const url = started.start_url || started.authorization_url;
+      if (url && typeof window !== "undefined") {
+        window.open(url, "_blank", "noopener,noreferrer");
+      }
+    } catch (err) {
+      setPlanError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPlanBusy(false);
+    }
+  };
+
+  const completePlanSignIn = async () => {
+    if (!planLogin || !planCallback.trim()) return;
+    setPlanBusy(true);
+    setPlanError("");
+    try {
+      const next = await osd.models.completeChatGPTPlanLogin(planLogin.attempt_id, planCallback.trim());
+      setPlanStatus(next);
+      setPlanLogin(null);
+      setPlanLoginState(null);
+      setPlanCallback("");
+      const firstSlug = next.models?.[0]?.slug || "gpt-5.4";
+      onChoose({
+        kind: "existing",
+        profileId: `chatgpt_plan/${firstSlug}`,
+        provider: "chatgpt_plan",
+        model: firstSlug,
+        baseUrl: "",
+        name: `ChatGPT Plan · ${firstSlug}`,
+      });
+    } catch (err) {
+      setPlanError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPlanBusy(false);
+    }
+  };
+
+  const cancelPlanSignIn = async () => {
+    setPlanBusy(true);
+    try {
+      await osd.models.cancelChatGPTPlanLogin();
+    } finally {
+      setPlanLogin(null);
+      setPlanLoginState(null);
+      setPlanCallback("");
+      setPlanBusy(false);
+    }
+  };
 
   // Invalidate synchronously on edits, not after a render: a late response
   // must never fill (or save) a model from the previous endpoint/key/protocol.
@@ -135,11 +220,12 @@ function PathStep({
     setDiscovering(true);
     setDiscoveryError("");
     onProviderRequest();
+    const transientKey = keyRef.current?.value || "";
     try {
       const { models, defaultModel } = await discoverModelProfile({
         provider,
         base_url: baseUrl.trim(),
-        api_key: keyRef.current?.value || "",
+        api_key: transientKey,
       });
       if (run !== discoveryRun.current) return "";
       setModelOptions(models);
@@ -157,10 +243,14 @@ function PathStep({
       if (run === discoveryRun.current) {
         setModelOptions([]);
         const failure = wizardErrorFromUnknown(error);
-        setDiscoveryError(formatWizardError(failure));
+        const rawMsg = formatWizardError(failure);
+        const safeMsg = transientKey.length >= 4 ? rawMsg.split(transientKey).join("[REDACTED]") : rawMsg;
+        setDiscoveryError(safeMsg);
       }
       return "";
     } finally {
+      // Clear secret input immediately after POST /v2/providers/probe.
+      if (keyRef.current && transientKey) keyRef.current.value = "";
       if (run === discoveryRun.current) {
         discoveryPending.current = false;
         setDiscovering(false);
@@ -195,6 +285,80 @@ function PathStep({
 
   return (
     <div class="onb-path">
+      <div class="onb-card" data-onboarding-chatgpt-plan="true" style={{ marginBottom: "10px" }}>
+        {isPlanConnected(planStatus) ? (
+          <div class="ds">
+            <strong>Continue with ChatGPT</strong> · {planStatus?.account_id || "Connected"}
+            {planStatus?.models?.length ? (
+              <div class="form-actions" style={{ marginTop: "6px" }}>
+                {planStatus.models.slice(0, 4).map((pm) => (
+                  <button
+                    key={pm.slug}
+                    type="button"
+                    class="outline-btn small"
+                    disabled={busy}
+                    onClick={() =>
+                      onChoose({
+                        kind: "existing",
+                        profileId: `chatgpt_plan/${pm.slug}`,
+                        provider: "chatgpt_plan",
+                        model: pm.slug,
+                        baseUrl: "",
+                        name: pm.display_name || pm.slug,
+                      })
+                    }
+                  >
+                    {pm.display_name || pm.slug}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : (
+          <div>
+            <div class="form-actions">
+              <button
+                type="button"
+                class="outline-btn small"
+                disabled={busy || planBusy}
+                onClick={() => void startPlanSignIn()}
+              >
+                Continue with ChatGPT
+              </button>
+              {planLogin && planLoginState?.state === "pending" ? (
+                <button
+                  type="button"
+                  class="outline-btn small"
+                  disabled={planBusy}
+                  onClick={() => void cancelPlanSignIn()}
+                >
+                  {t("common.cancel")}
+                </button>
+              ) : null}
+            </div>
+            {planLogin && planLoginState?.state === "pending" ? (
+              <div class="skill-form" style={{ marginTop: "8px" }}>
+                <input
+                  type="url"
+                  class="cust-input"
+                  value={planCallback}
+                  placeholder="http://127.0.0.1:.../auth/callback?code=..."
+                  onInput={(e) => setPlanCallback((e.currentTarget as HTMLInputElement).value)}
+                />
+                <button
+                  type="button"
+                  class="solid-btn"
+                  disabled={planBusy || !planCallback.trim()}
+                  onClick={() => void completePlanSignIn()}
+                >
+                  Complete ChatGPT Sign-In
+                </button>
+              </div>
+            ) : null}
+            {planError ? <div class="onb-model-discovery-error">{planError}</div> : null}
+          </div>
+        )}
+      </div>
       <div class="onb-steps" role="tablist">
         {(["existing", "cloud", "local"] as const).map((item) => (
           <button

@@ -1,28 +1,18 @@
-"""Dashboard research-activity heatmap and day drill-down API routes."""
+"""Dashboard research-activity heatmap and day drill-down API routes (v1 schema)."""
 
 from __future__ import annotations
 
-from bisect import bisect_left
 from collections import Counter
-from collections.abc import Iterable
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
-from openai4s.server.errors import GatewayError
-from openai4s.storage.frames import visible_session_clause
+from openscidesk.osd.errors import OsdError
 
 _DEFAULT_WEEKS = 52
 _MIN_WEEKS = 12
 _MAX_WEEKS = 53
 _MAX_TOP_PROJECTS = 8
 _DAY_LIST_LIMIT = 50
-#: Rows read under one hold of the store lock. The dashboard counts every
-#: message, step and action of a year, and anything else that needs the store
-#: waits while it does.
-_ROWS_PER_HOLD = 10_000
-#: Local midnight falls on a quarter hour in every time zone, so all moments of
-#: one quarter hour share a date.
-_QUARTER_MS = 900_000
 
 
 def _first(query: dict, key: str) -> str:
@@ -36,7 +26,7 @@ def _parse_weeks(raw: str) -> int:
     try:
         value = int(raw)
     except (TypeError, ValueError) as exc:
-        raise GatewayError(400, "weeks must be an integer", "invalid_weeks") from exc
+        raise OsdError(400, "weeks must be an integer", "invalid_weeks") from exc
     return max(_MIN_WEEKS, min(_MAX_WEEKS, value))
 
 
@@ -50,11 +40,11 @@ def _normalize_scope(raw: str) -> str | None:
 def _parse_day(raw: str) -> date:
     clean = raw.strip()
     if len(clean) != 10:
-        raise GatewayError(400, "date must be YYYY-MM-DD", "invalid_date")
+        raise OsdError(400, "date must be YYYY-MM-DD", "invalid_date")
     try:
         return datetime.strptime(clean, "%Y-%m-%d").date()
     except ValueError as exc:
-        raise GatewayError(400, "date must be YYYY-MM-DD", "invalid_date") from exc
+        raise OsdError(400, "date must be YYYY-MM-DD", "invalid_date") from exc
 
 
 def _iso_utc(ms_or_sec: int | float | None) -> str | None:
@@ -73,12 +63,15 @@ def _iso_utc(ms_or_sec: int | float | None) -> str | None:
         return None
 
 
-def _norm_sec_expr(col: str) -> str:
-    return f"CASE WHEN {col} >= 1000000000000 THEN {col} / 1000.0 ELSE {col} END"
-
-
-def _day_expr(col: str) -> str:
-    return f"strftime('%Y-%m-%d', {_norm_sec_expr(col)}, 'unixepoch', 'localtime')"
+def _local_day(ts_ms: int | float | None) -> str | None:
+    if ts_ms is None:
+        return None
+    try:
+        val = float(ts_ms)
+        sec = val / 1000.0 if val >= 1_000_000_000_000 else val
+        return datetime.fromtimestamp(sec).date().isoformat()
+    except (ValueError, OSError, TypeError):
+        return None
 
 
 def _streak_stats(active_days_sorted: list[str], today: date) -> tuple[int, int]:
@@ -87,15 +80,15 @@ def _streak_stats(active_days_sorted: list[str], today: date) -> tuple[int, int]
     parsed = [date.fromisoformat(d) for d in active_days_sorted]
     active_set = set(parsed)
     longest = 0
-    run = 0
+    run_len = 0
     prev: date | None = None
     for d in parsed:
         if prev is not None and (d - prev).days == 1:
-            run += 1
+            run_len += 1
         else:
-            run = 1
-        if run > longest:
-            longest = run
+            run_len = 1
+        if run_len > longest:
+            longest = run_len
         prev = d
 
     anchor = today if today in active_set else (today - timedelta(days=1))
@@ -106,97 +99,30 @@ def _streak_stats(active_days_sorted: list[str], today: date) -> tuple[int, int]
     return longest, current
 
 
-def _count_rows(
-    store: Any,
-    table: str,
-    owner: str,
-    frame_projects: dict[str, str | None],
-    scope_pid: str | None,
-    start_ms: int,
-    start_s: int,
-) -> tuple[Counter[str | None], Counter[Any]]:
-    """Count the window's rows of visible frames, by project and by moment.
-
-    The store lock is released between slices of the table, so a request that
-    arrives meanwhile waits for one slice and not for the whole count.
-    """
-
-    pred, pred_params = _window_start_pred("created_at", start_ms, start_s)
-    rows_sql = (
-        f"SELECT {owner}, {_quarter_expr('created_at')} FROM {table} "
-        f"WHERE rowid > ? AND rowid <= ? AND created_at IS NOT NULL AND {pred}"
-    )
-    shown = {
-        frame_id
-        for frame_id, pid in frame_projects.items()
-        if scope_pid is None or pid == scope_pid
-    }
-    per_frame: Counter[str] = Counter()
-    per_moment: Counter[Any] = Counter()
-    after = -(1 << 63)
-    while True:
-        with store._lock:
-            last, size = store._conn.execute(
-                f"SELECT MAX(rowid), COUNT(*) FROM (SELECT rowid FROM {table} "
-                "WHERE rowid > ? ORDER BY rowid LIMIT ?)",
-                (after, _ROWS_PER_HOLD),
-            ).fetchone()
-            rows = (
-                store._conn.execute(rows_sql, (after, last, *pred_params)).fetchall()
-                if size
-                else []
-            )
-        per_frame.update([frame_id for frame_id, _ in rows])
-        per_moment.update([moment for frame_id, moment in rows if frame_id in shown])
-        if size < _ROWS_PER_HOLD:
-            break
-        after = last
-    per_project: Counter[str | None] = Counter()
-    for frame_id, count in per_frame.items():
-        if frame_id in frame_projects:
-            per_project[frame_projects[frame_id]] += count
-    return per_project, per_moment
+def _raw_db(store: Any) -> Any:
+    return getattr(store, "raw_store", store)
 
 
-def _quarter_expr(col: str) -> str:
-    """The start of the quarter hour, in the unit the row uses."""
+def _fetchall(store: Any, sql: str, params: tuple[Any, ...] | list[Any] = ()) -> list[Any]:
+    raw = _raw_db(store)
+    if raw is None:
+        return []
+    fn = getattr(raw, "fetchall", None)
+    if callable(fn):
+        return list(fn(sql, tuple(params)))
+    lock = getattr(raw, "_lock", None)
+    conn = getattr(raw, "_conn", None)
+    if conn is not None:
+        if lock is not None:
+            with lock:
+                return list(conn.execute(sql, tuple(params)).fetchall())
+        return list(conn.execute(sql, tuple(params)).fetchall())
+    return []
 
-    unit = f"CASE WHEN {col} >= 1000000000000 THEN {_QUARTER_MS} ELSE {_QUARTER_MS // 1000} END"
-    return f"CASE typeof({col}) WHEN 'integer' THEN {col} - {col} % ({unit}) ELSE {col} END"
 
-
-def _local_dates(store: Any, moments: Iterable[Any]) -> dict[Any, str | None]:
-    """The date SQLite gives each moment in local time.
-
-    Two moments less than a day apart that share a date share it with all
-    moments between them, so most of a year needs no conversion of its own.
-    """
-
-    sql = f"SELECT {_day_expr('v.t')} FROM (SELECT ? AS t) v"
-    dates: dict[Any, str | None] = {}
-
-    def convert(moment: Any) -> str | None:
-        if moment not in dates:
-            dates[moment] = store._conn.execute(sql, (moment,)).fetchone()[0]
-        return dates[moment]
-
-    ordered = sorted(moment for moment in moments if type(moment) is int)
-    seconds = bisect_left(ordered, 1_000_000_000_000)
-    with store._lock:
-        for moment in moments:
-            if type(moment) is not int:
-                convert(moment)
-        for part, day in ((ordered[:seconds], 86_400), (ordered[seconds:], 86_400_000)):
-            pending = [(0, len(part) - 1)] if part else []
-            while pending:
-                low, high = pending.pop()
-                first, last = convert(part[low]), convert(part[high])
-                if first == last and part[high] - part[low] < day:
-                    dates.update(dict.fromkeys(part[low : high + 1], first))
-                elif high - low > 1:
-                    middle = (low + high) // 2
-                    pending += [(low, middle), (middle, high)]
-    return dates
+def _heatmap_window_start_ms(weeks: int) -> int:
+    start_day = date.today() - timedelta(days=max(1, weeks) * 7 + 2)
+    return int(datetime(start_day.year, start_day.month, start_day.day).timestamp()) * 1000
 
 
 def _heatmap_payload(
@@ -204,11 +130,11 @@ def _heatmap_payload(
     *,
     scope_pid: str | None,
     weeks: int,
-    visible_to: str | None,
 ) -> dict[str, Any]:
     days_map: dict[str, dict[str, int]] = {}
+    proj_totals: dict[str, dict[str, Any]] = {}
 
-    def bump(day_str: str | None, field: str, count: int) -> None:
+    def bump_day(day_str: str | None, field: str, count: int) -> None:
         if not day_str or count <= 0:
             return
         bucket = days_map.get(day_str)
@@ -223,36 +149,6 @@ def _heatmap_payload(
             days_map[day_str] = bucket
         bucket[field] += int(count)
         bucket["total"] += int(count)
-
-    vis_clause = ""
-    vis_params: list[Any] = []
-    if visible_to is not None:
-        clause, vis_params = visible_session_clause(visible_to, table="f")
-        vis_clause = f" AND {clause}"
-
-    art_vis_clause = ""
-    art_vis_params: list[Any] = []
-    if visible_to is not None:
-        clause, art_vis_params = visible_session_clause(
-            visible_to,
-            session_expr="COALESCE(f.root_frame_id, f.frame_id, a.root_frame_id)",
-        )
-        art_vis_clause = f" AND {clause}"
-
-    pid_clause = " AND f.project_id = ?" if scope_pid is not None else ""
-    pid_params = [scope_pid] if scope_pid is not None else []
-    art_pid_clause = (
-        " AND COALESCE(a.project_id, f.project_id) = ?" if scope_pid is not None else ""
-    )
-
-    # The dashboard answers a bounded window (``weeks``, at most 53), so the
-    # aggregation queries get the same lower bound the day drill-down already
-    # applies: without it every heatmap render scanned all-time history.
-    start_ms, start_s = _heatmap_window_start(weeks)
-
-    # Top projects always reflect all visible projects so the ranking drawer works
-    # regardless of which project filter is active in the heatmap.
-    proj_totals: dict[str, dict[str, Any]] = {}
 
     def bump_proj(pid: str | None, name: str | None, field: str, count: int) -> None:
         if not pid or count <= 0:
@@ -276,70 +172,91 @@ def _heatmap_payload(
         if field != "sessions":
             entry["total"] += int(count)
 
-    with store._lock:
-        conn = store._conn
-        frame_projects: dict[str, str | None] = dict(
-            conn.execute(
-                f"SELECT f.frame_id, f.project_id FROM frames f WHERE 1=1{vis_clause}",
-                vis_params,
-            ).fetchall()
-        )
-        project_names: dict[str, str | None] = dict(
-            conn.execute("SELECT project_id, name FROM projects").fetchall()
-        )
-    for table, owner, field in (
-        ("messages", "root_frame_id", "messages"),
-        ("frame_steps", "frame_id", "steps"),
-        ("action_groups", "root_frame_id", "actions"),
+    start_ms = _heatmap_window_start_ms(weeks)
+
+    project_names: dict[str, str] = {}
+    for row in _fetchall(store, "SELECT id, name FROM project WHERE archived_at IS NULL"):
+        project_names[str(row[0])] = str(row[1] or row[0])
+
+    # Sessions per project (top projects ranking)
+    for row in _fetchall(
+        store,
+        """SELECT s.project_id, p.name, COUNT(*) AS c
+           FROM session s
+           JOIN project p ON p.id = s.project_id
+           WHERE s.deleted_at IS NULL AND s.parent_id IS NULL AND p.archived_at IS NULL
+           GROUP BY s.project_id""",
     ):
-        per_project, per_moment = _count_rows(
-            store, table, owner, frame_projects, scope_pid, start_ms, start_s
-        )
-        dates = _local_dates(store, per_moment)
-        for moment, count in per_moment.items():
-            bump(dates[moment], field, count)
-        # In the order SQL would group them: it decides between equal projects.
-        for pid in sorted(pid for pid in per_project if pid in project_names):
-            bump_proj(pid, project_names[pid], field, per_project[pid])
+        bump_proj(str(row[0]), str(row[1] or row[0]), "sessions", int(row[2] or 0))
 
-    with store._lock:
-        conn = store._conn
-        art_pred, art_pred_params = _window_start_pred(
-            "a.created_at", start_ms, start_s
-        )
-        art_sql = (
-            f"SELECT {_day_expr('a.created_at')} AS d, COUNT(*) AS c "
-            f"FROM artifacts a LEFT JOIN frames f ON f.frame_id = a.root_frame_id "
-            f"WHERE a.created_at IS NOT NULL AND {art_pred}{art_pid_clause}{art_vis_clause} GROUP BY d"
-        )
-        for row in conn.execute(art_sql, [*art_pred_params, *pid_params, *art_vis_params]):
-            bump(row[0], "artifacts", row[1])
+    # Messages & tool actions from `item`
+    item_day_counts: dict[tuple[str, str], int] = Counter()
+    item_proj_counts: dict[tuple[str, str], int] = Counter()
+    for row in _fetchall(
+        store,
+        """SELECT s.project_id, i.kind, i.ts
+           FROM item i
+           JOIN session s ON s.id = i.session_id
+           WHERE s.deleted_at IS NULL AND i.ts >= ?
+             AND i.kind IN ('user_msg', 'assistant_msg', 'tool_call')""",
+        (start_ms,),
+    ):
+        pid = str(row[0])
+        kind = str(row[1])
+        field = "actions" if kind == "tool_call" else "messages"
+        item_proj_counts[(pid, field)] += 1
+        if scope_pid is None or pid == scope_pid:
+            day_str = _local_day(row[2])
+            if day_str:
+                item_day_counts[(day_str, field)] += 1
 
-    with store._lock:
-        conn = store._conn
-        sessions_proj_sql = (
-            f"SELECT p.project_id, p.name, COUNT(DISTINCT f.frame_id) AS c "
-            f"FROM frames f "
-            f"JOIN projects p ON p.project_id = f.project_id "
-            f"WHERE f.parent_id IS NULL{vis_clause} "
-            f"GROUP BY p.project_id"
-        )
-        for row in conn.execute(sessions_proj_sql, vis_params):
-            bump_proj(row[0], row[1], "sessions", row[2])
+    for (day_str, field), cnt in item_day_counts.items():
+        bump_day(day_str, field, cnt)
+    for (pid, field), cnt in item_proj_counts.items():
+        if pid in project_names:
+            bump_proj(pid, project_names[pid], field, cnt)
 
-        art_pred, art_pred_params = _window_start_pred(
-            "a.created_at", start_ms, start_s
-        )
-        art_proj_sql = (
-            f"SELECT p.project_id, p.name, COUNT(*) AS c "
-            f"FROM artifacts a "
-            f"LEFT JOIN frames f ON f.frame_id = a.root_frame_id "
-            f"JOIN projects p ON p.project_id = COALESCE(a.project_id, f.project_id) "
-            f"WHERE a.created_at IS NOT NULL AND {art_pred}{art_vis_clause} "
-            f"GROUP BY p.project_id"
-        )
-        for row in conn.execute(art_proj_sql, [*art_pred_params, *art_vis_params]):
-            bump_proj(row[0], row[1], "artifacts", row[2])
+    # Code steps from `run`
+    run_day_counts: Counter[str] = Counter()
+    run_proj_counts: Counter[str] = Counter()
+    for row in _fetchall(
+        store,
+        "SELECT project_id, created_at FROM run WHERE created_at >= ?",
+        (start_ms,),
+    ):
+        pid = str(row[0])
+        run_proj_counts[pid] += 1
+        if scope_pid is None or pid == scope_pid:
+            day_str = _local_day(row[1])
+            if day_str:
+                run_day_counts[day_str] += 1
+
+    for day_str, cnt in run_day_counts.items():
+        bump_day(day_str, "steps", cnt)
+    for pid, cnt in run_proj_counts.items():
+        if pid in project_names:
+            bump_proj(pid, project_names[pid], "steps", cnt)
+
+    # Artifacts from `artifact`
+    art_day_counts: Counter[str] = Counter()
+    art_proj_counts: Counter[str] = Counter()
+    for row in _fetchall(
+        store,
+        "SELECT project_id, created_at FROM artifact WHERE deleted_at IS NULL AND created_at >= ?",
+        (start_ms,),
+    ):
+        pid = str(row[0])
+        art_proj_counts[pid] += 1
+        if scope_pid is None or pid == scope_pid:
+            day_str = _local_day(row[1])
+            if day_str:
+                art_day_counts[day_str] += 1
+
+    for day_str, cnt in art_day_counts.items():
+        bump_day(day_str, "artifacts", cnt)
+    for pid, cnt in art_proj_counts.items():
+        if pid in project_names:
+            bump_proj(pid, project_names[pid], "artifacts", cnt)
 
     today = date.today()
     latest_day = today
@@ -401,194 +318,149 @@ def _heatmap_payload(
     }
 
 
-def _day_range_pred(col: str, start_ms: int, end_ms: int, start_s: int, end_s: int) -> tuple[str, list[int]]:
-    pred = (
-        f"(({col} >= ? AND {col} < ?) OR ({col} < 1000000000000 AND {col} >= ? AND {col} < ?))"
-    )
-    return pred, [start_ms, end_ms, start_s, end_s]
-
-
-def _window_start_pred(col: str, start_ms: int, start_s: int) -> tuple[str, list[int]]:
-    """``created_at >= window_start`` in both epoch spellings.
-
-    Mirrors ``_day_range_pred``: rows store either seconds or milliseconds,
-    so the bound is expressed once per epoch. Older rows can never appear in
-    the returned window (the ``window_days`` filter drops them afterwards),
-    so the predicate only removes work the query was doing for nothing.
-    """
-
-    pred = f"(({col} >= ?) OR ({col} < 1000000000000 AND {col} >= ?))"
-    return pred, [start_ms, start_s]
-
-
-def _heatmap_window_start(weeks: int) -> tuple[int, int]:
-    """Lower epoch bounds (ms, s) for the heatmap window, from today.
-
-    Slack of two days covers the localtime conversion in ``_day_expr`` (a UTC
-    midnight near a timezone edge lands on the previous or next local day)
-    and a client clock slightly ahead of the server.
-    """
-
-    start_day = date.today() - timedelta(days=max(1, weeks) * 7 + 2)
-    start_s = int(datetime(start_day.year, start_day.month, start_day.day).timestamp())
-    return start_s * 1000, start_s
-
-
 def _day_payload(
     store: Any,
     *,
     day: date,
     scope_pid: str | None,
-    visible_to: str | None,
 ) -> dict[str, Any]:
     day_start = datetime(day.year, day.month, day.day)
     day_end = day_start + timedelta(days=1)
-    start_s = int(day_start.timestamp())
-    end_s = int(day_end.timestamp())
-    start_ms = start_s * 1000
-    end_ms = end_s * 1000
+    start_ms = int(day_start.timestamp()) * 1000
+    end_ms = int(day_end.timestamp()) * 1000
 
-    vis_clause = ""
-    vis_params: list[Any] = []
-    if visible_to is not None:
-        clause, vis_params = visible_session_clause(visible_to, table="f")
-        vis_clause = f" AND {clause}"
-
-    art_vis_clause = ""
-    art_vis_params: list[Any] = []
-    if visible_to is not None:
-        clause, art_vis_params = visible_session_clause(
-            visible_to,
-            session_expr="COALESCE(f.root_frame_id, f.frame_id, a.root_frame_id)",
-        )
-        art_vis_clause = f" AND {clause}"
-
-    pid_clause = " AND f.project_id = ?" if scope_pid is not None else ""
+    pid_clause = " AND s.project_id = ?" if scope_pid is not None else ""
     pid_params = [scope_pid] if scope_pid is not None else []
-    art_pid_clause = (
-        " AND COALESCE(a.project_id, f.project_id) = ?" if scope_pid is not None else ""
-    )
 
     sessions_map: dict[str, dict[str, Any]] = {}
 
     def merge_session(
         *,
-        rf_id: str,
+        sid: str,
         pid: str | None,
         proj_name: str | None,
-        sess_name: str | None,
-        task_summary: str | None,
+        sess_title: str | None,
         status: str | None,
         field: str,
         cnt: int,
         last_ts: float | None,
     ) -> None:
-        if not rf_id or cnt <= 0:
+        if not sid or cnt <= 0:
             return
-        cur = sessions_map.get(rf_id)
+        cur = sessions_map.get(sid)
         if cur is None:
             cur = {
-                "root_frame_id": rf_id,
+                "root_frame_id": sid,
                 "project_id": pid or "",
                 "project_name": proj_name or "",
-                "session_name": sess_name or task_summary or "",
-                "status": status or "",
+                "session_name": sess_title or "",
+                "status": status or "idle",
                 "messages": 0,
                 "steps": 0,
                 "actions": 0,
                 "total": 0,
                 "_last_ts": float(last_ts or 0),
             }
-            sessions_map[rf_id] = cur
+            sessions_map[sid] = cur
         elif last_ts and float(last_ts) > cur["_last_ts"]:
             cur["_last_ts"] = float(last_ts)
         cur[field] += int(cnt)
         cur["total"] += int(cnt)
 
+    # Messages & actions per session from `item`
+    for row in _fetchall(
+        store,
+        f"""SELECT s.id, s.project_id, p.name, s.title,
+                   (SELECT t.status FROM turn t WHERE t.session_id = s.id ORDER BY t.ordinal DESC LIMIT 1) AS st,
+                   CASE WHEN i.kind = 'tool_call' THEN 'actions' ELSE 'messages' END AS fld,
+                   COUNT(*) AS c,
+                   MAX(i.ts) AS last_ts
+            FROM item i
+            JOIN session s ON s.id = i.session_id
+            LEFT JOIN project p ON p.id = s.project_id
+            WHERE s.deleted_at IS NULL
+              AND i.ts >= ? AND i.ts < ?
+              AND i.kind IN ('user_msg', 'assistant_msg', 'tool_call'){pid_clause}
+            GROUP BY s.id, fld""",
+        [start_ms, end_ms, *pid_params],
+    ):
+        merge_session(
+            sid=str(row[0] or ""),
+            pid=row[1],
+            proj_name=row[2],
+            sess_title=row[3],
+            status=row[4],
+            field=str(row[5]),
+            cnt=int(row[6] or 0),
+            last_ts=row[7],
+        )
+
+    # Code steps per session from `run`
+    for row in _fetchall(
+        store,
+        f"""SELECT s.id, s.project_id, p.name, s.title,
+                   (SELECT t.status FROM turn t WHERE t.session_id = s.id ORDER BY t.ordinal DESC LIMIT 1) AS st,
+                   COUNT(*) AS c,
+                   MAX(r.created_at) AS last_ts
+            FROM run r
+            JOIN session s ON s.id = r.session_id
+            LEFT JOIN project p ON p.id = s.project_id
+            WHERE s.deleted_at IS NULL
+              AND r.created_at >= ? AND r.created_at < ?{pid_clause}
+            GROUP BY s.id""",
+        [start_ms, end_ms, *pid_params],
+    ):
+        merge_session(
+            sid=str(row[0] or ""),
+            pid=row[1],
+            proj_name=row[2],
+            sess_title=row[3],
+            status=row[4],
+            field="steps",
+            cnt=int(row[5] or 0),
+            last_ts=row[6],
+        )
+
+    # Files from `artifact` + latest `artifact_version` + `blob`
+    art_pid_clause = " AND a.project_id = ?" if scope_pid is not None else ""
     files: list[dict[str, Any]] = []
-
-    with store._lock:
-        conn = store._conn
-        for table_alias, join_on, col_expr, field in (
-            (
-                "messages m",
-                "JOIN frames f ON f.frame_id = m.root_frame_id",
-                "m.created_at",
-                "messages",
-            ),
-            (
-                "frame_steps s",
-                "JOIN frames f ON f.frame_id = s.frame_id",
-                "s.created_at",
-                "steps",
-            ),
-            (
-                "action_groups g",
-                "JOIN frames f ON f.frame_id = g.root_frame_id",
-                "g.created_at",
-                "actions",
-            ),
-        ):
-            pred, pred_params = _day_range_pred(col_expr, start_ms, end_ms, start_s, end_s)
-            sql = (
-                f"SELECT COALESCE(f.root_frame_id, f.frame_id) AS rf, "
-                f"rf_row.project_id, p.name, rf_row.name, rf_row.task_summary, rf_row.status, "
-                f"COUNT(*) AS c, MAX({_norm_sec_expr(col_expr)}) AS last_ts "
-                f"FROM {table_alias} "
-                f"{join_on} "
-                f"LEFT JOIN frames rf_row ON rf_row.frame_id = COALESCE(f.root_frame_id, f.frame_id) "
-                f"LEFT JOIN projects p ON p.project_id = COALESCE(rf_row.project_id, f.project_id) "
-                f"WHERE {pred}{pid_clause}{vis_clause} "
-                f"GROUP BY rf"
-            )
-            for row in conn.execute(sql, [*pred_params, *pid_params, *vis_params]):
-                merge_session(
-                    rf_id=str(row[0] or ""),
-                    pid=row[1],
-                    proj_name=row[2],
-                    sess_name=row[3],
-                    task_summary=row[4],
-                    status=row[5],
-                    field=field,
-                    cnt=int(row[6] or 0),
-                    last_ts=row[7],
-                )
-
-        art_pred, art_pred_params = _day_range_pred(
-            "a.created_at", start_ms, end_ms, start_s, end_s
+    for row in _fetchall(
+        store,
+        f"""SELECT a.id, a.path, av.mime, b.size,
+                   av.id AS version_id, av.sha256,
+                   a.project_id, p.name, r.session_id,
+                   a.pinned, a.created_at
+            FROM artifact a
+            LEFT JOIN artifact_version av ON av.artifact_id = a.id
+              AND av.version_no = (
+                SELECT MAX(version_no) FROM artifact_version WHERE artifact_id = a.id
+              )
+            LEFT JOIN blob b ON b.sha256 = av.sha256
+            LEFT JOIN run r ON r.id = av.run_id
+            LEFT JOIN project p ON p.id = a.project_id
+            WHERE a.deleted_at IS NULL
+              AND a.created_at >= ? AND a.created_at < ?{art_pid_clause}
+            ORDER BY a.created_at DESC, a.id DESC
+            LIMIT ?""",
+        [start_ms, end_ms, *pid_params, _DAY_LIST_LIMIT],
+    ):
+        files.append(
+            {
+                "id": row[0],
+                "artifact_id": row[0],
+                "filename": row[1],
+                "content_type": row[2],
+                "size_bytes": row[3],
+                "version_id": row[4],
+                "checksum": row[5],
+                "project_id": row[6],
+                "project_name": row[7] or "",
+                "root_frame_id": row[8],
+                "priority": int(row[9] or 0),
+                "created_at": _iso_utc(row[10]),
+                "is_user_upload": False,
+            }
         )
-        art_sql = (
-            f"SELECT a.artifact_id, a.filename, a.content_type, v.size_bytes, "
-            f"a.latest_version_id, v.checksum, COALESCE(a.project_id, f.project_id) AS pid, "
-            f"p.name, a.root_frame_id, a.priority, a.created_at, a.is_user_upload "
-            f"FROM artifacts a "
-            f"LEFT JOIN frames f ON f.frame_id = a.root_frame_id "
-            f"LEFT JOIN artifact_versions v ON v.version_id = a.latest_version_id "
-            f"LEFT JOIN projects p ON p.project_id = COALESCE(a.project_id, f.project_id) "
-            f"WHERE {art_pred}{art_pid_clause}{art_vis_clause} "
-            f"ORDER BY a.created_at DESC, a.artifact_id DESC "
-            f"LIMIT ?"
-        )
-        for row in conn.execute(
-            art_sql, [*art_pred_params, *pid_params, *art_vis_params, _DAY_LIST_LIMIT]
-        ):
-            files.append(
-                {
-                    "id": row[0],
-                    "artifact_id": row[0],
-                    "filename": row[1],
-                    "content_type": row[2],
-                    "size_bytes": row[3],
-                    "version_id": row[4],
-                    "checksum": row[5],
-                    "project_id": row[6],
-                    "project_name": row[7] or "",
-                    "root_frame_id": row[8],
-                    "priority": row[9] or 0,
-                    "created_at": _iso_utc(row[10]),
-                    "is_user_upload": bool(row[11] or 0),
-                }
-            )
 
     sessions = sorted(
         sessions_map.values(),
@@ -616,20 +488,18 @@ def handle(
     store: Any,
     runner: Any,
 ) -> bool:
+    del cfg, runner
     if method != "GET":
         return False
-    vis_fn = getattr(handler, "_team_visibility_filter", None)
-    visible_to = vis_fn() if callable(vis_fn) else None
     scope_pid = _normalize_scope(_first(query, "project_id"))
 
-    if rest == "/heatmap":
+    if rest in ("/", "/heatmap"):
         weeks = _parse_weeks(_first(query, "weeks"))
         handler._json(
             _heatmap_payload(
                 store,
                 scope_pid=scope_pid,
                 weeks=weeks,
-                visible_to=visible_to,
             ),
             200,
         )
@@ -641,7 +511,6 @@ def handle(
                 store,
                 day=day,
                 scope_pid=scope_pid,
-                visible_to=visible_to,
             ),
             200,
         )

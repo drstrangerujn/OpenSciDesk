@@ -89,7 +89,20 @@ export {
   updatePlanProgress,
 } from "./plan";
 export { renderAttachmentProblems, renderRefProblems } from "./problems";
-export { annotAttachment, bindComposer, send } from "./send";
+export {
+  annotAttachment,
+  bindComposer,
+  composerThinkingForSend,
+  mintTurnIdempotencyKey,
+  send,
+  setComposerThinking,
+  steerTurn,
+} from "./send";
+export {
+  interruptSessionKernel,
+  restartSessionKernel,
+  runSessionCell,
+} from "./kernel";
 export {
   applyStepState,
   addLiveStep,

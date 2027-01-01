@@ -5,7 +5,7 @@ from __future__ import annotations
 import urllib.parse
 from typing import Any, Mapping
 
-from openai4s.host.science import ScienceConnectorError, ScienceConnectorService
+from openscidesk.osd.science import ScienceConnectorError, ScienceConnectorService
 
 from . import ConnectorError, ConnectorHTTPError, Transport, request_json
 from .bio_extra import lookup_alphafold, search_gtex, search_gwas, search_reactome

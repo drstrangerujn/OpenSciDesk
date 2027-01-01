@@ -174,7 +174,7 @@ export function PermissionsTab() {
         setNote(t("cust.perm.noSessionNote"));
         return;
       }
-      const next = await api(`/frames/${currentId.value}/permissions`);
+      const next = await api("/v2/approvals");
       if (!current()) return;
       setData(next);
     },

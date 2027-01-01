@@ -4,6 +4,40 @@ All notable changes to OpenSciDesk are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2027-01-01
+
+### Added
+- **Standalone zero-legacy runtime (`openscidesk/store/`, `openscidesk/control/`, `openscidesk/api/`, `openscidesk/runtime/`, `openscidesk/osd/`, `openscidesk/v1_app.py`)**:
+  - Replaced the legacy core completely with a lean 18-table SQLite WAL store (`~/.openscidesk/v1/openscidesk.db`) featuring nested-safe transactions, inline/disk content-addressed blobs, FTS5 trigram search with CJK fallback, and non-destructive compaction.
+  - Added read-only v0.6 migration command (`openscidesk migrate <old_openai4s.db> ~/.openscidesk/v1`) preserving source databases untouched.
+  - Added Starlette `/v2/*` HTTP API and `/v2/ws` resumable UTF-16 WebSocket gateway with `Host`/`Origin` allowlists, one-time `#token=` launch URLs exchanging into `HttpOnly; SameSite=Strict` session cookies, `X-OSD: 1` CSRF guard, and `/osd/*` feature mounting.
+  - Added native `LlmPort` (Anthropic Messages, OpenAI Responses/Chat, Gemini, ChatGPT-plan OAuth), persistent Python/R `KernelPort`, `HostPort`, `IsolationPort` (`bubblewrap` on Linux/WSL2, Seatbelt on macOS), SSRF-safe `EgressPort`, `CredentialPort`, `McpPort`, and Slurm-backed `ComputePort`.
+- **Lean Auto Mode & two-stage Scientific Reviewer (`openscidesk/control/auto_mode.py`, `openscidesk/review/`)**:
+  - Built-in Auto Mode with explicit budget caps, approval gates, pause/resume controls, and restricted-project guards checked before every model attempt.
+  - Two-stage review pipeline combining linear-time, ReDoS-safe deterministic pre-gates (Stage 1: token bindings, numbers, grounding, arithmetic) with a fast, independent Stage 2 scientific reviewer model.
+- **One-click reproducibility & static share exports (`openscidesk/export/`)**:
+  - Export ordered reproducible `.py` (`# %%`), `.R`, and `.ipynb` scripts from the execution ledger, plus linear-redaction-gated offline HTML reports and RO-Crate 1.2 bundles.
+- **Model configuration, ChatGPT-plan sign-in & inference controls**:
+  - Added `/v2/providers`, `/v2/providers/probe` SSRF-safe model discovery, `/v2/auth/chatgpt-plan*` browser OAuth management, and per-run reasoning effort / thinking / speed tier controls across backend and frontend.
+
+### Changed
+- **Frontend `/v2` & `/osd` cutover (`frontend/`, `openscidesk/webui/`)**:
+  - Migrated sessions, messages, composer controls, Auto Mode, reviewer panes, export flows, settings, artifacts, and dashboard onto `/v2` and `/osd`, eliminating legacy single-user startup probes (`/v2/auth/me`, `/v2/files`).
+  - Bundled built WebUI assets directly under `openscidesk/webui/dist/` (zero source maps) for clean single-wheel packaging.
+- **Rust desktop shell (`scripts/desktop/desktop-rs/`) & WSL2 bootstrap (`scripts/desktop/windows/bootstrap.sh`)**:
+  - Switched desktop launch handshake to `/v2/health`, `--token-file` one-time URLs, and redacted logging; updated WSL2 bootstrap and bundle CLI wrappers to target `$HOME/.openscidesk/v1` and `run/server.json`.
+- **Legacy removal**:
+  - Removed `openai4s/`, `openai4s_compute_provider/`, `openai4s_worker_runtime/`, and obsolete v0.6 modules/tests; shrunk fresh wheel runtime dependencies to 18 packages.
+
+### Fixed
+- Fixed ephemeral port assignment (`--port 0`) recording real bound ports in `server.json`, auto-ro-binding `/tmp`/`/var/tmp` venvs inside `bwrap`, `ShellEffect::OpenExternal` dead-code warning on Windows cross-clippy, and startup 404 console errors in single-user mode.
+- Added hidden CLI compatibility flags `--no-browser` (`v1_app.py`) and `--osd-only` (`cli.py doctor`).
+
+## [0.6.3] - 2026-12-30
+
+### Fixed
+- Full security, review, storage, kernel, agent, host, tools, frontend, and desktop-rs audit sweep closing P0/P1 findings across biosecurity trajectory screening, ReDoS protection, secret redaction/escaping, workspace credential guards, daemon singleton locking, markdown HTML/code sentinel isolation, and macOS/Windows desktop shell lifecycle checks.
+
 ## [0.6.0] - 2026-12-29
 
 ### Added

@@ -181,3 +181,97 @@
   color: var(--on-dark-soft, #a09d96);
   white-space: nowrap;
 }
+
+.attn-card-approval {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.attn-card-approval .attn-open {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.attn-approval-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.attn-scope-select,
+.attn-answer-input {
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 6px;
+  background: #1d1b18;
+  color: var(--on-dark, #faf9f5);
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.attn-answer-input {
+  flex: 1 1 160px;
+}
+
+.attn-btn {
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--on-dark, #faf9f5);
+  padding: 4px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.attn-approve-btn {
+  border-color: var(--teal, #5db8a6);
+}
+
+.attn-deny-btn,
+.attn-revoke-btn {
+  border-color: var(--danger, #c64545);
+}
+
+.attn-error {
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--danger, #c64545);
+  color: #f4b2b2;
+  font-size: 13px;
+}
+
+.attn-grants {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.attn-grants-title {
+  font-size: 12px;
+  color: var(--on-dark-soft, #a09d96);
+}
+
+.attn-grants-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.attn-grant-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--dark-elevated, #252320);
+  font-size: 12px;
+}

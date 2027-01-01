@@ -2,6 +2,7 @@
 //! handed to the system default browser.
 
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -240,6 +241,7 @@ pub fn url_host(host: &str) -> String {
 
 /// Extract the first `http(s)://` URL from command output (e.g. the result of
 /// `openscidesk url`).
+#[cfg(any(target_os = "windows", test))]
 pub fn extract_http_url(output: &str) -> Option<String> {
     output
         .split_whitespace()
@@ -250,9 +252,23 @@ pub fn extract_http_url(output: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// True when `url` carries a `token=` parameter (in query or fragment).
+pub fn contains_token_param(url: &str) -> bool {
+    strip_tabs_newlines(url)
+        .to_ascii_lowercase()
+        .contains("token=")
+}
+
 /// Open a URL in the system default handler without blocking.
+///
+/// Refuses any URL containing `token=` so launch tokens never leak into
+/// external browser argv.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub fn open_external(url: &str) -> Result<(), String> {
     let redacted = crate::logging::redact_url(url);
+    if contains_token_param(url) {
+        return Err(format!("refusing to open URL containing token: {redacted}"));
+    }
     if !is_safe_to_open_externally(url) {
         return Err(format!("refusing to open unsafe URL: {redacted}"));
     }
@@ -260,6 +276,55 @@ pub fn open_external(url: &str) -> Result<(), String> {
         return Err(format!("rate limited opening external URL: {redacted}"));
     }
     open::that_detached(url).map_err(|e| format!("cannot open {redacted}: {e}"))
+}
+
+/// Validate that `path` is a regular file (not a symlink) strictly inside
+/// `run_dir` after canonicalization.
+pub fn validate_local_redirect(path: &Path, run_dir: &Path) -> Result<PathBuf, String> {
+    let canon_run = std::fs::canonicalize(run_dir)
+        .map_err(|e| format!("cannot resolve run directory {}: {e}", run_dir.display()))?;
+    let sym_meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot stat redirect file {}: {e}", path.display()))?;
+    if !sym_meta.file_type().is_file() {
+        return Err(format!(
+            "refusing non-regular or symlink redirect path: {}",
+            path.display()
+        ));
+    }
+    let canon_path = std::fs::canonicalize(path)
+        .map_err(|e| format!("cannot resolve redirect file {}: {e}", path.display()))?;
+    if !canon_path.starts_with(&canon_run)
+        || canon_path == canon_run
+        || canon_path.parent() != Some(canon_run.as_path())
+    {
+        return Err(format!(
+            "refusing redirect file outside run directory: {}",
+            path.display()
+        ));
+    }
+    let meta = std::fs::metadata(&canon_path)
+        .map_err(|e| format!("cannot stat redirect file {}: {e}", canon_path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "refusing non-regular redirect file: {}",
+            canon_path.display()
+        ));
+    }
+    Ok(canon_path)
+}
+
+/// Open a local redirect HTML file strictly inside `run_dir` using the OS
+/// default handler. Keeps the general `file:` ban in [`open_external`] intact.
+pub fn open_local_redirect(path: &Path, run_dir: &Path) -> Result<(), String> {
+    let canon = validate_local_redirect(path, run_dir)?;
+    if !global_rate_limiter().allow() {
+        return Err(format!(
+            "rate limited opening redirect file: {}",
+            canon.display()
+        ));
+    }
+    open::that_detached(&canon)
+        .map_err(|e| format!("cannot open redirect {}: {e}", canon.display()))
 }
 
 #[cfg(test)]
@@ -432,5 +497,49 @@ mod tests {
             "http://127.0.0.1:8760/"
         ));
         assert!(!is_same_origin("about:blank", "http://127.0.0.1:8760/"));
+    }
+
+    #[test]
+    fn open_external_refuses_token_urls() {
+        let err = open_external("http://127.0.0.1:8760/#token=secret123").unwrap_err();
+        assert!(err.contains("token"));
+        assert!(!err.contains("secret123"));
+        let err_q = open_external("http://127.0.0.1:8760/?a=1&TOKEN=secret123").unwrap_err();
+        assert!(err_q.contains("token"));
+        assert!(!err_q.contains("secret123"));
+    }
+
+    #[test]
+    fn validate_local_redirect_enforces_run_dir_and_blocks_symlinks() {
+        let tmp = crate::manifest::test_support::TempDir::new("redirect-policy");
+        let run_dir = tmp.path().join("run");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let good = run_dir.join("redirect-1.html");
+        std::fs::write(&good, "<html></html>").unwrap();
+        assert!(validate_local_redirect(&good, &run_dir).is_ok());
+
+        let bad = outside.join("redirect-2.html");
+        std::fs::write(&bad, "<html></html>").unwrap();
+        assert!(validate_local_redirect(&bad, &run_dir).is_err());
+
+        // Traversal attempt `run/../outside/redirect-2.html` must be rejected.
+        let traversal = run_dir.join("..").join("outside").join("redirect-2.html");
+        assert!(validate_local_redirect(&traversal, &run_dir).is_err());
+
+        // Directory inside run_dir must be rejected.
+        let sub = run_dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(validate_local_redirect(&sub, &run_dir).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = run_dir.join("redirect-link.html");
+            symlink(&bad, &link).unwrap();
+            assert!(validate_local_redirect(&link, &run_dir).is_err());
+        }
     }
 }

@@ -103,8 +103,8 @@ afterEach(() => {
 });
 
 describe.each([
-  ["specialist", "/api/v1/specialists/reviewer", { name: "reviewer", description: "d", system_prompt: "p" }],
-  ["skill", "/api/v1/skills/reviewer", { name: "reviewer", description: "d", body: "b" }],
+  ["specialist", "/osd/specialists/reviewer", { name: "reviewer", description: "d", system_prompt: "p" }],
+  ["skill", "/osd/skills/reviewer", { name: "reviewer", description: "d", body: "b" }],
 ] as const)("the %s editor", (kind, url, row) => {
   it("shows a failed read and saves nothing until a read succeeds", async () => {
     nestedEditor.value = { kind, name: "reviewer" };

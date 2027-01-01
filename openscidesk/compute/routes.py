@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import platform
 import re
 import shutil
 import subprocess
 import threading
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-from openai4s.egress import EgressBlocked
-from openai4s.security.secret_broker import SecretBrokerError
-from openai4s.server import team_policy
-from openai4s.server.artifacts import ArtifactOperationError, PromotionTarget
+from openscidesk.osd import compute_states as registry
+from openscidesk.osd import compute_states as team_policy
+from openscidesk.osd.accelerators import LocalAcceleratorService
+from openscidesk.osd.egress_sync import EgressBlocked
+from openscidesk.osd.errors import OsdError
 
 from .bionemo_nim import BioNemoNimClient, NimError, catalog
 from .host_runbook import (
@@ -35,6 +39,68 @@ from .ssh_setup import (
 _KEY = "NVIDIA_API_KEY"
 _SCOPE = "bionemo"
 _SSH_HOST_WRITE_LOCK = threading.Lock()
+_REMOTE_COMPUTE_CACHE: dict[str, Any] = {}
+
+
+class SecretBrokerError(RuntimeError):
+    """Raised when the credential store is unavailable or rejects a secret."""
+
+
+class ArtifactOperationError(RuntimeError):
+    """Raised when registering a compute artifact fails."""
+
+
+class _SessionNotFoundError(FileNotFoundError):
+    """Raised when an explicit session_id cannot be resolved."""
+
+
+@dataclass(frozen=True, slots=True)
+class PromotionTarget:
+    """Minimal artifact promotion target accepted by ``OsdRunner.artifacts``."""
+
+    root_frame_id: str
+    project_id: str
+    workspace: Path
+
+    @property
+    def session_id(self) -> str:
+        return self.root_frame_id
+
+
+def _accepts_scope(fn: Any) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "scope" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+def _get_secret_setting(store: Any, key: str, *, scope: str | None = None) -> str:
+    getter = getattr(store, "get_secret_setting", None)
+    if not callable(getter):
+        return ""
+    try:
+        val = getter(key, scope=scope) if (scope is not None and _accepts_scope(getter)) else getter(key)
+    except OsdError as exc:
+        raise SecretBrokerError(exc.message) from exc
+    return str(val or "")
+
+
+def _set_secret_setting(
+    store: Any, key: str, value: str, *, scope: str | None = None
+) -> None:
+    setter = getattr(store, "set_secret_setting", None)
+    if not callable(setter):
+        raise SecretBrokerError("NVIDIA credential store is unavailable")
+    try:
+        if scope is not None and _accepts_scope(setter):
+            setter(key, value, scope=scope)
+        else:
+            setter(key, value)
+    except OsdError as exc:
+        raise SecretBrokerError(exc.message) from exc
 _ROUTES = {
     ("GET", "/local-host"),
     ("GET", "/ssh-key"),
@@ -66,7 +132,7 @@ def _api_key(store) -> tuple[str, str | None]:
     injected = os.environ.get(_KEY, "").strip()
     if injected:
         return injected, "environment"
-    saved = store.get_secret_setting(_KEY, scope=_SCOPE)
+    saved = _get_secret_setting(store, _KEY, scope=_SCOPE)
     return saved, "secret_store" if saved else None
 
 
@@ -80,16 +146,10 @@ def _status(key: str, source: str | None) -> dict:
 
 
 def _clear_ssh_probe_cache(alias: str) -> None:
-    try:
-        from openai4s.server import gateway
-    except ImportError:
-        return
-    gateway._REMOTE_COMPUTE_CACHE.pop(alias, None)
+    _REMOTE_COMPUTE_CACHE.pop(alias, None)
 
 
 def _ssh_hosts(store, cfg=None) -> dict:
-    from openai4s.compute import registry
-
     runbooks = list_runbooks(store)
     by_provider = {row["provider"]: row for row in runbooks}
     reg_hosts = (
@@ -141,7 +201,7 @@ def _invoke(body, cfg, store, runner) -> dict:
             raise ValueError("invalid session_id")
         frame = store.get_frame(session)
         if frame is None or frame.get("root_frame_id") not in (None, session):
-            raise FileNotFoundError("session")
+            raise _SessionNotFoundError("session")
         workspace = Path(runner.active_workspace_for(session)).resolve()
         target = PromotionTarget(
             session, frame.get("project_id") or "default", workspace
@@ -259,40 +319,17 @@ def _local_host(cfg, runner) -> dict:
         else 0.0,
     }
 
-    gpu = {"available": False, "name": None, "count": 0}
-    try:
-        from openai4s.host.accelerators import LocalAcceleratorService
-
-        raw_gpu = LocalAcceleratorService(
-            which=shutil.which, run=subprocess.run
-        ).legacy_web_status()
-        gpu = {
-            "available": bool(raw_gpu.get("available")),
-            "name": raw_gpu.get("gpu_name"),
-            "count": int(raw_gpu.get("gpu_count") or 0),
-        }
-    except Exception:  # noqa: BLE001
-        pass
+    raw_gpu = LocalAcceleratorService(
+        which=shutil.which, run=subprocess.run
+    ).legacy_web_status()
+    gpu = {
+        "available": bool(raw_gpu.get("available")),
+        "name": raw_gpu.get("gpu_name"),
+        "count": int(raw_gpu.get("gpu_count") or 0),
+    }
 
     bwrap = shutil.which("bwrap")
-    environments = []
-    try:
-        from openai4s.kernel.environments import list_environments
-
-        for row in list_environments(with_packages=True):
-            environments.append(
-                {
-                    "name": row.get("name"),
-                    "language": row.get("language") or "python",
-                    "version": row.get("python_version") or row.get("r_version") or "",
-                    "package_count": row.get("package_count"),
-                    "runnable": bool(row.get("runnable")),
-                    "is_conda": bool(row.get("is_conda")),
-                    "builtin": bool(row.get("builtin")),
-                }
-            )
-    except Exception:  # noqa: BLE001
-        pass
+    environments: list[dict[str, Any]] = []
 
     return {
         "os_label": os_label,
@@ -363,8 +400,6 @@ def handle(handler, method, rest, query, cfg, store, runner) -> bool:
                 "runbooks": hosts_payload["runbooks"],
             }
         elif rest == "/ssh-hosts" and method == "DELETE":
-            from openai4s.compute import registry
-
             raw_alias = (query.get("alias") or [None])[0]
             if not raw_alias:
                 raw_alias = handler._body().get("alias")
@@ -441,7 +476,7 @@ def handle(handler, method, rest, query, cfg, store, runner) -> bool:
                 "mirrors": list_mirrors(),
             }
         elif rest == "/env-presets/plan":
-            from openscidesk.conda_isolation import discover_conda_exe
+            from openscidesk.osd.conda import discover_conda_exe
             from .mirror_presets import build_preset_install_plan
 
             body = handler._body()
@@ -487,19 +522,42 @@ def handle(handler, method, rest, query, cfg, store, runner) -> bool:
             key = handler._body().get("api_key")
             if not isinstance(key, str) or not re.fullmatch(r"[!-~]*", key.strip()):
                 raise ValueError("api_key must be a string without whitespace")
-            store.set_secret_setting(_KEY, key.strip(), scope=_SCOPE)
+            _set_secret_setting(store, _KEY, key.strip(), scope=_SCOPE)
             status = _status(*_api_key(store))
             result = {**status, "key_status": status}
         else:
             result = _invoke(handler._body(), cfg, store, runner)
     except ValueError as exc:
         handler._json({"error": str(exc)}, 400)
-    except FileNotFoundError:
-        handler._json({"error": "session not found"}, 404)
+    except _SessionNotFoundError:
+        handler._json({"error": "session not found", "code": "session_not_found"}, 404)
+    except FileNotFoundError as exc:
+        missing = str(getattr(exc, "filename", "") or "")
+        if (
+            rest.startswith("/ssh")
+            or missing in {"ssh", "ssh-keygen"}
+            or "ssh" in str(exc).lower()
+        ):
+            handler._json(
+                {
+                    "error": f"SSH executable unavailable: {missing or exc}",
+                    "code": "ssh_unavailable",
+                },
+                503,
+            )
+        else:
+            handler._json(
+                {"error": str(exc) or "resource not found", "code": "not_found"}, 404
+            )
     except SecretBrokerError:
         handler._json({"error": "NVIDIA credential store is unavailable"}, 503)
     except EgressBlocked:
         handler._json({"error": "NVIDIA endpoint is blocked by the egress policy"}, 403)
+    except OsdError as exc:
+        payload = {"error": exc.message}
+        if exc.error_code:
+            payload["code"] = exc.error_code
+        handler._json(payload, exc.code)
     except NimError as exc:
         status = 429 if exc.status == 429 else 502
         handler._json({"error": str(exc), "code": "bionemo_upstream_error"}, status)

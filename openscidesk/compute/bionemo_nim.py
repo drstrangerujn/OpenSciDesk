@@ -14,8 +14,8 @@ from typing import Any, Callable
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from openai4s.egress import EgressBlocked, check_url
-from openai4s.security.biosecurity import looks_biosecurity_relevant
+from openscidesk.osd.biosecurity import looks_biosecurity_relevant
+from openscidesk.osd.egress_sync import EgressBlocked, check_url
 
 _BASE = "https://health.api.nvidia.com/v1/biology"
 _POLL = "https://api.nvcf.nvidia.com/v2/nvcf/pexec/status/"

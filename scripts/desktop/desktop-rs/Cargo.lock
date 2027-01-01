@@ -1822,7 +1822,7 @@ dependencies = [
 
 [[package]]
 name = "openscidesk-desktop"
-version = "0.6.3"
+version = "1.0.0"
 dependencies = [
  "ctrlc",
  "hex",

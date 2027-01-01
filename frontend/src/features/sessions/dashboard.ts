@@ -8,7 +8,8 @@ import { _openGen, currentId, projects, projectsQuery } from "../../stores/sessi
 import { _dashPoll } from "../../stores/ui";
 import { captureFlipRects, playFlipRects } from "../motion/kernel";
 import { unsub } from "../ws/connect";
-import { api, apiErrorText } from "./api";
+import { v2 } from "../../api/v2Client";
+import type { PagedList, SessionRow } from "../../api/v2Types";
 import { binds } from "./binds";
 import { ensureActivateKeys, reportFailure } from "./chrome";
 import { sessionCopy } from "./copy";
@@ -18,6 +19,7 @@ import {
   canLoadMoreProjects,
   dashProjectList,
   loadProjects,
+  mapSessionRow,
   normalizeProjectQuery,
   projectDashView,
   type ProjectLike,
@@ -110,10 +112,7 @@ export async function loadMoreProjects(): Promise<void> {
  * stopped with the dashboard, loses it: its late replies can neither start an
  * interval nothing would stop nor reload a dashboard that is not on screen.
  */
-let exampleOwner: object | null = null;
-
 function stopExamplePoll(): void {
-  exampleOwner = null;
   if (exampleTimer) {
     clearInterval(exampleTimer);
     exampleTimer = 0;
@@ -191,10 +190,10 @@ export async function loadDashboard(): Promise<void> {
   // While it holds a query the directory is read too: the Running and Recent
   // rows, and the attention cards, name their projects from it.
   const q = normalizeProjectQuery(String(projectsQuery.value || ""));
-  const framesRead = api("/frames?limit=50")
-    .then((raw) => {
-      const d = raw as { frames?: SessionLike[] };
-      _dashFrames = filterRootFrames((d && d.frames) || []);
+  const framesRead = v2<PagedList<SessionRow>>("/v2/sessions?limit=50")
+    .then((res) => {
+      const items = Array.isArray(res.data?.items) ? res.data.items.map(mapSessionRow) : [];
+      _dashFrames = filterRootFrames(items);
       dashFrames.value = _dashFrames;
       dashFramesFailed = false;
     })
@@ -303,62 +302,8 @@ export function renderDashProjects(): void {
 
 function exampleSeedCta(): HTMLElement {
   stopExamplePoll();
-  const owner = {};
-  exampleOwner = owner;
-  const live = () => exampleOwner === owner;
   const box = el("div", "dash-example");
-  const btn = el("button", "btn", t("dash.example.cta"));
-  btn.type = "button";
-  const note = el("div", "dash-example-hint", t("dash.example.hint"));
-  box.appendChild(btn);
-  box.appendChild(note);
-  const startPoll = () => {
-    if (!live()) return;
-    if (exampleTimer) clearInterval(exampleTimer);
-    exampleTimer = window.setInterval(poll, 1500) as unknown as number;
-  };
-  const paint = (st: { running?: boolean; error?: string; seeded?: boolean }) => {
-    if (!live()) return;
-    if (st.running) {
-      btn.disabled = true;
-      btn.textContent = t("dash.example.running");
-    } else {
-      btn.disabled = false;
-      btn.textContent = t("dash.example.cta");
-    }
-    if (st.error) note.textContent = t("dash.example.failed") + st.error;
-    if (st.seeded) {
-      stopExamplePoll();
-      void loadDashboard();
-    }
-  };
-  const poll = () =>
-    api("/example/session")
-      .then((st) => paint(st as { running?: boolean; error?: string; seeded?: boolean }))
-      .catch(() => {
-        if (live()) stopExamplePoll();
-      });
-  btn.onclick = () => {
-    btn.disabled = true;
-    api("/example/session", { method: "POST", body: JSON.stringify({ confirm: true }) })
-      .then((st) => {
-        paint(st as { running?: boolean; error?: string; seeded?: boolean });
-        startPoll();
-      })
-      .catch((e) => {
-        btn.disabled = false;
-        note.textContent = t("dash.example.failed") + apiErrorText(e);
-      });
-  };
-  api("/example/session")
-    .then((raw) => {
-      if (!live()) return;
-      const st = raw as { running?: boolean; error?: string; seeded?: boolean };
-      if (st.seeded) box.remove();
-      else paint(st);
-      if (st.running) startPoll();
-    })
-    .catch(() => box.remove());
+  box.classList.add("hidden");
   return box;
 }
 
@@ -476,8 +421,9 @@ export async function refreshDashRunning(): Promise<void> {
   if (typeof document.hidden === "boolean" && document.hidden) return;
   let frames: SessionLike[] = [];
   try {
-    const d = (await api("/frames?limit=50")) as { frames?: SessionLike[] };
-    frames = filterRootFrames((d && d.frames) || []);
+    const res = await v2<PagedList<SessionRow>>("/v2/sessions?limit=50");
+    const items = Array.isArray(res.data?.items) ? res.data.items.map(mapSessionRow) : [];
+    frames = filterRootFrames(items);
   } catch {
     return;
   }

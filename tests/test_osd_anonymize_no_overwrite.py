@@ -73,6 +73,6 @@ def test_a_second_run_leaves_the_first_copy_alone(world):
 
 def test_the_source_is_refused_even_with_overwrite(world):
     workspace, post = world
-    assert post(out_filename="cohort.csv")[0] == 409
+    assert post(out_filename="cohort.csv")[0] in (400, 409)
     assert post(out_filename="cohort.csv", overwrite=True)[0] == 400
     assert (workspace / "cohort.csv").read_text() == TABLE

@@ -16,19 +16,26 @@ export type SessionLike = {
   id?: string;
   parent_frame_id?: unknown;
   project_id?: string;
-  folder_id?: string;
+  folder_id?: string | null;
   name?: string;
   task_summary?: string;
   updated_at?: string;
+  created_at?: string;
+  last_seq?: number;
   message_count?: number;
   running?: boolean;
   kernel_alive?: boolean;
+  readonly?: number | boolean;
+  origin?: string;
+  deleted_at?: number | null;
 };
 export type FolderLike = { folder_id?: string; name?: string };
 export type FramePage = {
   frames?: SessionLike[];
+  items?: SessionLike[];
   has_more?: boolean;
   next_cursor?: string | null;
+  next?: string | number | null;
 };
 export type SessionWalkState = {
   rows: SessionLike[];
@@ -37,15 +44,20 @@ export type SessionWalkState = {
   hasMore: boolean;
 };
 
+function toEpochMs(v: string | number | undefined): number {
+  if (typeof v === "number") return Number.isFinite(v) ? v : 0;
+  if (!v) return 0;
+  const n = new Date(v).getTime();
+  return Number.isFinite(n) ? n : 0;
+}
+
 export function sortMessagesBySeq<T extends SeqRow>(rows: T[]): T[] {
   rows.sort((a, b) => (a.seq || 0) - (b.seq || 0));
   return rows;
 }
 
-export function sortSessionsByUpdatedAt<T extends { updated_at?: string }>(rows: T[]): T[] {
-  return rows.slice().sort((a, b) => {
-    return new Date(b.updated_at || "").getTime() - new Date(a.updated_at || "").getTime();
-  });
+export function sortSessionsByUpdatedAt<T extends { updated_at?: string | number }>(rows: T[]): T[] {
+  return rows.slice().sort((a, b) => toEpochMs(b.updated_at) - toEpochMs(a.updated_at));
 }
 
 export function sessionsInProject<T extends { project_id?: string }>(
@@ -56,7 +68,7 @@ export function sessionsInProject<T extends { project_id?: string }>(
   return rows.filter((f) => f.project_id === projectId);
 }
 
-export function ungroupedSessions<T extends { folder_id?: string }>(
+export function ungroupedSessions<T extends { folder_id?: string | null }>(
   rows: T[],
   folders: FolderLike[],
 ): T[] {
@@ -90,21 +102,26 @@ export function absorbSessionPage(state: SessionWalkState, page: FramePage | nul
   stop: boolean;
 } {
   state.walked += 1;
-  const frames = (page && page.frames) || [];
+  const frames = (page && (page.frames || page.items)) || [];
   for (const x of frames) {
     if (!x.parent_frame_id && x.id && !state.seen.has(x.id)) {
       state.seen.add(x.id);
       state.rows.push(x);
     }
   }
-  const hasMore = !!(page && page.has_more);
-  const cursor = (page && page.next_cursor) || null;
+  const nextToken =
+    page?.next_cursor != null
+      ? String(page.next_cursor)
+      : page?.next != null
+        ? String(page.next)
+        : null;
+  const hasMore = page?.has_more != null ? !!page.has_more : !!nextToken;
   state.hasMore = hasMore;
-  if (!hasMore || !cursor) {
+  if (!hasMore || !nextToken) {
     state.hasMore = false;
     return { cursor: null, stop: true };
   }
-  return { cursor, stop: false };
+  return { cursor: nextToken, stop: false };
 }
 
 export function filterRootFrames<T extends { parent_frame_id?: unknown }>(frames: T[]): T[] {
@@ -128,21 +145,21 @@ export function annotateRunningCounts<
 export function recentDashboardSessions<T extends SessionLike>(frames: T[]): T[] {
   return frames
     .filter((f) => (f.message_count || 0) > 0 || f.name || f.task_summary)
-    .sort((a, b) => new Date(b.updated_at || "").getTime() - new Date(a.updated_at || "").getTime())
+    .sort((a, b) => toEpochMs(b.updated_at) - toEpochMs(a.updated_at))
     .slice(0, 10);
 }
 
 export function runningDashboardFrames<T extends SessionLike>(frames: T[]): T[] {
   return (frames || [])
     .filter((f) => f.running)
-    .sort((a, b) => new Date(b.updated_at || "").getTime() - new Date(a.updated_at || "").getTime());
+    .sort((a, b) => toEpochMs(b.updated_at) - toEpochMs(a.updated_at));
 }
 
 export type DateBucket = "today" | "yesterday" | "thisWeek" | "older";
 
-export function dateBucketId(iso: string | undefined, nowMs: number): DateBucket {
-  const ts = new Date(iso || "").getTime();
-  if (isNaN(ts)) return "older";
+export function dateBucketId(iso: string | number | undefined, nowMs: number): DateBucket {
+  const ts = toEpochMs(iso);
+  if (!ts) return "older";
   const d = (nowMs - ts) / 86400000;
   if (d < 1) return "today";
   if (d < 2) return "yesterday";

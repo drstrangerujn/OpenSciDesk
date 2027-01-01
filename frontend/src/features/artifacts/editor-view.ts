@@ -2,6 +2,7 @@ import { bindEditorAutocomplete } from "../autocomplete/editor";
 import { copyText } from "../chrome/clipboard";
 import { el } from "./api";
 import { filesT } from "./copy";
+import { deriveCopyPath } from "./editor";
 import { artifactEditors } from "./state";
 import type { ArtifactRow } from "./types";
 
@@ -36,6 +37,25 @@ export function renderArtifactEditor(body: HTMLElement, artifact: ArtifactRow, o
   const status = el("div", "edit-status");
   status.setAttribute("role", "status");
   body.appendChild(status);
+
+  // Explicit 412 Conflict Dialog (Reload / Save as copy / Overwrite — NEVER auto-retries 412).
+  const conflictDialog = el("div", "edit-conflict-dialog");
+  conflictDialog.setAttribute("role", "alertdialog");
+  conflictDialog.setAttribute("data-conflict-dialog", "true");
+  conflictDialog.hidden = true;
+  const conflictTitle = el("strong", "edit-conflict-title", filesT("editor.conflict.title"));
+  const conflictHint = el("p", "edit-conflict-hint", filesT("editor.problem.conflict"));
+  const conflictActions = el("div", "edit-conflict-actions");
+  const conflictReload = el("button", "outline-btn small", filesT("editor.conflict.reload"));
+  conflictReload.setAttribute("data-conflict-action", "reload");
+  const conflictSaveCopy = el("button", "outline-btn small", filesT("editor.conflict.saveCopy"));
+  conflictSaveCopy.setAttribute("data-conflict-action", "save-as-copy");
+  const conflictOverwrite = el("button", "solid-btn small", filesT("editor.conflict.overwrite"));
+  conflictOverwrite.setAttribute("data-conflict-action", "overwrite");
+  conflictActions.append(conflictReload, conflictSaveCopy, conflictOverwrite);
+  conflictDialog.append(conflictTitle, conflictHint, conflictActions);
+  body.appendChild(conflictDialog);
+
   const recovery = el("div", "edit-recovery");
   const copy = el("button", "outline-btn small", filesT("editor.copy"));
   const latest = el("button", "outline-btn small", filesT("editor.viewLatest"));
@@ -49,6 +69,7 @@ export function renderArtifactEditor(body: HTMLElement, artifact: ArtifactRow, o
   body.appendChild(area);
   body.appendChild(el("div", "edit-ac hidden"));
   bindEditorAutocomplete(area, artifact);
+
   const paint = (): void => {
     if (!options.active()) return;
     body.dataset.editorState = editor.phase;
@@ -63,6 +84,13 @@ export function renderArtifactEditor(body: HTMLElement, artifact: ArtifactRow, o
     retry.hidden = !(editor.problem === "load" || editor.problem === "unknown" || editor.problem === "conflict");
     retry.disabled = editor.checking;
     latest.disabled = !editor.observed;
+
+    const isConflict = editor.problem === "conflict";
+    conflictDialog.hidden = !isConflict;
+    conflictReload.disabled = editor.phase === "saving";
+    conflictSaveCopy.disabled = editor.phase === "saving" || !editor.baseline;
+    conflictOverwrite.disabled = editor.phase === "saving" || !editor.baseline;
+
     let key = editor.phase === "loading" ? "common.loading" : editor.phase === "saving" ? "common.saving" : "editor.memory";
     if (editor.problem) key = `editor.problem.${editor.problem}`;
     if (editor.inputAtCapacity) key = "editor.inputCapacity";
@@ -81,9 +109,31 @@ export function renderArtifactEditor(body: HTMLElement, artifact: ArtifactRow, o
     const result = await editor.save();
     if (result && options.active()) options.saved(result.version_id);
   };
+  conflictReload.onclick = async () => {
+    if (!options.active() || editor.phase === "saving") return;
+    const ok = await editor.reloadFromServer();
+    if (ok && options.active()) paint();
+  };
+  conflictSaveCopy.onclick = async () => {
+    if (!options.active() || editor.phase === "saving") return;
+    const defaultCopy = deriveCopyPath(String(artifact.filename || artifact.id));
+    const chosen =
+      typeof prompt === "function"
+        ? prompt(filesT("editor.conflict.saveCopy"), defaultCopy)
+        : defaultCopy;
+    if (!chosen || !chosen.trim()) return;
+    const result = await editor.saveAsCopy(chosen.trim());
+    if (result && options.active()) {
+      status.textContent = filesT("editor.conflict.savedCopy", result.path || chosen.trim());
+      options.saved(result.version_id);
+    }
+  };
+  conflictOverwrite.onclick = async () => {
+    if (!options.active() || editor.phase === "saving") return;
+    const result = await editor.overwriteServer();
+    if (result && options.active()) options.saved(result.version_id);
+  };
   copy.onclick = async () => {
-    // copyText also covers plain-http deployments, where navigator.clipboard
-    // does not exist; only a write it could not make falls back to selection.
     const copied = await copyText(editor.text);
     if (!options.active()) return;
     if (copied) {

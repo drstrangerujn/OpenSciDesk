@@ -15,11 +15,12 @@ from pathlib import Path
 from typing import Any
 from zipfile import BadZipFile
 
-from openai4s.host.files import WorkspaceFileService
-from openai4s.server import team_policy
-from openai4s.server.artifact_workbench import WorkbenchError
-from openai4s.server.errors import GatewayError
-from openai4s.server.preview_engine import (
+from openscidesk.api.http_util import assert_resolved_not_sensitive
+from openscidesk.api.security import ApiHttpError
+from openscidesk.osd import compute_states as team_policy
+from openscidesk.osd.errors import GatewayError, WorkbenchError
+from openscidesk.osd.files import UnsafeWorkspaceCandidate, WorkspaceFileService
+from openscidesk.osd.preview_engine import (
     PreviewCache,
     PreviewExecutor,
     PreviewKey,
@@ -107,6 +108,23 @@ def _canonical_params(opts: dict) -> tuple:
     return tuple(sorted((str(k), canon(v)) for k, v in opts.items()))
 
 
+def _assert_not_sensitive(root: Path, candidate: Path, raw_rel: str = "") -> None:
+    try:
+        assert_resolved_not_sensitive(str(root), candidate, raw_rel)
+    except ApiHttpError as exc:
+        raise GatewayError(exc.status_code, exc.message, exc.code) from None
+
+
+def _artifact_matches_session(store, artifact: dict, session_id: str | None) -> bool:
+    if session_id is None:
+        return True
+    art_project = artifact.get("project_id")
+    if art_project is not None:
+        frame = store.get_frame(session_id)
+        return bool(frame and str(frame.get("project_id")) == str(art_project))
+    return artifact.get("root_frame_id") == session_id
+
+
 def _target(params, cfg, store, runner, identity):
     version_id = params.get("version_id")
     artifact_id = params.get("artifact_id")
@@ -120,19 +138,27 @@ def _target(params, cfg, store, runner, identity):
         ):
             raise FileNotFoundError()
         artifact = store.get_artifact(artifact_id or version["artifact_id"])
-        if not artifact or session_id not in (None, artifact.get("root_frame_id")):
+        if not artifact or not _artifact_matches_session(store, artifact, session_id):
             raise FileNotFoundError()
-        session_id = artifact.get("root_frame_id")
-        if not team_policy.may_use_session(store, identity, session_id):
+        if session_id is None:
+            session_id = artifact.get("root_frame_id")
+        if session_id and not team_policy.may_use_session(store, identity, session_id):
             raise FileNotFoundError()
         version = version or store.version_meta(artifact["latest_version_id"])
         if not version or not version.get("snapshot_path"):
             raise FileNotFoundError()
         raw = version["snapshot_path"]
-        roots = [Path(cfg.data_dir) / "artifact-versions"]
+        roots = [
+            Path(cfg.data_dir) / "osd-cache",
+            Path(cfg.data_dir) / "artifact-versions",
+        ]
         if session_id:
-            roots.append(Path(runner.active_workspace_for(session_id)))
-        roots.append(Path(cfg.artifacts_dir))
+            try:
+                roots.append(Path(runner.active_workspace_for(session_id)))
+            except (FileNotFoundError, GatewayError):
+                pass
+        if getattr(cfg, "artifacts_dir", None):
+            roots.append(Path(cfg.artifacts_dir))
         filename = Path(artifact["filename"]).name
     else:
         if session_id:
@@ -159,12 +185,21 @@ def _target(params, cfg, store, runner, identity):
         root = root.resolve()
         candidate = path if path.is_absolute() else root / path
         if candidate.is_relative_to(root) and candidate.exists():
+            resolved_candidate = candidate.resolve()
+            _assert_not_sensitive(
+                root,
+                resolved_candidate,
+                str(raw),
+            )
             service = WorkspaceFileService(
                 data_dir=Path(cfg.data_dir),
                 frame_id=lambda: session_id,
                 workspace=lambda: root,
             )
-            opened = service.open_verified_read(candidate.relative_to(root))
+            try:
+                opened = service.open_verified_read(candidate.relative_to(root))
+            except UnsafeWorkspaceCandidate as exc:
+                raise GatewayError(403, str(exc), "sensitive_path_blocked") from None
             if versioned:
                 # Immutable content-addressed snapshot: the version id is the
                 # identity; the stored size avoids a descriptor stat.
@@ -227,6 +262,7 @@ def _handle_anonymize(handler, cfg, store, runner) -> bool:
         src = (Path(raw_path) if Path(raw_path).is_absolute() else root / raw_path).resolve()
         if src == root or not src.is_relative_to(root) or not src.is_file():
             raise FileNotFoundError()
+        _assert_not_sensitive(root, src, raw_path)
         overwrite = body.get("overwrite", False)
         if not isinstance(overwrite, bool):
             raise ValueError("overwrite must be a boolean")
@@ -242,6 +278,9 @@ def _handle_anonymize(handler, cfg, store, runner) -> bool:
         out_path = (src.parent / out_name).resolve()
         if not out_path.is_relative_to(root):
             raise ValueError("output path escapes workspace")
+        _assert_not_sensitive(root, out_path, out_name)
+        if out_path == src:
+            raise ValueError("out_path must not overwrite the source file")
         if out_path.exists() and not overwrite:
             raise GatewayError(
                 409, f"{out_name} already exists; choose another name or set overwrite"
@@ -277,7 +316,10 @@ def _handle_anonymize(handler, cfg, store, runner) -> bool:
             200,
         )
     except GatewayError as error:
-        handler._json({"error": error.message}, error.code)
+        payload = {"error": error.message}
+        if error.error_code:
+            payload["code"] = error.error_code
+        handler._json(payload, error.code)
     except FileNotFoundError:
         handler._json({"error": "source file or session not found"}, 404)
     except (ValueError, OSError) as error:
@@ -375,7 +417,10 @@ def _handle_list_pii_mappings(handler, cfg, store, query) -> bool:
             mappings.append(item)
         handler._json({"ok": True, "mappings": mappings}, 200)
     except GatewayError as error:
-        handler._json({"error": error.message}, error.code)
+        payload = {"error": error.message}
+        if error.error_code:
+            payload["code"] = error.error_code
+        handler._json(payload, error.code)
     except FileNotFoundError:
         handler._json({"error": "source file or session not found"}, 404)
     except (ValueError, OSError) as error:
@@ -462,6 +507,7 @@ def _handle_deanonymize(handler, cfg, store, runner) -> bool:
         ).resolve()
         if src == root or not src.is_relative_to(root) or not src.is_file():
             raise FileNotFoundError()
+        _assert_not_sensitive(root, src, raw_path)
         mapping_dir = _pii_mapping_dir(cfg, session_id)
         mapping_path, mapping_payload = _resolve_mapping_for_source(
             mapping_dir, src, body.get("mapping_filename")
@@ -489,6 +535,7 @@ def _handle_deanonymize(handler, cfg, store, runner) -> bool:
         out_path = (src.parent / out_name).resolve()
         if not out_path.is_relative_to(root):
             raise ValueError("output path escapes workspace")
+        _assert_not_sensitive(root, out_path, out_name)
         if out_path == src:
             raise ValueError("out_path must not overwrite the source file")
         if out_path.exists() and not overwrite:
@@ -499,7 +546,7 @@ def _handle_deanonymize(handler, cfg, store, runner) -> bool:
         response: dict[str, Any] = {
             "ok": True,
             "out_path": str(out_path.relative_to(root)),
-            "output_path": str(src),
+            "output_path": str(out_path),
             "mapping_filename": mapping_path.name,
             "row_count": result["row_count"],
             "restored_values": result["restored_values"],
@@ -509,7 +556,10 @@ def _handle_deanonymize(handler, cfg, store, runner) -> bool:
             response["warnings"] = warnings
         handler._json(response, 200)
     except GatewayError as error:
-        handler._json({"error": error.message}, error.code)
+        payload = {"error": error.message}
+        if error.error_code:
+            payload["code"] = error.error_code
+        handler._json(payload, error.code)
     except FileNotFoundError:
         handler._json({"error": "source file or session not found"}, 404)
     except (ValueError, OSError) as error:
@@ -651,7 +701,10 @@ def handle(handler, method, rest, query, cfg, store, runner) -> bool:
         else:
             handler._json({"error": "preview build timed out"}, 504)
     except GatewayError as error:
-        handler._json({"error": error.message}, error.code)
+        payload = {"error": error.message}
+        if error.error_code:
+            payload["code"] = error.error_code
+        handler._json(payload, error.code)
     except FileNotFoundError:
         handler._json({"error": "preview source not found"}, 404)
     except ImportError:

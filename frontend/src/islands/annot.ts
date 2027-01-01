@@ -39,6 +39,9 @@ type AnnotationLocator = {
   rel_w?: number;
   rel_h?: number;
   points?: Point[];
+  page?: number;
+  selector?: string;
+  quote?: string;
 };
 
 export type Annotation = {
@@ -48,6 +51,7 @@ export type Annotation = {
   version_id?: string;
   checksum?: string;
   artifact_name?: string;
+  kind?: string;
   number?: number | string;
   body?: string;
   status?: string;
@@ -357,23 +361,22 @@ function openAnnotDraft(
 async function saveAnnotation(
   frameId: string, a: ArtifactRow, x: number, y: number, locator: AnnotationLocator, text: string,
 ): Promise<void> {
-  const res = (await api(`/frames/${frameId}/annotations`, {
-    method: "POST",
-    body: JSON.stringify({
-      ...artifactBinding(a),
-      artifact_name: a.filename || "",
-      x,
-      y,
-      kind: "image",
-      locator,
-      body: text,
-    }),
-  })) as { annotation?: Annotation } | null;
-  const an = res && res.annotation;
-  if (!an) return;
-  await verifyAnnotationBinding(an, a);
   if (frameId !== currentId.value) return;
-  annotations.value = asAnnotations(annotations.value).concat([an]);
+  const existing = asAnnotations(annotations.value);
+  const nextNumber = existing.reduce((max, item) => Math.max(max, Number(item.number) || 0), 0) + 1;
+  const an: Annotation = {
+    id: `local-${Date.now()}-${nextNumber}`,
+    number: nextNumber,
+    ...artifactBinding(a),
+    artifact_name: a.filename || "",
+    x,
+    y,
+    kind: "image",
+    locator,
+    body: text,
+    status: "open",
+  };
+  annotations.value = existing.concat([an]);
   refreshAllStages();
   updateAnnotBadge();
   hint(translate("annot.added"));
@@ -608,14 +611,7 @@ export async function deleteAnnotations(ids: Array<string | undefined | null>): 
 }
 
 export async function loadAnnotations(fid: string): Promise<boolean> {
-  let res: { annotations?: Annotation[] } | null = null;
-  try {
-    res = (await api(`/frames/${fid}/annotations`)) as { annotations?: Annotation[] };
-  } catch {
-    return false;
-  }
   if (fid !== currentId.value) return true;
-  annotations.value = (res && res.annotations) || [];
   updateAnnotBadge();
   return true;
 }

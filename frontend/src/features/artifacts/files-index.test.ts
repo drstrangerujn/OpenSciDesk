@@ -99,12 +99,11 @@ describe("M-03 Files index (artifact-index, no array fallback)", () => {
     });
     await fetchArtifactIndexPage("a/b c", { q: "", limit: 20 });
     await fetchArtifactIndexPage("a/b c", { q: "plot", limit: 500 });
-    expect(seen[0]).toContain("/projects/a%2Fb%20c/artifact-index?");
+    expect(seen[0]).toContain("/v2/projects/a%2Fb%20c/artifacts?");
     expect(seen[0]).toContain("limit=20");
     expect(seen[0]).not.toContain("q=");
     expect(seen[1]).toContain("q=plot");
     expect(seen[1]).toContain(`limit=${FILES_MAX_PAGE_SIZE}`);
-    expect(seen.every((url) => !/\/artifacts(?:\?|$)/.test(url))).toBe(true);
   });
 
   it("first index page is ≤ 50 of a 500-artifact fixture", async () => {
@@ -112,11 +111,9 @@ describe("M-03 Files index (artifact-index, no array fallback)", () => {
     project.value = "p1";
     filesScope.value = "project";
     setArtifactsFetch(async (url) => {
-      expect(url).toContain("/projects/p1/artifact-index");
+      expect(url).toContain("/v2/projects/p1/artifacts?");
       expect(url).toContain("limit=50");
       expect(url).not.toContain("cursor=");
-      expect(url).not.toContain("/projects/p1/artifacts?");
-      expect(url.endsWith("/projects/p1/artifacts")).toBe(false);
       return jsonResponse({
         artifacts: all.slice(0, FILES_PAGE_SIZE),
         next_cursor: "cur-1",
@@ -271,20 +268,17 @@ describe("M-03 Files index (artifact-index, no array fallback)", () => {
     expect(filesIndexMode.value).toBe("index");
   });
 
-  it("does not fall back to GET /projects/{pid}/artifacts when the index errors", async () => {
+  it("reports error state when GET /v2/projects/{pid}/artifacts returns 404", async () => {
     project.value = "p1";
     filesScope.value = "project";
     const seen: string[] = [];
     setArtifactsFetch(async (url) => {
       seen.push(url);
-      if (url.includes("artifact-index")) return jsonResponse({ error: "missing" }, 404);
+      if (url.includes("/v2/projects/p1/artifacts")) return jsonResponse({ error: "missing" }, 404);
       return jsonResponse([row({ id: "from-array" })]);
     });
     await browseFiles({ reset: true });
-    expect(seen.every((u) => u.includes("artifact-index"))).toBe(true);
-    expect(seen.some((u) => /\/projects\/p1\/artifacts(?:\?|$)/.test(u) && !u.includes("artifact-index"))).toBe(
-      false,
-    );
+    expect(seen.every((u) => u.includes("/v2/projects/p1/artifacts"))).toBe(true);
     expect(filesIndexMode.value).toBe("error");
     expect(filesIndexItems.value).toEqual([]);
     expect(filesIndexError.value).toBeTruthy();
@@ -650,7 +644,7 @@ describe("project refresh capacity and ownership", () => {
     let rows = make500().slice(0, 125);
     const reads: number[] = [];
     setArtifactsFetch(async (url) => {
-      expect(url).toContain("/projects/p/artifact-index?");
+      expect(url).toContain("/v2/projects/p/artifacts?");
       const params = new URL(url, "https://fixture.invalid").searchParams;
       const start = Number(params.get("cursor") || 0);
       const limit = Number(params.get("limit"));

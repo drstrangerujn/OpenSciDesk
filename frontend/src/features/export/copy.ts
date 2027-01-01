@@ -1,0 +1,108 @@
+import { copyLookup, type CopyTable } from "../../i18n/copy";
+
+const COPY: CopyTable = {
+  en: {
+    "export.title": "Export & Share",
+    "export.subtitle": "Preflight checks for secrets and sensitive data before exporting.",
+    "export.close": "Close",
+    "export.format": "Format",
+    "export.format.repro": "Repro script",
+    "export.format.py": "Python (.py)",
+    "export.format.r": "R (.R)",
+    "export.format.ipynb": "Jupyter Notebook (.ipynb)",
+    "export.format.qmd": "Quarto (.qmd)",
+    "export.format.html": "Static HTML report (.html)",
+    "export.format.zip": "Full bundle (.zip)",
+    "export.includeInputs": "Include referenced workspace input files",
+    "export.license": "License (optional)",
+    "export.licensePlaceholder": "e.g. MIT or CC-BY-4.0",
+
+    "export.action.preflight": "Run preflight",
+    "export.action.preflighting": "Scanning…",
+    "export.action.rerunPreflight": "Re-run preflight",
+    "export.action.export": "Export",
+    "export.action.exporting": "Exporting…",
+    "export.action.createRecord": "Save share export",
+    "export.action.download": "Download",
+    "export.action.leaveOut": "Leave out file",
+    "export.action.includeBack": "Include file",
+    "export.action.keep": "Keep value",
+    "export.action.unkeep": "Redact value",
+
+    "export.preflight.title": "Preflight report",
+    "export.preflight.sha": "Digest: {0}",
+    "export.preflight.clean": "No sensitive findings detected.",
+    "export.preflight.hitsTitle": "Sensitive / PII findings ({0})",
+    "export.preflight.openFindingsTitle": "Open review findings ({0})",
+    "export.preflight.notScannedTitle": "Not scanned ({0})",
+    "export.preflight.leftOut": "Left out: {0}",
+    "export.preflight.action.block": "Blocked",
+    "export.preflight.action.redact": "Will redact",
+    "export.preflight.action.warn": "Warning",
+    "export.preflight.kept": "Kept",
+
+    "export.history.title": "Previous exports",
+    "export.history.empty": "No exports recorded for this project yet.",
+    "export.success": "Export ready ({0}).",
+
+    "export.error.preflight_stale": "Export content changed since the last preflight scan. Re-run preflight before exporting.",
+    "export.error.export_blocked": "Export is blocked by unresolved sensitive findings. Leave out affected files or redact them before exporting.",
+    "export.error.not_found": "Session, project, or export file was not found.",
+    "export.error.unknown": "Export failed: {0}",
+  },
+  zh: {
+    "export.title": "导出与分享",
+    "export.subtitle": "导出前执行敏感信息与隐私预检。",
+    "export.close": "关闭",
+    "export.format": "导出格式",
+    "export.format.repro": "可复现脚本",
+    "export.format.py": "Python (.py)",
+    "export.format.r": "R (.R)",
+    "export.format.ipynb": "Jupyter Notebook (.ipynb)",
+    "export.format.qmd": "Quarto (.qmd)",
+    "export.format.html": "静态 HTML 报告 (.html)",
+    "export.format.zip": "完整复现包 (.zip)",
+    "export.includeInputs": "包含引用的工作区输入文件",
+    "export.license": "许可证（可选）",
+    "export.licensePlaceholder": "例如 MIT 或 CC-BY-4.0",
+
+    "export.action.preflight": "运行预检",
+    "export.action.preflighting": "正在扫描…",
+    "export.action.rerunPreflight": "重新运行预检",
+    "export.action.export": "导出",
+    "export.action.exporting": "正在导出…",
+    "export.action.createRecord": "保存分享导出",
+    "export.action.download": "下载",
+    "export.action.leaveOut": "排除文件",
+    "export.action.includeBack": "重新包含",
+    "export.action.keep": "保留该值",
+    "export.action.unkeep": "改为脱敏",
+
+    "export.preflight.title": "预检报告",
+    "export.preflight.sha": "摘要：{0}",
+    "export.preflight.clean": "未检测到敏感或隐私问题。",
+    "export.preflight.hitsTitle": "敏感 / PII 命中项（{0}）",
+    "export.preflight.openFindingsTitle": "待处理审校问题（{0}）",
+    "export.preflight.notScannedTitle": "未扫描文件（{0}）",
+    "export.preflight.leftOut": "已排除：{0}",
+    "export.preflight.action.block": "阻断",
+    "export.preflight.action.redact": "自动脱敏",
+    "export.preflight.action.warn": "警告",
+    "export.preflight.kept": "已保留",
+
+    "export.history.title": "历史导出",
+    "export.history.empty": "当前课题尚无导出记录。",
+    "export.success": "导出已就绪（{0}）。",
+
+    "export.error.preflight_stale": "导出内容在预检后已发生变化，请重新运行预检后再导出。",
+    "export.error.export_blocked": "存在未解决的阻断性敏感内容，请先排除对应文件或脱敏后再导出。",
+    "export.error.not_found": "未找到对应的会话、课题或导出文件。",
+    "export.error.unknown": "导出失败：{0}",
+  },
+};
+
+export const exportT = copyLookup(COPY);
+
+export function exportCopyKeys(): { en: string[]; zh: string[] } {
+  return { en: Object.keys(COPY.en).sort(), zh: Object.keys(COPY.zh).sort() };
+}

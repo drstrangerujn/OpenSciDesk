@@ -42,14 +42,16 @@ def test_addopts_deselects_every_opt_in_marker():
         )
 
 
-def _collect(*extra_args: str) -> str:
+def _collect(test_file: Path, *extra_args: str) -> str:
     proc = subprocess.run(
         [
             sys.executable,
             "-m",
             "pytest",
+            "-c",
+            str(REPO / "pyproject.toml"),
             "--collect-only",
-            "tests/test_methodology_skills.py",
+            str(test_file),
             *extra_args,
         ],
         cwd=REPO,
@@ -57,14 +59,25 @@ def _collect(*extra_args: str) -> str:
         text=True,
         timeout=120,
     )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert proc.returncode in (0, 5), proc.stdout + proc.stderr
     return proc.stdout
 
 
-def test_marked_live_test_deselected_by_default_and_opt_in_selectable():
-    live_test = "test_methodology_skill_used_in_agent_loop"
-    default_out = _collect()
-    assert live_test not in default_out
+def test_marked_live_test_deselected_by_default_and_opt_in_selectable(tmp_path: Path):
+    probe = tmp_path / "test_marker_probe.py"
+    probe.write_text(
+        "import pytest\n\n"
+        "@pytest.mark.live_llm\n"
+        "def test_probe_live_only():\n"
+        "    pass\n\n"
+        "def test_probe_offline():\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    default_out = _collect(probe)
+    assert "test_probe_offline" in default_out
+    assert "test_probe_live_only" not in default_out
     assert "deselected" in default_out
-    opt_in_out = _collect("-m", "live_llm")
-    assert live_test in opt_in_out
+    opt_in_out = _collect(probe, "-m", "live_llm")
+    assert "test_probe_live_only" in opt_in_out
+    assert "test_probe_offline" not in opt_in_out

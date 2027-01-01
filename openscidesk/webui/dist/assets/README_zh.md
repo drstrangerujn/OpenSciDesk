@@ -1,0 +1,114 @@
+# Workbench 哈希资源
+
+[English](README.md)
+
+`frontend/`（`npm run build`）提交进来的构建产物。Gateway 在 `/static/dist/` 提供这棵树，它也是 `/` 与工作台深链的唯一 SPA 外壳。脚本全部是带 `src=` 的外链文件，CSP `script-src 'self'` 不需要放行内联脚本。
+
+## 文件
+
+| 文件 | 职责 |
+| --- | --- |
+| `AnimatedNumber-2zUG0PAD.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `ArchiveModal-4dkoTR0V.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `CapabilityBadges-Cv6zsIxL.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `ChartPreview-D0BLNuUR.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `ComputeSettings-C6LefbAS.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `DashActivity-BqM-sLX7.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `DataHealthModal-rTgESANI.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `DeliverableExportModal-CBvulJQ9.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `DocxViewerEditor-C_RzSCOF.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `EnvDoctorBar-_-xjlEE2.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `EvidenceMemory-D2D4lAo6.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `FigureCompare-BlVhgkX3.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `FigurePreflight-C2s52xG8.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `GenomePreview-CHyHRl0C.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `JobsDrawer-qUiKKMVb.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_AMS-Regular-BQhdFMY1.woff2` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_AMS-Regular-DMm9YOAa.woff` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_AMS-Regular-DRggAlZN.ttf` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Caligraphic-Bold-ATXxdsX0.ttf` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Caligraphic-Bold-BEiXGLvX.woff` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Caligraphic-Bold-Dq_IR9rO.woff2` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Caligraphic-Regular-CTRA-rTL.woff` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Caligraphic-Regular-Di6jR-x-.woff2` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Caligraphic-Regular-wX97UBjC.ttf` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Fraktur-Bold-BdnERNNW.ttf` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Fraktur-Bold-BsDP51OF.woff` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Fraktur-Bold-CL6g_b3V.woff2` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Fraktur-Regular-CB_wures.ttf` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Fraktur-Regular-CTYiF6lA.woff2` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Fraktur-Regular-Dxdc4cR9.woff` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Main-Bold-Cx986IdX.woff2` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Main-Bold-Jm3AIy58.woff` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Main-Bold-waoOVXN0.ttf` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Main-BoldItalic-DxDJ3AOS.woff2` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Main-BoldItalic-DzxPMmG6.ttf` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Main-BoldItalic-SpSLRI95.woff` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Main-Italic-3WenGoN9.ttf` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Main-Italic-BMLOBm91.woff` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Main-Italic-NWA7e6Wa.woff2` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Main-Regular-B22Nviop.woff2` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Main-Regular-Dr94JaBh.woff` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Main-Regular-ypZvNtVU.ttf` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Math-BoldItalic-B3XSjfu4.ttf` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Math-BoldItalic-CZnvNsCZ.woff2` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Math-BoldItalic-iY-2wyZ7.woff` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Math-Italic-DA0__PXp.woff` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Math-Italic-flOr_0UB.ttf` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Math-Italic-t53AETM-.woff2` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_SansSerif-Bold-CFMepnvq.ttf` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_SansSerif-Bold-D1sUS0GD.woff2` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_SansSerif-Bold-DbIhKOiC.woff` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_SansSerif-Italic-C3H0VqGB.woff2` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_SansSerif-Italic-DN2j7dab.woff` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_SansSerif-Italic-YYjJ1zSn.ttf` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_SansSerif-Regular-BNo7hRIc.ttf` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_SansSerif-Regular-CS6fqUqJ.woff` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_SansSerif-Regular-DDBCnlJ7.woff2` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Script-Regular-C5JkGWo-.ttf` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Script-Regular-D3wIWfF6.woff2` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Script-Regular-D5yQViql.woff` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Size1-Regular-C195tn64.woff` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Size1-Regular-Dbsnue_I.ttf` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Size1-Regular-mCD8mA8B.woff2` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Size2-Regular-B7gKUWhC.ttf` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Size2-Regular-Dy4dx90m.woff2` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Size2-Regular-oD1tc_U0.woff` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Size3-Regular-CTq5MqoE.woff` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Size3-Regular-DgpXs0kz.ttf` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Size3-Regular-gV2CO0n9.woff2` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Size4-Regular-BF-4gkZK.woff` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Size4-Regular-DWFBv043.ttf` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Size4-Regular-Dl5lxZxV.woff2` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Typewriter-Regular-C0xS9mPB.woff` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Typewriter-Regular-CO6r4hn1.woff2` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `KaTeX_Typewriter-Regular-D3Ib7_Hf.ttf` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `LatexSplitEditor-B30TvOp7.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `LineagePane-lt_CQI9g.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `MatrixPreview-B0l0Nd_k.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `MoleculeGrid-DnluZ356.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `PdfPageViewer-Covw1epl.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `ReferenceLedger-BYvX0ved.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `ResearchToolkitModal-DsdNcHE5.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `ReviewPane-RAFZKWov.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `ReviewStyleTab-BUAGwvAy.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `SequencePreview-BID2mvgh.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `TreePreview-Cjqx-fcr.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `en-DrTfALg-.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `environment-Baf83j5o.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `feature-islands-CREdbBRW.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `feature-islands-DL8LsafK.css` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `feature-osd-copy-P2d2eIRE.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `feature-viewer-core-B6ApYhGI.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `feature-workbench-ClRkhQH3.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `feature-workbench-DAnX2oZD.css` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `index-DacupHqg.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `index-P9cDplkv.css` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `mount-B832wkxM.css` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `mount-BpBDA5to.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `mount-C6YwWapZ.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `mount-DLqf0w6y.css` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `vendor-katex-B2hQpkEl.css` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `vendor-katex-TSBfn33x.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `vendor-preact-7eEXMzu7.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |
+| `zh-BnLXjAut.js` | Vite 构建产物。不要手改；在 `frontend/` 里重新 build。 |

@@ -1,0 +1,1287 @@
+"""Zero-openai4s versioned installation, rollback, and repository for writable Skills.
+
+Fixes O21 §2.4 #7 (CJK-only skill slug fallback ``skill-<hash>``) and #8
+(frontmatter-only ``origin:`` rewrite on publish). Stores immutable versions
+and activation events in dedicated ``osd_skill_*`` tables created lazily in
+``StoreDB`` without modifying ``schema.sql``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import tempfile
+import threading
+import time
+import unicodedata
+import uuid
+from collections.abc import Mapping
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from openscidesk.store import StoreDB
+
+MAX_SKILL_FILES = 256
+MAX_SKILL_FILE_BYTES = 2_000_000
+MAX_SKILL_PACKAGE_BYTES = 10_000_000
+_IGNORED_DIRECTORIES = frozenset({".git", ".openai4s", ".openscidesk", "__pycache__"})
+_ACTIVATION_EVENTS = frozenset({"installed", "upgraded", "published", "rolled_back"})
+_AUTO = object()
+_MATERIALIZE_LOCK = threading.RLock()
+
+_OSD_SKILL_DDL: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS osd_skill_blobs (
+        sha256       TEXT PRIMARY KEY,
+        size_bytes   INTEGER NOT NULL,
+        content      BLOB NOT NULL,
+        created_at   INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS osd_skill_versions (
+        version_id       TEXT PRIMARY KEY,
+        manifest_sha256  TEXT NOT NULL UNIQUE,
+        name             TEXT NOT NULL,
+        normalized_name  TEXT NOT NULL,
+        slug             TEXT NOT NULL,
+        origin           TEXT NOT NULL,
+        document_sha256  TEXT NOT NULL,
+        sidecar_sha256   TEXT,
+        manifest         TEXT NOT NULL,
+        created_at       INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS ix_osd_skill_versions_name
+        ON osd_skill_versions(normalized_name, created_at)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS osd_skill_version_files (
+        version_id   TEXT NOT NULL,
+        path         TEXT NOT NULL,
+        blob_sha256  TEXT NOT NULL,
+        size_bytes   INTEGER NOT NULL,
+        PRIMARY KEY(version_id, path),
+        FOREIGN KEY(version_id) REFERENCES osd_skill_versions(version_id),
+        FOREIGN KEY(blob_sha256) REFERENCES osd_skill_blobs(sha256)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS osd_skill_installations (
+        installation_id       TEXT PRIMARY KEY,
+        scope                 TEXT NOT NULL,
+        scope_id              TEXT NOT NULL DEFAULT '',
+        name                  TEXT NOT NULL,
+        normalized_name       TEXT NOT NULL,
+        slug                  TEXT NOT NULL,
+        active_version_id     TEXT,
+        created_at            INTEGER NOT NULL,
+        updated_at            INTEGER NOT NULL,
+        UNIQUE(scope, scope_id, normalized_name),
+        FOREIGN KEY(active_version_id) REFERENCES osd_skill_versions(version_id)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS ix_osd_skill_installations_active
+        ON osd_skill_installations(scope, scope_id, active_version_id)
+    """,
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_osd_skill_installations_active_slug
+        ON osd_skill_installations(scope, scope_id, slug)
+        WHERE active_version_id IS NOT NULL
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS osd_skill_installation_events (
+        event_id          TEXT PRIMARY KEY,
+        installation_id   TEXT NOT NULL,
+        event             TEXT NOT NULL,
+        from_version_id   TEXT,
+        to_version_id     TEXT,
+        metadata          TEXT NOT NULL,
+        created_at        INTEGER NOT NULL,
+        FOREIGN KEY(installation_id) REFERENCES osd_skill_installations(installation_id)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS ix_osd_skill_installation_events
+        ON osd_skill_installation_events(installation_id, created_at)
+    """,
+)
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def _canonical_name(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", str(value or ""))
+    return " ".join(normalized.split()).casefold()
+
+
+def _slug(value: str) -> str:
+    """Derive a safe ASCII directory slug, with deterministic fallback for CJK-only names."""
+    raw = str(value or "").strip()
+    if not raw:
+        raise ValueError("skill name is required")
+    slug = re.sub(r"[^a-z0-9_-]+", "-", raw.lower()).strip("-")
+    if not slug:
+        # O21 §2.4 #7: non-Latin / CJK-only names fall back to skill-<hash>.
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+        slug = f"skill-{digest}"
+    return slug[:64]
+
+
+def _strip_scalar(raw: str) -> str:
+    v = raw.strip()
+    if len(v) >= 2 and v[0] in "\"'" and v[-1] == v[0]:
+        return v[1:-1]
+    return v.split(" #", 1)[0].strip()
+
+
+def _parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
+    """Split an optional leading ``--- ... ---`` frontmatter block off the body."""
+    if not text.startswith("---"):
+        return {}, text
+    end = text.find("\n---", 3)
+    if end == -1:
+        return {}, text
+    raw = text[3:end].strip("\n")
+    body = text[end + 4 :].lstrip("\n")
+    meta: dict[str, Any] = {}
+    lines = raw.splitlines()
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        if not line or line[0] in (" ", "\t", "#", "-"):
+            i += 1
+            continue
+        if ":" not in line:
+            i += 1
+            continue
+        k, _, v = line.partition(":")
+        key = k.strip().lower()
+        marker = v.strip()
+        if marker and marker[0] in "|>" and marker[1:] in ("", "-", "+"):
+            folded = marker[0] == ">"
+            block: list[str] = []
+            i += 1
+            while i < n and (lines[i] == "" or lines[i][0] in (" ", "\t")):
+                block.append(lines[i])
+                i += 1
+            indents = [len(ln) - len(ln.lstrip(" \t")) for ln in block if ln.strip()]
+            pad = min(indents) if indents else 0
+            dedented = [ln[pad:] if ln.strip() else "" for ln in block]
+            sep = " " if folded else "\n"
+            meta[key] = sep.join(x.strip() if folded else x for x in dedented).strip()
+            continue
+        meta[key] = _strip_scalar(v)
+        i += 1
+    return meta, body
+
+
+def _set_frontmatter_origin(text: str, name: str, origin: str = "personal") -> str:
+    """Rewrite or insert ``origin:`` inside frontmatter ONLY (O21 §2.4 #8)."""
+    if text.startswith("---"):
+        end = text.find("\n---", 3)
+        if end != -1:
+            fm = text[3:end]
+            rest = text[end:]
+            if re.search(r"(?m)^origin\s*:", fm):
+                fm = re.sub(
+                    r"(?m)^origin\s*:[^\r\n]*",
+                    f"origin: {origin}",
+                    fm,
+                    count=1,
+                )
+            else:
+                if fm.startswith("\r\n"):
+                    fm = f"\r\norigin: {origin}" + fm
+                elif fm.startswith("\n"):
+                    fm = f"\norigin: {origin}" + fm
+                else:
+                    fm = f"\norigin: {origin}\n" + fm
+            return "---" + fm + rest
+    return f"---\nname: {name}\norigin: {origin}\n---\n" + text
+
+
+def _default_bundled_skills_dir() -> Path:
+    return Path(__file__).resolve().parents[2] / "skills"
+
+
+def _bundled_roots(cfg: Any) -> tuple[Path, ...]:
+    configured = getattr(cfg, "skills_dir", None)
+    if configured is not None:
+        return (Path(configured),)
+    return (_default_bundled_skills_dir(),)
+
+
+def bundled_directory_collision(directory: str, *, cfg: Any = None) -> Path | None:
+    """Return the bundled skill directory that reserves *directory*, if any."""
+    name = str(directory or "").strip()
+    if not name or Path(name).name != name:
+        return None
+    identity = _canonical_name(name)
+    for root in _bundled_roots(cfg):
+        if _canonical_name(root.name) == identity:
+            return root
+        if not root.is_dir():
+            continue
+        for candidate in root.iterdir():
+            if candidate.is_dir() and _canonical_name(candidate.name) == identity:
+                return candidate
+    return None
+
+
+def bundled_name_collision(name: str, *, cfg: Any = None) -> str | None:
+    """Return the bundled skill's declared name if *name* collides with one."""
+    wanted = _canonical_name(name)
+    if not wanted:
+        return None
+    for root in _bundled_roots(cfg):
+        if not root.is_dir():
+            continue
+        for child in root.iterdir():
+            if not child.is_dir():
+                continue
+            skill_md = child / "SKILL.md"
+            if not skill_md.is_file():
+                continue
+            try:
+                meta, _ = _parse_frontmatter(skill_md.read_text("utf-8", errors="replace"))
+            except OSError:
+                continue
+            declared = str(meta.get("name") or child.name).strip()
+            if _canonical_name(declared) == wanted or _canonical_name(child.name) == wanted:
+                return declared
+    return None
+
+
+def personal_data_dir(cfg: Any, owner: str | None = None) -> Path:
+    """Single-user personal data directory rooted at ``cfg.data_dir``."""
+    del owner
+    return Path(cfg.data_dir)
+
+
+def personal_skills_root(cfg: Any, *, owner: str | None = None) -> Path:
+    return personal_data_dir(cfg, owner=owner) / "user-skills"
+
+
+def project_skills_root(cfg: Any, project_id: str) -> Path:
+    identity = str(project_id or "").strip()
+    if not identity:
+        raise ValueError("project skill scope requires project_id")
+    if len(identity) > 512:
+        raise ValueError("project_id is too long")
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    return Path(cfg.data_dir) / "project-skills" / digest
+
+
+def _safe_package_path(value: str) -> str:
+    raw = str(value or "").replace("\\", "/")
+    path = PurePosixPath(raw)
+    if (
+        not raw
+        or path.is_absolute()
+        or any(part in {"", ".", ".."} for part in path.parts)
+        or any(part in _IGNORED_DIRECTORIES for part in path.parts)
+        or "\x00" in raw
+    ):
+        raise ValueError(f"unsafe Skill package path: {value!r}")
+    normalized = path.as_posix()
+    if len(normalized) > 512:
+        raise ValueError("Skill package path is too long")
+    return normalized
+
+
+def _validated_scope(scope: str, scope_id: str | None) -> tuple[str, str]:
+    value = str(scope or "").strip().lower()
+    identity = str(scope_id or "").strip()
+    if value not in {"personal", "project"}:
+        raise ValueError("skill scope must be 'personal' or 'project'")
+    if value == "personal" and identity and not re.fullmatch("[0-9a-f]{64}", identity):
+        raise ValueError("invalid personal Skill account scope")
+    if value == "project" and not identity:
+        raise ValueError("project skill scope requires project_id")
+    if len(identity) > 512:
+        raise ValueError("skill scope_id is too long")
+    return value, identity
+
+
+def _installation_id(scope: str, scope_id: str, normalized_name: str) -> str:
+    digest = hashlib.sha256(
+        f"{scope}\0{scope_id}\0{normalized_name}".encode("utf-8")
+    ).hexdigest()
+    return f"skill-install-{digest[:32]}"
+
+
+class V1SkillVersionRepository:
+    """Lightweight Skill version repository stored in ``StoreDB`` ``osd_skill_*`` tables."""
+
+    def __init__(self, store: StoreDB) -> None:
+        self._store = store
+        with self._store.tx() as db:
+            for stmt in _OSD_SKILL_DDL:
+                db.execute(stmt)
+
+    @staticmethod
+    def _version_record(row: Mapping[str, Any]) -> dict[str, Any]:
+        item = {k: row[k] for k in row.keys()}  # type: ignore[union-attr]
+        raw = item.get("manifest")
+        item["manifest"] = json.loads(raw) if isinstance(raw, str) else raw
+        return item
+
+    @staticmethod
+    def _installation_record(row: Mapping[str, Any]) -> dict[str, Any]:
+        return {k: row[k] for k in row.keys()}  # type: ignore[union-attr]
+
+    def put_version(self, manifest: dict[str, Any], files: Mapping[str, bytes]) -> dict[str, Any]:
+        if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
+            raise ValueError("unsupported skill manifest schema")
+        name = str(manifest.get("name") or "").strip()
+        slug = str(manifest.get("slug") or "").strip()
+        origin = str(manifest.get("origin") or "").strip()
+        if not name or not slug or not origin:
+            raise ValueError("skill manifest name, slug, and origin are required")
+        declared = manifest.get("files")
+        if not isinstance(declared, list) or not declared:
+            raise ValueError("skill manifest files are required")
+        declared_by_path: dict[str, dict[str, Any]] = {}
+        for entry in declared:
+            if not isinstance(entry, dict):
+                raise ValueError("invalid skill manifest file entry")
+            path = str(entry.get("path") or "")
+            if not path or path in declared_by_path:
+                raise ValueError("duplicate or empty skill manifest path")
+            declared_by_path[path] = entry
+        if set(declared_by_path) != set(files):
+            raise ValueError("skill manifest does not match supplied files")
+        if "SKILL.md" not in declared_by_path:
+            raise ValueError("skill manifest must contain SKILL.md")
+        if manifest.get("document_sha256") != declared_by_path["SKILL.md"].get("sha256"):
+            raise ValueError("skill manifest document digest mismatch")
+        sidecar = manifest.get("sidecar") or {}
+        sidecar_present = "kernel.py" in declared_by_path
+        if bool(sidecar.get("present")) != sidecar_present:
+            raise ValueError("skill manifest sidecar presence mismatch")
+        if sidecar_present and (
+            sidecar.get("sha256") != declared_by_path["kernel.py"].get("sha256")
+            or sidecar.get("size") != declared_by_path["kernel.py"].get("size")
+        ):
+            raise ValueError("skill manifest sidecar digest mismatch")
+
+        normalized_files: dict[str, bytes] = {}
+        for path, value in files.items():
+            if not isinstance(value, (bytes, bytearray, memoryview)):
+                raise TypeError("skill file values must be bytes")
+            content = bytes(value)
+            digest = hashlib.sha256(content).hexdigest()
+            entry = declared_by_path[path]
+            if digest != entry.get("sha256") or len(content) != entry.get("size"):
+                raise ValueError(f"skill file digest mismatch: {path}")
+            normalized_files[path] = content
+
+        encoded_manifest = _canonical_json(manifest)
+        manifest_sha256 = hashlib.sha256(encoded_manifest.encode("utf-8")).hexdigest()
+        version_id = f"skillv-{manifest_sha256}"
+        now = _now_ms()
+        document_sha256 = str(manifest.get("document_sha256") or "")
+        sidecar_sha256 = sidecar.get("sha256") if sidecar.get("present") else None
+
+        with self._store.tx() as db:
+            for path in sorted(normalized_files):
+                content = normalized_files[path]
+                digest = hashlib.sha256(content).hexdigest()
+                existing = db.execute(
+                    "SELECT size_bytes, content FROM osd_skill_blobs WHERE sha256 = ?",
+                    (digest,),
+                ).fetchone()
+                if existing is not None:
+                    if (
+                        int(existing["size_bytes"]) != len(content)
+                        or bytes(existing["content"]) != content
+                    ):
+                        raise ValueError("content-addressed Skill blob collision")
+                else:
+                    db.execute(
+                        "INSERT INTO osd_skill_blobs(sha256, size_bytes, content, created_at) "
+                        "VALUES(?, ?, ?, ?)",
+                        (digest, len(content), content, now),
+                    )
+            existing_ver = db.execute(
+                "SELECT manifest FROM osd_skill_versions WHERE version_id = ?",
+                (version_id,),
+            ).fetchone()
+            if existing_ver is not None:
+                if existing_ver["manifest"] != encoded_manifest:
+                    raise ValueError("content-addressed Skill manifest collision")
+            else:
+                db.execute(
+                    "INSERT INTO osd_skill_versions(version_id, manifest_sha256, name, "
+                    "normalized_name, slug, origin, document_sha256, sidecar_sha256, "
+                    "manifest, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        version_id,
+                        manifest_sha256,
+                        name,
+                        _canonical_name(name),
+                        slug,
+                        origin,
+                        document_sha256,
+                        sidecar_sha256,
+                        encoded_manifest,
+                        now,
+                    ),
+                )
+                db.executemany(
+                    "INSERT INTO osd_skill_version_files(version_id, path, blob_sha256, "
+                    "size_bytes) VALUES(?, ?, ?, ?)",
+                    [
+                        (
+                            version_id,
+                            path,
+                            declared_by_path[path]["sha256"],
+                            declared_by_path[path]["size"],
+                        )
+                        for path in sorted(declared_by_path)
+                    ],
+                )
+        return self.get_version(version_id, include_files=False)
+
+    def get_version(self, version_id: str, *, include_files: bool = False) -> dict[str, Any]:
+        row = self._store.fetchone(
+            "SELECT version_id, manifest_sha256, name, normalized_name, slug, origin, "
+            "document_sha256, sidecar_sha256, manifest, created_at "
+            "FROM osd_skill_versions WHERE version_id = ?",
+            (str(version_id),),
+        )
+        if row is None:
+            raise KeyError(f"unknown Skill version: {version_id!r}")
+        result = self._version_record(row)
+        if include_files:
+            file_rows = self._store.fetchall(
+                "SELECT f.path, f.blob_sha256, f.size_bytes, b.content "
+                "FROM osd_skill_version_files AS f JOIN osd_skill_blobs AS b "
+                "ON b.sha256 = f.blob_sha256 WHERE f.version_id = ? "
+                "ORDER BY f.path",
+                (str(version_id),),
+            )
+            files: dict[str, bytes] = {}
+            for file_row in file_rows:
+                content = bytes(file_row["content"])
+                if len(content) != int(file_row["size_bytes"]):
+                    raise ValueError("stored Skill blob size mismatch")
+                digest = hashlib.sha256(content).hexdigest()
+                if digest != file_row["blob_sha256"]:
+                    raise ValueError("stored Skill blob digest mismatch")
+                files[str(file_row["path"])] = content
+            result["files"] = files
+        return result
+
+    def get_installation(
+        self,
+        name: str,
+        *,
+        scope: str = "personal",
+        scope_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        scope, scope_id = _validated_scope(scope, scope_id)
+        normalized_name = _canonical_name(name)
+        row = self._store.fetchone(
+            "SELECT installation_id, scope, scope_id, name, normalized_name, slug, "
+            "active_version_id, created_at, updated_at FROM osd_skill_installations "
+            "WHERE scope = ? AND scope_id = ? AND normalized_name = ?",
+            (scope, scope_id, normalized_name),
+        )
+        return self._installation_record(row) if row is not None else None
+
+    def get_active_by_slug(
+        self,
+        slug: str,
+        *,
+        scope: str = "personal",
+        scope_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        scope, scope_id = _validated_scope(scope, scope_id)
+        row = self._store.fetchone(
+            "SELECT installation_id, scope, scope_id, name, normalized_name, slug, "
+            "active_version_id, created_at, updated_at FROM osd_skill_installations "
+            "WHERE scope = ? AND scope_id = ? AND slug = ? "
+            "AND active_version_id IS NOT NULL",
+            (scope, scope_id, str(slug or "")),
+        )
+        return self._installation_record(row) if row is not None else None
+
+    def activate(
+        self,
+        name: str,
+        slug: str,
+        version_id: str,
+        *,
+        scope: str = "personal",
+        scope_id: str | None = None,
+        event: str = "installed",
+        expected_active_version_id: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        scope, scope_id = _validated_scope(scope, scope_id)
+        display_name = str(name or "").strip()
+        normalized_name = _canonical_name(display_name)
+        slug = str(slug or "").strip()
+        event = str(event or "").strip().lower()
+        if not display_name or not normalized_name or not slug or not event:
+            raise ValueError("skill activation identity and event are required")
+        if event not in _ACTIVATION_EVENTS:
+            raise ValueError(f"unsupported Skill activation event: {event!r}")
+        version = self.get_version(version_id, include_files=False)
+        if version["normalized_name"] != normalized_name or version["slug"] != slug:
+            raise ValueError("Skill version identity does not match installation")
+        now = _now_ms()
+        installation_id = _installation_id(scope, scope_id, normalized_name)
+        event_id = f"skill-event-{uuid.uuid4().hex}"
+        encoded_metadata = _canonical_json(metadata or {})
+
+        with self._store.tx() as db:
+            current = db.execute(
+                "SELECT active_version_id FROM osd_skill_installations "
+                "WHERE scope = ? AND scope_id = ? AND normalized_name = ?",
+                (scope, scope_id, normalized_name),
+            ).fetchone()
+            actual = current["active_version_id"] if current is not None else None
+            if actual != expected_active_version_id:
+                raise RuntimeError(
+                    "Skill changed concurrently: expected active version "
+                    f"{expected_active_version_id!r}, found {actual!r}"
+                )
+            if current is None:
+                db.execute(
+                    "INSERT INTO osd_skill_installations(installation_id, scope, scope_id, "
+                    "name, normalized_name, slug, active_version_id, created_at, updated_at) "
+                    "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        installation_id,
+                        scope,
+                        scope_id,
+                        display_name,
+                        normalized_name,
+                        slug,
+                        version_id,
+                        now,
+                        now,
+                    ),
+                )
+            else:
+                db.execute(
+                    "UPDATE osd_skill_installations SET name = ?, slug = ?, "
+                    "active_version_id = ?, updated_at = ? WHERE installation_id = ?",
+                    (display_name, slug, version_id, now, installation_id),
+                )
+            db.execute(
+                "INSERT INTO osd_skill_installation_events(event_id, installation_id, "
+                "event, from_version_id, to_version_id, metadata, created_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (
+                    event_id,
+                    installation_id,
+                    event,
+                    actual,
+                    version_id,
+                    encoded_metadata,
+                    now,
+                ),
+            )
+        result = self.get_installation(display_name, scope=scope, scope_id=scope_id)
+        assert result is not None
+        return {**result, "event_id": event_id, "event": event}
+
+    def deactivate(
+        self,
+        name: str,
+        *,
+        scope: str = "personal",
+        scope_id: str | None = None,
+        expected_active_version_id: str | None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        scope, scope_id = _validated_scope(scope, scope_id)
+        installation = self.get_installation(name, scope=scope, scope_id=scope_id)
+        if installation is None:
+            raise KeyError(f"no installed Skill: {name!r}")
+        now = _now_ms()
+        event_id = f"skill-event-{uuid.uuid4().hex}"
+        encoded_metadata = _canonical_json(metadata or {})
+        with self._store.tx() as db:
+            row = db.execute(
+                "SELECT active_version_id FROM osd_skill_installations "
+                "WHERE installation_id = ?",
+                (installation["installation_id"],),
+            ).fetchone()
+            actual = row["active_version_id"] if row is not None else None
+            if actual != expected_active_version_id:
+                raise RuntimeError(
+                    "Skill changed concurrently: expected active version "
+                    f"{expected_active_version_id!r}, found {actual!r}"
+                )
+            db.execute(
+                "UPDATE osd_skill_installations SET active_version_id = NULL, "
+                "updated_at = ? WHERE installation_id = ?",
+                (now, installation["installation_id"]),
+            )
+            db.execute(
+                "INSERT INTO osd_skill_installation_events(event_id, installation_id, "
+                "event, from_version_id, to_version_id, metadata, created_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (
+                    event_id,
+                    installation["installation_id"],
+                    "deleted",
+                    actual,
+                    None,
+                    encoded_metadata,
+                    now,
+                ),
+            )
+        updated = self.get_installation(name, scope=scope, scope_id=scope_id)
+        assert updated is not None
+        return {**updated, "event_id": event_id, "event": "deleted"}
+
+    def version_belongs_to(
+        self,
+        name: str,
+        version_id: str,
+        *,
+        scope: str = "personal",
+        scope_id: str | None = None,
+    ) -> bool:
+        installation = self.get_installation(name, scope=scope, scope_id=scope_id)
+        if installation is None:
+            return False
+        row = self._store.fetchone(
+            "SELECT 1 FROM osd_skill_installation_events "
+            "WHERE installation_id = ? AND (to_version_id = ? OR from_version_id = ?) LIMIT 1",
+            (installation["installation_id"], str(version_id), str(version_id)),
+        )
+        return row is not None
+
+    def history(
+        self,
+        name: str,
+        *,
+        scope: str = "personal",
+        scope_id: str | None = None,
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        scope, scope_id = _validated_scope(scope, scope_id)
+        installation = self.get_installation(name, scope=scope, scope_id=scope_id)
+        if installation is None:
+            raise KeyError(f"no installed Skill: {name!r}")
+        rows = self._store.fetchall(
+            "SELECT event_id, installation_id, event, from_version_id, to_version_id, "
+            "metadata, created_at FROM osd_skill_installation_events "
+            "WHERE installation_id = ? ORDER BY created_at DESC LIMIT ?",
+            (installation["installation_id"], max(1, int(limit))),
+        )
+        events = []
+        for r in rows:
+            item = {k: r[k] for k in r.keys()}
+            raw_meta = item.get("metadata")
+            item["metadata"] = json.loads(raw_meta) if isinstance(raw_meta, str) else {}
+            events.append(item)
+        return {"installation": installation, "events": events}
+
+
+class SkillVersionService:
+    """Install, upgrade, publish, inspect, and roll back writable Skills."""
+
+    def __init__(
+        self,
+        cfg: Any,
+        *,
+        repository: Any = None,
+        store: StoreDB | None = None,
+        owner: str | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self.owner = owner
+        if repository is not None:
+            self.repository = repository
+        elif store is not None:
+            self.repository = V1SkillVersionRepository(store)
+        else:
+            raw_store = getattr(cfg, "store", None)
+            if isinstance(raw_store, StoreDB):
+                self.repository = V1SkillVersionRepository(raw_store)
+            elif hasattr(raw_store, "_store") and isinstance(raw_store._store, StoreDB):
+                self.repository = V1SkillVersionRepository(raw_store._store)
+            else:
+                db_path = getattr(cfg, "db_path", Path(cfg.data_dir) / "openscidesk.db")
+                self._owned_store = StoreDB(db_path)
+                self.repository = V1SkillVersionRepository(self._owned_store)
+
+    @staticmethod
+    def slug(name: str) -> str:
+        return _slug(name)
+
+    def scope_root(
+        self,
+        *,
+        scope: str = "personal",
+        project_id: str | None = None,
+    ) -> Path:
+        scope = str(scope or "").strip().lower()
+        if scope == "personal":
+            if project_id:
+                raise ValueError("personal Skill scope cannot have project_id")
+            return personal_skills_root(self.cfg, owner=self.owner)
+        if scope == "project":
+            return project_skills_root(self.cfg, str(project_id or ""))
+        raise ValueError("skill scope must be 'personal' or 'project'")
+
+    def scope_id(self, scope: str, project_id: str | None) -> str:
+        if scope == "project":
+            return str(project_id or "")
+        return ""
+
+    def get_installation(
+        self, name: str, *, scope: str, project_id: str | None
+    ) -> dict[str, Any] | None:
+        return self.repository.get_installation(
+            name, scope=scope, scope_id=self.scope_id(scope, project_id)
+        )
+
+    def _reject_bundled_collision(self, name: str) -> None:
+        collision = bundled_name_collision(name, cfg=self.cfg)
+        if collision is not None:
+            raise PermissionError(
+                f"Skill {name!r} collides with read-only bundled Skill {collision!r}"
+            )
+
+    def _reject_bundled_directory_collision(self, slug: str) -> None:
+        collision = bundled_directory_collision(slug, cfg=self.cfg)
+        if collision is not None:
+            raise PermissionError(
+                f"Skill directory {slug!r} collides with read-only bundled "
+                f"directory {collision}"
+            )
+
+    @staticmethod
+    def _normalize_files(files: Mapping[str, bytes | str]) -> dict[str, bytes]:
+        if not isinstance(files, Mapping):
+            raise TypeError("Skill files must be a mapping")
+        if not files or len(files) > MAX_SKILL_FILES:
+            raise ValueError(f"Skill packages must contain 1-{MAX_SKILL_FILES} files")
+        output: dict[str, bytes] = {}
+        portable_paths: set[str] = set()
+        total = 0
+        for supplied_path, supplied_content in files.items():
+            path = _safe_package_path(str(supplied_path))
+            if path in output:
+                raise ValueError(f"duplicate Skill package path: {path}")
+            portable = unicodedata.normalize("NFC", path).casefold()
+            if portable in portable_paths:
+                raise ValueError(f"non-portable duplicate Skill package path: {path}")
+            portable_paths.add(portable)
+            if isinstance(supplied_content, str):
+                content = supplied_content.encode("utf-8")
+            elif isinstance(supplied_content, (bytes, bytearray, memoryview)):
+                content = bytes(supplied_content)
+            else:
+                raise TypeError(f"Skill file {path!r} must be bytes or text")
+            if len(content) > MAX_SKILL_FILE_BYTES:
+                raise ValueError(f"Skill file exceeds 2MB limit: {path}")
+            total += len(content)
+            if total > MAX_SKILL_PACKAGE_BYTES:
+                raise ValueError("Skill package exceeds 10MB limit")
+            output[path] = content
+        if "SKILL.md" not in output:
+            raise ValueError("Skill package must contain SKILL.md")
+        return output
+
+    @staticmethod
+    def read_package(root: Path) -> dict[str, bytes]:
+        root = Path(root)
+        if root.is_symlink() or not root.is_dir():
+            raise ValueError("unsafe or missing Skill directory")
+        resolved_root = root.resolve()
+        files: dict[str, bytes] = {}
+        for path in sorted(root.rglob("*")):
+            if path.is_symlink():
+                raise ValueError("Skill packages cannot contain symlinks")
+            relative = path.relative_to(root)
+            if any(part in _IGNORED_DIRECTORIES for part in relative.parts):
+                continue
+            if path.is_dir():
+                continue
+            if not path.is_file():
+                raise ValueError(f"unsupported Skill package entry: {relative}")
+            resolved = path.resolve()
+            if resolved_root not in resolved.parents:
+                raise ValueError("Skill package entry escapes its directory")
+            files[relative.as_posix()] = path.read_bytes()
+            if len(files) > MAX_SKILL_FILES:
+                raise ValueError(f"Skill package exceeds {MAX_SKILL_FILES} files")
+        return SkillVersionService._normalize_files(files)
+
+    @staticmethod
+    def _document_metadata(document: bytes) -> tuple[dict[str, Any], str]:
+        try:
+            text = document.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise ValueError("SKILL.md must be valid UTF-8") from error
+        metadata, _body = _parse_frontmatter(text)
+        return metadata, text
+
+    def _manifest(
+        self,
+        *,
+        name: str,
+        slug: str,
+        files: Mapping[str, bytes],
+        scope: str,
+    ) -> dict[str, Any]:
+        metadata, _document = self._document_metadata(files["SKILL.md"])
+        declared_name = str(metadata.get("name") or name).strip()
+        if _canonical_name(declared_name) != _canonical_name(name):
+            raise ValueError(f"SKILL.md declares {declared_name!r}, expected {name!r}")
+        origin = str(metadata.get("origin") or "draft").strip().lower()
+        if origin not in {"draft", "personal", "user"}:
+            raise PermissionError(
+                "writable Skills may only declare draft, personal, or user origin"
+            )
+        sidecar = files.get("kernel.py")
+        sidecar_sha256 = None
+        sidecar_gate: dict[str, Any] = {"ok": True, "error": None}
+        if sidecar is not None:
+            try:
+                sidecar_text = sidecar.decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise ValueError("kernel.py must be valid UTF-8") from error
+            try:
+                compile(sidecar_text, "<skill:kernel.py>", "exec")
+            except SyntaxError as error:
+                sidecar_gate = {
+                    "ok": False,
+                    "error": f"{error.__class__.__name__}: {error}",
+                }
+            sidecar_sha256 = hashlib.sha256(sidecar).hexdigest()
+        entries = [
+            {
+                "path": path,
+                "sha256": hashlib.sha256(files[path]).hexdigest(),
+                "size": len(files[path]),
+            }
+            for path in sorted(files)
+        ]
+        return {
+            "schema_version": 1,
+            "name": declared_name,
+            "slug": slug,
+            "origin": origin,
+            "distribution_scope": scope,
+            "document_sha256": hashlib.sha256(files["SKILL.md"]).hexdigest(),
+            "sidecar": {
+                "present": sidecar is not None,
+                "sha256": sidecar_sha256,
+                "size": len(sidecar) if sidecar is not None else 0,
+                "gate": sidecar_gate,
+            },
+            "files": entries,
+        }
+
+    @staticmethod
+    def _write_stage(base: Path, slug: str, files: Mapping[str, bytes]) -> Path:
+        base.mkdir(parents=True, exist_ok=True)
+        if base.is_symlink():
+            raise ValueError("unsafe Skill scope directory")
+        stage = Path(tempfile.mkdtemp(prefix=f".{slug}.stage-", dir=base))
+        try:
+            for relative, content in files.items():
+                target = stage.joinpath(*PurePosixPath(relative).parts)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(content)
+            verified = SkillVersionService.read_package(stage)
+            if dict(verified) != dict(files):
+                raise OSError("materialized Skill package verification failed")
+            return stage
+        except Exception:
+            shutil.rmtree(stage, ignore_errors=True)
+            raise
+
+    @staticmethod
+    def _swap_stage(target: Path, stage: Path) -> tuple[Path | None, Any, Any]:
+        if target.is_symlink():
+            raise ValueError("unsafe user Skill path")
+        backup: Path | None = None
+        if target.exists():
+            if not target.is_dir():
+                raise ValueError("unsafe user Skill path")
+            backup = target.with_name(f".{target.name}.backup-{uuid.uuid4().hex}")
+            os.replace(target, backup)
+        try:
+            os.replace(stage, target)
+        except Exception:
+            if backup is not None and backup.exists():
+                os.replace(backup, target)
+            raise
+
+        def rollback() -> None:
+            if target.exists():
+                shutil.rmtree(target)
+            if backup is not None and backup.exists():
+                os.replace(backup, target)
+
+        def finalize() -> None:
+            if backup is not None:
+                shutil.rmtree(backup, ignore_errors=True)
+
+        return backup, rollback, finalize
+
+    def install(
+        self,
+        name: str,
+        files: Mapping[str, bytes | str],
+        *,
+        scope: str = "personal",
+        project_id: str | None = None,
+        event: str = "installed",
+        expected_active_version_id: str | None | object = _AUTO,
+        metadata: dict[str, Any] | None = None,
+        slug: str | None = None,
+        require_sidecar_gate: bool = True,
+    ) -> dict[str, Any]:
+        display_name = str(name or "").strip()
+        if not display_name:
+            raise ValueError("skill name is required")
+        self._reject_bundled_collision(display_name)
+        if slug is None:
+            slug = _slug(display_name)
+        else:
+            supplied_slug = str(slug or "").strip()
+            if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", supplied_slug):
+                raise ValueError("unsafe Skill directory name")
+            slug = supplied_slug
+        self._reject_bundled_directory_collision(slug)
+        scope = str(scope or "").strip().lower()
+        scope_id = self.scope_id(scope, project_id)
+        base = self.scope_root(scope=scope, project_id=project_id)
+        normalized_files = self._normalize_files(files)
+        manifest = self._manifest(
+            name=display_name,
+            slug=slug,
+            files=normalized_files,
+            scope=scope,
+        )
+        if require_sidecar_gate and not manifest["sidecar"]["gate"]["ok"]:
+            raise ValueError(
+                "kernel.py failed compile gate: "
+                f"{manifest['sidecar']['gate']['error']}"
+            )
+        version = self.repository.put_version(manifest, normalized_files)
+        current = self.repository.get_installation(
+            display_name,
+            scope=scope,
+            scope_id=scope_id,
+        )
+        actual = current.get("active_version_id") if current else None
+        slug_owner = self.repository.get_active_by_slug(
+            slug,
+            scope=scope,
+            scope_id=scope_id,
+        )
+        if slug_owner is not None and _canonical_name(
+            slug_owner["name"]
+        ) != _canonical_name(display_name):
+            raise ValueError(
+                f"Skill directory {slug!r} is already active for "
+                f"{slug_owner['name']!r}"
+            )
+        expected = (
+            actual
+            if expected_active_version_id is _AUTO
+            else expected_active_version_id
+        )
+        if actual != expected:
+            raise RuntimeError(
+                "Skill changed concurrently: expected active version "
+                f"{expected!r}, found {actual!r}"
+            )
+        target = base / slug
+        with _MATERIALIZE_LOCK:
+            stage = self._write_stage(base, slug, normalized_files)
+            try:
+                _backup, rollback, finalize = self._swap_stage(target, stage)
+            except Exception:
+                shutil.rmtree(stage, ignore_errors=True)
+                raise
+            try:
+                activation = self.repository.activate(
+                    display_name,
+                    slug,
+                    version["version_id"],
+                    scope=scope,
+                    scope_id=scope_id,
+                    event=event,
+                    expected_active_version_id=expected,
+                    metadata=metadata,
+                )
+            except Exception:
+                rollback()
+                raise
+            else:
+                finalize()
+        return {
+            "ok": True,
+            "name": display_name,
+            "slug": slug,
+            "scope": scope,
+            "scope_id": scope_id,
+            "version_id": version["version_id"],
+            "previous_version_id": actual,
+            "manifest": version["manifest"],
+            "event_id": activation["event_id"],
+        }
+
+    def install_directory(self, name: str, root: Path, **kwargs: Any) -> dict[str, Any]:
+        return self.install(name, self.read_package(root), **kwargs)
+
+    def upgrade(
+        self, name: str, files: Mapping[str, bytes | str], **kwargs: Any
+    ) -> dict[str, Any]:
+        return self.install(name, files, event="upgraded", **kwargs)
+
+    def publish(
+        self,
+        name: str,
+        *,
+        scope: str = "personal",
+        project_id: str | None = None,
+        expected_active_version_id: str | None | object = _AUTO,
+        slug: str | None = None,
+    ) -> dict[str, Any]:
+        installation = self.repository.get_installation(
+            name,
+            scope=scope,
+            scope_id=self.scope_id(scope, project_id),
+        )
+        slug = installation["slug"] if installation else (slug or _slug(name))
+        root = self.scope_root(scope=scope, project_id=project_id) / slug
+        files = self.read_package(root)
+        metadata, text = self._document_metadata(files["SKILL.md"])
+        if scope == "personal":
+            text = _set_frontmatter_origin(text, name, "personal")
+            files["SKILL.md"] = text.encode("utf-8")
+        return self.install(
+            name,
+            files,
+            scope=scope,
+            project_id=project_id,
+            event="published",
+            expected_active_version_id=expected_active_version_id,
+            metadata={"previous_origin": metadata.get("origin")},
+            slug=slug,
+            require_sidecar_gate=True,
+        )
+
+    def rollback(
+        self,
+        name: str,
+        version_id: str,
+        *,
+        scope: str = "personal",
+        project_id: str | None = None,
+        expected_active_version_id: str | None | object = _AUTO,
+    ) -> dict[str, Any]:
+        scope_id = self.scope_id(scope, project_id)
+        installation = self.repository.get_installation(
+            name, scope=scope, scope_id=scope_id
+        )
+        if installation is None:
+            raise KeyError(f"no installed Skill: {name!r}")
+        self._reject_bundled_collision(installation["name"])
+        self._reject_bundled_directory_collision(installation["slug"])
+        if not self.repository.version_belongs_to(
+            name, version_id, scope=scope, scope_id=scope_id
+        ):
+            raise PermissionError("target version does not belong to this Skill")
+        version = self.repository.get_version(version_id, include_files=True)
+        current = installation.get("active_version_id")
+        expected = (
+            current
+            if expected_active_version_id is _AUTO
+            else expected_active_version_id
+        )
+        if current != expected:
+            raise RuntimeError(
+                "Skill changed concurrently: expected active version "
+                f"{expected!r}, found {current!r}"
+            )
+        target = (
+            self.scope_root(scope=scope, project_id=project_id) / installation["slug"]
+        )
+        files = self._normalize_files(version["files"])
+        with _MATERIALIZE_LOCK:
+            stage = self._write_stage(target.parent, target.name, files)
+            try:
+                _backup, undo, finalize = self._swap_stage(target, stage)
+            except Exception:
+                shutil.rmtree(stage, ignore_errors=True)
+                raise
+            try:
+                activation = self.repository.activate(
+                    installation["name"],
+                    installation["slug"],
+                    version_id,
+                    scope=scope,
+                    scope_id=scope_id,
+                    event="rolled_back",
+                    expected_active_version_id=expected,
+                    metadata={"rollback_from": current},
+                )
+            except Exception:
+                undo()
+                raise
+            else:
+                finalize()
+        return {
+            "ok": True,
+            "name": installation["name"],
+            "scope": scope,
+            "scope_id": scope_id,
+            "version_id": version_id,
+            "previous_version_id": current,
+            "manifest": version["manifest"],
+            "event_id": activation["event_id"],
+        }
+
+    def delete(
+        self,
+        name: str,
+        *,
+        scope: str = "personal",
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        scope_id = self.scope_id(scope, project_id)
+        installation = self.repository.get_installation(
+            name, scope=scope, scope_id=scope_id
+        )
+        if installation is None or not installation.get("active_version_id"):
+            raise KeyError(f"no installed Skill: {name!r}")
+        target = (
+            self.scope_root(scope=scope, project_id=project_id) / installation["slug"]
+        )
+        with _MATERIALIZE_LOCK:
+            if target.is_symlink():
+                raise ValueError("unsafe user Skill path")
+            backup = target.with_name(f".{target.name}.delete-{uuid.uuid4().hex}")
+            if target.exists():
+                os.replace(target, backup)
+            try:
+                result = self.repository.deactivate(
+                    name,
+                    scope=scope,
+                    scope_id=scope_id,
+                    expected_active_version_id=installation["active_version_id"],
+                    metadata={"version_retained": True},
+                )
+            except Exception:
+                if backup.exists():
+                    os.replace(backup, target)
+                raise
+            else:
+                shutil.rmtree(backup, ignore_errors=True)
+        return result
+
+    def history(
+        self,
+        name: str,
+        *,
+        scope: str = "personal",
+        project_id: str | None = None,
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        self.scope_root(scope=scope, project_id=project_id)
+        result = self.repository.history(
+            name,
+            scope=scope,
+            scope_id=self.scope_id(scope, project_id),
+            limit=limit,
+        )
+        version_ids: list[str] = []
+        for event in result["events"]:
+            for key in ("to_version_id", "from_version_id"):
+                version_id = event.get(key)
+                if version_id and version_id not in version_ids:
+                    version_ids.append(version_id)
+        active = result["installation"].get("active_version_id")
+        versions = []
+        for version_id in version_ids:
+            version = self.repository.get_version(version_id, include_files=False)
+            versions.append(
+                {
+                    "version_id": version["version_id"],
+                    "created_at": version["created_at"],
+                    "active": version["version_id"] == active,
+                    "manifest": version["manifest"],
+                }
+            )
+        return {**result, "versions": versions}
+
+    def status(
+        self,
+        name: str,
+        *,
+        scope: str = "personal",
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        self.scope_root(scope=scope, project_id=project_id)
+        scope_id = self.scope_id(scope, project_id)
+        installation = self.repository.get_installation(
+            name, scope=scope, scope_id=scope_id
+        )
+        active_version_id = (
+            installation.get("active_version_id") if installation is not None else None
+        )
+        version = (
+            self.repository.get_version(active_version_id, include_files=False)
+            if active_version_id
+            else None
+        )
+        return {
+            "name": installation.get("name") if installation else str(name),
+            "scope": scope,
+            "scope_id": scope_id,
+            "installed": installation is not None,
+            "active": bool(active_version_id),
+            "active_version_id": active_version_id,
+            "manifest": version.get("manifest") if version else None,
+            "created_at": version.get("created_at") if version else None,
+            "rollback_available": bool(active_version_id),
+        }
+
+
+__all__ = [
+    "MAX_SKILL_FILES",
+    "MAX_SKILL_FILE_BYTES",
+    "MAX_SKILL_PACKAGE_BYTES",
+    "SkillVersionService",
+    "V1SkillVersionRepository",
+    "_parse_frontmatter",
+    "bundled_directory_collision",
+    "bundled_name_collision",
+    "personal_data_dir",
+    "personal_skills_root",
+    "project_skills_root",
+]

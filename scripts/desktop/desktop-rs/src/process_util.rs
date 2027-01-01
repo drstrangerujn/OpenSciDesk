@@ -31,7 +31,7 @@ impl CmdOutput {
         !self.timed_out && self.code == Some(0)
     }
 
-    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    #[cfg(all(test, unix))]
     pub fn stdout_lossy(&self) -> String {
         String::from_utf8_lossy(&self.stdout).trim().to_string()
     }
@@ -445,7 +445,7 @@ mod tests {
         let mut cmd = Command::new("sh");
         cmd.args([
             "-c",
-            "sh -c 'trap \"\" TERM; sleep 30' & echo $!; trap 'exit 0' TERM; while :; do sleep 0.05; done",
+            "trap 'exit 0' TERM; sh -c 'trap \"\" TERM; echo $$; exec sleep 30' & while :; do sleep 0.05; done",
         ])
         .stdout(Stdio::piped());
         let mut child = spawn_managed(&mut cmd).unwrap();

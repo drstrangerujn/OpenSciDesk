@@ -1,6 +1,6 @@
 import { signal } from "@preact/signals";
 import { useEffect } from "preact/hooks";
-import { api } from "./api";
+import { osd as osdFetch } from "../../api/v2Client";
 
 export type ProductUpdateStatus = {
   running_version?: string;
@@ -22,8 +22,8 @@ export function useProductUpdateChecks() {
       pending = true;
       checked = Date.now();
       try {
-        const state = await api("/osd/updates/status", { signal: controller.signal });
-        if (!controller.signal.aborted && typeof state.running_version === "string" && typeof state.status === "string") {
+        const { data: state } = await osdFetch<ProductUpdateStatus>("/osd/updates/status", { signal: controller.signal });
+        if (!controller.signal.aborted && state && typeof state.running_version === "string" && typeof state.status === "string") {
           productUpdateStatus.value = state;
           const entry = document.querySelector<HTMLButtonElement>("#customize-btn");
           entry?.toggleAttribute("data-update-available", state.status === "update_available");

@@ -1,6 +1,17 @@
-import { fetchWithTimeout } from "../../lib/http";
-import { ApiError } from "../artifacts/api";
+import { ApiError as V2ApiError, osd as osdFetch, v2 } from "../../api/v2Client";
+import type {
+  ArtifactRow as V2ArtifactRow,
+  ArtifactVersionRow as V2ArtifactVersionRow,
+  EffortLevel,
+  PagedList,
+  ProviderKind,
+  RunRow,
+  SpeedTier,
+} from "../../api/v2Types";
 import { createAsideApi } from "../aside/api";
+
+export type { EffortLevel, ProviderKind, SpeedTier, V2ArtifactRow, V2ArtifactVersionRow, RunRow };
+export { V2ApiError };
 
 type Query = Record<string, string | number | boolean | null | undefined>;
 type JsonObject = Record<string, unknown>;
@@ -18,6 +29,68 @@ export type ModelProfile = {
   available?: boolean;
   display_name?: string;
   availability_reason?: string;
+};
+export type ProviderPreset = {
+  id: string;
+  label: string;
+  kind: ProviderKind;
+  base_url: string;
+  default_credential_name: string | null;
+  default_model: string;
+  reviewer_model: string;
+  is_local: boolean;
+};
+export type V2ProviderEntry = {
+  name: string;
+  kind: ProviderKind;
+  base_url: string;
+  models: string[];
+  has_credential: boolean;
+  credential_name: string | null;
+  is_local: boolean;
+};
+export type V2ProvidersResponse = {
+  providers: V2ProviderEntry[];
+  presets: ProviderPreset[];
+  default_provider: string | null;
+  default_model: string | null;
+  reviewer_model: string | null;
+  chatgpt_plan: {
+    state: string;
+    available: boolean;
+    account_id?: string | null;
+    accounts?: unknown[];
+  };
+  effort_levels: EffortLevel[];
+  speed_tiers: SpeedTier[];
+};
+export type V2ProbeRequest = {
+  kind?: ProviderKind;
+  base_url?: string;
+  credential_name?: string;
+  api_key?: string;
+  provider?: string;
+};
+export type V2ProbeModel = {
+  id: string;
+  display_name?: string;
+  [key: string]: unknown;
+};
+export type V2ProbeResponse = {
+  ok: boolean;
+  kind?: string;
+  base_url?: string;
+  models: V2ProbeModel[];
+  model_ids: string[];
+  latency_ms?: number;
+  error?: string | null;
+};
+export type LlmPreferences = {
+  default_model: string;
+  reviewer_model: string;
+  effort: EffortLevel | null;
+  thinking: boolean | null;
+  speed: SpeedTier | null;
 };
 export type SessionSpecialist = {
   name: string;
@@ -39,6 +112,9 @@ export type ModelSlots = {
   reviewer_token_ratio_cap: number;
   max_repair_rounds: number;
   short_turn_min_tokens?: number;
+  effort?: EffortLevel | null;
+  thinking?: boolean | null;
+  speed?: SpeedTier | null;
 };
 export type SlotResponse = {
   slots: ModelSlots;
@@ -50,15 +126,39 @@ export type SlotResponse = {
   reviewer_selection?: string;
   plan_only?: boolean;
   effective_max_repair_rounds?: number;
+  effort_levels?: EffortLevel[];
+  speed_tiers?: SpeedTier[];
+};
+export type ChatGPTPlanModel = {
+  slug: string;
+  display_name: string;
+  default_reasoning_level?: string | null;
+  supported_reasoning_levels?: string[];
+  service_tiers?: string[];
+  effort_levels?: EffortLevel[];
+  default_effort?: EffortLevel | null;
+  supports_thinking?: boolean;
+  supports_speed?: boolean;
 };
 export type ChatGPTPlanStatus = {
-  state: "ready" | "login_required" | "reauthorization_required" | "catalog_unavailable"
-    | "team_disabled" | "dependency_missing" | "unsupported_installation" | "authorization_unavailable";
+  state:
+    | "connected"
+    | "ready"
+    | "login_required"
+    | "reauthorization_required"
+    | "catalog_unavailable"
+    | "team_disabled"
+    | "dependency_missing"
+    | "unsupported_installation"
+    | "authorization_unavailable";
   available: boolean;
   account_id?: string | null;
-  models: { slug: string; display_name: string }[];
+  accounts?: unknown[];
+  models: ChatGPTPlanModel[];
   revocation_confirmed?: boolean;
   activated_profile_id?: string | null;
+  message?: string | null;
+  error?: string | null;
 };
 export type ChatGPTPlanLoginStart = {
   ok?: boolean;
@@ -79,9 +179,10 @@ export type ChatGPTPlanLoginStatus = {
   error?: string | null;
   account_id?: string | null;
   activated_profile_id?: string | null;
+  reloaded?: boolean;
 };
 type Vendor = { provider: string; protocol: string; base_url: string; models: string[] };
-type ModelEndpoint = { provider: string; base_url: string; api_key?: string };
+type ModelEndpoint = { provider: string; base_url: string; api_key?: string; kind?: ProviderKind; credential_name?: string };
 export type ModelResult = {
   profile_id?: string;
   model?: string;
@@ -202,11 +303,6 @@ export type WritingProfilePayload = {
 };
 
 export type ReviewTier = "T0" | "T1" | "T2" | "T3";
-/**
- * Async (non-blocking) review lifecycle. `pending`/`reviewing` are in flight,
- * `revising` is producing the `v2` replacement, and the rest are settled —
- * `l0_only`/`skipped`/`cancelled_superseded` explicitly never claim Verified.
- */
 export type AsyncReviewStatus =
   | "pending"
   | "reviewing"
@@ -242,9 +338,7 @@ export type AsyncReviewRunResult = {
   revision_notice: string;
   updated_message_id?: string;
   updated_text?: string;
-  /** The sync run also settles the deterministic gate when a fast slot exists. */
   gate_receipt?: GateReceipt | null;
-  /** Deliverable paths the run verified; shown as audited-deliverable pills. */
   reviewed_artifacts?: string[];
   audit_verdict?: string;
   stop_reason?: string;
@@ -423,7 +517,6 @@ export type ScienceExportInclude = Record<"notebook" | "artifacts" | "provenance
 export type ScienceExport = { path?: string; filename?: string; sha256?: string; download_url?: string; artifact?: { url?: string } };
 
 export type Tier = "stated" | "observed" | "inferred" | "hypothesis";
-/** Where a memory record lives; `profile` is the user's own cross-project dossier. */
 export type MemoryScope = "profile" | "project" | "artifact" | "frame";
 export type EvidenceMemory = {
   id: number | string;
@@ -436,7 +529,6 @@ export type EvidenceMemory = {
   superseded_by?: number | string | null;
 };
 type ArchiveFilterKind = "project" | "memory" | "message" | "compaction" | "artifact";
-/** The server can return kinds beyond the labels in older Archive selectors, including cells. */
 export type ArchiveKind = ArchiveFilterKind | (string & {});
 export type ArchiveHit = {
   id?: string | number;
@@ -490,23 +582,30 @@ export type GitHubBundle = {
   }[];
 };
 
-async function request<T>(path: string, options: { method?: Method; body?: object; query?: Query; signal?: AbortSignal; timeoutMs?: number } = {}): Promise<T> {
+function buildSuffix(query?: Query): string {
   const params = new URLSearchParams();
-  for (const [key, value] of Object.entries(options.query ?? {})) {
+  for (const [key, value] of Object.entries(query ?? {})) {
     if (value != null && value !== "") params.set(key, String(value));
   }
-  const suffix = params.size ? `?${params}` : "";
-  const response = await fetchWithTimeout(`/api/v1/osd${path}${suffix}`, {
+  return params.size ? `?${params}` : "";
+}
+
+async function request<T>(
+  path: string,
+  options: { method?: Method; body?: object; query?: Query; signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<T> {
+  const suffix = buildSuffix(options.query);
+  const fullPath = `/osd${path}${suffix}` as `/osd/${string}`;
+  const res = await osdFetch<T>(fullPath, {
     method: options.method ?? "GET",
-    credentials: "same-origin",
+    body: options.body,
     signal: options.signal,
-    headers: options.body ? { "Content-Type": "application/json" } : undefined,
-    body: options.body ? JSON.stringify(options.body) : undefined,
-  }, options.timeoutMs);
-  const payload: unknown = await response.json().catch(() => null);
-  if (!response.ok) throw new ApiError(payload, response.status);
-  if (payload === null) throw new Error("服务器未返回有效的 JSON");
-  return payload as T;
+    timeoutMs: options.timeoutMs,
+  });
+  if (res.data === undefined || res.data === null) {
+    throw new Error("服务器未返回有效的 JSON");
+  }
+  return res.data;
 }
 
 function get<T>(path: string, signal?: AbortSignal, query?: Query, timeoutMs?: number) {
@@ -516,28 +615,445 @@ function send<T>(path: string, body: object, method: Method = "POST", query?: Qu
   return request<T>(path, { method, body, query, timeoutMs });
 }
 
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function coerceProviderKind(raw?: string): ProviderKind {
+  const val = String(raw || "").trim().toLowerCase();
+  if (val === "anthropic" || val === "claude") return "anthropic";
+  if (val === "openai_responses") return "openai_responses";
+  if (val === "gemini") return "gemini";
+  if (val === "chatgpt_plan" || val === "codex_oauth") return "chatgpt_plan";
+  return "openai_chat";
+}
+
+function buildProfilesFromV2(resp: V2ProvidersResponse): ModelProfile[] {
+  const list: ModelProfile[] = [];
+  const seen = new Set<string>();
+  const add = (profile: ModelProfile) => {
+    if (!profile.id || seen.has(profile.id)) return;
+    seen.add(profile.id);
+    list.push(profile);
+  };
+  const presetsById = new Map((resp.presets ?? []).map((p) => [p.id, p]));
+  const planReady = Boolean(
+    resp.chatgpt_plan &&
+      (resp.chatgpt_plan.available ||
+        resp.chatgpt_plan.state === "connected" ||
+        resp.chatgpt_plan.state === "ready"),
+  );
+  for (const prov of resp.providers ?? []) {
+    const isPlan = prov.kind === "chatgpt_plan";
+    const available = isPlan ? planReady || prov.has_credential : prov.has_credential || prov.is_local;
+    const preset = presetsById.get(prov.name);
+    const modelIds = prov.models?.length
+      ? prov.models
+      : [preset?.default_model, preset?.reviewer_model].filter((m): m is string => Boolean(m));
+    for (const modelId of modelIds) {
+      const qualified = modelId.includes("/") ? modelId : `${prov.name}/${modelId}`;
+      add({
+        id: qualified,
+        provider: prov.name,
+        model: modelId,
+        base_url: prov.base_url,
+        available,
+        availability_reason: isPlan && !available ? "reauthorization_required" : undefined,
+        is_fast_tier: Boolean(preset?.reviewer_model && modelId === preset.reviewer_model) || /flash|mini|fast|haiku|luna/i.test(modelId),
+        display_name: modelId,
+      });
+    }
+  }
+  for (const extra of [resp.default_model, resp.reviewer_model]) {
+    if (extra && extra !== "default" && !seen.has(extra)) {
+      const [provPart, ...rest] = extra.split("/");
+      const hasSlash = rest.length > 0;
+      const provName = (hasSlash ? provPart : null) || resp.default_provider || "default";
+      const matched = (resp.providers ?? []).find((p) => p.name === provName);
+      add({
+        id: extra,
+        provider: provName,
+        model: hasSlash ? rest.join("/") : extra,
+        base_url: matched?.base_url,
+        available: matched ? matched.has_credential || matched.is_local : true,
+        display_name: hasSlash ? rest.join("/") : extra,
+      });
+    }
+  }
+  return list;
+}
+
+function readLlmPrefsFromSettings(
+  settings: Record<string, unknown>,
+  prov: V2ProvidersResponse | null,
+): LlmPreferences {
+  const llm = asRecord(settings.llm) ?? {};
+  const defaultModel = String(
+    settings["llm.default_model"] ??
+      settings.default_model ??
+      llm.default_model ??
+      prov?.default_model ??
+      "",
+  );
+  const reviewerModel = String(
+    settings["llm.reviewer_model"] ??
+      settings.reviewer_model ??
+      llm.reviewer_model ??
+      prov?.reviewer_model ??
+      "",
+  );
+  const rawEffort = settings["llm.effort"] ?? llm.effort;
+  const effort = typeof rawEffort === "string" && rawEffort.trim()
+    ? (rawEffort.trim() as EffortLevel)
+    : null;
+  const rawThinking = settings["llm.thinking"] ?? llm.thinking;
+  const thinking = typeof rawThinking === "boolean" ? rawThinking : null;
+  const rawSpeed = settings["llm.speed"] ?? llm.speed;
+  const speed = typeof rawSpeed === "string" && rawSpeed.trim()
+    ? (rawSpeed.trim() as SpeedTier)
+    : null;
+  return { default_model: defaultModel, reviewer_model: reviewerModel, effort, thinking, speed };
+}
+
+function buildSlotResponse(
+  prov: V2ProvidersResponse,
+  settings: Record<string, unknown>,
+): SlotResponse {
+  const prefs = readLlmPrefsFromSettings(settings, prov);
+  const profiles = buildProfilesFromV2(prov);
+  const reviewObj = asRecord(settings.review) ?? {};
+  const reviewModeRaw = settings["review.mode"] ?? reviewObj.mode;
+  const reviewMode: ReviewMode =
+    reviewModeRaw === "off" || reviewModeRaw === "review_only" || reviewModeRaw === "auto_fix"
+      ? reviewModeRaw
+      : "auto_fix";
+  const ratioRaw = Number(settings["review.reviewer_token_ratio_cap"] ?? reviewObj.reviewer_token_ratio_cap);
+  const roundsRaw = Number(settings["review.max_repair_rounds"] ?? reviewObj.max_repair_rounds);
+  const shortMinRaw = Number(settings["review.short_turn_min_tokens"] ?? reviewObj.short_turn_min_tokens);
+
+  const author =
+    profiles.find((p) => p.id === prefs.default_model || p.model === prefs.default_model) ??
+    (prefs.default_model
+      ? {
+          id: prefs.default_model,
+          provider: prov.default_provider || "default",
+          model: prefs.default_model,
+          available: true,
+          display_name: prefs.default_model,
+        }
+      : null);
+  const reviewer =
+    profiles.find((p) => p.id === prefs.reviewer_model || p.model === prefs.reviewer_model) ?? null;
+
+  const planReady = Boolean(
+    prov.chatgpt_plan &&
+      (prov.chatgpt_plan.available ||
+        prov.chatgpt_plan.state === "connected" ||
+        prov.chatgpt_plan.state === "ready"),
+  );
+  const hasOtherProvider = (prov.providers ?? []).some(
+    (p) => p.kind !== "chatgpt_plan" && (p.has_credential || p.is_local),
+  );
+  const planOnly = planReady && !hasOtherProvider;
+  const maxRounds = Number.isFinite(roundsRaw) && roundsRaw >= 0 ? roundsRaw : 5;
+  const autoReviewer =
+    reviewMode !== "off" && !prefs.reviewer_model
+      ? (profiles.find((p) => p.available !== false && p.id !== author?.id && p.is_fast_tier) ??
+        profiles.find((p) => p.available !== false && p.id !== author?.id) ??
+        null)
+      : null;
+
+  return {
+    slots: {
+      author_profile_id: author?.id ?? prefs.default_model,
+      reviewer_profile_id: reviewer?.id ?? prefs.reviewer_model,
+      review_mode: reviewMode,
+      reviewer_token_ratio_cap: Number.isFinite(ratioRaw) && ratioRaw > 0 ? ratioRaw : 0.15,
+      max_repair_rounds: maxRounds,
+      short_turn_min_tokens: Number.isFinite(shortMinRaw) && shortMinRaw >= 0 ? shortMinRaw : 0,
+      effort: prefs.effort,
+      thinking: prefs.thinking,
+      speed: prefs.speed,
+    },
+    author,
+    reviewer,
+    effective_reviewer_profile_id:
+      reviewMode === "off" ? null : (reviewer?.id ?? autoReviewer?.id ?? null),
+    reviewer_selection:
+      reviewMode === "off"
+        ? "off"
+        : prefs.reviewer_model
+          ? "explicit"
+          : autoReviewer
+            ? "auto"
+            : "none",
+    plan_only: planOnly,
+    effective_max_repair_rounds: planOnly ? Math.min(maxRounds, 2) : maxRounds,
+    effort_levels: prov.effort_levels,
+    speed_tiers: prov.speed_tiers,
+  };
+}
+
+export function isPlanConnected(status?: Pick<ChatGPTPlanStatus, "state" | "available"> | null): boolean {
+  if (!status) return false;
+  return status.available === true || status.state === "connected" || status.state === "ready";
+}
+
 export const osd = {
   aside: createAsideApi(request),
   health: (signal?: AbortSignal) => get<{ ok: boolean; product: string; version: string }>("/health", signal),
   capabilities: (signal?: AbortSignal) => get<OsdCapabilities>("/capabilities", signal),
+  providers: {
+    list: async (signal?: AbortSignal): Promise<V2ProvidersResponse> => {
+      const { data } = await v2<V2ProvidersResponse>("/v2/providers", { signal });
+      return data;
+    },
+    probe: async (body: V2ProbeRequest, signal?: AbortSignal): Promise<V2ProbeResponse> => {
+      // Strictly send only fields accepted by ProviderProbeBody (forbid_unknown_fields=True).
+      const payload: V2ProbeRequest = {};
+      if (body.kind) payload.kind = body.kind;
+      if (body.base_url !== undefined && body.base_url !== "") payload.base_url = body.base_url;
+      if (body.credential_name !== undefined && body.credential_name !== "") {
+        payload.credential_name = body.credential_name;
+      }
+      if (body.api_key !== undefined && body.api_key !== "") payload.api_key = body.api_key;
+      if (body.provider !== undefined && body.provider !== "") payload.provider = body.provider;
+      const { data } = await v2<V2ProbeResponse>("/v2/providers/probe", {
+        method: "POST",
+        body: payload,
+        signal,
+        timeoutMs: 90_000,
+      });
+      return data;
+    },
+  },
+  credentials: {
+    list: async (signal?: AbortSignal): Promise<{ names: string[] }> => {
+      const { data } = await v2<{ names: string[] }>("/v2/credentials", { signal });
+      return data;
+    },
+    put: async (name: string, value: string): Promise<{ name: string; stored: boolean }> => {
+      const { data } = await v2<{ name: string; stored: boolean }>(
+        `/v2/credentials/${encodeURIComponent(name)}`,
+        { method: "PUT", body: { value } },
+      );
+      return data;
+    },
+    delete: async (name: string): Promise<{ name: string; deleted: boolean }> => {
+      const { data } = await v2<{ name: string; deleted: boolean }>(
+        `/v2/credentials/${encodeURIComponent(name)}`,
+        { method: "DELETE" },
+      );
+      return data;
+    },
+  },
+  settings: {
+    get: async (signal?: AbortSignal): Promise<{ settings: Record<string, unknown> }> => {
+      const { data } = await v2<{ settings: Record<string, unknown> }>("/v2/settings", { signal });
+      return data;
+    },
+    patch: async (updates: Record<string, unknown>): Promise<{ settings: Record<string, unknown> }> => {
+      const { data } = await v2<{ settings: Record<string, unknown> }>("/v2/settings", {
+        method: "PATCH",
+        body: updates,
+      });
+      return data;
+    },
+  },
+  artifacts: {
+    listProject: async (pid: string, signal?: AbortSignal): Promise<PagedList<V2ArtifactRow>> => {
+      const { data } = await v2<PagedList<V2ArtifactRow>>(
+        `/v2/projects/${encodeURIComponent(pid)}/artifacts`,
+        { signal },
+      );
+      return data;
+    },
+    get: async (aid: string, signal?: AbortSignal): Promise<V2ArtifactRow> => {
+      const { data } = await v2<V2ArtifactRow>(`/v2/artifacts/${encodeURIComponent(aid)}`, { signal });
+      return data;
+    },
+    versions: async (aid: string, signal?: AbortSignal): Promise<PagedList<V2ArtifactVersionRow>> => {
+      const { data } = await v2<PagedList<V2ArtifactVersionRow>>(
+        `/v2/artifacts/${encodeURIComponent(aid)}/versions`,
+        { signal },
+      );
+      return data;
+    },
+    restore: async (aid: string, versionNo: number): Promise<V2ArtifactVersionRow> => {
+      const { data } = await v2<V2ArtifactVersionRow>(
+        `/v2/artifacts/${encodeURIComponent(aid)}/restore`,
+        { method: "POST", body: { version_no: versionNo } },
+      );
+      return data;
+    },
+    blobUrl: (sha: string): string => `/v2/blobs/${encodeURIComponent(sha.toLowerCase())}`,
+    getFile: async (pid: string, path: string, signal?: AbortSignal) =>
+      v2<string>(`/v2/projects/${encodeURIComponent(pid)}/file?path=${encodeURIComponent(path)}`, { signal }),
+    putFile: async (pid: string, path: string, content: string, ifMatch?: string) =>
+      v2<{ path: string; size: number; sha256: string }>(
+        `/v2/projects/${encodeURIComponent(pid)}/file?path=${encodeURIComponent(path)}`,
+        { method: "PUT", raw: content, ifMatch },
+      ),
+  },
+  runs: {
+    listSession: async (sid: string, signal?: AbortSignal): Promise<PagedList<RunRow>> => {
+      const { data } = await v2<PagedList<RunRow>>(
+        `/v2/sessions/${encodeURIComponent(sid)}/runs`,
+        { signal },
+      );
+      return data;
+    },
+    createSessionRun: async (
+      sid: string,
+      body: { lang: "python" | "r" | "bash"; code: string; title?: string },
+    ): Promise<RunRow> => {
+      const { data } = await v2<RunRow>(
+        `/v2/sessions/${encodeURIComponent(sid)}/runs`,
+        { method: "POST", body },
+      );
+      return data;
+    },
+    get: async (rid: string, signal?: AbortSignal): Promise<RunRow> => {
+      const { data } = await v2<RunRow>(`/v2/runs/${encodeURIComponent(rid)}`, { signal });
+      return data;
+    },
+    restartKernel: async (sid: string, lang: "python" | "r" = "python") => {
+      const { data } = await v2<{ kernel_id: string; lang: string; kernel_epoch: number; restarted: boolean }>(
+        `/v2/sessions/${encodeURIComponent(sid)}/kernel/restart`,
+        { method: "POST", body: { lang } },
+      );
+      return data;
+    },
+    interruptKernel: async (sid: string, lang: "python" | "r" = "python") => {
+      const { data } = await v2<{ kernel_id: string; lang: string; interrupted: boolean }>(
+        `/v2/sessions/${encodeURIComponent(sid)}/kernel/interrupt`,
+        { method: "POST", body: { lang } },
+      );
+      return data;
+    },
+  },
   models: {
-    catalog: (signal?: AbortSignal) => get<{ catalog: Vendor[] }>("/models/catalog", signal),
-    chatgptPlan: (signal?: AbortSignal) => get<ChatGPTPlanStatus>("/models/chatgpt-plan", signal),
-    startChatGPTPlanLogin: (body: { mode?: "loopback" | "manual"; reconsent?: boolean; add?: boolean } = {}) =>
-      send<ChatGPTPlanLoginStart>("/models/chatgpt-plan/login/start", body),
-    chatGPTPlanLoginStatus: (signal?: AbortSignal) =>
-      get<ChatGPTPlanLoginStatus>("/models/chatgpt-plan/login/status", signal),
-    completeChatGPTPlanLogin: (attempt_id: string, callback_url: string) =>
-      send<ChatGPTPlanStatus>("/models/chatgpt-plan/login/complete", { attempt_id, callback_url }),
-    cancelChatGPTPlanLogin: () =>
-      send<ChatGPTPlanLoginStatus>("/models/chatgpt-plan/login/cancel", {}),
-    disconnectChatGPTPlan: () => send<ChatGPTPlanStatus>("/models/chatgpt-plan/disconnect", {}),
-    profiles: (signal?: AbortSignal) => get<{ profiles: ModelProfile[] }>("/models/profiles", signal),
-    slots: (signal?: AbortSignal) => get<SlotResponse>("/models/slots", signal),
-    setSlots: (slots: Partial<ModelSlots>) => send<SlotResponse>("/models/slots", slots, "PUT"),
-    discover: (body: ModelEndpoint) => send<{ models: string[] }>("/models/discover", body, "POST", undefined, 90_000),
-    probe: (body: { profile_id: string } | (ModelEndpoint & { model: string })) => send<ModelResult>("/models/probe", body, "POST", undefined, 90_000),
-    compare: (profileIds: [string, string], prompt: string) => send<{ results: ModelResult[] }>("/models/compare", { profile_ids: profileIds, prompt }, "POST", undefined, 180_000),
+    catalog: async (signal?: AbortSignal): Promise<{ catalog: Vendor[] }> => {
+      const prov = await osd.providers.list(signal);
+      return {
+        catalog: (prov.presets ?? []).map((p) => ({
+          provider: p.id,
+          protocol: p.kind,
+          base_url: p.base_url,
+          models: [p.default_model, p.reviewer_model].filter(Boolean),
+        })),
+      };
+    },
+    chatgptPlan: async (signal?: AbortSignal, refresh = false): Promise<ChatGPTPlanStatus> => {
+      const path = refresh ? "/v2/auth/chatgpt-plan?refresh=1" : "/v2/auth/chatgpt-plan";
+      const { data } = await v2<ChatGPTPlanStatus>(path, { signal });
+      return data;
+    },
+    startChatGPTPlanLogin: async (
+      body: { mode?: "loopback" | "manual"; reconsent?: boolean; add?: boolean; account?: string; timeout?: number } = {},
+    ): Promise<ChatGPTPlanLoginStart> => {
+      const { data } = await v2<ChatGPTPlanLoginStart>("/v2/auth/chatgpt-plan/login/start", {
+        method: "POST",
+        body,
+      });
+      return data;
+    },
+    chatGPTPlanLoginStatus: async (signal?: AbortSignal): Promise<ChatGPTPlanLoginStatus> => {
+      const { data } = await v2<ChatGPTPlanLoginStatus>("/v2/auth/chatgpt-plan/login/status", { signal });
+      return data;
+    },
+    completeChatGPTPlanLogin: async (attempt_id: string, callback_url: string): Promise<ChatGPTPlanStatus> => {
+      const { data } = await v2<ChatGPTPlanStatus>("/v2/auth/chatgpt-plan/login/complete", {
+        method: "POST",
+        body: { attempt_id, callback_url },
+      });
+      return data;
+    },
+    cancelChatGPTPlanLogin: async (): Promise<ChatGPTPlanLoginStatus> => {
+      const { data } = await v2<ChatGPTPlanLoginStatus>("/v2/auth/chatgpt-plan/login/cancel", {
+        method: "POST",
+        body: {},
+      });
+      return data;
+    },
+    disconnectChatGPTPlan: async (account?: string): Promise<ChatGPTPlanStatus> => {
+      const { data } = await v2<ChatGPTPlanStatus>("/v2/auth/chatgpt-plan/disconnect", {
+        method: "POST",
+        body: account ? { account } : {},
+      });
+      return data;
+    },
+    profiles: async (signal?: AbortSignal): Promise<{ profiles: ModelProfile[] }> => {
+      const prov = await osd.providers.list(signal);
+      return { profiles: buildProfilesFromV2(prov) };
+    },
+    slots: async (signal?: AbortSignal): Promise<SlotResponse> => {
+      const [prov, settingsRes] = await Promise.all([
+        osd.providers.list(signal),
+        osd.settings.get(signal).catch(() => ({ settings: {} })),
+      ]);
+      return buildSlotResponse(prov, settingsRes.settings ?? {});
+    },
+    setSlots: async (slots: Partial<ModelSlots>): Promise<SlotResponse> => {
+      const patch: Record<string, unknown> = {};
+      if (slots.author_profile_id !== undefined) {
+        patch["llm.default_model"] = slots.author_profile_id;
+        patch.default_model = slots.author_profile_id;
+      }
+      if (slots.reviewer_profile_id !== undefined) {
+        patch["llm.reviewer_model"] = slots.reviewer_profile_id;
+        patch.reviewer_model = slots.reviewer_profile_id;
+      }
+      if (slots.effort !== undefined) patch["llm.effort"] = slots.effort;
+      if (slots.thinking !== undefined) patch["llm.thinking"] = slots.thinking;
+      if (slots.speed !== undefined) patch["llm.speed"] = slots.speed;
+      if (slots.review_mode !== undefined) patch["review.mode"] = slots.review_mode;
+      if (slots.reviewer_token_ratio_cap !== undefined) {
+        patch["review.reviewer_token_ratio_cap"] = slots.reviewer_token_ratio_cap;
+      }
+      if (slots.max_repair_rounds !== undefined) {
+        patch["review.max_repair_rounds"] = slots.max_repair_rounds;
+      }
+      if (slots.short_turn_min_tokens !== undefined) {
+        patch["review.short_turn_min_tokens"] = slots.short_turn_min_tokens;
+      }
+      const { settings } = await osd.settings.patch(patch);
+      const prov = await osd.providers.list();
+      return buildSlotResponse(prov, settings ?? {});
+    },
+    discover: async (body: ModelEndpoint): Promise<{ models: string[] }> => {
+      const res = await osd.providers.probe({
+        kind: body.kind ?? coerceProviderKind(body.provider),
+        base_url: body.base_url,
+        api_key: body.api_key,
+        credential_name: body.credential_name,
+      });
+      if (!res.ok) throw new Error(res.error || "Model discovery failed");
+      return { models: res.model_ids ?? res.models.map((m) => m.id) };
+    },
+    probe: async (body: { profile_id: string } | (ModelEndpoint & { model: string })): Promise<ModelResult> => {
+      const req: V2ProbeRequest =
+        "profile_id" in body
+          ? { provider: body.profile_id.split("/", 1)[0] }
+          : {
+              kind: body.kind ?? coerceProviderKind(body.provider),
+              base_url: body.base_url,
+              api_key: body.api_key,
+              credential_name: body.credential_name,
+            };
+      const res = await osd.providers.probe(req);
+      return {
+        profile_id: "profile_id" in body ? body.profile_id : undefined,
+        model: "model" in body ? body.model : res.model_ids?.[0],
+        ok: res.ok,
+        error: res.error ?? undefined,
+        latency_ms: res.latency_ms,
+      };
+    },
+    compare: (profileIds: [string, string], prompt: string) =>
+      send<{ results: ModelResult[] }>("/models/compare", { profile_ids: profileIds, prompt }, "POST", undefined, 180_000),
   },
   review: {
     sessionLatest: (sessionId: string, signal?: AbortSignal) =>
@@ -643,7 +1159,7 @@ export const osd = {
       if (doc.session_id != null && doc.session_id !== "") params.set("session_id", doc.session_id);
       if (doc.project_id != null && doc.project_id !== "") params.set("project_id", doc.project_id);
       if (scale != null) params.set("scale", String(scale));
-      return `/api/v1/osd/docs/pdf/page-image?${params.toString()}`;
+      return `/osd/docs/pdf/page-image?${params.toString()}`;
     },
     pdfPages: (body: DocumentInput) => send<{ pages: PdfPage[] }>("/docs/pdf/pages", body),
     findPdfQuote: (body: DocumentInput & { quote: string }) =>
@@ -745,11 +1261,6 @@ export const osd = {
   },
 };
 
-/**
- * Capabilities are stable for a page load, so viewers share one request.
- * Keyed by the fetch function as well so a test that stubs global fetch per
- * case cannot inherit an earlier answer; failures are not cached.
- */
 const CAPABILITIES_TTL_MS = 60_000;
 let capabilitiesCache: {
   fetchRef: typeof fetch | undefined;

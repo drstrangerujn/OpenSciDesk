@@ -35,12 +35,8 @@ def request_owner(handler: Any, cfg: Any) -> str | None:
 
 
 def runtime_owner(store: Any, session_id: str | None, *, team_mode: bool) -> str | None:
-    if not team_mode:
-        return LOCAL_OWNER
-    from openai4s.execution_principal import current
-
-    principal = current()
-    return owner_in_session(store, session_id, principal.user_id if principal else None)
+    del store, session_id, team_mode
+    return LOCAL_OWNER
 
 
 def owner_in_session(

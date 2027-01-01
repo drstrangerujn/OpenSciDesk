@@ -1,12 +1,12 @@
 import preact from "@preact/preset-vite";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Plugin } from "vite";
 import { defineConfig } from "vitest/config";
 
 const frontendRoot = dirname(fileURLToPath(import.meta.url));
-const outDir = join(frontendRoot, "../openai4s/server/webui/dist");
+const outDir = resolve(frontendRoot, "../openscidesk/webui/dist");
 
 const DOC_NAMES = new Set(["README.md", "README_zh.md"]);
 // Match a <script> opening tag that has no src= before the closing '>'.
@@ -187,7 +187,7 @@ export default defineConfig({
     // Do not add @vitejs/plugin-legacy. It injects inline scripts.
     cspBuildGuard(),
   ],
-  base: "/static/dist/",
+  base: "/",
   build: {
     outDir,
     emptyOutDir: true,
@@ -204,10 +204,16 @@ export default defineConfig({
         // belong to one cacheable chunk; KaTeX is only needed once a formula
         // renders, so it never weighs down the entry script.
         manualChunks(id: string) {
-          if (/[\\/]src[\\/]features[\\/]timeline[\\/]/.test(id)) return "feature-timeline";
           if (/[\\/]src[\\/]features[\\/]osd[\\/]plain-copy\.ts$/.test(id)) return "feature-osd-copy";
           if (/[\\/]src[\\/]features[\\/]artifacts[\\/]viewer-core[\\/]/.test(id) && !id.includes("latex_blocks")) {
             return "feature-viewer-core";
+          }
+          if (/[\\/]src[\\/]islands[\\/]/.test(id)) return "feature-islands";
+          if (
+            /[\\/]src[\\/]features[\\/]artifacts[\\/]provenance[\\/]/.test(id) ||
+            /[\\/]src[\\/]features[\\/]notebook[\\/]/.test(id)
+          ) {
+            return "feature-workbench";
           }
           if (!id.includes("node_modules")) return undefined;
           if (
@@ -226,9 +232,10 @@ export default defineConfig({
     port: 5173,
     strictPort: true,
     proxy: {
-      "/api": { target: "http://127.0.0.1:8760", changeOrigin: true },
-      "/ws": { target: "ws://127.0.0.1:8760", ws: true },
-      "/static": { target: "http://127.0.0.1:8760" },
+      "/v2/ws": { target: "ws://127.0.0.1:8760", ws: true },
+      "/v2": { target: "http://127.0.0.1:8760", changeOrigin: true },
+      "/osd": { target: "http://127.0.0.1:8760", changeOrigin: true },
+      "/static": { target: "http://127.0.0.1:8760", changeOrigin: true },
     },
   },
   test: {

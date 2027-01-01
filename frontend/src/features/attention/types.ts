@@ -1,5 +1,5 @@
 /**
- * B-05 GET /api/v1/attention item shape.
+ * v1.0 attention item shape.
  *
  * `target.surface` / `target.dock` are closed sets. The client builds
  * navigation locally and never follows a server URL.

@@ -6,11 +6,21 @@ import copy
 import json
 import math
 import re
+import sys
 import threading
 import time
 import uuid
 from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
+
+from ._client import (
+    MCPManager,
+    SecretRefError,
+    is_ref,
+    manager as _native_manager,
+    parse_ref,
+    redact_reflected_secret,
+)
 
 __all__ = [
     "MCPRegistryError",
@@ -27,6 +37,7 @@ _MASK = "***"
 _SLUG = re.compile(r"[^a-z0-9]+")
 _LOCK = threading.RLock()
 _NATIVE_PREFIX = "osd-mcp-"
+_CREDENTIAL_KEY_RE = re.compile(r"^osd\.mcp_registry\.[0-9a-f]{32}$")
 _HTTP_COMMAND = ["@openscidesk/streamable-http"]
 _HTTP_CONFIG = "OSD_MCP_HTTP_CONFIG"
 
@@ -135,17 +146,69 @@ class MCPRegistryManager:
             raise MCPRegistryError("invalid stored MCP registry")
         ref = raw.get("credentials") or ""
         if ref:
-            from openai4s.security.secret_broker import parse_ref
-
-            version, _, scope, name = parse_ref(ref)
+            if not isinstance(ref, str):
+                raise MCPRegistryError("invalid MCP registry credential reference")
+            if _CREDENTIAL_KEY_RE.fullmatch(ref):
+                return raw["servers"], ref
+            try:
+                version, _, scope, name = parse_ref(ref)
+            except SecretRefError as exc:
+                raise MCPRegistryError(
+                    "invalid MCP registry credential reference"
+                ) from exc
             if version != 2 or scope != _SCOPE or not re.fullmatch(r"[0-9a-f]{32}", name):
                 raise MCPRegistryError("invalid MCP registry credential reference")
         return raw["servers"], ref
 
+    def _secret_get(self, ref: str) -> str | None:
+        if self._store is None:
+            return None
+        broker = getattr(self._store, "secrets", None)
+        if broker is not None and not _CREDENTIAL_KEY_RE.fullmatch(ref):
+            return broker.get(ref)
+        getter = getattr(self._store, "get_secret_setting", None)
+        if callable(getter):
+            return getter(ref)
+        if broker is not None:
+            return broker.get(ref)
+        return None
+
+    def _secret_put(self, data: str, previous: str) -> str:
+        broker = getattr(self._store, "secrets", None)
+        if broker is not None:
+            if previous and not _CREDENTIAL_KEY_RE.fullmatch(previous) and broker.get(previous) == data:
+                return previous
+            ref = broker.put(_SCOPE, uuid.uuid4().hex, data)
+            if broker.get(ref) != data:
+                raise MCPRegistryError("could not verify registry credentials")
+            return ref
+        setter = getattr(self._store, "set_secret_setting", None)
+        getter = getattr(self._store, "get_secret_setting", None)
+        if not callable(setter) or not callable(getter):
+            raise MCPRegistryError("MCP registry credential store unavailable", status=503)
+        if previous and _CREDENTIAL_KEY_RE.fullmatch(previous) and getter(previous) == data:
+            return previous
+        ref = f"osd.mcp_registry.{uuid.uuid4().hex}"
+        setter(ref, data)
+        if getter(ref) != data:
+            raise MCPRegistryError("could not verify registry credentials")
+        return ref
+
+    def _secret_delete(self, ref: str) -> None:
+        if not ref or self._store is None:
+            return
+        broker = getattr(self._store, "secrets", None)
+        if broker is not None and not _CREDENTIAL_KEY_RE.fullmatch(ref):
+            broker.delete(ref)
+            return
+        setter = getattr(self._store, "set_secret_setting", None)
+        if callable(setter):
+            setter(ref, None)
+
     def _load(self) -> list[dict[str, Any]]:
         rows, ref = self._record()
         if ref:
-            raw = self._store.secrets.get(ref)
+            raw = self._secret_get(ref)
             if raw is None:
                 raise MCPRegistryError("MCP registry credentials unavailable", status=503)
             private = json.loads(raw)
@@ -179,21 +242,15 @@ class MCPRegistryManager:
         try:
             if private:
                 data = json.dumps(private, sort_keys=True, ensure_ascii=False)
-                broker = self._store.secrets
-                if previous and broker.get(previous) == data:
-                    ref = previous
-                else:
-                    ref = broker.put(_SCOPE, uuid.uuid4().hex, data)
-                    if broker.get(ref) != data:
-                        raise MCPRegistryError("could not verify registry credentials")
+                ref = self._secret_put(data, previous)
             record = {"servers": public, "credentials": ref}
             self._set_setting(_SETTINGS_KEY, json.dumps(record, ensure_ascii=False))
         except Exception:
             if ref and ref != previous:
-                self._store.secrets.delete(ref)
+                self._secret_delete(ref)
             raise
         if previous and ref != previous:
-            self._store.secrets.delete(previous)
+            self._secret_delete(previous)
 
     def _sync_to_store(self, rows: list[dict[str, Any]], previous=()) -> None:
         """Mirror only registry-owned connector IDs into the native table."""
@@ -252,9 +309,7 @@ class MCPRegistryManager:
 
     @staticmethod
     def _disconnect(connector_id: str) -> None:
-        from openai4s.mcp_client import manager
-
-        manager().disconnect(connector_id)
+        _native_manager().disconnect(connector_id)
 
     def _save_and_sync(self, rows: list[dict[str, Any]], previous) -> None:
         try:
@@ -370,8 +425,6 @@ class MCPRegistryManager:
             not math.isfinite(row["timeout"]) or row["timeout"] <= 0
         ):
             raise MCPRegistryError("timeout must be a positive finite number")
-        from openai4s.security.secret_broker import is_ref
-
         if any(is_ref(value) for value in row.get("env", {}).values()):
             raise MCPRegistryError("env values must be literal values")
         if any(
@@ -525,8 +578,6 @@ class MCPRegistryManager:
 
     def ensure_builtin_servers(self, data_dir: Any = None) -> list[str]:
         """Idempotently register built-in MCP presets unless dismissed by the user."""
-        from openai4s.mcp_protocol import OPENAI4S_PYTHON
-
         from .presets import BUILTIN_PRESETS, TOOLUNIVERSE_PRESET_ID, detect_tooluniverse_runtime
 
         resolved_dir = self._effective_data_dir(data_dir)
@@ -542,7 +593,7 @@ class MCPRegistryManager:
                     continue
                 runtime = detect_tooluniverse_runtime(resolved_dir)
                 command = [
-                    OPENAI4S_PYTHON,
+                    sys.executable,
                     "-m",
                     "openscidesk.mcp_registry.tooluniverse_launcher",
                 ]
@@ -577,8 +628,6 @@ class MCPRegistryManager:
         overrides: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Install or re-enable a built-in MCP preset while preserving user secrets."""
-        from openai4s.mcp_protocol import OPENAI4S_PYTHON
-
         from .presets import BUILTIN_PRESETS, TOOLUNIVERSE_PRESET_ID, detect_tooluniverse_runtime
 
         pid = str(preset_id or "").strip().lower()
@@ -591,7 +640,7 @@ class MCPRegistryManager:
         extra = dict(overrides or {})
         runtime = detect_tooluniverse_runtime(resolved_dir)
         command = [
-            OPENAI4S_PYTHON,
+            sys.executable,
             "-m",
             "openscidesk.mcp_registry.tooluniverse_launcher",
         ]
@@ -771,7 +820,6 @@ class MCPRegistryManager:
             result = {"ok": False, "error": f"{type(error).__name__}: {error}"}
         if not isinstance(result, Mapping):
             result = {"ok": False, "error": "probe returned an unsupported result"}
-        from openai4s.mcp_protocol import redact_reflected_secret
 
         public = dict(result)
         if isinstance(public.get("tools"), list):
@@ -805,8 +853,6 @@ class MCPRegistryManager:
 
     @staticmethod
     def _default_probe(config: Mapping[str, Any]) -> dict[str, Any]:
-        from openai4s.mcp_client import MCPManager
-
         # The operator inventories all tools here, including disabled ones.
         launch = dict(config)
         launch.pop("enabled_tools", None)

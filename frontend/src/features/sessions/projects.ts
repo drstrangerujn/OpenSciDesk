@@ -1,8 +1,6 @@
 /** Projects: menu, modal, research view. app.js:6767-6913, 6840-6861. */
 
 import { publicText } from "../scrub/scrub";
-import { actionTimelineCard } from "../timeline/island";
-import type { TimelineGroup } from "../timeline/types";
 import { t } from "../../i18n";
 import {
   _openGen,
@@ -16,7 +14,9 @@ import {
 } from "../../stores/session";
 import { _modalMode } from "../../stores/ui";
 import { localProjectFolders } from "../../stores/capabilities";
-import { api, apiErrorText } from "./api";
+import { v2 } from "../../api/v2Client";
+import type { MemoryRow, PagedList, ProjectRow } from "../../api/v2Types";
+import { apiErrorText } from "./api";
 import { binds } from "./binds";
 import { hint, reportFailure } from "./chrome";
 import { showDashboard, showWorkspace } from "./dashboard";
@@ -34,14 +34,15 @@ import { beginNavigation, resetSessionDirectory } from "./navigation";
 import { chooseSessionPackage, downloadArtifactBundle } from "./actions";
 import { recoverConversation } from "../messages/open";
 import { clearHistoryHostForPendingOpen } from "../messages/skeleton";
-import { projectFilesCopy, projectHistoryCopy } from "./copy";
+import { projectFilesCopy } from "./copy";
 import { openProjectFiles, resetProjectFolderPicker } from "./project-files";
-import { openProjectHistory } from "./project-history";
 
 type ProjectLike = {
   project_id?: string;
   id?: string;
   name?: string;
+  root_path?: string;
+  data_class?: "normal" | "restricted";
   description?: string;
   context?: string;
   context_omitted?: boolean;
@@ -50,6 +51,41 @@ type ProjectLike = {
   latest_frame_id?: string | null;
   latest_frame_name?: string | null;
 };
+
+/** Memory CRUD wrappers for project context. */
+export async function listProjectMemories(projectId: string): Promise<MemoryRow[]> {
+  const res = await v2<PagedList<MemoryRow>>(
+    `/v2/projects/${encodeURIComponent(projectId)}/memories`,
+  );
+  return Array.isArray(res.data?.items) ? res.data.items : [];
+}
+
+export async function createProjectMemory(
+  projectId: string,
+  text: string,
+  source: "user" | "assistant" | "v063" = "user",
+): Promise<MemoryRow> {
+  const res = await v2<MemoryRow>(`/v2/projects/${encodeURIComponent(projectId)}/memories`, {
+    method: "POST",
+    body: { text, source },
+  });
+  return res.data;
+}
+
+export async function updateMemory(
+  memoryId: string,
+  patch: { text?: string; source?: "user" | "assistant" | "v063" },
+): Promise<MemoryRow> {
+  const res = await v2<MemoryRow>(`/v2/memories/${encodeURIComponent(memoryId)}`, {
+    method: "PATCH",
+    body: patch,
+  });
+  return res.data;
+}
+
+export async function deleteMemory(memoryId: string): Promise<void> {
+  await v2(`/v2/memories/${encodeURIComponent(memoryId)}`, { method: "DELETE" });
+}
 
 export function projName(id: string | null | undefined): string {
   const p = (projects.value as ProjectLike[]).find((x) => (x.project_id || x.id) === id);
@@ -104,152 +140,6 @@ export function sanitizeProjectLineage(payload: unknown): {
   };
 }
 
-export async function openProjectResearchView(initialTab = "timeline"): Promise<void> {
-  if (!project.value) return;
-  const projectId = project.value;
-  const mode = "project-research:" + projectId;
-  _modalMode.value = mode;
-  const title = $("#modal-title");
-  if (title) title.textContent = t("projectResearch.title", projName(projectId));
-  const dl = $("#modal-download");
-  if (dl) dl.style.display = "none";
-  const body = $("#modal-body");
-  if (!body) return;
-  body.replaceChildren();
-  $("#modal")?.classList.remove("hidden");
-  const tabs = el("div", "project-research-tabs");
-  const content = el("div", "project-research-content");
-  body.appendChild(tabs);
-  body.appendChild(content);
-  const cache: Record<string, unknown> = { timeline: null, lineage: null };
-  const renderTimeline = (data: {
-    session_count?: number;
-    total_count?: number;
-    count?: number;
-    groups?: Array<{ session?: { name?: string; root_frame_id?: string } }>;
-  }) => {
-    content.replaceChildren();
-    const summary = el(
-      "div",
-      "project-research-summary",
-      t("projectResearch.timelineSummary", data.session_count || 0, data.total_count || data.count || 0),
-    );
-    content.appendChild(summary);
-    if (!(data.groups || []).length) {
-      content.appendChild(el("div", "dock-empty", t("timeline.empty")));
-      return;
-    }
-    (data.groups || []).forEach((group) => {
-      const wrapper = el("div", "project-timeline-entry");
-      if (group.session) {
-        wrapper.appendChild(
-          el(
-            "div",
-            "project-session-label",
-            group.session.name || publicText(group.session.root_frame_id, 12),
-          ),
-        );
-      }
-      wrapper.appendChild(actionTimelineCard(group as TimelineGroup));
-      content.appendChild(wrapper);
-    });
-  };
-  const renderLineage = (data: ReturnType<typeof sanitizeProjectLineage>) => {
-    content.replaceChildren();
-    content.appendChild(
-      el(
-        "div",
-        "project-research-summary",
-        t("projectResearch.lineageSummary", data.artifact_count, data.version_count, data.edges.length),
-      ),
-    );
-    const byId = new Map((data.nodes || []).map((item) => [item.id, item]));
-    (data.nodes || [])
-      .filter((item) => item.kind === "artifact_version")
-      .forEach((item) => {
-        const row = el("div", "project-lineage-node");
-        row.appendChild(
-          el("span", "project-lineage-name", String(item.filename || publicText(item.version_id, 12))),
-        );
-        if (item.latest) row.appendChild(el("span", "timeline-pill", t("projectResearch.latest")));
-        if (item.cell_id) {
-          row.appendChild(el("span", "project-lineage-cell", publicText(item.cell_id, 12)));
-        }
-        content.appendChild(row);
-      });
-    if (!(data.nodes || []).some((item) => item.kind === "artifact_version")) {
-      content.appendChild(el("div", "dock-empty", t("projectResearch.noLineage")));
-    }
-    if ((data.edges || []).length) {
-      const edges = el("details", "project-lineage-edges");
-      edges.appendChild(el("summary", null, t("projectResearch.edges", data.edges.length)));
-      data.edges.slice(0, 500).forEach((edge) => {
-        const from = byId.get(edge.from);
-        const to = byId.get(edge.to);
-        edges.appendChild(
-          el(
-            "div",
-            "project-lineage-edge",
-            String(
-              (from && (from.filename || from.cell_id)) || publicText(edge.from, 12),
-            ) +
-              " → " +
-              String((to && (to.filename || to.cell_id)) || publicText(edge.to, 12)),
-          ),
-        );
-      });
-      content.appendChild(edges);
-    }
-  };
-  const select = async (tab: string) => {
-    if (_modalMode.value !== mode) return;
-    Array.from(tabs.children).forEach((button) => {
-      (button as HTMLElement).classList.toggle("active", (button as HTMLElement).dataset.tab === tab);
-    });
-    content.replaceChildren();
-    content.appendChild(el("div", "dock-empty", t("common.loading")));
-    try {
-      if (!cache[tab]) {
-        if (tab === "timeline") {
-          const raw = await api(
-            `/projects/${encodeURIComponent(projectId)}/action-timeline?limit=500`,
-          );
-          cache[tab] = callLane("sanitizeActionTimeline", raw) ?? raw;
-        } else {
-          cache[tab] = sanitizeProjectLineage(
-            await api(`/projects/${encodeURIComponent(projectId)}/lineage?limit=2000`),
-          );
-        }
-      }
-      if (_modalMode.value !== mode) return;
-      if (tab === "timeline") renderTimeline(cache[tab] as Parameters<typeof renderTimeline>[0]);
-      else renderLineage(cache[tab] as ReturnType<typeof sanitizeProjectLineage>);
-    } catch (error) {
-      if (_modalMode.value === mode) {
-        content.replaceChildren();
-        content.appendChild(
-          el("div", "timeline-error", publicText((error as Error) && (error as Error).message, 240)),
-        );
-      }
-    }
-  };
-  (
-    [
-      ["timeline", t("projectResearch.timeline")],
-      ["lineage", t("projectResearch.lineage")],
-    ] as Array<[string, string]>
-  ).forEach(([key, label]) => {
-    const button = el("button", "seg-btn", label);
-    button.type = "button";
-    button.dataset.tab = key;
-    button.onclick = () => {
-      void select(key);
-    };
-    tabs.appendChild(button);
-  });
-  void select(initialTab === "lineage" ? "lineage" : "timeline");
-}
-
 export function renderProjMenu(): void {
   const selected = (projects.value as ProjectLike[]).find((p) => (p.project_id || p.id) === project.value);
   const folder = $("#proj-folder-path");
@@ -291,12 +181,6 @@ export function renderProjMenu(): void {
     if (cur?.folder_path && localProjectFolders.value) item(projectFilesCopy("files"), "files", () => {
       void openProjectFiles(cur.project_id || cur.id || "", cur.name || t("proj.fallbackName"));
     });
-    if (cur?.folder_path && localProjectFolders.value) item(projectHistoryCopy("menu"), "clock", () => {
-      void openProjectHistory(cur.project_id || cur.id || "", cur.name || t("proj.fallbackName"));
-    });
-    item(t("projectResearch.menu"), "provenance", () => {
-      void openProjectResearchView("timeline");
-    });
     item(t("sessionPackage.import"), "cloud-upload", () => {
       try {
         chooseSessionPackage();
@@ -305,14 +189,32 @@ export function renderProjMenu(): void {
       }
     });
     item(t("proj.menu.downloadArtifacts"), "download", () => {
-      try {
-        downloadArtifactBundle(
-          `/api/v1/projects/${encodeURIComponent(project.value as string)}/artifacts.zip`,
-          `${projName(project.value)}-artifacts.zip`,
-        );
-      } catch (error) {
-        reportFailure(error);
-      }
+      const pid = String(project.value || "");
+      if (!pid) return;
+      void (async () => {
+        try {
+          const pre = await v2<{ preflight_sha256?: string }>("/v2/exports/preflight", {
+            method: "POST",
+            body: { project_id: pid, formats: ["zip"] },
+          });
+          const exp = await v2<{ id: string }>("/v2/exports", {
+            method: "POST",
+            body: {
+              spec: { project_id: pid, formats: ["zip"] },
+              preflight_sha256: pre.data?.preflight_sha256 ?? "",
+              keep: [],
+            },
+          });
+          if (exp.data?.id) {
+            downloadArtifactBundle(
+              `/v2/exports/${encodeURIComponent(exp.data.id)}/file`,
+              `${projName(pid)}-artifacts.zip`,
+            );
+          }
+        } catch (error) {
+          reportFailure(error);
+        }
+      })();
     });
     m.appendChild(el("div", "ctx-sep"));
   }
@@ -438,7 +340,6 @@ export async function openProject(id: string, options?: { replaceUrl?: boolean }
         recoverConversation(retained, gen),
         Promise.resolve(callLane("loadArtifacts", retained)),
         Promise.resolve(callLane("loadExecutionLog", retained)),
-        Promise.resolve(callLane("loadWorkbenchState", retained)),
       ]);
       // Recovery repaints the composer status. Report the failure after it,
       // or the retained conversation's status clears it before anyone sees it.
@@ -470,37 +371,50 @@ export async function openProject(id: string, options?: { replaceUrl?: boolean }
 
 export async function createProject(
   name: string,
-  description: string,
+  _description: string,
   context: string,
   folderPath?: string,
+  dataClass: "normal" | "restricted" = "normal",
 ): Promise<void> {
   // A navigation that started while the POST was in flight owns the view now;
   // this creation must not yank it to the project it just made.
   const gen = _openGen.value;
-  const p = (await api("/projects", {
+  const rootPath = (folderPath ?? "").trim();
+  const res = await v2<ProjectRow>("/v2/projects", {
     method: "POST",
-    body: JSON.stringify({ name, description, context, ...(folderPath === undefined ? {} : { folder_path: folderPath.trim() }) }),
-  })) as ProjectLike;
+    body: { name, root_path: rootPath, data_class: dataClass },
+  });
+  const p = res.data;
+  const pid = p?.id || "";
+  if (pid && context.trim()) {
+    try {
+      await createProjectMemory(pid, context.trim(), "user");
+    } catch {
+      /* memory save is best-effort on creation */
+    }
+  }
   if (_openGen.value !== gen) return;
   await loadProjects();
   if (_openGen.value !== gen) return;
-  await openProject(p.project_id || p.id || "");
+  await openProject(pid);
 }
 
 let modalContextLoaded = true;
 let modalContextDirty = false;
 let modalLoadGen = 0;
+let editingMemoryId: string | null = null;
 
 export function closeProjectModal(): void {
   modalLoadGen += 1;
   modalContextLoaded = true;
   modalContextDirty = false;
+  editingMemoryId = null;
   resetProjectFolderPicker();
   closeModalEl($("#proj-modal"));
   editingProject.value = null;
 }
 
-// The folder the edited project opened with. A PATCH sends `folder_path` only
+// The folder the edited project opened with. A PATCH sends `root_path` only
 // when it changed, so an unrelated edit never revalidates an unavailable folder.
 let editingFolderPath = "";
 
@@ -508,11 +422,11 @@ export function openProjectModal(proj?: ProjectLike | null): void {
   const p = proj || null;
   const pid = p ? String(p.project_id || p.id || "") : "";
   editingProject.value = pid || null;
-  editingFolderPath = p?.folder_path || "";
+  editingFolderPath = p?.root_path || p?.folder_path || "";
+  editingMemoryId = null;
   const needsContextFetch =
     !!p &&
     !!pid &&
-    p.context_omitted === true &&
     p.context === undefined &&
     p.agent_context === undefined;
   const loadGen = ++modalLoadGen;
@@ -531,22 +445,32 @@ export function openProjectModal(proj?: ProjectLike | null): void {
       modalContextDirty = true;
     };
   }
-  resetProjectFolderPicker(p?.folder_path || "");
+  resetProjectFolderPicker(editingFolderPath);
   const create = $("#pm-create") as HTMLButtonElement | null;
   if (create) {
     create.textContent = t(p ? "common.save" : "projModal.create");
-    create.disabled = needsContextFetch;
+    create.disabled = false;
   }
   $("#pm-delete")?.classList.toggle("hidden", !p);
   openModalEl($("#proj-modal"));
   requestAnimationFrame(() => name?.focus());
-  if (needsContextFetch) {
-    void Promise.resolve(api(`/projects/${encodeURIComponent(pid)}`))
-      .then((raw) => {
+  if (needsContextFetch && pid) {
+    void Promise.all([
+      v2<ProjectRow>(`/v2/projects/${encodeURIComponent(pid)}`),
+      listProjectMemories(pid).catch(() => [] as MemoryRow[]),
+    ])
+      .then(([projRes, mems]) => {
         if (loadGen !== modalLoadGen || editingProject.value !== pid) return;
-        const full = raw as ProjectLike | null;
-        const loadedCtx = full?.context || full?.agent_context || "";
-        if (full && p) {
+        const full = projRes.data;
+        if (full) {
+          editingFolderPath = full.root_path || editingFolderPath;
+          const folderEl = $("#pm-folder") as HTMLInputElement | null;
+          if (folderEl && !folderEl.value) folderEl.value = editingFolderPath;
+        }
+        const firstUserMem = mems.find((m) => m.source === "user") || mems[0] || null;
+        editingMemoryId = firstUserMem ? firstUserMem.id : null;
+        const loadedCtx = firstUserMem?.text || "";
+        if (p) {
           p.context = loadedCtx;
           delete p.context_omitted;
         }
@@ -556,12 +480,6 @@ export function openProjectModal(proj?: ProjectLike | null): void {
       })
       .catch(() => {
         // Leave modalContextLoaded false so saving cannot erase unread context.
-      })
-      .finally(() => {
-        if (loadGen === modalLoadGen && editingProject.value === pid) {
-          const saveBtn = $("#pm-create") as HTMLButtonElement | null;
-          if (saveBtn) saveBtn.disabled = false;
-        }
       });
   }
 }
@@ -573,18 +491,27 @@ export async function submitProjectModal(): Promise<void> {
   if (btn) btn.disabled = true;
   try {
     if (editingProject.value) {
-      const folderPath = ($("#pm-folder") as HTMLInputElement | null)?.value.trim() || "";
-      await api(`/projects/${editingProject.value}`, {
+      const pid = String(editingProject.value);
+      const rootPath = ($("#pm-folder") as HTMLInputElement | null)?.value.trim() || "";
+      await v2<ProjectRow>(`/v2/projects/${encodeURIComponent(pid)}`, {
         method: "PATCH",
-        body: JSON.stringify({
+        body: {
           name,
-          description: ($("#pm-desc") as HTMLTextAreaElement | null)?.value,
-          ...(modalContextLoaded || modalContextDirty
-            ? { context: ($("#pm-ctx") as HTMLTextAreaElement | null)?.value }
-            : {}),
-          ...(folderPath === editingFolderPath ? {} : { folder_path: folderPath }),
-        }),
+          ...(rootPath && rootPath !== editingFolderPath ? { root_path: rootPath } : {}),
+        },
       });
+      if (modalContextLoaded || modalContextDirty) {
+        const ctxText = ($("#pm-ctx") as HTMLTextAreaElement | null)?.value.trim() || "";
+        if (ctxText && editingMemoryId) {
+          await updateMemory(editingMemoryId, { text: ctxText, source: "user" });
+        } else if (ctxText && !editingMemoryId) {
+          const created = await createProjectMemory(pid, ctxText, "user");
+          editingMemoryId = created.id;
+        } else if (!ctxText && editingMemoryId) {
+          await deleteMemory(editingMemoryId);
+          editingMemoryId = null;
+        }
+      }
       // The directory carries the new name to the header and the switcher; a
       // dashboard showing a search reloads the page its box describes too.
       const dashVisible = !$("#dashboard")?.classList.contains("hidden");
@@ -611,7 +538,7 @@ export async function submitProjectModal(): Promise<void> {
 
 export async function deleteProject(id: string): Promise<void> {
   try {
-    await api("/projects/" + id, { method: "DELETE" });
+    await v2(`/v2/projects/${encodeURIComponent(id)}`, { method: "DELETE" });
     closeProjectModal();
     await loadProjects();
     if (project.value === id) {

@@ -20,8 +20,6 @@ import {
 } from "./actions";
 import { hint, watchActivateKeys, watchDisconnect } from "./chrome";
 import { newSession, routeInitialView } from "./conversation";
-import { setScopedExecutionRequest } from "../notebook/kernel";
-import { scopedExecutionRequest } from "../timeline/execution-request";
 import { loadDashboard, repaintDashboard, showDashboard } from "./dashboard";
 import { $, grow, setSidebar, setTitle, syncMobileChrome } from "./dom";
 import { bindMessageScroll, setAutoLoadEarlier } from "../messages/scroll";
@@ -75,11 +73,6 @@ export function installSessionExports(
   // through `hostFn("setSidebar")`.
   target.paintEarlierControl = paintEarlierControl;
   target.setSidebar = setSidebar;
-  // Without this the Notebook's interrupt fell through to an UNSCOPED
-  // POST /frames/<id>/kernel/interrupt carrying no execution_id or owner --
-  // a shape app.js never sends, and one that can land on whichever execution
-  // started after the one the user meant to stop.
-  setScopedExecutionRequest(scopedExecutionRequest);
 }
 
 let bound = false;
@@ -156,8 +149,7 @@ function languageSwitchRepaint(): (lang: Lang) => void {
     syncCurrentTitle();
     repaintEmptySession();
     renderDockTabs();
-    if (activeTab.value === "timeline") callLane("renderActionTimeline");
-    else if (activeTab.value === "notebook") callLane("renderNotebook");
+    if (activeTab.value === "notebook") callLane("renderNotebook");
   };
 }
 

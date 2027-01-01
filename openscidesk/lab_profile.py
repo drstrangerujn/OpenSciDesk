@@ -22,7 +22,6 @@ from typing import Any
 
 from openscidesk.review.writing_profile import (
     DEFAULT_WRITING_PROFILE,
-    WRITING_PROFILE_SETTING,
     load_writing_profile,
     normalize_writing_profile,
     save_writing_profile,
@@ -731,7 +730,17 @@ def remove_system_prompt(store: Any) -> bool:
     Importing cannot do this: an empty field never replaces a saved value.
     """
     present = bool(installed_system_prompt(store))
-    store.delete_setting(SETTING_SYSTEM_PROMPT)
+    deleter = getattr(store, "delete_setting", None)
+    if callable(deleter):
+        deleter(SETTING_SYSTEM_PROMPT)
+        return present
+    raw = getattr(store, "raw_store", None)
+    if raw is not None and callable(getattr(raw, "tx", None)):
+        with raw.tx() as db:
+            db.execute("DELETE FROM setting WHERE key = ?", (SETTING_SYSTEM_PROMPT,))
+        return present
+    if callable(getattr(store, "set_setting", None)):
+        store.set_setting(SETTING_SYSTEM_PROMPT, "")
     return present
 
 

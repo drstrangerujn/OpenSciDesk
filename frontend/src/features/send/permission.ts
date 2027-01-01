@@ -6,12 +6,15 @@
  * like `__proto__` cannot pollute.
  */
 
+import { ApiError, v2 } from "../../api/v2Client";
+import type { ApprovalRow, Decide, PagedList } from "../../api/v2Types";
 import { LANG, t } from "../../i18n/runtime";
+import { currentId } from "../../stores/session";
 import { permCards, running } from "../../stores/stream";
 import { el } from "../messages/dom";
 import { down } from "../messages/scroll";
 import { ensure } from "../messages/stream";
-import { api, apiErrorText } from "../sessions/api";
+import { apiErrorText } from "../sessions/api";
 import { hint } from "../sessions/chrome";
 import { callLane } from "./host";
 import { iconEl } from "./icon";
@@ -19,8 +22,8 @@ import { iconEl } from "./icon";
 const PERM_SCOPE_KEYS: Record<string, string> = {
   once: "perm.scope.once",
   conversation: "perm.scope.conversation",
+  session: "perm.scope.conversation",
   project: "perm.scope.project",
-  global: "perm.scope.global",
 };
 
 export function permScopeCn(s: string): string {
@@ -29,10 +32,15 @@ export function permScopeCn(s: string): string {
 
 type PermEvent = {
   decision_id?: string;
+  approval_id?: string;
   frame_id?: string;
+  session_id?: string;
   tool?: string;
+  trigger?: string;
   title?: string;
+  summary?: string;
   target?: string;
+  action_sha256?: string;
   input?: Record<string, unknown>;
   sub_agent?: unknown;
   dangerous?: unknown;
@@ -40,9 +48,10 @@ type PermEvent = {
   resolved_file_path?: string;
   scopes?: string[];
   suggested_patterns?: string[];
-  /** Pick-one options: the chosen id is the decision's `pattern`. */
+  /** Pick-one options: the chosen id is sent as `answer`. */
   choices?: Array<{ id?: string; label?: string }>;
   allow?: unknown;
+  decision?: string;
   scope?: string;
 };
 
@@ -263,42 +272,26 @@ export function renderPermissionCard(m: PermEvent): void {
   }
 
   let scope = defaultRememberScope(m);
+  if (scope === "global") scope = "project";
   card.appendChild(el("div", "perm-lbl", t("perm.lbl.rememberScope")));
   const scRow = el("div", "perm-scope");
   const segs: Record<string, HTMLElement> = {};
-  const patWrap = el("div", "perm-pat");
-  (m.scopes || ["once", "conversation", "project", "global"]).forEach((s) => {
+  const allowedScopes = (m.scopes || ["once", "conversation", "project"]).filter(
+    (s) => s !== "global",
+  );
+  const scopeList = allowedScopes.length ? allowedScopes : ["once", "conversation", "project"];
+  if (!scopeList.includes(scope)) scope = scopeList[0] || "once";
+  scopeList.forEach((s) => {
     const b = el("button", "perm-seg" + (s === scope ? " active" : ""), permScopeCn(s));
     b.onclick = () => {
       scope = s;
       Object.values(segs).forEach((x) => x.classList.remove("active"));
       b.classList.add("active");
-      patWrap.style.display = scope === "once" || choices.length ? "none" : "";
     };
     segs[s] = b;
     scRow.appendChild(b);
   });
   card.appendChild(scRow);
-  // With choices the remembered rule's pattern IS the choice, so no free text.
-  patWrap.style.display = scope === "once" || choices.length ? "none" : "";
-
-  patWrap.appendChild(el("div", "perm-lbl", t("perm.lbl.rememberRule")));
-  const patIn = el("input", "perm-in") as HTMLInputElement;
-  patIn.type = "text";
-  patIn.value = (m.suggested_patterns && m.suggested_patterns[0]) || m.target || "*";
-  patWrap.appendChild(patIn);
-  if (m.suggested_patterns && m.suggested_patterns.length > 1) {
-    const chips = el("div", "perm-chips");
-    m.suggested_patterns.forEach((p) => {
-      const c = el("button", "perm-chip", p);
-      c.onclick = () => {
-        patIn.value = p;
-      };
-      chips.appendChild(c);
-    });
-    patWrap.appendChild(chips);
-  }
-  card.appendChild(patWrap);
 
   const fb = el("input", "perm-fb") as HTMLInputElement;
   fb.type = "text";
@@ -308,38 +301,98 @@ export function renderPermissionCard(m: PermEvent): void {
   const btns = el("div", "perm-btns");
   const allow = el("button", "perm-allow", t("perm.btn.allow")) as HTMLButtonElement;
   const deny = el("button", "perm-deny", t("perm.btn.deny")) as HTMLButtonElement;
+  const actionSha = String(m.action_sha256 || "");
+  const sid = String(m.session_id || m.frame_id || currentId.value || "");
   const submit = async (ok: boolean): Promise<void> => {
     allow.disabled = deny.disabled = true;
-    const body: Record<string, unknown> = { decision_id: m.decision_id, allow: ok, scope };
-    if (choices.length) body.pattern = choice;
-    else if (scope !== "once") body.pattern = patIn.value.trim() || "*";
-    if (!ok && fb.value.trim()) body.message = fb.value.trim();
+    const wireScope: Decide["scope"] =
+      scope === "conversation" || scope === "session"
+        ? "session"
+        : scope === "project"
+          ? "project"
+          : "once";
+    const body: Decide = {
+      decision: ok ? "approved" : "denied",
+      action_sha256: actionSha,
+      scope: wireScope,
+      ...(choices.length
+        ? { answer: choice }
+        : !ok && fb.value.trim()
+          ? { answer: fb.value.trim() }
+          : {}),
+    };
     let resolution: unknown;
     try {
-      resolution = await api(`/frames/${encodeURIComponent(String(m.frame_id))}/decision`, {
-        method: "POST",
-        body: JSON.stringify(body),
-      });
+      const res = await v2<Record<string, unknown>>(
+        `/v2/approvals/${encodeURIComponent(id)}/decide`,
+        { method: "POST", body },
+      );
+      resolution = res.data;
       const recRes = rec(resolution);
-      if (recRes.code === "decision_resolving") {
-        // 202: the decision was accepted and its durable commit is still in
-        // flight (the server bounds its own wait). Not a failure: offering
-        // the buttons again would re-submit a decision about to commit (409).
-        // The tool thread's permission_resolved event settles the card.
+      if (res.status === 202 || recRes.code === "decision_resolving") {
         showResolving(card);
         return;
       }
-      if (!resolution || recRes.ok !== true) {
-        throw new Error(String(recRes.error || "permission decision was not accepted"));
+      if (!resolution) {
+        throw new Error("permission decision was not accepted");
       }
     } catch (e) {
+      if (e instanceof ApiError && e.status === 409 && e.code === "action_changed") {
+        // Refetch the approval so the card displays the updated action & sha256.
+        try {
+          const query = sid ? `?sid=${encodeURIComponent(sid)}` : "";
+          const fresh = await v2<PagedList<ApprovalRow>>(`/v2/approvals${query}`);
+          const updated = (fresh.data?.items || []).find((a) => a.id === id);
+          if (updated && updated.status === "pending") {
+            card.remove();
+            delete reg[id];
+            renderPermissionCard({
+              decision_id: updated.id,
+              approval_id: updated.id,
+              frame_id: updated.session_id ?? sid,
+              session_id: updated.session_id ?? sid,
+              tool: updated.trigger,
+              trigger: updated.trigger,
+              title: updated.summary,
+              summary: updated.summary,
+              target:
+                typeof updated.action === "string"
+                  ? updated.action
+                  : JSON.stringify(updated.action),
+              action_sha256: updated.action_sha256,
+              scope: updated.scope,
+            });
+            hint(t("toast.submitFailed", apiErrorText(e)), true);
+            return;
+          }
+        } catch {
+          /* fall through to re-enabling buttons */
+        }
+      }
+      if (e instanceof ApiError && e.status === 409 && e.code === "approval_already_decided") {
+        try {
+          const query = sid ? `?sid=${encodeURIComponent(sid)}` : "";
+          const fresh = await v2<PagedList<ApprovalRow>>(`/v2/approvals${query}`);
+          const updated = (fresh.data?.items || []).find((a) => a.id === id);
+          markPermCard(
+            id,
+            updated ? updated.status === "approved" : ok,
+            updated?.scope ?? wireScope,
+            updated ?? null,
+          );
+          return;
+        } catch {
+          markPermCard(id, ok, wireScope, null);
+          return;
+        }
+      }
       const err = e as { body?: { output_committed?: unknown } } | null;
       const committed = !!(err && err.body && err.body.output_committed);
       if (!committed) allow.disabled = deny.disabled = false;
       hint(t("toast.submitFailed", apiErrorText(e)), true);
       return;
     }
-    markPermCard(id, ok, scope, resolution);
+    markPermCard(id, ok, wireScope, resolution);
   };
   allow.onclick = () => void submit(true);
   deny.onclick = () => void submit(false);

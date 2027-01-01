@@ -370,7 +370,7 @@ describe("F-09 theme", () => {
 
     it("committed dist/index.html keeps the same classic head script", () => {
       const html = readFileSync(
-        join(repoRoot, "openai4s/server/webui/dist/index.html"),
+        join(repoRoot, "openscidesk/webui/dist/index.html"),
         "utf8",
       );
       const headEnd = html.indexOf("</head>");
@@ -386,7 +386,7 @@ describe("F-09 theme", () => {
 
     it("keeps theme-bootstrap.js as the os-theme IIFE that writes data-theme and html[lang]", () => {
       const src = readFileSync(
-        join(repoRoot, "openai4s/server/webui/theme-bootstrap.js"),
+        join(repoRoot, "openscidesk/webui/theme-bootstrap.js"),
         "utf8",
       );
       expect(src).toContain('localStorage.getItem("os-theme")');

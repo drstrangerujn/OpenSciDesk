@@ -71,7 +71,7 @@ describe("production HTML artifact preview", () => {
     expect(frame.src).toBe("");
     expect(frame.getAttribute("sandbox")).toBe("");
     expect(note.textContent).toBe(noscript);
-    expect(request).toHaveBeenCalledWith("/api/v1/artifacts/report/sandbox-grant", expect.objectContaining({ method: "POST" }));
+    expect(request).toHaveBeenCalledWith("/v2/artifacts/report/sandbox-grant", expect.objectContaining({ method: "POST" }));
 
     release(response(grant));
     await flush();
@@ -135,7 +135,7 @@ describe("production HTML artifact preview", () => {
     const content = new FakeNode();
     renderHtmlPreview(host(content), { id: "report", version_id: "version-1", _exactVersion: true });
     await flush();
-    expect(request).toHaveBeenCalledWith("/api/v1/artifacts/report/sandbox-grant?version_id=version-1", expect.objectContaining({ method: "POST" }));
+    expect(request).toHaveBeenCalledWith("/v2/artifacts/report/sandbox-grant?version_id=version-1", expect.objectContaining({ method: "POST" }));
     // The app-origin preview of the version id: pinned bytes, forced HTML,
     // and relative siblings resolve next to it. Never the raw API byte route.
     expect(content.children[0]!.src).toBe("/preview/version-1");
@@ -282,7 +282,7 @@ describe("off-screen iframe swap for a live HTML preview", () => {
     const next = content.children.find((child) => child !== frame && child.tagName === "iframe") as FakeNode | undefined;
     expect(next).toBeDefined();
     expect(request).toHaveBeenCalledWith(
-      "/api/v1/artifacts/report/sandbox-grant?version_id=version-2",
+      "/v2/artifacts/report/sandbox-grant?version_id=version-2",
       expect.objectContaining({ method: "POST" }),
     );
     // Revealed (no aria-hidden) and granted; the old frame is gone.

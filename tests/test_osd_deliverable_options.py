@@ -38,8 +38,15 @@ def cfg(tmp_path: Path) -> SimpleNamespace:
 
 
 def _export(cfg: SimpleNamespace, **options: object) -> _Handler:
-    handler = _Handler({"cells": [{"code": "from scipy import stats"}], **options})
-    routes.handle(handler, "POST", "/export-deliverable", {}, cfg, None, None)
+    workspace = Path(cfg.data_dir) / "agent-workspaces"
+    store = SimpleNamespace(
+        get_frame=lambda fid: {"frame_id": fid, "root_frame_id": fid, "project_id": "default"}
+    )
+    runner = SimpleNamespace(active_workspace_for=lambda _sid: str(workspace))
+    handler = _Handler(
+        {"session_id": "s1", "cells": [{"code": "from scipy import stats"}], **options}
+    )
+    routes.handle(handler, "POST", "/export-deliverable", {}, cfg, store, runner)
     return handler
 
 

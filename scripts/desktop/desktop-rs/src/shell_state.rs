@@ -5,6 +5,7 @@
 
 use crate::health::RecoveryTracker;
 use crate::ipc_policy::IpcPolicy;
+use crate::launch::LaunchUrl;
 use crate::splash::{self, Locale, SplashAction, SplashError, SplashState};
 use crate::url_policy;
 use crate::window_state::SavedWindowState;
@@ -44,6 +45,7 @@ pub struct ShellFailure {
     pub show_wsl: bool,
     pub show_browser: bool,
     pub show_restart_wsl: bool,
+    pub show_migrate: bool,
     pub wsl_kind: Option<String>,
 }
 
@@ -53,11 +55,16 @@ pub enum ShellEffect {
     Log(String),
     EvalSplash(String),
     LoadSplashHtml(&'static str),
-    LoadUrl(String),
+    LoadUrl(LaunchUrl),
+    LoadBase(String),
     ReloadWebview,
     #[cfg(any(target_os = "macos", test))]
     SetZoom(f64),
-    OpenBrowserApp(String),
+    StartMigration,
+    SkipMigration,
+    MintAndLoad,
+    MintAndOpenBrowser,
+    #[allow(dead_code)]
     OpenExternal(String),
     RevealLogs,
     CopyDiagnostics {
@@ -173,6 +180,7 @@ impl ShellState {
                 show_wsl: false,
                 show_browser: false,
                 show_restart_wsl: false,
+                show_migrate: false,
                 wsl_kind: self.last_wsl_kind.clone(),
             });
             if self.opts.browser_fallback {
@@ -225,9 +233,10 @@ impl ShellState {
             show_wsl: err.show_wsl,
             show_browser,
             show_restart_wsl: err.show_restart_wsl,
+            show_migrate: err.show_migrate,
         });
         self.ipc_policy
-            .set_error(true, err.show_wsl, err.show_restart_wsl);
+            .set_error(true, err.show_wsl, err.show_restart_wsl, err.show_migrate);
         if self.splash_ready {
             out.push(ShellEffect::EvalSplash(splash::show_error_script(
                 &err.title,
@@ -235,6 +244,7 @@ impl ShellState {
                 err.show_wsl,
                 show_browser,
                 err.show_restart_wsl,
+                err.show_migrate,
             )));
         }
     }
@@ -292,7 +302,7 @@ impl ShellState {
         out
     }
 
-    pub fn on_ready(&mut self, generation: u64, url: String) -> Vec<ShellEffect> {
+    pub fn on_ready(&mut self, generation: u64, url: LaunchUrl) -> Vec<ShellEffect> {
         let mut out = Vec::new();
         if generation != self.active_gen {
             return out;
@@ -303,18 +313,19 @@ impl ShellState {
             self.request_backend_start(&mut out);
             return out;
         }
+        let base = url.base().to_string();
         out.push(ShellEffect::MarkStartup("server_ready"));
-        out.push(ShellEffect::SetNavOrigin(url.clone()));
-        self.ipc_policy.set_app_origin(&url);
-        self.app_url = Some(url.clone());
+        out.push(ShellEffect::SetNavOrigin(base.clone()));
+        self.ipc_policy.set_app_origin(&base);
+        self.app_url = Some(base.clone());
         self.paused_app_url = None;
         self.splash_ready = false;
         if self.opts.browser_fallback {
-            out.push(ShellEffect::OpenBrowserApp(url.clone()));
+            out.push(ShellEffect::MintAndOpenBrowser);
         } else {
-            out.push(ShellEffect::LoadUrl(url.clone()));
+            out.push(ShellEffect::LoadUrl(url));
         }
-        if let Some(parts) = url_policy::split_http_url(&url) {
+        if let Some(parts) = url_policy::split_http_url(&base) {
             out.push(ShellEffect::StartWatchdog {
                 host: parts.host,
                 port: parts.port,
@@ -386,6 +397,12 @@ impl ShellState {
                 out.push(ShellEffect::ShowWindow);
                 return out;
             }
+            "relogin" => {
+                if self.app_url.is_some() && !self.opts.browser_fallback {
+                    out.push(ShellEffect::MintAndLoad);
+                }
+                return out;
+            }
             _ => {}
         }
         match SplashAction::parse(message) {
@@ -416,9 +433,25 @@ impl ShellState {
                 )));
                 out.push(ShellEffect::StartRestartWsl);
             }
+            Some(SplashAction::MigrateStart) => {
+                let status = "Migrating data to OpenSciDesk 1.0…";
+                self.splash_state.set_status(status, 15);
+                out.push(ShellEffect::EvalSplash(splash::update_status_script(
+                    status, 15,
+                )));
+                out.push(ShellEffect::StartMigration);
+            }
+            Some(SplashAction::MigrateSkip) => {
+                let status = "Starting fresh with OpenSciDesk 1.0…";
+                self.splash_state.set_status(status, 15);
+                out.push(ShellEffect::EvalSplash(splash::update_status_script(
+                    status, 15,
+                )));
+                out.push(ShellEffect::SkipMigration);
+            }
             Some(SplashAction::OpenBrowser) => {
-                if let Some(url) = self.app_url.as_ref().or(self.paused_app_url.as_ref()) {
-                    out.push(ShellEffect::OpenExternal(url.clone()));
+                if self.app_url.is_some() || self.paused_app_url.is_some() {
+                    out.push(ShellEffect::MintAndOpenBrowser);
                 }
             }
             Some(SplashAction::OpenLogs) => out.push(ShellEffect::RevealLogs),
@@ -482,6 +515,7 @@ impl ShellState {
             show_wsl: false,
             show_browser: has_url,
             show_restart_wsl: self.opts.offers_restart_wsl_on_loss,
+            show_migrate: false,
             wsl_kind: self.last_wsl_kind.clone(),
         };
         if self.opts.browser_fallback {
@@ -502,19 +536,20 @@ impl ShellState {
         out
     }
 
-    /// Server answered `/health` again after a `ServerSlow` notice.
+    /// Server answered `/v2/health` again after a `ServerSlow` notice.
+    /// Same server process, so the existing session cookie still works.
     pub fn on_server_recovered(&mut self) -> Vec<ShellEffect> {
-        let Some(url) = self.paused_app_url.take() else {
+        let Some(base) = self.paused_app_url.take() else {
             return Vec::new();
         };
-        self.app_url = Some(url.clone());
-        self.ipc_policy.set_app_origin(&url);
+        self.app_url = Some(base.clone());
+        self.ipc_policy.set_app_origin(&base);
         self.splash_ready = false;
         let mut out = vec![ShellEffect::Log(
             "server health watchdog: server responded again".into(),
         )];
         if !self.opts.browser_fallback {
-            out.push(ShellEffect::LoadUrl(url));
+            out.push(ShellEffect::LoadBase(base));
         }
         out
     }
@@ -545,6 +580,7 @@ impl ShellState {
                     show_wsl: false,
                     show_browser: false,
                     show_restart_wsl: self.opts.offers_restart_wsl_on_loss,
+                    show_migrate: false,
                     wsl_kind: self.last_wsl_kind.clone(),
                 },
                 &mut out,
@@ -562,10 +598,11 @@ impl ShellState {
 
     pub fn on_wake(&mut self) -> Vec<ShellEffect> {
         if self.opts.browser_fallback {
-            self.app_url
-                .clone()
-                .map(|url| vec![ShellEffect::OpenBrowserApp(url)])
-                .unwrap_or_default()
+            if self.app_url.is_some() {
+                vec![ShellEffect::MintAndOpenBrowser]
+            } else {
+                Vec::new()
+            }
         } else {
             vec![ShellEffect::ShowWindow]
         }
@@ -590,13 +627,13 @@ impl ShellState {
             MENU_ZOOM_OUT => self.apply_zoom((self.current_zoom - 0.1).max(0.5)),
             #[cfg(any(target_os = "macos", test))]
             MENU_ZOOM_RESET => self.apply_zoom(1.0),
-            MENU_BROWSER => self
-                .app_url
-                .as_ref()
-                .or(self.paused_app_url.as_ref())
-                .cloned()
-                .map(|url| vec![ShellEffect::OpenExternal(url)])
-                .unwrap_or_default(),
+            MENU_BROWSER => {
+                if self.app_url.is_some() || self.paused_app_url.is_some() {
+                    vec![ShellEffect::MintAndOpenBrowser]
+                } else {
+                    Vec::new()
+                }
+            }
             MENU_LOGS => vec![ShellEffect::RevealLogs],
             _ => Vec::new(),
         }
@@ -637,6 +674,7 @@ impl ShellState {
                         show_wsl: false,
                         show_browser: false,
                         show_restart_wsl: false,
+                        show_migrate: false,
                         wsl_kind: self.last_wsl_kind.clone(),
                     },
                     &mut out,
@@ -650,6 +688,7 @@ impl ShellState {
                         show_wsl: true,
                         show_browser: false,
                         show_restart_wsl: true,
+                        show_migrate: false,
                         wsl_kind: self.last_wsl_kind.clone(),
                     },
                     &mut out,
@@ -680,6 +719,7 @@ impl ShellState {
                         show_wsl: false,
                         show_browser: false,
                         show_restart_wsl: true,
+                        show_migrate: false,
                         wsl_kind: self.last_wsl_kind.clone(),
                     },
                     &mut out,
@@ -694,6 +734,15 @@ impl ShellState {
 mod tests {
     use super::*;
     use crate::ipc_policy::IpcPolicyState;
+
+    fn launch(port: u16, tok: &str) -> LaunchUrl {
+        LaunchUrl::parse(
+            &format!("http://127.0.0.1:{port}/#token={tok}"),
+            "127.0.0.1",
+            port,
+        )
+        .unwrap()
+    }
 
     fn make_shell(offers_restart_wsl_on_loss: bool, has_tray: bool) -> ShellState {
         let opts = ShellOptions {
@@ -727,7 +776,7 @@ mod tests {
         assert!(s.on_status(0, "old".into(), 10).is_empty());
 
         // When g1 finishes with Ready, queued restart triggers g2 instead of loading stale URL.
-        let fx = s.on_ready(g1, "http://127.0.0.1:8760/?token=old".into());
+        let fx = s.on_ready(g1, launch(8760, "old"));
         assert_eq!(fx, vec![ShellEffect::StartBackend { generation: 2 }]);
 
         // Stale g1 failure after g2 started is ignored.
@@ -740,25 +789,38 @@ mod tests {
                     show_wsl: false,
                     show_browser: false,
                     show_restart_wsl: false,
+                    show_migrate: false,
                     wsl_kind: None,
                 }
             )
             .is_empty());
 
-        // g2 ready succeeds normally.
-        let fx = s.on_ready(2, "http://127.0.0.1:8761/?token=new".into());
-        assert!(fx.contains(&ShellEffect::LoadUrl("http://127.0.0.1:8761/?token=new".into())));
+        // g2 ready succeeds normally and never stores token in app_url / CopyDiagnostics / Debug.
+        let url2 = launch(8761, "secret_new_tok");
+        let fx = s.on_ready(2, url2.clone());
+        assert!(fx.contains(&ShellEffect::LoadUrl(url2)));
+        assert_eq!(s.app_url.as_deref(), Some("http://127.0.0.1:8761/"));
+        let dbg = format!("{fx:?}");
+        assert!(!dbg.contains("secret_new_tok"));
         assert!(fx.contains(&ShellEffect::StartWatchdog {
             host: "127.0.0.1".into(),
             port: 8761
         }));
+        let diag_fx = s.on_ipc("copy_diagnostics");
+        assert_eq!(
+            diag_fx,
+            vec![ShellEffect::CopyDiagnostics {
+                app_url: Some("http://127.0.0.1:8761/".into()),
+                wsl_kind: None,
+            }]
+        );
     }
 
     #[test]
     fn server_lost_auto_recovers_once_then_shows_manual_error() {
         let mut s = make_shell(true, true);
         let g1 = s.claim_initial_backend().unwrap();
-        let _ = s.on_ready(g1, "http://127.0.0.1:8760/?token=t".into());
+        let _ = s.on_ready(g1, launch(8760, "t"));
         let t0 = Instant::now();
 
         let fx1 = s.on_server_lost(t0);
@@ -766,7 +828,7 @@ mod tests {
         assert!(fx1.contains(&ShellEffect::StartBackend { generation: 2 }));
         assert_eq!(s.app_url, None);
 
-        let _ = s.on_ready(2, "http://127.0.0.1:8760/?token=t".into());
+        let _ = s.on_ready(2, launch(8760, "t"));
         let fx2 = s.on_server_lost(t0 + Duration::from_secs(30));
         assert!(!fx2.iter().any(|e| matches!(e, ShellEffect::StartBackend { .. })));
         assert!(fx2.contains(&ShellEffect::ShowWindow));
@@ -786,11 +848,11 @@ mod tests {
         assert!(fx.iter().any(|e| matches!(e, ShellEffect::LoadSplashHtml(_))));
         // Ready for g1 drains the queued restart to g2 instead of loading stale URL.
         assert_eq!(
-            s.on_ready(g1, "http://127.0.0.1:8760/?token=abc".into()),
+            s.on_ready(g1, launch(8760, "abc")),
             vec![ShellEffect::StartBackend { generation: 2 }]
         );
         // Once g2 is ready, app_url is live and Reload refreshes the WebView.
-        let _ = s.on_ready(2, "http://127.0.0.1:8760/?token=abc".into());
+        let _ = s.on_ready(2, launch(8760, "abc"));
         assert_eq!(s.on_menu(MENU_RELOAD), vec![ShellEffect::ReloadWebview]);
         assert!(s.on_log(2, "backend log".into()).contains(&ShellEffect::Log("backend log".into())));
         assert_eq!(s.on_reveal_splash(), vec![ShellEffect::ShowWindow]);
@@ -849,6 +911,7 @@ mod tests {
                 show_wsl: false,
                 show_browser: false,
                 show_restart_wsl: true,
+                show_migrate: false,
                 wsl_kind: None,
             },
         );
@@ -863,7 +926,7 @@ mod tests {
     fn fast_warm_launch_shows_window_before_splash_ready() {
         let mut s = make_shell(false, true);
         let g1 = s.claim_initial_backend().unwrap();
-        let _ = s.on_ready(g1, "http://127.0.0.1:8760/?token=t".into());
+        let _ = s.on_ready(g1, launch(8760, "t"));
         let fx = s.on_ipc("app_ready");
         assert!(fx.contains(&ShellEffect::ShowWindow));
         assert!(s.on_ipc("splash_ready").is_empty());
@@ -894,6 +957,7 @@ mod tests {
                 show_wsl: false,
                 show_browser: false,
                 show_restart_wsl: false,
+                show_migrate: false,
                 wsl_kind: None,
             },
         );
@@ -907,11 +971,10 @@ mod tests {
     }
 
     #[test]
-    fn server_slow_keeps_waiting_without_auto_restart_and_recovers() {
+    fn server_slow_keeps_waiting_without_auto_restart_and_recovers_with_load_base() {
         let mut s = make_shell(false, true);
         let g1 = s.claim_initial_backend().unwrap();
-        let url = "http://127.0.0.1:8760/?token=t".to_string();
-        let _ = s.on_ready(g1, url.clone());
+        let _ = s.on_ready(g1, launch(8760, "t"));
 
         let fx = s.on_server_slow();
         assert!(!fx.iter().any(|e| matches!(e, ShellEffect::StopWatchdog)));
@@ -920,11 +983,46 @@ mod tests {
         assert!(fx.contains(&ShellEffect::ShowWindow));
         assert_eq!(
             s.on_menu(MENU_BROWSER),
-            vec![ShellEffect::OpenExternal(url.clone())]
+            vec![ShellEffect::MintAndOpenBrowser]
+        );
+        assert_eq!(
+            s.on_ipc("open_browser"),
+            vec![ShellEffect::MintAndOpenBrowser]
         );
 
         let rec = s.on_server_recovered();
-        assert!(rec.contains(&ShellEffect::LoadUrl(url)));
+        assert!(rec.contains(&ShellEffect::LoadBase("http://127.0.0.1:8760/".into())));
         assert!(!rec.iter().any(|e| matches!(e, ShellEffect::StartBackend { .. })));
+    }
+
+    #[test]
+    fn relogin_migration_and_browser_fallback_emit_mint_effects() {
+        let mut s = make_shell(false, true);
+        let g1 = s.claim_initial_backend().unwrap();
+        let _ = s.on_ready(g1, launch(8760, "secret"));
+        assert_eq!(s.on_ipc("relogin"), vec![ShellEffect::MintAndLoad]);
+        assert_eq!(s.on_menu(MENU_BROWSER), vec![ShellEffect::MintAndOpenBrowser]);
+
+        let mig = s.on_ipc("migrate_start");
+        assert!(mig.contains(&ShellEffect::StartMigration));
+        let skip = s.on_ipc("migrate_skip");
+        assert!(skip.contains(&ShellEffect::SkipMigration));
+
+        // Browser fallback mode emits MintAndOpenBrowser on ready and wake.
+        let opts = ShellOptions {
+            locale: Locale::En,
+            browser_fallback: true,
+            has_tray: true,
+            has_backend: true,
+            offers_restart_wsl_on_loss: false,
+            initial_zoom: 1.0,
+            initial_state: SavedWindowState::default(),
+        };
+        let policy = IpcPolicy::new(IpcPolicyState::default());
+        let mut bf = ShellState::new(opts, policy);
+        let bg = bf.claim_initial_backend().unwrap();
+        let ready_fx = bf.on_ready(bg, launch(8760, "tok"));
+        assert!(ready_fx.contains(&ShellEffect::MintAndOpenBrowser));
+        assert_eq!(bf.on_wake(), vec![ShellEffect::MintAndOpenBrowser]);
     }
 }

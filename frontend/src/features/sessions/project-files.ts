@@ -2,7 +2,9 @@
 import { t } from "../../i18n";
 import { _modalMode } from "../../stores/ui";
 import { localProjectFolders } from "../../stores/capabilities";
-import { ApiError, api, apiErrorText } from "./api";
+import { ApiError, osd, v2 } from "../../api/v2Client";
+import type { PagedList } from "../../api/v2Types";
+import { apiErrorText } from "./api";
 import { projectFilesCopy as copy } from "./copy";
 import { $, el } from "./dom";
 
@@ -14,7 +16,6 @@ type FolderListing = {
   entries: FolderEntry[];
   truncated: boolean;
 };
-type FilePreview = { path: string; name: string; content: string; size: number; truncated: boolean };
 
 function button(label: string, onClick: () => void, cls = "outline-btn small"): HTMLButtonElement {
   const node = el("button", cls, label);
@@ -29,6 +30,65 @@ function showError(target: HTMLElement, error: unknown, retry: () => void): void
   message.setAttribute("role", "alert");
   target.appendChild(message);
   target.appendChild(button(copy("retry"), retry));
+}
+
+export interface ProjectFileEntry {
+  path: string;
+  size: number;
+  is_dir: boolean;
+  mtime_ns?: number;
+  broken_symlink?: boolean;
+}
+
+export interface ProjectFileReadResult {
+  path: string;
+  content: string;
+  size: number;
+  etag: string | null;
+}
+
+/** Save a workspace file with strong `If-Match` concurrency protection. */
+export async function saveProjectFile(
+  projectId: string,
+  path: string,
+  content: BodyInit,
+  ifMatch: string,
+): Promise<{ path: string; size: number; sha256: string; etag: string | null }> {
+  const res = await v2<{ path: string; size: number; sha256: string }>(
+    `/v2/projects/${encodeURIComponent(projectId)}/file?path=${encodeURIComponent(path)}`,
+    { method: "PUT", raw: content, ifMatch },
+  );
+  return { ...res.data, etag: res.etag };
+}
+
+/** Delete a workspace file with strong `If-Match` concurrency protection. */
+export async function deleteProjectFile(
+  projectId: string,
+  path: string,
+  ifMatch: string,
+): Promise<{ deleted: boolean; path: string }> {
+  const res = await v2<{ deleted: boolean; path: string }>(
+    `/v2/projects/${encodeURIComponent(projectId)}/file?path=${encodeURIComponent(path)}`,
+    { method: "DELETE", ifMatch },
+  );
+  return res.data;
+}
+
+/** Read a workspace file and preserve its strong `ETag` for subsequent saves. */
+export async function readProjectFile(
+  projectId: string,
+  path: string,
+): Promise<ProjectFileReadResult> {
+  const res = await v2<string>(
+    `/v2/projects/${encodeURIComponent(projectId)}/file?path=${encodeURIComponent(path)}`,
+  );
+  const content = typeof res.data === "string" ? res.data : JSON.stringify(res.data ?? "", null, 2);
+  return {
+    path,
+    content,
+    size: content.length,
+    etag: res.etag,
+  };
 }
 
 let pickerVersion = 0;
@@ -58,7 +118,10 @@ export async function browseProjectFolder(path?: string): Promise<void> {
   target.replaceChildren();
   target.appendChild(el("div", "project-folder-note", t("common.loading")));
   try {
-    const data = await api(`/local-folders?path=${encodeURIComponent(requested)}`) as FolderListing;
+    const res = await osd<FolderListing>(
+      `/osd/local-folders?path=${encodeURIComponent(requested)}`,
+    );
+    const data = res.data;
     if (!active()) return;
     target.replaceChildren();
     target.appendChild(el("div", "project-folder-path", data.path));
@@ -129,22 +192,22 @@ export async function openProjectFiles(projectId: string, projectName: string): 
   let directory = "";
   let parentPath: string | null = null;
   const active = (version: number) => _modalMode.value === mode && request === version && !modal.classList.contains("hidden");
-  const base = `/projects/${encodeURIComponent(projectId)}`;
   const showFile = async (path: string): Promise<void> => {
     const version = ++request;
     content.replaceChildren();
     content.appendChild(el("div", "project-folder-note", t("common.loading")));
     try {
-      const data = await api(`${base}/file?path=${encodeURIComponent(path)}`) as FilePreview;
+      const data = await readProjectFile(projectId, path);
       if (!active(version)) return;
       content.replaceChildren();
       content.appendChild(button(copy("back"), () => { void showDirectory(directory); }));
       content.appendChild(el("div", "project-folder-path", data.path));
       content.appendChild(el("div", "project-folder-note", copy("bytes", data.size.toLocaleString())));
       content.appendChild(el("p", "project-folder-note", copy("previewHelp")));
-      if (data.truncated) content.appendChild(el("p", "project-folder-note", copy("previewLimited")));
       // textContent only: a project HTML file is data, never executable markup.
-      content.appendChild(el("pre", "project-file-preview", data.content));
+      const pre = el("pre", "project-file-preview", data.content);
+      if (data.etag) pre.dataset.etag = data.etag;
+      content.appendChild(pre);
     } catch (error) {
       if (active(version)) {
         showError(content, error, () => { void showFile(path); });
@@ -159,27 +222,31 @@ export async function openProjectFiles(projectId: string, projectName: string): 
     content.replaceChildren();
     content.appendChild(el("div", "project-folder-note", t("common.loading")));
     try {
-      const data = await api(`${base}/files?path=${encodeURIComponent(path)}`) as FolderListing;
+      const res = await v2<PagedList<ProjectFileEntry>>(
+        `/v2/projects/${encodeURIComponent(projectId)}/files?path=${encodeURIComponent(path)}`,
+      );
       if (!active(version)) return;
-      directory = data.path;
-      parentPath = data.parent_path;
+      const items = Array.isArray(res.data?.items) ? res.data.items : [];
+      directory = path;
+      const parts = path.split("/").filter(Boolean);
+      parentPath = parts.length ? parts.slice(0, -1).join("/") : null;
       up.disabled = parentPath === null;
       pathInput.value = directory;
-      sourcePath.textContent = data.folder_path || "";
+      sourcePath.textContent = path || "/";
       content.replaceChildren();
       const list = el("div", "project-folder-list");
-      for (const entry of data.entries) {
-        const isFolder = entry.kind === "directory";
-        const row = button(entry.name + (isFolder ? "/" : ""), () => {
+      for (const entry of items) {
+        const isFolder = !!entry.is_dir;
+        const name = entry.path.split("/").pop() || entry.path;
+        const row = button(name + (isFolder ? "/" : ""), () => {
           if (isFolder) void showDirectory(entry.path);
           else void showFile(entry.path);
         }, "project-folder-entry");
         row.title = entry.path;
         list.appendChild(row);
       }
-      if (!data.entries.length) list.appendChild(el("div", "project-folder-note", copy("empty")));
+      if (!items.length) list.appendChild(el("div", "project-folder-note", copy("empty")));
       content.appendChild(list);
-      if (data.truncated) content.appendChild(el("p", "project-folder-note", copy("limited")));
     } catch (error) {
       if (active(version)) showError(content, error, () => { void showDirectory(path); });
     }

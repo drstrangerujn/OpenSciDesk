@@ -1,7 +1,8 @@
+import { ApiError as V2ApiError, osd as osdFetch } from "../../api/v2Client";
 import { showToast } from "../../features/chrome/toast";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { LANG } from "../../i18n";
-import { api, ApiError } from "../../features/customize/api";
+import { ApiError } from "../../features/customize/api";
 import { CustRow } from "./ui";
 
 import {
@@ -32,9 +33,9 @@ export function ProductUpdate() {
     let attempts = 0;
     const read = async () => {
       try {
-        const data = await api("/osd/updates/status", { signal: controller.signal }) as UpdateStatus;
+        const { data } = await osdFetch<UpdateStatus>("/osd/updates/status", { signal: controller.signal });
         if (controller.signal.aborted) return;
-        if (typeof data.running_version !== "string" || typeof data.status !== "string") {
+        if (!data || typeof data.running_version !== "string" || typeof data.status !== "string") {
           throw new Error("invalid_update_status");
         }
         originalVersion.current ??= data.running_version;
@@ -52,7 +53,7 @@ export function ProductUpdate() {
         }
       } catch (cause) {
         if (controller.signal.aborted) return;
-        const denied = cause instanceof ApiError && cause.status === 403;
+        const denied = (cause instanceof ApiError || cause instanceof V2ApiError) && cause.status === 403;
         setError(denied
           ? (zh ? "更新由管理员管理。" : "Updates are managed by an administrator.")
           : recovering
@@ -79,7 +80,7 @@ export function ProductUpdate() {
     setBusy(true);
     setError("");
     try {
-      await api("/osd/updates/apply", { method: "POST", body: "{}" });
+      await osdFetch("/osd/updates/apply", { method: "POST", body: {} });
       if (alive.current) {
         setRecovering(true);
         showToast(zh ? "更新请求已受理，正在等待服务确认" : "Update accepted. Waiting for the service.");
@@ -92,7 +93,7 @@ export function ProductUpdate() {
         label: zh ? "查看更新状态" : "View update status",
         run: () => { document.getElementById("osd-product-update")?.scrollIntoView({ block: "center" }); setCheck(value => value + 1); },
       });
-      setError(cause instanceof ApiError && cause.status === 409
+      setError((cause instanceof ApiError || cause instanceof V2ApiError) && cause.status === 409
         ? (zh ? "当前有任务或本地改动，请完成后重试。" : "Finish active tasks or local changes, then retry.")
         : (zh ? "更新未能启动，请重新检查后重试。" : "The update could not start. Check and retry."));
     }

@@ -7,7 +7,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-WEBUI = ROOT / "openai4s" / "server" / "webui"
+WEBUI = ROOT / "openscidesk" / "webui"
 DIST_INDEX_PATH = WEBUI / "dist" / "index.html"
 STYLE_PATH = WEBUI / "style.css"
 SCIENTIFIC_RENDERERS_PATH = WEBUI / "scientific_renderers.js"

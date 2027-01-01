@@ -103,7 +103,7 @@ raw <code> % kept
     expect(host.textContent).toContain("(2)");
     // Safe include resolves through the session artifacts and artUrl.
     const image = host.querySelector<HTMLImageElement>(".osd-latex-figure-img");
-    expect(image?.getAttribute("src")).toBe("/api/v1/artifacts/fig-art");
+    expect(image?.getAttribute("src")).toBe("/v2/artifacts/fig-art");
     // Table, list and verbatim blocks.
     expect(host.querySelectorAll(".osd-latex-table td").length).toBe(4);
     expect([...host.querySelectorAll(".osd-latex-list li")].map((li) => li.textContent)).toEqual(["One", "Two"]);
@@ -193,15 +193,16 @@ Body v3 disk.`;
     const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
       const url = String(input);
       const path = url.split("?")[0]!;
-      if (path === "/api/v1/osd/capabilities") return jsonResponse({ ok: true });
-      if (path === "/api/v1/artifacts/art-latex/versions") return jsonResponse({ versions });
-      if (path === "/api/v1/artifacts/versions/v1") return new Response(currentText);
-      if (path === "/api/v1/artifacts/versions/v2") return new Response(diskV2);
-      if (path === "/api/v1/artifacts/versions/v3") return new Response(v3);
-      if (path === "/api/v1/artifacts/art-latex/edit") {
-        const body = JSON.parse(String(init?.body ?? "{}"));
-        edits.push(body);
-        const next = body.content as string;
+      if (path === "/osd/capabilities") return jsonResponse({ ok: true });
+      if (path === "/v2/artifacts/art-latex/versions") return jsonResponse({ versions });
+      if (path === `/v2/blobs/${v1Hash}`) return new Response(currentText);
+      if (path === `/v2/blobs/${v2Hash}`) return new Response(diskV2);
+      if (path === `/v2/blobs/${v3Hash}`) return new Response(v3);
+      if (path.startsWith("/v2/blobs/")) return new Response(diskV2);
+      if (path === "/v2/projects/p-latex/file" && init?.method === "PUT") {
+        const next = String(init?.body ?? "");
+        const headers = new Headers(init?.headers);
+        edits.push({ expected_if_match: headers.get("if-match"), content: next });
         diskV2 = next;
         const hash = await sha256(next);
         versions[0] = { ...versions[0]!, is_latest: false };
@@ -209,15 +210,15 @@ Body v3 disk.`;
           version_id: "v2", is_latest: true,
           size_bytes: new TextEncoder().encode(next).length, checksum: hash,
         };
-        return jsonResponse({
-          ok: true, artifact_id: "art-latex", version_id: "v2",
-          size_bytes: new TextEncoder().encode(next).length, unchanged: false,
-        });
+        return new Response(
+          JSON.stringify({ path: "paper.tex", size: new TextEncoder().encode(next).length, sha256: hash }),
+          { status: 200, headers: { "Content-Type": "application/json", ETag: `"${hash}"` } },
+        );
       }
       return jsonResponse({});
     });
     vi.stubGlobal("fetch", fetchMock);
-    const artifact: ArtifactRow = { id: "art-latex", filename: "paper.tex", version_id: "v1" };
+    const artifact: ArtifactRow = { id: "art-latex", project_id: "p-latex", filename: "paper.tex", version_id: "v1" };
     const onSaved = vi.fn();
     await act(() => {
       render(<LatexSplitEditor filename="paper.tex" artifact={artifact} sessionId="sess-latex" onSaved={onSaved} />, host);
@@ -233,8 +234,8 @@ Body mine.`;
     await vi.waitFor(() => expect(saveButton.disabled).toBe(false));
     await act(async () => { saveButton.click(); });
     await vi.waitFor(() => expect(edits).toHaveLength(1));
-    expect(edits[0]).toMatchObject({ expected_version_id: "v1", content: edited });
-    await vi.waitFor(() => expect(onSaved).toHaveBeenCalledWith("v2"));
+    expect(edits[0]).toMatchObject({ expected_if_match: `"${v1Hash}"`, content: edited });
+    await vi.waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1));
 
     // The draft persists across a remount before/after another edit.
     const draft = String.raw`\section{Initial}
@@ -316,7 +317,7 @@ Body persistent draft.`;
     expect(textarea.selectionStart).toBe("\\section{Hi}\n".length);
     expect(host.textContent).toContain("doc.pdf");
     expect(host.querySelector(".osd-latex-pdf-result button")?.textContent).toBe(plainCopy("osd.latex.openPdf"));
-    expect(host.querySelector(".osd-latex-pdf-result a")?.getAttribute("href")).toBe("/api/v1/artifacts/versions/pv1");
+    expect(host.querySelector(".osd-latex-pdf-result a")?.getAttribute("href")).toBe("/v2/artifacts/pdf-art/versions?version_id=pv1");
   });
 
   it("parses BibTeX keys, authors and titles", () => {

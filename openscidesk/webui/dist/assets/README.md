@@ -1,0 +1,114 @@
+# Workbench hashed assets
+
+[中文说明](README_zh.md)
+
+Committed output of `frontend/` (`npm run build`). The gateway serves this tree at `/static/dist/` and as the sole SPA shell at `/` and at workbench deep links. Every script is an external `src=` file so CSP `script-src 'self'` holds.
+
+## Files
+
+| File | Responsibility |
+| --- | --- |
+| `AnimatedNumber-2zUG0PAD.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `ArchiveModal-4dkoTR0V.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `CapabilityBadges-Cv6zsIxL.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `ChartPreview-D0BLNuUR.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `ComputeSettings-C6LefbAS.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `DashActivity-BqM-sLX7.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `DataHealthModal-rTgESANI.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `DeliverableExportModal-CBvulJQ9.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `DocxViewerEditor-C_RzSCOF.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `EnvDoctorBar-_-xjlEE2.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `EvidenceMemory-D2D4lAo6.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `FigureCompare-BlVhgkX3.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `FigurePreflight-C2s52xG8.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `GenomePreview-CHyHRl0C.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `JobsDrawer-qUiKKMVb.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_AMS-Regular-BQhdFMY1.woff2` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_AMS-Regular-DMm9YOAa.woff` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_AMS-Regular-DRggAlZN.ttf` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Caligraphic-Bold-ATXxdsX0.ttf` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Caligraphic-Bold-BEiXGLvX.woff` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Caligraphic-Bold-Dq_IR9rO.woff2` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Caligraphic-Regular-CTRA-rTL.woff` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Caligraphic-Regular-Di6jR-x-.woff2` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Caligraphic-Regular-wX97UBjC.ttf` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Fraktur-Bold-BdnERNNW.ttf` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Fraktur-Bold-BsDP51OF.woff` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Fraktur-Bold-CL6g_b3V.woff2` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Fraktur-Regular-CB_wures.ttf` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Fraktur-Regular-CTYiF6lA.woff2` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Fraktur-Regular-Dxdc4cR9.woff` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Main-Bold-Cx986IdX.woff2` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Main-Bold-Jm3AIy58.woff` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Main-Bold-waoOVXN0.ttf` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Main-BoldItalic-DxDJ3AOS.woff2` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Main-BoldItalic-DzxPMmG6.ttf` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Main-BoldItalic-SpSLRI95.woff` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Main-Italic-3WenGoN9.ttf` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Main-Italic-BMLOBm91.woff` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Main-Italic-NWA7e6Wa.woff2` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Main-Regular-B22Nviop.woff2` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Main-Regular-Dr94JaBh.woff` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Main-Regular-ypZvNtVU.ttf` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Math-BoldItalic-B3XSjfu4.ttf` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Math-BoldItalic-CZnvNsCZ.woff2` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Math-BoldItalic-iY-2wyZ7.woff` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Math-Italic-DA0__PXp.woff` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Math-Italic-flOr_0UB.ttf` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Math-Italic-t53AETM-.woff2` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_SansSerif-Bold-CFMepnvq.ttf` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_SansSerif-Bold-D1sUS0GD.woff2` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_SansSerif-Bold-DbIhKOiC.woff` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_SansSerif-Italic-C3H0VqGB.woff2` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_SansSerif-Italic-DN2j7dab.woff` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_SansSerif-Italic-YYjJ1zSn.ttf` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_SansSerif-Regular-BNo7hRIc.ttf` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_SansSerif-Regular-CS6fqUqJ.woff` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_SansSerif-Regular-DDBCnlJ7.woff2` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Script-Regular-C5JkGWo-.ttf` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Script-Regular-D3wIWfF6.woff2` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Script-Regular-D5yQViql.woff` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Size1-Regular-C195tn64.woff` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Size1-Regular-Dbsnue_I.ttf` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Size1-Regular-mCD8mA8B.woff2` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Size2-Regular-B7gKUWhC.ttf` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Size2-Regular-Dy4dx90m.woff2` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Size2-Regular-oD1tc_U0.woff` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Size3-Regular-CTq5MqoE.woff` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Size3-Regular-DgpXs0kz.ttf` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Size3-Regular-gV2CO0n9.woff2` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Size4-Regular-BF-4gkZK.woff` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Size4-Regular-DWFBv043.ttf` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Size4-Regular-Dl5lxZxV.woff2` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Typewriter-Regular-C0xS9mPB.woff` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Typewriter-Regular-CO6r4hn1.woff2` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `KaTeX_Typewriter-Regular-D3Ib7_Hf.ttf` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `LatexSplitEditor-B30TvOp7.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `LineagePane-lt_CQI9g.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `MatrixPreview-B0l0Nd_k.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `MoleculeGrid-DnluZ356.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `PdfPageViewer-Covw1epl.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `ReferenceLedger-BYvX0ved.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `ResearchToolkitModal-DsdNcHE5.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `ReviewPane-RAFZKWov.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `ReviewStyleTab-BUAGwvAy.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `SequencePreview-BID2mvgh.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `TreePreview-Cjqx-fcr.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `en-DrTfALg-.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `environment-Baf83j5o.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `feature-islands-CREdbBRW.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `feature-islands-DL8LsafK.css` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `feature-osd-copy-P2d2eIRE.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `feature-viewer-core-B6ApYhGI.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `feature-workbench-ClRkhQH3.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `feature-workbench-DAnX2oZD.css` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `index-DacupHqg.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `index-P9cDplkv.css` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `mount-B832wkxM.css` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `mount-BpBDA5to.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `mount-C6YwWapZ.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `mount-DLqf0w6y.css` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `vendor-katex-B2hQpkEl.css` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `vendor-katex-TSBfn33x.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `vendor-preact-7eEXMzu7.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |
+| `zh-BnLXjAut.js` | Vite build output. Do not edit by hand; rebuild from `frontend/`. |

@@ -76,7 +76,7 @@ describe("renderer catalog failure recovery (R1)", () => {
     let requests = 0;
     setArtifactsFetch(async (url) => {
       requests += 1;
-      expect(url).toBe("/api/v1/renderers");
+      expect(url).toBe("/v2/renderers");
       if (requests === 1) return new Response(JSON.stringify({ error: "unavailable" }), { status: 503 });
       return new Response(JSON.stringify({ renderers: [{ renderer_id: "sequence", label: "Sequence" }] }));
     });
@@ -97,7 +97,7 @@ describe("renderer catalog failure recovery (R1)", () => {
     let requests = 0;
     setArtifactsFetch(async (url) => {
       requests += 1;
-      expect(url).toBe("/api/v1/renderers");
+      expect(url).toBe("/v2/renderers");
       await new Promise<void>((resolve) => setTimeout(resolve, 1));
       return new Response(
         JSON.stringify({ renderers: [{ renderer_id: "sequence", label: "Sequence" }] }),
@@ -118,7 +118,7 @@ describe("renderer catalog failure recovery (R1)", () => {
     let catalogCalls = 0;
     let catalogDown = true;
     setArtifactsFetch(async (url) => {
-      if (url === "/api/v1/renderers") {
+      if (url === "/v2/renderers") {
         catalogCalls += 1;
         if (catalogDown) return new Response(JSON.stringify({ error: "unavailable" }), { status: 503 });
         return new Response(
@@ -127,7 +127,7 @@ describe("renderer catalog failure recovery (R1)", () => {
           }),
         );
       }
-      if (url === "/api/v1/artifacts/A/renderer?version=v1") {
+      if (url === "/v2/artifacts/A/renderer?version=v1") {
         return new Response(
           JSON.stringify({
             artifact_id: "A",
@@ -158,11 +158,11 @@ describe("renderer catalog failure recovery (R1)", () => {
     resetStoreFields();
     let catalogDown = true;
     setArtifactsFetch(async (url) => {
-      if (url === "/api/v1/renderers") {
+      if (url === "/v2/renderers") {
         if (catalogDown) return new Response(JSON.stringify({ error: "unavailable" }), { status: 503 });
         return new Response(JSON.stringify({ renderers: [] }));
       }
-      if (url === "/api/v1/artifacts/B/renderer") {
+      if (url === "/v2/artifacts/B/renderer") {
         return new Response(JSON.stringify({ artifact_id: "B", matched_by: "extension", renderer: { renderer_id: "notebook" } }));
       }
       throw new Error(`unexpected ${url}`);
@@ -186,7 +186,7 @@ describe("renderer catalog failure recovery (R1)", () => {
     let requests = 0;
     setArtifactsFetch(async (url) => {
       requests += 1;
-      expect(url).toBe("/api/v1/renderers");
+      expect(url).toBe("/v2/renderers");
       if (requests === 1) return new Response(JSON.stringify({ ok: true }), { status: 200 });
       return new Response(JSON.stringify({ renderers: [{ renderer_id: "sequence", label: "Sequence" }] }));
     });

@@ -35,24 +35,29 @@ describe("existing-profile onboarding", () => {
     vi.unstubAllGlobals();
   });
 
-  it("activates the selected profile before refreshing onboarding status", async () => {
+  it("activates the selected profile via PATCH /v2/settings before refreshing onboarding status", async () => {
     const calls: Array<{ url: string; method: string }> = [];
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
         const url = String(input);
         calls.push({ url, method: String(init?.method || "GET") });
-        const body = url.endsWith("/onboarding")
-          ? {
-              complete: false,
-              active_id: "profile/selected",
-              profiles: [],
-              protocols: [],
-              network: {},
-              local_model_catalog: {},
-            }
-          : { ok: true };
-        return new Response(JSON.stringify(body), {
+        if (url === "/v2/providers") {
+          return new Response(
+            JSON.stringify({
+              providers: [],
+              presets: [],
+              default_provider: null,
+              default_model: "profile/selected",
+              reviewer_model: null,
+              chatgpt_plan: { state: "login_required", available: false, account_id: null },
+              effort_levels: ["low", "medium", "high"],
+              speed_tiers: ["standard", "fast"],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ settings: {} }), {
           status: 200,
           headers: { "content-type": "application/json" },
         });
@@ -62,11 +67,9 @@ describe("existing-profile onboarding", () => {
     const status = await activateExistingModelProfile("profile/selected");
 
     expect(calls).toEqual([
-      {
-        url: "/api/v1/model-profiles/profile%2Fselected/activate",
-        method: "POST",
-      },
-      { url: "/api/v1/onboarding", method: "GET" },
+      { url: "/v2/settings", method: "PATCH" },
+      { url: "/v2/providers", method: "GET" },
+      { url: "/v2/settings", method: "GET" },
     ]);
     expect(status.active_id).toBe("profile/selected");
   });
@@ -77,36 +80,49 @@ describe("endpoint model discovery", () => {
     vi.unstubAllGlobals();
   });
 
-  it("returns model ids without exposing the submitted key to callers", async () => {
-    const fetchMock = vi.fn(async () =>
-      new Response(JSON.stringify({ models: ["gpt-test", "gpt-other"], default_model: "gpt-other" }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      }),
+  it("returns model ids from POST /v2/providers/probe without exposing the submitted key", async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          kind: "openai_chat",
+          base_url: "https://api.example/v1",
+          models: [{ id: "gpt-test" }, { id: "gpt-other" }],
+          model_ids: ["gpt-test", "gpt-other"],
+          latency_ms: 42,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
     );
     vi.stubGlobal("fetch", fetchMock);
 
     await expect(discoverModelProfile({
-      provider: "chatgpt",
+      provider: "openai_chat",
       base_url: "https://api.example/v1",
       api_key: "secret-not-returned",
-    })).resolves.toEqual({ models: ["gpt-test", "gpt-other"], defaultModel: "gpt-other" });
-    expect(JSON.stringify(fetchMock.mock.calls[0])).toContain("secret-not-returned");
+    })).resolves.toEqual({ models: ["gpt-test", "gpt-other"], defaultModel: "gpt-test" });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("/v2/providers/probe");
   });
 
-  it("falls back to the first id when the server names no served default", async () => {
+  it("falls back to the first id when probing returns models", async () => {
     vi.stubGlobal("fetch", vi.fn(async () =>
-      new Response(JSON.stringify({ models: ["a", "b"], default_model: "absent" }), { status: 200 }),
+      new Response(
+        JSON.stringify({ ok: true, models: [{ id: "a" }, { id: "b" }], model_ids: ["a", "b"] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
     ));
-    await expect(discoverModelProfile({ provider: "chatgpt" }))
+    await expect(discoverModelProfile({ provider: "openai_chat" }))
       .resolves.toEqual({ models: ["a", "b"], defaultModel: "a" });
   });
 
   it("surfaces a failed discovery as the thrown ApiError", async () => {
     vi.stubGlobal("fetch", vi.fn(async () =>
-      new Response(JSON.stringify({ models: [], error: "could not reach the model endpoint" }), { status: 502 }),
+      new Response(
+        JSON.stringify({ error: { code: "probe_failed", message: "could not reach the model endpoint" } }),
+        { status: 502, headers: { "content-type": "application/json" } },
+      ),
     ));
-    await expect(discoverModelProfile({ provider: "chatgpt" }))
+    await expect(discoverModelProfile({ provider: "openai_chat" }))
       .rejects.toMatchObject({ message: "could not reach the model endpoint", status: 502 });
   });
 });

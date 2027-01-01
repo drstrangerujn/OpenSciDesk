@@ -4,6 +4,7 @@ use crate::config::{self, Config};
 use crate::diagnostics::{self, DiagnosticsInfo};
 use crate::health::{self, HealthIdentity};
 use crate::ipc_policy::IpcPolicy;
+use crate::launch::LaunchUrl;
 use crate::logging::Logger;
 use crate::shell_state::{ShellEffect, ShellFailure, ShellState};
 use crate::startup_trace;
@@ -38,8 +39,10 @@ pub enum UserEvent {
     Status(u64, String, u8),
     #[cfg(target_os = "windows")]
     Log(u64, String),
-    Ready(u64, String),
+    Ready(u64, LaunchUrl),
     Failed(u64, ShellFailure),
+    NavigateInWebView(String),
+    LoadMinted(LaunchUrl),
     Wake,
     Menu(MenuId),
     TrayActivate,
@@ -67,8 +70,13 @@ pub trait GuiHost: 'static {
     fn child_alive_probe(&self) -> Option<ChildAliveProbe> {
         None
     }
-    #[cfg(target_os = "windows")]
-    fn on_open_browser_app(&mut self, url: &str);
+    fn current_boot_id(&self) -> Option<String> {
+        None
+    }
+    fn on_mint_and_load(&mut self, proxy: EventLoopProxy<UserEvent>);
+    fn on_mint_and_open_browser(&mut self);
+    fn on_start_migration(&mut self, proxy: EventLoopProxy<UserEvent>);
+    fn on_skip_migration(&mut self, proxy: EventLoopProxy<UserEvent>);
     #[cfg(target_os = "windows")]
     fn on_enable_wsl(&mut self, proxy: EventLoopProxy<UserEvent>);
     #[cfg(target_os = "windows")]
@@ -134,9 +142,10 @@ pub fn with_policy_handlers<'a>(
             }
         })
         .with_new_window_req_handler(move |url| {
-            let _ = &popup_proxy;
-            if popup_policy.is_external(&url) || url_policy::split_http_url(&url).is_some() {
+            if popup_policy.is_external(&url) {
                 let _ = url_policy::open_external(&url);
+            } else if url_policy::split_http_url(&url).is_some() {
+                let _ = popup_proxy.send_event(UserEvent::NavigateInWebView(url));
             }
             false
         })
@@ -208,7 +217,7 @@ fn generated_icon(size: u32) -> (Vec<u8>, u32, u32) {
 
 /// Open a directory (or file) with the OS file manager.
 pub fn reveal(path: &Path) {
-    if path.is_dir() {
+    if !path.exists() && path.extension().is_none() {
         let _ = std::fs::create_dir_all(path);
     }
     let _ = open::that_detached(path);
@@ -397,8 +406,8 @@ impl Drop for WatchdogHandle {
     }
 }
 
-/// Probe `/health` every 5 s after the app is ready. Auto-restarts only when
-/// the managed child exits or `/health` refuses connections; if the server is
+/// Probe `/v2/health` every 5 s after the app is ready. Auto-restarts only when
+/// the managed child exits or `/v2/health` refuses connections; if the server is
 /// alive and timing out, emits [`UserEvent::ServerSlow`] and keeps probing.
 pub fn start_health_watchdog(
     host: &str,
@@ -525,6 +534,16 @@ pub fn run_gui_shell<H: GuiHost, K: 'static>(
                 UserEvent::Failed(generation, failure) => {
                     effects.extend(shell.on_failed(generation, failure))
                 }
+                UserEvent::NavigateInWebView(url) => {
+                    if let Some(wv) = &webview {
+                        let _ = wv.load_url(&url);
+                    }
+                }
+                UserEvent::LoadMinted(url) => {
+                    if let Some(wv) = &webview {
+                        let _ = wv.load_url(url.expose());
+                    }
+                }
                 UserEvent::Wake | UserEvent::TrayActivate => effects.extend(shell.on_wake()),
                 UserEvent::Menu(id) => effects.extend(shell.on_menu(id.as_ref())),
                 UserEvent::Ipc(msg) => effects.extend(shell.on_ipc(&msg)),
@@ -561,7 +580,12 @@ pub fn run_gui_shell<H: GuiHost, K: 'static>(
                 }
                 ShellEffect::LoadUrl(url) => {
                     if let Some(wv) = &webview {
-                        let _ = wv.load_url(&url);
+                        let _ = wv.load_url(url.expose());
+                    }
+                }
+                ShellEffect::LoadBase(base) => {
+                    if let Some(wv) = &webview {
+                        let _ = wv.load_url(&base);
                     }
                 }
                 ShellEffect::ReloadWebview => {
@@ -575,9 +599,17 @@ pub fn run_gui_shell<H: GuiHost, K: 'static>(
                         let _ = wv.zoom(zoom);
                     }
                 }
-                ShellEffect::OpenBrowserApp(_url) => {
-                    #[cfg(target_os = "windows")]
-                    host.on_open_browser_app(&_url);
+                ShellEffect::StartMigration => {
+                    host.on_start_migration(ctx.proxy.clone());
+                }
+                ShellEffect::SkipMigration => {
+                    host.on_skip_migration(ctx.proxy.clone());
+                }
+                ShellEffect::MintAndLoad => {
+                    host.on_mint_and_load(ctx.proxy.clone());
+                }
+                ShellEffect::MintAndOpenBrowser => {
+                    host.on_mint_and_open_browser();
                 }
                 ShellEffect::OpenExternal(url) => {
                     let _ = url_policy::open_external(&url);
@@ -613,7 +645,8 @@ pub fn run_gui_shell<H: GuiHost, K: 'static>(
                 }
                 ShellEffect::SetNavOrigin(url) => ctx.policy.set_app_url(&url),
                 ShellEffect::StartWatchdog { host: wh, port } => {
-                    let expected = HealthIdentity::expected(ctx.server_version.clone(), None);
+                    let expected = HealthIdentity::expected(ctx.server_version.clone(), None)
+                        .with_boot_id(host.current_boot_id());
                     watchdog = Some(start_health_watchdog(
                         &wh,
                         port,

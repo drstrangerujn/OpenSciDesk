@@ -111,7 +111,7 @@ it("preserves mixed JSON as raw text and expands fetched long source without ano
   expect(pre?.textContent).toBe(source.slice(0, 300000));
   const expand = childrenByTag(host, "button")[0];
   expect(expand).toBeDefined();
-  expect(childrenByTag(host, "a")[0]?.href).toBe("/api/v1/artifacts/versions/v1");
+  expect(childrenByTag(host, "a")[0]?.href).toBe("/v2/artifacts/a/versions?version_id=v1");
   expand?.onclick?.();
   expect(pre?.textContent).toBe(source);
   expect(fetch).not.toHaveBeenCalled();
@@ -177,7 +177,7 @@ it("a .json name over binary bytes gets the download tile, not 300k of garbage s
   );
   expect(childrenByTag(host, "pre")).toHaveLength(0);
   expect(childrenByTag(host, "button")).toHaveLength(0);
-  expect(childrenByTag(host, "a")[0]?.href).toBe("/api/v1/artifacts/versions/v1");
+  expect(childrenByTag(host, "a")[0]?.href).toBe("/v2/artifacts/a/versions?version_id=v1");
   expect(childrenByTag(host, "strong")[0]?.textContent).toBe("payload.json");
   // A parse failure on ordinary text is still source, never a download tile.
   const text = setupSheetDom();

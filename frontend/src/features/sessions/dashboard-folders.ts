@@ -14,7 +14,7 @@
 import { signal } from "@preact/signals";
 import { dashT } from "../../components/dashboard/copy";
 import { t } from "../../i18n";
-import { api, fetchArtifactIndexPage } from "../artifacts/api";
+import { fetchArtifactIndexPage } from "../artifacts/api";
 import { openViewer } from "../artifacts/ui";
 import { tileThumb } from "../artifacts/thumbs";
 import { iconSvg } from "../icons/paths";
@@ -117,12 +117,8 @@ let clock = (): number => Date.now();
 
 function probeAccount(): Promise<string> {
   if (!accountProbe) {
-    accountProbe = api("/auth/me")
-      .then((me) => {
-        const id = (me as { user?: { id?: unknown } } | null)?.user?.id;
-        return id == null || id === "" ? "" : String(id);
-      })
-      .catch(() => "");
+    // v1.0 is single-user local-only; avoid legacy /auth/me probe.
+    accountProbe = Promise.resolve("local");
   }
   return accountProbe;
 }

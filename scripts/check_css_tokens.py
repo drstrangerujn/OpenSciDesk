@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_CSS = ROOT / "openai4s" / "server/webui/style.css"
+DEFAULT_CSS = ROOT / "openscidesk" / "webui" / "style.css"
 
 # ``--name:`` at property position. The preceding char must not be a
 # custom-property name char, so ``--k-search:`` is not also ``--k:``.
@@ -163,7 +163,7 @@ def main(argv: list[str] | None = None) -> int:
         nargs="*",
         type=Path,
         default=[DEFAULT_CSS],
-        help="Stylesheet(s) to check (default: openai4s/server/webui/style.css)",
+        help="Stylesheet(s) to check (default: openscidesk/webui/style.css)",
     )
     args = parser.parse_args(argv)
     status = 0

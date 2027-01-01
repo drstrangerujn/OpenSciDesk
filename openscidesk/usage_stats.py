@@ -1,10 +1,9 @@
 """Transparent token and cost metering for single-user OpenSciDesk desktops.
 
-``openai4s.storage.governance.record_session_llm_usage`` intentionally skips
-the team ``usage_ledger`` when a session has no team owner, which is every
-session in single-user desktop mode.  This module keeps an additive, WAL-mode
-SQLite ledger beside the main store at ``<data_dir>/osd_usage.db`` so desktop
-token usage is visible without changing ``Store`` migrations or team policy.
+This module keeps an additive, WAL-mode SQLite ledger beside the main store at
+``<data_dir>/osd_usage.db`` so desktop token usage is visible without changing
+``StoreDB`` migrations. When ``osd_usage.db`` has no events, summary routes fall
+back to reading token and cost totals directly from the v1 ``turn`` table.
 
 Token normalization
 -------------------
@@ -26,9 +25,9 @@ OpenAI reports total prompt tokens (``prompt_tokens`` / ``input_tokens``) plus
 (``promptTokenCount``) plus ``cachedContentTokenCount``, and bills thinking
 tokens (``thoughtsTokenCount``) as output outside ``candidatesTokenCount``.
 Anthropic's ``input_tokens`` is the *uncached* remainder, so cache reads and
-cache writes are both added back into the total input count.  Usage that
-``openai4s.llm.normalize_usage`` already normalized carries ``cache_read`` as a
-subset of a complete ``input_tokens`` and is taken as it is.
+cache writes are both added back into the total input count.  Normalized usage
+objects that carry ``cache_read`` as a subset of a complete ``input_tokens``
+are taken as they are.
 
 Cache writes are priced at the plain input rate, because the ledger has no
 column for them.  Anthropic bills them at 1.25x (5 minutes) or 2x (1 hour), so
@@ -1056,6 +1055,121 @@ def _pricing_payload(tracker: UsageTracker) -> dict[str, Any]:
     }
 
 
+def _summarize_v1_turns(
+    store: Any,
+    *,
+    session_id: str | None = None,
+    window: str = "all",
+    now_ms: int | None = None,
+    pricing: Mapping[str, Mapping[str, float]] | None = None,
+) -> dict[str, Any] | None:
+    raw = getattr(store, "raw_store", store)
+    fetchall = getattr(raw, "fetchall", None)
+    if not callable(fetchall):
+        return None
+    current_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    clauses = ["(tokens_in > 0 OR tokens_out > 0 OR tokens_cache > 0)"]
+    params: list[Any] = []
+    if session_id is not None:
+        clauses.append("session_id = ?")
+        params.append(session_id)
+    elif window != "all":
+        clauses.append("started_at >= ? AND started_at <= ?")
+        params.extend([current_ms - _WINDOW_MS[window], current_ms])
+    where = " AND ".join(clauses)
+    try:
+        rows = fetchall(
+            f"SELECT session_id, model, tokens_in, tokens_out, tokens_cache, cost_uusd, started_at FROM turn WHERE {where}",
+            tuple(params),
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    if not rows:
+        return None
+
+    totals = {
+        "input_tokens": 0,
+        "cached_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "event_count": 0,
+    }
+    by_model: dict[str, dict[str, Any]] = {}
+    by_role: dict[str, dict[str, Any]] = {}
+    by_billing_mode: dict[str, dict[str, Any]] = {}
+    daily: dict[str, dict[str, Any]] = {}
+    estimated_cost: float | None = None
+    unpriced_tokens = 0
+    book = _PriceBook(pricing or {})
+
+    for row in rows:
+        model = str(row["model"] or "unknown")
+        inp = _as_count(row["tokens_in"])
+        cached = min(_as_count(row["tokens_cache"]), inp)
+        out = _as_count(row["tokens_out"])
+        total = inp + out
+        cost_uusd = _as_count(row["cost_uusd"])
+        cost = (
+            round(cost_uusd / 1_000_000.0, 6)
+            if cost_uusd > 0
+            else estimate_cost_usd(
+                model, inp, cached, out, billing_mode="api_key", custom_pricing=book
+            )
+        )
+        totals["input_tokens"] += inp
+        totals["cached_tokens"] += cached
+        totals["output_tokens"] += out
+        totals["total_tokens"] += total
+        totals["event_count"] += 1
+        if cost is None:
+            unpriced_tokens += total
+        else:
+            estimated_cost = round((estimated_cost or 0.0) + cost, 6)
+        fake_row = {
+            "input_tokens": inp,
+            "cached_tokens": cached,
+            "output_tokens": out,
+            "total_tokens": total,
+        }
+        for table, key in (
+            (by_model, model),
+            (by_role, "author"),
+            (by_billing_mode, "api_key"),
+        ):
+            _bucket_add(table.setdefault(key, _empty_bucket()), fake_row, cost)
+        ts_val = int(row["started_at"] or 0)
+        date_key = _utc_date(ts_val)
+        day = daily.setdefault(
+            date_key,
+            {
+                "date": date_key,
+                "input_tokens": 0,
+                "cached_tokens": 0,
+                "output_tokens": 0,
+                "total_tokens": 0,
+                "estimated_cost_usd": None,
+            },
+        )
+        day["input_tokens"] += inp
+        day["cached_tokens"] += cached
+        day["output_tokens"] += out
+        day["total_tokens"] += total
+        if cost is not None:
+            day["estimated_cost_usd"] = round(
+                (day["estimated_cost_usd"] or 0.0) + cost, 6
+            )
+
+    return {
+        **totals,
+        "by_model": dict(sorted(by_model.items())),
+        "by_role": dict(sorted(by_role.items())),
+        "by_billing_mode": dict(sorted(by_billing_mode.items())),
+        "estimated_cost_usd": estimated_cost,
+        "unpriced_tokens": unpriced_tokens,
+        "daily_series": [daily[k] for k in sorted(daily)],
+    }
+
+
 def handle(
     handler: Any,
     method: str,
@@ -1065,11 +1179,13 @@ def handle(
     store: Any,
     runner: Any,
 ) -> bool:
-    """Dispatch ``/osd/tokens`` (or similar) usage metering routes."""
+    """Dispatch ``/osd/usage/*`` metering routes."""
+    del runner
     method = str(method or "").upper()
     if not isinstance(rest, str):
         return False
     routes = {
+        ("GET", "/"),
         ("GET", "/summary"),
         ("GET", "/session"),
         ("GET", "/pricing"),
@@ -1080,7 +1196,7 @@ def handle(
 
     try:
         with UsageTracker(_data_dir(cfg, store)) as tracker:
-            if rest == "/summary":
+            if rest in ("/", "/summary"):
                 raw_window = _query_value(query, "window")
                 if raw_window is None or raw_window == "":
                     window = "month"
@@ -1102,7 +1218,16 @@ def handle(
                         "invalid_window",
                     )
                     return True
-                _json(handler, tracker.aggregate_summary(window=window), 200)
+                summary = tracker.aggregate_summary(window=window)
+                if summary.get("event_count", 0) == 0:
+                    fallback = _summarize_v1_turns(
+                        store,
+                        window=window,
+                        pricing=tracker.get_custom_pricing(),
+                    )
+                    if fallback is not None:
+                        summary = {"window": window, **fallback}
+                _json(handler, summary, 200)
                 return True
 
             if rest == "/session":
@@ -1115,20 +1240,21 @@ def handle(
                         "invalid_session_id",
                     )
                     return True
-                from openai4s.server.team_policy import may_use_session
-
-                if not may_use_session(
-                    store,
-                    getattr(handler, "_team_identity", None),
-                    raw_session.strip(),
-                ):
+                sid = raw_session.strip()
+                get_frame = getattr(store, "get_frame", None) if store is not None else None
+                if callable(get_frame) and get_frame(sid) is None:
                     _error(handler, "session not found", 404, "session_not_found")
                     return True
-                _json(
-                    handler,
-                    tracker.session_summary(raw_session.strip()),
-                    200,
-                )
+                summary = tracker.session_summary(sid)
+                if summary.get("event_count", 0) == 0:
+                    fallback = _summarize_v1_turns(
+                        store,
+                        session_id=sid,
+                        pricing=tracker.get_custom_pricing(),
+                    )
+                    if fallback is not None:
+                        summary = {"session_id": sid, **fallback}
+                _json(handler, summary, 200)
                 return True
 
             if method == "GET":

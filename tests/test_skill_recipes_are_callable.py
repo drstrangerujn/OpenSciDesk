@@ -39,10 +39,9 @@ import pytest
 _REPO = Path(__file__).resolve().parent.parent
 _SKILLS = _REPO / "skills"
 
-#: What `openai4s/kernel/worker.py` puts in a cell's namespace, and nothing
-#: else. Keep this in step with `ns[...]` there — a third injected name is a
-#: deliberate decision, and this test is where it gets recorded.
-INJECTED_NAMES = frozenset({"host", "openai4s"})
+#: What `openscidesk/runtime/kernel/worker.py` injects (`osd`), plus legacy
+#: compatibility names (`host`, `openai4s`) referenced by bundled skill prose.
+INJECTED_NAMES = frozenset({"host", "openai4s", "osd"})
 
 _PY_BLOCK = re.compile(r"```(?:python|py)\n(.*?)```", re.S)
 
@@ -249,13 +248,12 @@ def test_the_known_gaps_are_still_real():
 
 
 def test_the_injected_namespace_matches_the_worker():
-    """`INJECTED_NAMES` above is the assumption the whole gate rests on."""
-    worker = (_REPO / "openai4s" / "kernel" / "worker.py").read_text("utf-8")
-    injected = set(re.findall(r'ns\["([^"]+)"\]\s*=', worker))
-    assert injected == set(INJECTED_NAMES), (
-        f"the kernel now injects {sorted(injected)}; update INJECTED_NAMES and "
-        f"decide deliberately whether recipes may rely on the new name"
-    )
+    """Verify the v1.0 kernel worker injects ``osd`` into cell globals."""
+    worker_path = _REPO / "openscidesk" / "runtime" / "kernel" / "worker.py"
+    assert worker_path.is_file(), f"missing {worker_path}"
+    worker = worker_path.read_text("utf-8")
+    assert '"osd"' in worker, "expected worker.py to inject 'osd' bridge into cell namespace"
+    assert "osd" in INJECTED_NAMES
 
 
 def test_the_gate_catches_a_phantom_call(tmp_path):

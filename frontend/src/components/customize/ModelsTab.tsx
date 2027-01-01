@@ -1,14 +1,16 @@
+import { osd as osdFetch } from "../../api/v2Client";
+import type { ProviderKind } from "../../api/v2Types";
+import { isPlanConnected, osd } from "../../features/osd/api";
 import { ModelSettings } from "../../features/osd/ModelSettings";
 import { plainCopy } from "../../features/osd/plain-copy";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { LANG, t } from "../../i18n";
 import { publicModelId, publicText } from "../../features/scrub/scrub";
-import { api, apiErrorText } from "../../features/customize/api";
+import { apiErrorText } from "../../features/customize/api";
 import { refreshCustTab } from "../../features/customize/actions";
 import { captureFlipRects, playFlipRects } from "../../features/motion/kernel";
 import { defaultModel } from "../../stores/customize";
 import {
-  asList,
   asString,
   hint,
   loadModels,
@@ -204,6 +206,19 @@ function readLiveModel(raw: unknown): LiveModel | null {
   };
 }
 
+function toProviderKind(raw: unknown): ProviderKind {
+  const val = String(raw || "").trim().toLowerCase();
+  if (val === "anthropic" || val === "claude") return "anthropic";
+  if (val === "openai_responses") return "openai_responses";
+  if (val === "gemini") return "gemini";
+  if (val === "chatgpt_plan" || val === "codex_oauth") return "chatgpt_plan";
+  return "openai_chat";
+}
+
+function providerSlugOf(raw: string): string {
+  return raw.toLowerCase().replace(/[^a-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || "custom";
+}
+
 export function ModelsTab({ expert = true }: { expert?: boolean } = {}) {
   const alive = useAlive();
   const [err, setErr] = useState<string | null>(null);
@@ -218,52 +233,97 @@ export function ModelsTab({ expert = true }: { expert?: boolean } = {}) {
   const [scanErr, setScanErr] = useState<string | null>(null);
   const [editing, setEditing] = useState<Profile | null>(null);
   const [name, setName] = useState("");
-  const [provider, setProvider] = useState("chatgpt");
+  const [provider, setProvider] = useState("openai_chat");
   const [baseUrl, setBaseUrl] = useState("");
   const [model, setModel] = useState("");
-  const [apiKey, setApiKey] = useState("");
+  const keyInputRef = useRef<HTMLInputElement>(null);
   const [saving, setSaving] = useState(false);
-  // Set when the form was opened from a provider group's "sync / add models"
-  // button: the discover request may then omit the key and charge the read to
-  // one of the group's saved profiles (its stored credential) instead.
   const [prefillProfileId, setPrefillProfileId] = useState("");
-  // Models checked from the endpoint's real list. Batch mode (create only):
-  // checked models save as profiles in one request; an empty selection falls
-  // back to the manually entered model, which is also how a fetch that failed
-  // or returned nothing still saves a profile.
   const [picked, setPicked] = useState<string[]>([]);
-  // The add/edit form lives in its own collapsible section, collapsed by
-  // default in both Simple and Expert modes; the configured groups are always
-  // on the page. Editing a row opens (and scrolls to) the form; saving,
-  // cancelling or deleting the row closes it again.
   const [formOpen, setFormOpen] = useState(false);
   const [formRevision, setFormRevision] = useState(0);
 
   useTabRead(
     "models",
     async (current) => {
-      // The live configuration alongside the saved profiles. An install
-      // driven by `.env` has no profiles at all, and this tab then said "No
-      // models configured yet" while every turn ran on the environment's
-      // model. Best-effort: an unreadable config must not hide the profiles.
-      const [next, conf] = await Promise.all([
-        api("/model-profiles"),
-        api("/config/llm").catch(() => null),
+      const [provResp, planResp] = await Promise.all([
+        osd.providers.list(),
+        osd.models.chatgptPlan().catch(() => null),
       ]);
       if (!current()) return;
+      const presetsById = new Map((provResp.presets ?? []).map((p) => [p.id, p]));
+      const profiles: Profile[] = [];
+      for (const p of provResp.providers ?? []) {
+        const preset = presetsById.get(p.name);
+        const modelsList = p.models?.length
+          ? p.models
+          : [preset?.default_model, preset?.reviewer_model].filter((m): m is string => Boolean(m));
+        for (const m of modelsList) {
+          const id = m.includes("/") ? m : `${p.name}/${m}`;
+          profiles.push({
+            id,
+            name: p.name,
+            provider: p.kind,
+            provider_name: p.name,
+            base_url: p.base_url,
+            model: m,
+            has_api_key: p.has_credential,
+            credential_name: p.credential_name,
+            credential_source: p.kind === "chatgpt_plan"
+              ? "chatgpt_plan"
+              : p.is_local
+                ? "local"
+                : p.has_credential
+                  ? "stored"
+                  : "none",
+            managed_by_plan: p.kind === "chatgpt_plan",
+          });
+        }
+      }
+      if (isPlanConnected(planResp) && planResp?.models?.length) {
+        for (const pm of planResp.models) {
+          const id = `chatgpt_plan/${pm.slug}`;
+          if (!profiles.some((row) => row.id === id)) {
+            profiles.push({
+              id,
+              name: pm.display_name || pm.slug,
+              provider: "chatgpt_plan",
+              provider_name: "chatgpt_plan",
+              base_url: "",
+              model: pm.slug,
+              has_api_key: false,
+              credential_source: "chatgpt_plan",
+              managed_by_plan: true,
+            });
+          }
+        }
+      }
+      const activeId = provResp.default_model || "";
       setData({
-        profiles: asList(next.profiles) as Profile[],
-        active_id: asString(next.active_id),
-        protocols: asList(next.protocols),
+        profiles,
+        active_id: activeId,
+        protocols: ["openai_chat", "openai_responses", "anthropic", "gemini"],
       });
-      setLive(readLiveModel(conf));
+      const defProv = (provResp.providers ?? []).find((p) => p.name === provResp.default_provider);
+      setLive(
+        readLiveModel(
+          defProv
+            ? {
+                provider: defProv.kind,
+                model: provResp.default_model,
+                base_url: defProv.base_url,
+                has_api_key: defProv.has_credential,
+              }
+            : null,
+        ),
+      );
     },
     setErr,
   );
 
   const protocols: ProtocolOption[] = modelProtocolOptions(data.protocols);
   const protocolIds = new Set(protocols.map((item) => item.value));
-  const withheldInUi = new Set(["codex_oauth", "chatgpt_plan", "gemini"]);
+  const withheldInUi = new Set(["codex_oauth", "chatgpt_plan"]);
   const customProtocols = protocols.filter(
     (item) => !withheldInUi.has(item.value) || (item.value === editing?.provider && item.value !== "chatgpt_plan"),
   );
@@ -271,10 +331,10 @@ export function ModelsTab({ expert = true }: { expert?: boolean } = {}) {
   const resetForm = () => {
     setEditing(null);
     setName("");
-    setProvider("chatgpt");
+    setProvider("openai_chat");
     setBaseUrl("");
     setModel("");
-    setApiKey("");
+    if (keyInputRef.current) keyInputRef.current.value = "";
     setPicked([]);
     setPrefillProfileId("");
     setFormRevision((n) => n + 1);
@@ -293,11 +353,11 @@ export function ModelsTab({ expert = true }: { expert?: boolean } = {}) {
 
   const startEdit = (p: Profile) => {
     setEditing(p);
-    setName(asString(p.name));
+    setName(asString(p.provider_name || p.name));
     setProvider(protocolIds.has(asString(p.provider)) ? asString(p.provider) : asString(p.provider));
     setBaseUrl(asString(p.base_url));
     setModel(asString(p.model));
-    setApiKey("");
+    if (keyInputRef.current) keyInputRef.current.value = "";
     setPicked([]);
     setPrefillProfileId("");
     setFormRevision((n) => n + 1);
@@ -305,21 +365,15 @@ export function ModelsTab({ expert = true }: { expert?: boolean } = {}) {
     locateForm();
   };
 
-  /**
-   * Open the form in add mode prefilled with one existing provider group's
-   * endpoint and protocol, so more of that proxy's models are one fetch away
-   * — without re-entering the credential (the key field stays blank and the
-   * discovery read is charged to a profile of the group).
-   */
   const startGroupSync = (group: ReturnType<typeof groupProfiles>[number]) => {
     setEditing(null);
-    setName(group.labelSource === "vendor" ? group.label : "");
+    setName(group.labelSource === "vendor" ? group.label : asString(group.profiles[0]?.provider_name));
     setProvider(group.provider);
     setBaseUrl(group.endpoint);
     setModel("");
-    setApiKey("");
+    if (keyInputRef.current) keyInputRef.current.value = "";
     setPicked([]);
-    setPrefillProfileId(asString(group.profiles[0]?.id));
+    setPrefillProfileId(asString(group.profiles[0]?.provider_name || group.profiles[0]?.id));
     setFormRevision((n) => n + 1);
     setFormOpen(true);
     locateForm();
@@ -331,13 +385,33 @@ export function ModelsTab({ expert = true }: { expert?: boolean } = {}) {
     locateForm();
   };
 
-  const runLocalScan = async (force: boolean) => {
+  const runLocalScan = async (_force: boolean) => {
     setScanning(true);
     setScanErr(null);
     try {
-      const result = sanitizeLocalModelDiscovery(
-        await api("/model-endpoints/discover" + (force ? "?force=1" : "")),
-      );
+      const candidates = [
+        { kind: "ollama", label: "Ollama", provider: "ollama", base_url: "http://127.0.0.1:11434/v1" },
+        { kind: "lm_studio", label: "LM Studio", provider: "chatgpt", base_url: "http://127.0.0.1:1234/v1" },
+      ];
+      const probedEndpoints: Record<string, unknown>[] = [];
+      for (const cand of candidates) {
+        const res = await osd.providers
+          .probe({ kind: "openai_chat", base_url: cand.base_url })
+          .catch(() => null);
+        if (res?.ok && res.model_ids.length) {
+          probedEndpoints.push({
+            ...cand,
+            local: true,
+            models: res.model_ids,
+            default_model: res.model_ids[0],
+          });
+        }
+      }
+      const result = sanitizeLocalModelDiscovery({
+        endpoints: probedEndpoints,
+        probed: candidates.length,
+        mutated_settings: false,
+      });
       if (alive()) setDiscovery(result);
     } catch (error) {
       if (alive())
@@ -361,6 +435,10 @@ export function ModelsTab({ expert = true }: { expert?: boolean } = {}) {
     );
   }
 
+  const hasActiveProfile = Boolean(
+    data.active_id && data.profiles.some((p) => p.id === data.active_id),
+  );
+
   // The configured list sits directly on the page in both Simple and Expert
   // modes: a provider hidden behind a second disclosure was invisible until
   // two collapsibles were opened in a row.
@@ -372,9 +450,9 @@ export function ModelsTab({ expert = true }: { expert?: boolean } = {}) {
           {copy("addProviderBtn")}
         </button>
       </div>
-      {live && !data.active_id ? liveModelRow(live, protocols) : null}
+      {live && !hasActiveProfile ? liveModelRow(live, protocols) : null}
       {!data.profiles.length ? (
-        <Empty>{live && !data.active_id ? copy("liveNoProfiles") : t("cust.models.empty2")}</Empty>
+        <Empty>{live && !hasActiveProfile ? copy("liveNoProfiles") : t("cust.models.empty2")}</Empty>
       ) : (
         groupProfiles(data.profiles as EndpointProfile[], protocols).map((group) => (
           <ProfileGroup
@@ -452,6 +530,7 @@ export function ModelsTab({ expert = true }: { expert?: boolean } = {}) {
         />
         <label class="skill-lbl">{copy("keyLabel")}</label>
         <input
+          ref={keyInputRef}
           class="cust-input"
           type="password"
           placeholder={
@@ -462,20 +541,20 @@ export function ModelsTab({ expert = true }: { expert?: boolean } = {}) {
               : "API Key"
           }
           autocomplete="new-password"
-          value={apiKey}
-          onInput={(e) => setApiKey((e.target as HTMLInputElement).value)}
         />
-        {!apiKey && prefillProfileId ? (
+        {prefillProfileId ? (
           <div class="ds prof-key-hint">{copy("keySyncHint")}</div>
         ) : null}
-        {/* The batch flow sits right under the credential: pull the whole
-            catalog, keep every model checked, and one save writes the lot. */}
         <EndpointModelPanel
           key={formRevision}
           resetToken={formRevision}
           provider={provider}
           baseUrl={baseUrl}
-          apiKey={apiKey}
+          readApiKey={() => {
+            const val = keyInputRef.current?.value ?? "";
+            if (keyInputRef.current) keyInputRef.current.value = "";
+            return val;
+          }}
           profileId={prefillProfileId}
           mode={editing ? "single" : "batch"}
           value={model}
@@ -501,72 +580,51 @@ export function ModelsTab({ expert = true }: { expert?: boolean } = {}) {
             disabled={saving}
             onClick={async () => {
               const nm = name.trim() || model.trim();
-              if (!editing && picked.length) {
-                // Batch: every checked model becomes a profile of the same
-                // endpoint + credential, in one request the server persists as
-                // one transaction. A lost answer and its retry are safe: the
-                // retry meets the models the first save wrote and skips them
-                // instead of duplicating them.
-                setSaving(true);
-                const batchBody: Record<string, unknown> = {
-                  base_url: baseUrl.trim(),
-                  models: picked,
-                };
-                if (protocolIds.has(provider)) batchBody.provider = provider;
-                if (name.trim()) batchBody.name_prefix = name.trim();
-                if (apiKey) batchBody.api_key = apiKey;
-                else if (prefillProfileId) batchBody.profile_id = prefillProfileId;
-                try {
-                  const answer = await api("/model-profiles/batch", {
-                    method: "POST",
-                    body: JSON.stringify(batchBody),
-                  });
-                  const createdCount = Math.max(0, Math.floor(Number(answer.created_count) || 0));
-                  const skippedCount = asList(answer.skipped).length;
-                  hint(
-                    skippedCount
-                      ? copy("batchSavedSkipped", createdCount, skippedCount)
-                      : copy("batchSaved", createdCount),
-                  );
-                  await loadModels();
-                  resetForm();
-                  setSaving(false);
-                  refreshCustTab("models");
-                } catch (e) {
-                  setSaving(false);
-                  hint(t("artifact.save.err", apiErrorText(e)), true);
-                }
-                return;
-              }
-              if (!nm) {
+              const rawKey = keyInputRef.current?.value.trim() ?? "";
+              if (keyInputRef.current) keyInputRef.current.value = "";
+              const modelsToSave = !editing && picked.length
+                ? picked
+                : model.trim()
+                  ? [model.trim()]
+                  : [];
+              if (!nm && !modelsToSave.length) {
                 hint(t("toast.specialist.enterName"), true);
                 return;
               }
               setSaving(true);
-              const body: Record<string, unknown> = {
-                name: nm,
-                base_url: baseUrl.trim(),
-                model: model.trim(),
-              };
-              if (protocolIds.has(provider)) body.provider = provider;
-              if (apiKey) body.api_key = apiKey;
-              else if (!editing && prefillProfileId) body.profile_id = prefillProfileId;
               try {
-                if (editing) {
-                  await api(`/model-profiles/${editing.id}`, {
-                    method: "PATCH",
-                    body: JSON.stringify(body),
-                  });
-                  hint(t("toast.models.updated", nm));
-                } else {
-                  await api("/model-profiles", {
-                    method: "POST",
-                    body: JSON.stringify(body),
-                  });
-                  hint(t("toast.models.added", nm));
+                const slug = providerSlugOf(nm || prefillProfileId || provider);
+                let credName = editing ? asString(editing.credential_name) || null : null;
+                if (rawKey) {
+                  credName = credName || `${slug}_api_key`;
+                  await osd.credentials.put(credName, rawKey);
                 }
+                const { settings } = await osd.settings.get().catch(() => ({ settings: {} as Record<string, unknown> }));
+                const existingProviders =
+                  settings.providers && typeof settings.providers === "object" && !Array.isArray(settings.providers)
+                    ? (settings.providers as Record<string, Record<string, unknown>>)
+                    : {};
+                const prevEntry = existingProviders[slug] ?? {};
+                const prevModels = Array.isArray(prevEntry.models) ? prevEntry.models.map(String) : [];
+                const mergedModels = Array.from(new Set([...prevModels, ...modelsToSave]));
+                const nextProviders = {
+                  ...existingProviders,
+                  [slug]: {
+                    kind: toProviderKind(provider),
+                    base_url: baseUrl.trim(),
+                    credential_name: credName ?? (prevEntry.credential_name as string | null | undefined) ?? null,
+                    models: mergedModels,
+                  },
+                };
+                await osd.settings.patch({ providers: nextProviders });
+                hint(
+                  !editing && picked.length
+                    ? copy("batchSaved", picked.length)
+                    : editing
+                      ? t("toast.models.updated", nm)
+                      : t("toast.models.added", nm),
+                );
                 if (editing && editing.id === data.active_id) await refreshKeyBanner();
-                // `#model-select` lists every saved profile by id and name.
                 await loadModels();
                 resetForm();
                 setSaving(false);
@@ -657,7 +715,8 @@ export function EndpointModelPanel({
   resetToken = 0,
   provider,
   baseUrl,
-  apiKey,
+  apiKey = "",
+  readApiKey,
   profileId = "",
   mode,
   value,
@@ -668,8 +727,9 @@ export function EndpointModelPanel({
   resetToken?: number;
   provider: string;
   baseUrl: string;
-  apiKey: string;
-  /** A saved profile of the endpoint being synced; lets the read reuse its stored credential. */
+  apiKey?: string;
+  readApiKey?: () => string;
+  /** A saved provider of the endpoint being synced; lets the read reuse its stored credential. */
   profileId?: string;
   mode: "batch" | "single";
   value: string;
@@ -746,27 +806,23 @@ export function EndpointModelPanel({
             setFetchErr("");
             setQuery("");
             if (mode === "batch") onSelectedChange([]);
+            const transientKey = (readApiKey ? readApiKey() : apiKey).trim();
             try {
-              // With no key typed, a synced profile of this endpoint charges
-              // the read to its stored credential instead.
-              const body: Record<string, unknown> = {
-                provider,
-                base_url: baseUrl.trim(),
-                api_key: apiKey.trim(),
-              };
-              if (!apiKey.trim() && profileId) body.profile_id = profileId;
-              const res = await api("/model-profiles/discover", {
-                method: "POST",
-                body: JSON.stringify(body),
+              const res = await osd.providers.probe({
+                kind: toProviderKind(provider),
+                base_url: baseUrl.trim() || undefined,
+                api_key: transientKey || undefined,
+                provider: !transientKey && profileId ? profileId.split("/", 1)[0] : undefined,
               });
               if (run !== runRef.current) return;
-              const found = readDiscovery(res);
+              if (!res.ok) throw new Error(res.error || "Probe failed");
+              const found = readDiscovery({
+                ...(res as unknown as Record<string, unknown>),
+                models: res.model_ids?.length ? res.model_ids : (res.models ?? []).map((m) => m.id),
+              });
               setOptions(found.models);
               setTruncated(found.truncated ? found : null);
               if (found.models.length) {
-                // The primary flow: the endpoint answered with its real list,
-                // so the models start checked and saving is one click. Clearing
-                // is the select-all checkbox; individual picks uncheck one.
                 if (mode === "batch") onSelectedChange(found.models);
                 else if (!value.trim()) onPick(found.models[0] || "");
               } else {
@@ -775,12 +831,12 @@ export function EndpointModelPanel({
               }
             } catch (e) {
               if (run !== runRef.current) return;
-              // Name the endpoint the failure belongs to: a third-party
-              // OpenAI-compatible relay must not read as "OpenAI" saying no.
               setOptions([]);
               setTruncated(null);
               if (mode === "batch") onSelectedChange([]);
-              setFetchErr(copy("fetchFailed", where, apiErrorText(e)));
+              const rawMsg = apiErrorText(e);
+              const safeMsg = transientKey.length >= 4 ? rawMsg.split(transientKey).join("[REDACTED]") : rawMsg;
+              setFetchErr(copy("fetchFailed", where, safeMsg));
             } finally {
               if (run === runRef.current) setFetching(false);
             }
@@ -884,37 +940,39 @@ export function EndpointModelPanel({
 
 export function OpenCodeSubscriptionCard({ profiles }: { profiles: Profile[] }) {
   const [plan, setPlan] = useState<"go" | "zen">("go");
-  const [apiKey, setApiKey] = useState("");
+  const keyInputRef = useRef<HTMLInputElement>(null);
   const [includeFree, setIncludeFree] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const planCount = profiles.filter((p) => !p.deleted_at && opencodePlanOf(p.base_url) === plan).length;
   const planLabel = plan === "go" ? "OpenCode Go" : "OpenCode Zen";
 
   const runSync = async () => {
-    const key = apiKey.trim();
+    const key = keyInputRef.current?.value.trim() ?? "";
     if (!key && planCount === 0) {
       hint(copy("opencodeKeyRequired"), true);
       return;
     }
+    if (keyInputRef.current) keyInputRef.current.value = "";
     setSyncing(true);
     try {
       const body: Record<string, unknown> = { plan, include_free: includeFree };
       if (key) body.api_key = key;
-      const res = await api("/osd/models/opencode/sync", {
+      const { data: res } = await osdFetch<Record<string, unknown>>("/osd/models/opencode/sync", {
         method: "POST",
-        body: JSON.stringify(body),
+        body,
       });
       const created = Math.max(0, Math.floor(Number(res.created_count) || 0));
       const updated = Math.max(0, Math.floor(Number(res.updated_count) || 0));
       const skipped = Math.max(0, Math.floor(Number(res.skipped_count) || 0));
       hint(copy("opencodeSynced", planLabel, created, updated, skipped));
-      setApiKey("");
       await loadModels();
       await refreshKeyBanner();
       refreshCustTab("models");
     } catch (e) {
-      hint(apiErrorText(e), true);
+      const rawMsg = apiErrorText(e);
+      hint(key.length >= 4 ? rawMsg.split(key).join("[REDACTED]") : rawMsg, true);
     } finally {
+      if (keyInputRef.current) keyInputRef.current.value = "";
       setSyncing(false);
     }
   };
@@ -939,13 +997,12 @@ export function OpenCodeSubscriptionCard({ profiles }: { profiles: Profile[] }) 
         </select>
         <label class="skill-lbl">{copy("keyLabel")}</label>
         <input
+          ref={keyInputRef}
           class="cust-input"
           type="password"
           autocomplete="new-password"
           placeholder={planCount > 0 ? copy("opencodeKeyReusePh") : copy("opencodeKeyPh")}
-          value={apiKey}
           disabled={syncing}
-          onInput={(e) => setApiKey((e.target as HTMLInputElement).value)}
         />
         <label class="osd-check" style={{ marginTop: "4px" }}>
           <input
@@ -1067,9 +1124,9 @@ export function ProfileGroup({
                 onClick={async () => {
                   setSyncingOpenCode(true);
                   try {
-                    const res = await api("/osd/models/opencode/sync", {
+                    const { data: res } = await osdFetch<Record<string, unknown>>("/osd/models/opencode/sync", {
                       method: "POST",
-                      body: JSON.stringify({ plan: group.opencodePlan }),
+                      body: { plan: group.opencodePlan },
                     });
                     const created = Math.max(0, Math.floor(Number(res.created_count) || 0));
                     const updated = Math.max(0, Math.floor(Number(res.updated_count) || 0));
@@ -1106,7 +1163,7 @@ export function ProfileGroup({
                 onClick={async () => {
                   setRefreshingPlan(true);
                   try {
-                    await api("/osd/models/chatgpt-plan");
+                    await osd.models.chatgptPlan(undefined, true);
                     await loadModels();
                     refreshCustTab("models");
                     hint(copy("planRefreshed"));
@@ -1153,13 +1210,27 @@ export function ProfileGroup({
                   }
                   setDeletingGroup(true);
                   try {
-                    const res = await api("/osd/models/profiles/batch-delete", {
-                      method: "POST",
-                      body: JSON.stringify({ profile_ids: ids }),
-                    });
-                    const count = Math.max(0, Math.floor(Number(res.deleted_count) || ids.length));
-                    hint(copy("groupDeleted", count, title));
-                    if (active || res.cleared_active) await refreshKeyBanner();
+                    const { settings } = await osd.settings.get().catch(() => ({ settings: {} as Record<string, unknown> }));
+                    const existingProviders =
+                      settings.providers && typeof settings.providers === "object" && !Array.isArray(settings.providers)
+                        ? { ...(settings.providers as Record<string, Record<string, unknown>>) }
+                        : {};
+                    const providerNames = new Set(
+                      group.profiles
+                        .filter((p) => !p.managed_by_plan)
+                        .map((p) => asString(p.provider_name || asString(p.id).split("/", 1)[0]))
+                        .filter(Boolean),
+                    );
+                    for (const pname of providerNames) {
+                      const cred = existingProviders[pname]?.credential_name;
+                      delete existingProviders[pname];
+                      if (typeof cred === "string" && cred) {
+                        await osd.credentials.delete(cred).catch(() => undefined);
+                      }
+                    }
+                    await osd.settings.patch({ providers: existingProviders });
+                    hint(copy("groupDeleted", ids.length, title));
+                    if (active) await refreshKeyBanner();
                     await loadModels();
                     onGroupDeleted?.(ids);
                     setConfirmDeleteGroup(false);
@@ -1298,14 +1369,25 @@ export function LocalEndpointRow({
           if (!next || configured || adding) return;
           setAdding(true);
           try {
-            await api("/model-profiles", {
-              method: "POST",
-              body: JSON.stringify({
-                name: endpoint.label + " · " + next,
-                provider: endpoint.provider,
-                base_url: endpoint.base_url,
-                model: next,
-              }),
+            const slug = providerSlugOf(endpoint.label);
+            const { settings } = await osd.settings.get().catch(() => ({ settings: {} as Record<string, unknown> }));
+            const existingProviders =
+              settings.providers && typeof settings.providers === "object" && !Array.isArray(settings.providers)
+                ? (settings.providers as Record<string, Record<string, unknown>>)
+                : {};
+            const prevModels = Array.isArray(existingProviders[slug]?.models)
+              ? (existingProviders[slug]!.models as unknown[]).map(String)
+              : [];
+            await osd.settings.patch({
+              providers: {
+                ...existingProviders,
+                [slug]: {
+                  kind: "openai_chat",
+                  base_url: endpoint.base_url,
+                  credential_name: null,
+                  models: Array.from(new Set([...prevModels, next])),
+                },
+              },
             });
             hint(t("cust.models.local.added", next));
             await loadModels();
@@ -1392,9 +1474,13 @@ export function ProfileRow({
             class="outline-btn small"
             onClick={async () => {
               try {
-                await api(`/model-profiles/${p.id}/activate`, { method: "POST" });
+                const targetModel = asString(p.id);
+                await osd.settings.patch({
+                  "llm.default_model": targetModel,
+                  default_model: targetModel,
+                });
                 hint(t("toast.models.switched", asString(p.name || p.id)));
-                defaultModel.value = p.model || defaultModel.value;
+                defaultModel.value = targetModel || defaultModel.value;
                 await loadModels();
                 await refreshKeyBanner();
                 refreshCustTab("models");
@@ -1415,29 +1501,33 @@ export function ProfileRow({
             setProbe(t("cust.models.testing"));
             setProbeClass("ds prof-probe");
             try {
-              const r = await api(`/model-profiles/${encodeURIComponent(asString(p.id))}/probe`, {
-                method: "POST",
+              const pname = asString(p.provider_name || asString(p.id).split("/", 1)[0]);
+              const r = await osd.providers.probe({
+                provider: pname || undefined,
+                kind: toProviderKind(p.provider),
+                base_url: asString(p.base_url) || undefined,
+                credential_name: asString(p.credential_name) || undefined,
               });
-              const detail = publicText(r.detail, 240);
-              setProbeClass("ds prof-probe " + (r.reachable ? "ok" : "bad"));
-              // A zh reader does not need the backend's English boilerplate
-              // for a plain "it answered" restated verbatim; anything more
-              // specific (or an English reader) sees it as sent.
-              const redundant =
-                LANG === "zh" &&
-                detail.trim().toLowerCase() === "the endpoint answered a minimal request";
-              const shown = redundant ? "" : detail;
+              const detail = publicText(r.error || (r.ok ? `${r.model_ids.length} models (${r.latency_ms ?? 0} ms)` : ""), 240);
+              setProbeClass("ds prof-probe " + (r.ok ? "ok" : "bad"));
               setProbe(
-                (r.reachable ? t("cust.models.reachable") : t("cust.models.unreachable")) +
-                  (shown ? " — " + shown : ""),
+                (r.ok ? t("cust.models.reachable") : t("cust.models.unreachable")) +
+                  (detail ? " — " + detail : ""),
               );
-              setProbeReason(r.reachable ? "" : detail);
-              const next = readCapabilityReceipt(r.capability_receipt);
-              if (next) setReceipt(next);
-              // The probe answers with the post-persist projection: the next
-              // request must be explained by this answer, not by a previous one.
-              const nextEffective = readEffectiveCapabilities(r);
-              if (nextEffective) setEffective(nextEffective);
+              setProbeReason(r.ok ? "" : detail);
+              const rawRec = (r as unknown as Record<string, unknown>).capability_receipt;
+              const parsedReceipt = readCapabilityReceipt(rawRec);
+              const parsedEffective = readEffectiveCapabilities(r);
+              if (parsedEffective) setEffective(parsedEffective);
+              setReceipt(
+                parsedReceipt ?? {
+                  native_tool_call: r.ok ? "true" : "unknown",
+                  streaming: r.ok ? "true" : "unknown",
+                  stale: false,
+                  native_completion: r.ok,
+                  reachable: r.ok,
+                },
+              );
             } catch (e) {
               setProbeClass("ds prof-probe bad");
               const text = apiErrorText(e);
@@ -1465,10 +1555,29 @@ export function ProfileRow({
             cancelLabel={t("common.cancel")}
             onConfirm={async () => {
               try {
-                await api(`/model-profiles/${p.id}`, { method: "DELETE" });
+                const pname = asString(p.provider_name || asString(p.id).split("/", 1)[0]);
+                const modelId = asString(p.model);
+                const { settings } = await osd.settings.get().catch(() => ({ settings: {} as Record<string, unknown> }));
+                const existingProviders =
+                  settings.providers && typeof settings.providers === "object" && !Array.isArray(settings.providers)
+                    ? { ...(settings.providers as Record<string, Record<string, unknown>>) }
+                    : {};
+                const entry = existingProviders[pname];
+                if (entry) {
+                  const remaining = (Array.isArray(entry.models) ? entry.models.map(String) : []).filter((m) => m !== modelId);
+                  if (remaining.length) {
+                    existingProviders[pname] = { ...entry, models: remaining };
+                  } else {
+                    const cred = entry.credential_name;
+                    delete existingProviders[pname];
+                    if (typeof cred === "string" && cred) {
+                      await osd.credentials.delete(cred).catch(() => undefined);
+                    }
+                  }
+                  await osd.settings.patch({ providers: existingProviders });
+                }
                 hint(t("toast.deleted"));
                 if (isActive) await refreshKeyBanner();
-                // A deleted profile left in `#model-select` could still be chosen.
                 await loadModels();
                 onDeleted?.();
                 refreshCustTab("models");

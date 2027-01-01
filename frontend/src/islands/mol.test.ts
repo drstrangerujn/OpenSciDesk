@@ -219,7 +219,7 @@ describe("3Dmol viewer lifetimes (AUDIT A37)", () => {
     expect(composer.value).toContain("链 B · LIG4 · C1");
     expect(composer.dispatchEvent.mock.calls[0]?.[0]).toMatchObject({ type: "input", bubbles: true });
     expect(composer.focus).toHaveBeenCalledOnce();
-    await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/v1/frames/session/uploads", expect.objectContaining({
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledWith("/v2/projects/default/artifacts", expect.objectContaining({
       method: "POST", body: expect.any(FormData),
     })));
     walk(page).find((el) => el.className === "mol-clear-label")!.onclick!();

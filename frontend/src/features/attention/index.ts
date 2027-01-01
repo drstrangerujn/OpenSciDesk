@@ -1,5 +1,22 @@
 export { bootAttention } from "./boot";
-export { fetchAttentionPage, refreshAttention } from "./api";
+export {
+  GRANTABLE_TRIGGERS,
+  applyApprovalsSnapshot,
+  approvalToAttentionItem,
+  decideApproval,
+  decideApprovalAction,
+  fetchAttentionPage,
+  listApprovals,
+  refreshApprovals,
+  refreshAttention,
+  revokeGrant,
+  revokeGrantAction,
+} from "./api";
+export type {
+  ApprovalsApiOptions,
+  ListApprovalsQuery,
+  RevokeGrantResult,
+} from "./api";
 export { attentionT } from "./copy";
 export {
   mutationKindForHint,
@@ -30,13 +47,17 @@ export {
 } from "./parse";
 export { readPollFlags, shouldFetchAttention } from "./poll";
 export {
+  approvalActionError,
+  approvalBusyId,
   attentionCards,
   attentionError,
   attentionHasMore,
   attentionLoading,
   attentionNextCursor,
   attentionReq,
+  pendingApprovals,
   resetAttentionState,
+  standingGrants,
 } from "./state";
 export {
   ATTENTION_PANE,

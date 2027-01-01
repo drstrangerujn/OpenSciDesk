@@ -90,13 +90,15 @@ describe("artifact version cache (app.js:8353-8401)", () => {
     expect(_envSnapById.value[key]).toBeUndefined();
   });
 
-  it("artUrl busts by _artBust and pins exact versions on the versions path", () => {
+  it("artUrl busts by _artBust and uses /v2 paths", () => {
     const a: ArtifactRow = { id: "a1", version_id: "v9" };
-    expect(artUrl(a)).toBe("/api/v1/artifacts/a1");
+    expect(artUrl(a)).toBe("/v2/artifacts/a1");
     _artBust.value.a1 = "v9";
-    expect(artUrl(a)).toBe("/api/v1/artifacts/a1?_=v9");
+    expect(artUrl(a)).toBe("/v2/artifacts/a1?_=v9");
     const pinned: ArtifactRow = { id: "a1", version_id: "v3", _exactVersion: true };
-    expect(artUrl(pinned)).toBe("/api/v1/artifacts/versions/v3");
+    expect(artUrl(pinned)).toBe("/v2/artifacts/a1/versions?version_id=v3");
+    const blobPinned: ArtifactRow = { id: "a1", version_id: "v3", checksum: "a".repeat(64), _exactVersion: true };
+    expect(artUrl(blobPinned)).toBe(`/v2/blobs/${"a".repeat(64)}`);
   });
 
   it("preserves pinned bytes, lineage and environment while latest advances", () => {
@@ -111,7 +113,7 @@ describe("artifact version cache (app.js:8353-8401)", () => {
     syncArtifactVersion({ id: "a1", version_id: "v2" }, true);
     expect(pinned.version_id).toBe("v1");
     expect(artifactCacheKey(pinned)).toBe("a1:v1");
-    expect(artUrl(pinned)).toBe("/api/v1/artifacts/versions/v1");
+    expect(artUrl(pinned)).toBe("/v2/artifacts/a1/versions?version_id=v1");
     expect(latest.version_id).toBe("v2");
     expect(lineage.value).toEqual({ version_id: "v1" });
     expect(_envSnapById.value["a1:v1"]).toEqual({ environment_name: "old" });
@@ -159,7 +161,7 @@ describe("artifact version cache (app.js:8353-8401)", () => {
       expect(_artBust.value).not.toBe(before);
       expect(_artBust.value).toEqual({ a1: "v2" });
       expect(notified).toBe(2);
-      expect(artUrl({ id: "a1" })).toBe("/api/v1/artifacts/a1?_=v2");
+      expect(artUrl({ id: "a1" })).toBe("/v2/artifacts/a1?_=v2");
     } finally {
       stop();
     }

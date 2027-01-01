@@ -39,11 +39,16 @@ MANIFEST = Path(__file__).resolve().parent / (
 REQUIRED_OSD_SOURCES = (
     "openscidesk/__init__.py",
     "openscidesk/cli.py",
+    "openscidesk/v1_app.py",
     "openscidesk/chatgpt_plan_auth.py",
-    "openscidesk/dual_slot/profiles.py",
-    "openscidesk/dual_slot/routes.py",
-    "openscidesk/review/turn_loop.py",
-    # v0.6.0 + Phase 1 critical runtime modules
+    "openscidesk/store/schema.sql",
+    "openscidesk/store/v063_plan.toml",
+    "openscidesk/review/prompt.txt",
+    "openscidesk/webui/dist/index.html",
+    "openscidesk/webui/theme-bootstrap.js",
+    "openscidesk/webui/style.css",
+    "openscidesk/webui/vendor/3Dmol-min.js",
+    # Core runtime & research toolkit modules
     "openscidesk/usage_stats.py",
     "openscidesk/lab_profile.py",
     "openscidesk/env_doctor.py",
@@ -52,9 +57,6 @@ REQUIRED_OSD_SOURCES = (
     "openscidesk/compute/ssh_bootstrap.py",
     "openscidesk/compute/mirror_presets.py",
     "openscidesk/documents/text_match.py",
-    "openai4s/storage/recipe_parts.py",
-    "openai4s/storage/blob_batch.py",
-    # Wave 1 pure-stdlib biomedical toolkit modules
     "openscidesk/research_templates.py",
     "openscidesk/mcp_registry/lab_templates.py",
     "openscidesk/documents/journal_specs.py",
@@ -72,8 +74,10 @@ REQUIRED_BUNDLED_SKILLS = (
     "skills/cn-academic-writing/scripts/humanizer_check.py",
 )
 
-#: Pure-stdlib v0.6.0 modules the bundled runtime must import cleanly.
+#: Core v1.0 modules the bundled runtime must import cleanly.
 OSD_STDLIB_SMOKE_IMPORTS = (
+    "openscidesk.v1_app",
+    "openscidesk.cli",
     "openscidesk.usage_stats",
     "openscidesk.lab_profile",
     "openscidesk.env_doctor",
@@ -152,7 +156,7 @@ def verify_runtime(
         "    importlib.import_module(name)\n"
         f"for name in {list(OSD_STDLIB_SMOKE_IMPORTS)!r}:\n"
         "    importlib.import_module(name)\n"
-        "import openscidesk, openai4s\n"
+        "import openscidesk, openscidesk.v1_app, openscidesk.cli\n"
         "print('IMPORTS_OK', openscidesk.__version__)\n"
     )
     env = os.environ.copy()

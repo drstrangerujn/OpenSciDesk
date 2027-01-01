@@ -121,7 +121,7 @@ async function settle(): Promise<void> {
 function serve(write: () => Promise<Response>) {
   mocks.fetch.mockImplementation((url: string, init?: RequestInit) => {
     if (init?.method === "POST") return write();
-    if (url === "/api/v1/frames/f-1/permissions") {
+    if (url === "/v2/approvals") {
       return Promise.resolve(
         response({
           project_id: "",

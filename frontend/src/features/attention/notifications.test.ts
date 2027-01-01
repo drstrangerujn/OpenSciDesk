@@ -1,35 +1,72 @@
 // @vitest-environment jsdom
-import { describe, expect, it, vi, afterEach } from "vitest";
-const requests = vi.hoisted(() => ({ api: vi.fn() }));
-vi.mock("../sessions/api", () => ({ api: requests.api }));
-import { unreadCards, refreshNotifications, notificationCards, notificationRead, markNotificationRead } from "./notifications";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  markNotificationRead,
+  notificationCards,
+  notificationError,
+  notificationRead,
+  refreshNotifications,
+  unreadCards,
+} from "./notifications";
 import type { AttentionCardModel } from "./types";
 import { showToast } from "../chrome/toast";
 
-afterEach(() => { document.getElementById("workbench-toast")?.remove(); vi.useRealTimers(); });
-describe("notification receipt revisions", () => {
+afterEach(() => {
+  document.getElementById("workbench-toast")?.remove();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+describe("notification receipt revisions (v2 approvals)", () => {
   it("does not mark a later update of the same fact as read", () => {
     const card = { id: "result-job:1", updatedAt: 20 } as AttentionCardModel;
     expect(unreadCards([card], { "result-job:1": 20 })).toEqual([]);
     expect(unreadCards([card], { "result-job:1": 10 })).toEqual([card]);
     expect(unreadCards([card], {})).toEqual([card]);
   });
-  it("scopes stored read receipts to the authenticated account and clears inaccessible data", async () => {
+
+  it("reads pending approvals from GET /v2/approvals?status=pending and clears on error", async () => {
     Object.defineProperty(document, "hidden", { configurable: true, value: false });
-    const row = { id: "compute:job", source_kind: "compute", source_id: "job", state: "running", severity: "medium", frame_id: "frame", project_id: "project", title: "Synthetic task", updated_at: 1700000000000, target: { surface: "session", dock: "compute", frame_id: "frame" }, action_hint: "inspect" };
-    let account = "alice";
-    requests.api.mockImplementation(async (path: string) => path === "/auth/me" ? { team_mode: true, user: { id: account } } : { items: [row], has_more: false });
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      expect(String(input)).toBe("/v2/approvals?status=pending");
+      return new Response(
+        JSON.stringify({
+          items: [
+            {
+              id: "ap_1",
+              project_id: "proj_1",
+              session_id: "sess_1",
+              turn_id: "turn_1",
+              trigger: "network",
+              rule: "example.org",
+              summary: "Fetch example.org",
+              action: { url: "https://example.org" },
+              action_sha256: "a".repeat(64),
+              status: "pending",
+              scope: "once",
+              created_at: 1700000000000,
+            },
+          ],
+          next: null,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
     await refreshNotifications();
+    expect(notificationError.value).toBe(false);
     expect(notificationCards.value).toHaveLength(1);
+    expect(notificationCards.value[0]?.id).toBe("approval:ap_1");
     markNotificationRead(notificationCards.value[0]!);
-    expect(notificationRead.value["compute:job"]).toBe(1700000000000);
-    account = "bob";
+    expect(notificationRead.value["approval:ap_1"]).toBe(1700000000000);
+
+    fetchMock.mockRejectedValueOnce(new Error("offline"));
     await refreshNotifications();
-    expect(notificationRead.value).toEqual({});
-    requests.api.mockRejectedValue(new Error("signed out"));
-    await refreshNotifications();
+    expect(notificationError.value).toBe(true);
     expect(notificationCards.value).toEqual([]);
   });
+
   it("renders feedback as text, deduplicates, and supplies an explicit recovery action", () => {
     const recovery = vi.fn();
     showToast("<not html>", true, { label: "查看记录", run: recovery });

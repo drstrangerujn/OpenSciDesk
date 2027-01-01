@@ -12,7 +12,6 @@ export {
 export * from "./session";
 export * from "./stream";
 export * from "./notebook";
-export * from "./timeline";
 export * from "./artifacts";
 export * from "./ui";
 export * from "./customize";

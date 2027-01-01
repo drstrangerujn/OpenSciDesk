@@ -498,7 +498,7 @@ def test_ssh_host(
     store: Any = None,
     timeout: int = 15,
 ) -> dict[str, Any]:
-    from openai4s.compute import registry
+    from openscidesk.osd import compute_states as registry
 
     clean_alias = validate_alias(alias)
     ssh_root = ssh_dir_path(ssh_dir)

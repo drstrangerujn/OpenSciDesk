@@ -41,7 +41,7 @@ from pathlib import Path
 from urllib.parse import unquote
 from xml.etree import ElementTree as etree
 
-from openai4s.security.permissions import publish_once
+from openscidesk.osd.files import publish_once
 
 # transitional 是常见形态；strict 用另一套 URI，两者都认，别的一律拒绝
 NS_TRANSITIONAL = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'

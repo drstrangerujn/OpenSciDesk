@@ -58,7 +58,7 @@ function file(name: string): File {
 function stubFetch(handler: (path: string, body: Record<string, unknown>) => unknown): FetchCall[] {
   const calls: FetchCall[] = [];
   vi.stubGlobal("fetch", (url: string, opts: { body?: string }) => {
-    const path = String(url).replace("/api/v1", "");
+    const path = String(url).replace("/v2", "");
     const body = opts && opts.body ? (JSON.parse(opts.body) as Record<string, unknown>) : {};
     calls.push({ path, body });
     return Promise.resolve({

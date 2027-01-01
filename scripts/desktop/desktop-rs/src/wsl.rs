@@ -478,6 +478,8 @@ pub struct BootstrapEnv {
 }
 
 const RESERVED_ENV: &[&str] = &[
+    "OPENSCIDESK_HOST",
+    "OPENSCIDESK_PORT",
     "OPENAI4S_HOST",
     "OPENAI4S_PORT",
     "OPENSCIDESK_SLIM_RUNTIME",
@@ -549,14 +551,13 @@ pub fn build_bootstrap_invocation(
     }
     out.push("--exec".into());
     out.push("env".into());
-    out.push(format!("OPENAI4S_HOST={}", env.host));
-    out.push(format!("OPENAI4S_PORT={}", env.port));
+    out.push(format!("OPENSCIDESK_HOST={}", env.host));
+    out.push(format!("OPENSCIDESK_PORT={}", env.port));
     out.push(format!("OPENSCIDESK_SLIM_RUNTIME={}", env.slim_runtime));
     if let Some(nonce) = env.launch_nonce.as_deref().filter(|n| !n.is_empty()) {
         out.push(format!("OPENSCIDESK_LAUNCH_NONCE={nonce}"));
     }
     if let Some(dir) = env.wsl_data_dir.as_deref().filter(|d| !d.is_empty()) {
-        out.push(format!("OPENAI4S_DATA_DIR={dir}"));
         out.push(format!("OPENSCIDESK_DATA_DIR={dir}"));
     }
     out.push(format!("NO_PROXY={}", env.no_proxy));
@@ -599,7 +600,8 @@ pub use runtime::*;
 mod runtime {
     use super::*;
     use crate::config::{self, Config};
-    use crate::health::{self, HealthIdentity, HealthProbeResult, ProgressDeadline};
+    use crate::health::{self, HealthIdentity, HealthProbeResult, ProgressDeadline, ReadyState};
+    use crate::launch::{self, LaunchUrl, StartupExit};
     use crate::logging::{self, Logger};
     use crate::manifest::{self, PackageFacts};
     use crate::ownership::{self, DaemonStatus};
@@ -631,14 +633,23 @@ mod runtime {
     pub struct BackendError {
         pub kind: Option<WslProbeKind>,
         pub message: String,
+        pub show_migrate: bool,
     }
 
     impl BackendError {
         fn new(message: impl Into<String>) -> Self {
-            Self { kind: None, message: message.into() }
+            Self {
+                kind: None,
+                message: message.into(),
+                show_migrate: false,
+            }
         }
         fn with_kind(kind: WslProbeKind, message: impl Into<String>) -> Self {
-            Self { kind: Some(kind), message: message.into() }
+            Self {
+                kind: Some(kind),
+                message: message.into(),
+                show_migrate: false,
+            }
         }
     }
 
@@ -646,6 +657,9 @@ mod runtime {
     struct RunState {
         bootstrap_linux: String,
         env: BootstrapEnv,
+        connect_host: String,
+        port: u16,
+        force_host_rewrite: bool,
     }
 
     /// Orchestrates the Linux payload inside a WSL2 distribution.
@@ -658,6 +672,7 @@ mod runtime {
         logger: Logger,
         serve_child: Mutex<Option<ManagedChild>>,
         state: Mutex<Option<RunState>>,
+        boot_id: Mutex<Option<String>>,
         shutting_down: AtomicBool,
     }
 
@@ -898,8 +913,27 @@ mod runtime {
                 logger,
                 serve_child: Mutex::new(None),
                 state: Mutex::new(None),
+                boot_id: Mutex::new(None),
                 shutting_down: AtomicBool::new(false),
             }
+        }
+
+        pub fn current_boot_id(&self) -> Option<String> {
+            config::lock_unpoisoned(&self.boot_id).clone()
+        }
+
+        pub fn mint_launch_url(&self) -> Result<LaunchUrl, String> {
+            let state = config::lock_unpoisoned(&self.state)
+                .clone()
+                .ok_or_else(|| "WSL backend state is not initialized".to_string())?;
+            self.resolve_launch_url(
+                &state,
+                &self.facts.bundle_dir,
+                &state.connect_host,
+                state.port,
+                state.force_host_rewrite,
+            )
+            .map_err(|e| e.message)
         }
 
         fn store_dir(&self) -> PathBuf {
@@ -950,6 +984,7 @@ mod runtime {
                 return Err(BackendError {
                     kind,
                     message: format!("Importing the Linux environment failed:\n{}", tail(&text, 20)),
+                    show_migrate: false,
                 });
             }
             Ok(())
@@ -1043,8 +1078,38 @@ mod runtime {
                 args.join(" "),
                 out.code,
                 if out.timed_out { " (timed out)" } else { "" },
-                // `url` and `fast-url` print the sign-in URL with its token.
                 logging::redact_lines(&tail(&wsl_text(&out), 40))
+            ));
+            Ok(out)
+        }
+
+        /// Run `bootstrap.sh` for secret-bearing commands (`cli <bundle> url`)
+        /// logging ONLY the command name, exit code, and timeout flag.
+        fn bootstrap_secret(
+            &self,
+            state: &RunState,
+            as_root: bool,
+            args: &[&str],
+            timeout: Duration,
+        ) -> Result<CmdOutput, BackendError> {
+            let user = if as_root { Some("root") } else { self.user.as_deref() };
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let existing_wslenv = std::env::var("WSLENV").ok();
+            let inv = build_bootstrap_invocation(
+                &self.distro,
+                user,
+                &state.bootstrap_linux,
+                &state.env,
+                &args,
+                existing_wslenv.as_deref(),
+            );
+            let out = run_wsl_with_env(&inv.args, &inv.child_env, Some(&inv.wslenv), timeout)
+                .map_err(BackendError::new)?;
+            self.logger.log(&format!(
+                "bootstrap_secret {} -> {:?}{}",
+                args.join(" "),
+                out.code,
+                if out.timed_out { " (timed out)" } else { "" },
             ));
             Ok(out)
         }
@@ -1072,12 +1137,31 @@ mod runtime {
 
         /// Port of the live server of our own data directory inside WSL.
         fn own_server_port(&self, state: &RunState, bundle: &str) -> Option<u16> {
-            let out = self.bootstrap(state, false, &["cli", bundle, "status"], SHORT_TIMEOUT).ok()?;
-            match ownership::parse_status(out.code, &clean_wsl_output(&out.stdout)) {
+            let json_out = self
+                .bootstrap(
+                    state,
+                    false,
+                    &["cli", bundle, "status", "--json"],
+                    SHORT_TIMEOUT,
+                )
+                .ok()?;
+            let status = if json_out.code == Some(2)
+                && !clean_wsl_output(&json_out.stdout).trim_start().starts_with('{')
+            {
+                let text_out = self
+                    .bootstrap(state, false, &["cli", bundle, "status"], SHORT_TIMEOUT)
+                    .ok()?;
+                ownership::parse_status(text_out.code, &clean_wsl_output(&text_out.stdout))
+            } else {
+                ownership::parse_status(json_out.code, &clean_wsl_output(&json_out.stdout))
+            };
+            match status {
                 DaemonStatus::Running(port) => Some(port),
                 // `url` reads the recorded address and does not ask the server.
                 DaemonStatus::Unresponsive => {
-                    let out = self.bootstrap(state, false, &["cli", bundle, "url"], SHORT_TIMEOUT).ok()?;
+                    let out = self
+                        .bootstrap_secret(state, false, &["cli", bundle, "url"], SHORT_TIMEOUT)
+                        .ok()?;
                     url_policy::extract_http_url(&clean_wsl_output(&out.stdout))
                         .and_then(|url| url_policy::split_http_url(&url))
                         .map(|parts| parts.port)
@@ -1104,49 +1188,32 @@ mod runtime {
             connect_host: &str,
             port: u16,
             force_host_rewrite: bool,
-            require_reported: bool,
-        ) -> Result<String, BackendError> {
-            let port_text = port.to_string();
-            let fast = self.bootstrap(
-                state,
-                false,
-                &["fast-url", bundle, connect_host, &port_text],
-                SHORT_TIMEOUT,
-            )?;
-            let url_out = if fast.code == Some(2) || !fast.success() {
-                self.bootstrap(state, false, &["cli", bundle, "url"], SHORT_TIMEOUT)?
-            } else {
-                fast
-            };
+        ) -> Result<LaunchUrl, BackendError> {
+            let url_out =
+                self.bootstrap_secret(state, false, &["cli", bundle, "url"], SHORT_TIMEOUT)?;
             let reported = if url_out.success() {
                 url_policy::extract_http_url(&clean_wsl_output(&url_out.stdout))
             } else {
                 None
             };
-            let mut url = match reported {
-                Some(url) => url,
-                None if require_reported => {
-                    return Err(BackendError::new(
-                        "WSL did not report a launch URL for the running server",
-                    ));
-                }
-                None => format!("http://{}:{port}/", url_policy::url_host(connect_host)),
-            };
+            let mut url = reported.ok_or_else(|| {
+                BackendError::new("WSL did not report a launch URL for the running server")
+            })?;
             if let Some(parts) = url_policy::split_http_url(&url) {
-                let needs_rewrite = force_host_rewrite
-                    || matches!(parts.host.as_str(), "0.0.0.0" | "::");
+                let needs_rewrite =
+                    force_host_rewrite || matches!(parts.host.as_str(), "0.0.0.0" | "::");
                 if needs_rewrite {
                     url = url_policy::rewrite_url_host(&url, connect_host).unwrap_or(url);
                 }
             }
-            Ok(url)
+            LaunchUrl::parse(&url, connect_host, port).map_err(BackendError::new)
         }
 
-        /// Full startup sequence; returns the URL the WebView should load.
+        /// Full startup sequence; returns the validated [`LaunchUrl`] the WebView should load.
         pub fn ensure_running_and_get_url(
             &self,
             progress: &dyn Fn(Progress),
-        ) -> Result<String, BackendError> {
+        ) -> Result<LaunchUrl, BackendError> {
             if self.shutting_down.load(Ordering::SeqCst) {
                 return Err(BackendError::new("OpenSciDesk is shutting down."));
             }
@@ -1158,38 +1225,40 @@ mod runtime {
 
             // Warm reuse fast path: skip wsl --status/--list, preflight and install
             // when a healthy server of the exact same version is already answering
-            // and it is the server of our own data directory. Falls through cleanly
-            // otherwise: WSL2 forwards one localhost for every distribution and
-            // every signed-in Windows user, so the port may belong to somebody else.
+            // and it is the server of our own data directory.
             if !forwarding_disabled {
                 let client_host = self.config.client_host.clone();
-                if matches!(
-                    health::classify_identity(&client_host, preferred, &reuse_expected),
-                    HealthProbeResult::Healthy(_)
-                ) {
+                if let HealthProbeResult::Healthy(ident) =
+                    health::classify_identity(&client_host, preferred, &reuse_expected)
+                {
                     let bundle = self.facts.bundle_dir.clone();
                     let reused = self
                         .bootstrap_windows_path()
                         .and_then(|win| self.wslpath(&win))
                         .and_then(|bootstrap_linux| {
-                            let state = RunState {
+                            let mut state = RunState {
                                 bootstrap_linux,
                                 env: self.build_env(&self.config.bind_host, preferred, &nonce),
+                                connect_host: client_host.clone(),
+                                port: preferred,
+                                force_host_rewrite: false,
                             };
                             let port = self
                                 .own_healthy_port(&state, &bundle, &client_host, &reuse_expected)
                                 .ok_or_else(|| BackendError::new("the server is not ours"))?;
-                            self.resolve_launch_url(&state, &bundle, &client_host, port, false, true)
+                            state.port = port;
+                            self.resolve_launch_url(&state, &bundle, &client_host, port, false)
                                 .map(|url| (state, port, url))
                         });
                     match reused {
                         Ok((state, port, url)) => {
                             config::save_last_port(&self.config.data_dir, port);
+                            *config::lock_unpoisoned(&self.boot_id) = ident.boot_id;
                             *config::lock_unpoisoned(&self.state) = Some(state);
                             progress(Progress::Status("Opening OpenSciDesk…".into(), 100));
                             self.logger.log(&format!(
                                 "reusing running server (fast path) at {}",
-                                logging::redact_url(&url)
+                                url.base()
                             ));
                             return Ok(url);
                         }
@@ -1245,11 +1314,10 @@ mod runtime {
             } else {
                 None
             };
-            let mut bind_host = if nat_ip.is_some() {
-                "0.0.0.0".to_string()
-            } else {
-                self.config.bind_host.clone()
-            };
+            // Bind the resolved WSL IPv4 directly (never 0.0.0.0).
+            let mut bind_host = nat_ip
+                .clone()
+                .unwrap_or_else(|| self.config.bind_host.clone());
             let connect_host = nat_ip.clone().unwrap_or_else(|| self.config.client_host.clone());
 
             progress(Progress::Status("Preparing Linux environment…".into(), 35));
@@ -1259,6 +1327,9 @@ mod runtime {
             let mut state = RunState {
                 bootstrap_linux,
                 env: self.build_env(&bind_host, preferred, &nonce),
+                connect_host: connect_host.clone(),
+                port: preferred,
+                force_host_rewrite: nat_ip.is_some(),
             };
 
             let mut combined = self.bootstrap(
@@ -1356,16 +1427,8 @@ mod runtime {
                     HealthProbeResult::Healthy(_) => OwnServerProbe::Healthy,
                     HealthProbeResult::VersionMismatch(_) => OwnServerProbe::VersionMismatch,
                     HealthProbeResult::Foreign => OwnServerProbe::Foreign,
-                    HealthProbeResult::Unreachable => match health::probe_watchdog_with_timeout(
-                        &connect_host,
-                        port,
-                        &reuse_expected,
-                        health::CONNECT_TIMEOUT,
-                    ) {
-                        health::WatchdogProbeOutcome::Healthy => OwnServerProbe::Healthy,
-                        health::WatchdogProbeOutcome::Refused => OwnServerProbe::Refused,
-                        health::WatchdogProbeOutcome::TimedOut => OwnServerProbe::TimedOut,
-                    },
+                    HealthProbeResult::TimedOut => OwnServerProbe::TimedOut,
+                    HealthProbeResult::Unreachable => OwnServerProbe::Refused,
                 }
             });
             match decide_wsl_startup(own_port, own_probe) {
@@ -1397,18 +1460,19 @@ mod runtime {
                 }
                 WslStartupAction::SpawnNew => {}
             }
+            let serve_log_path = self.config.logs_dir().join("wsl-serve.log");
+            let mut serve_log_offset = std::fs::metadata(&serve_log_path).map(|m| m.len()).unwrap_or(0);
             if !already_running {
-                // Stop any previous serve child BEFORE allocating a port so retries
-                // keep the same origin (and localStorage).
                 if let Some(mut old) = config::lock_unpoisoned(&self.serve_child).take() {
                     let _ = old.terminate(Duration::from_secs(12));
                     let _ = config::wait_port_free_on(&bind_host, preferred, Duration::from_secs(2));
                 }
                 let port = config::allocate_port(&bind_host, preferred);
                 state.env.port = port;
+                state.port = port;
                 health_target.1 = port;
                 *config::lock_unpoisoned(&self.state) = Some(state.clone());
-                self.spawn_serve(&state, &bind_host, port)?;
+                serve_log_offset = self.spawn_serve(&state, &bind_host, port)?;
             }
 
             progress(Progress::Status("Waiting for OpenSciDesk to respond…".into(), 82));
@@ -1416,6 +1480,8 @@ mod runtime {
             let mut deadline = ProgressDeadline::new(HEALTH_DEADLINE, HEALTH_HARD_DEADLINE);
             let mut slow_notice = false;
             let mut tried_nat_fallback = false;
+            let mut healthy = false;
+            let mut recovering_notice = false;
             let active_expected = if already_running {
                 &reuse_expected
             } else {
@@ -1425,14 +1491,54 @@ mod runtime {
                 if self.shutting_down.load(Ordering::SeqCst) {
                     return Err(BackendError::new("OpenSciDesk is shutting down."));
                 }
-                if health::probe_identity(&health_target.0, health_target.1, active_expected) {
-                    break;
+                if !healthy {
+                    if let HealthProbeResult::Healthy(ident) =
+                        health::classify_identity(&health_target.0, health_target.1, active_expected)
+                    {
+                        *config::lock_unpoisoned(&self.boot_id) = ident.boot_id;
+                        healthy = true;
+                    }
+                }
+                if healthy {
+                    match health::probe_ready(&health_target.0, health_target.1) {
+                        ReadyState::Ready => break,
+                        ReadyState::Recovering => {
+                            if !recovering_notice {
+                                recovering_notice = true;
+                                progress(
+                                    Progress::Status("Recovering previous workspace…".into(), 90),
+                                );
+                            }
+                        }
+                        ReadyState::Unreachable => {}
+                    }
                 }
                 if let Some(child) = config::lock_unpoisoned(&self.serve_child).as_mut() {
                     if let Ok(Some(exit)) = child.try_wait() {
-                        return Err(BackendError::new(format!(
-                            "The OpenSciDesk server exited early ({exit}). See the logs for details."
-                        )));
+                        let is_free = std::net::TcpListener::bind((
+                            config::client_host_for(&bind_host).as_str(),
+                            health_target.1,
+                        ))
+                        .is_ok();
+                        let detail = match launch::classify_exit(
+                            exit.code(),
+                            &serve_log_path,
+                            serve_log_offset,
+                            is_free,
+                        ) {
+                            StartupExit::LockHeld => {
+                                "Another OpenSciDesk instance is using this data folder inside WSL."
+                                    .to_string()
+                            }
+                            StartupExit::PortTaken => format!(
+                                "Port {} is already in use.",
+                                health_target.1
+                            ),
+                            StartupExit::Crashed(tail) => format!(
+                                "The OpenSciDesk server exited early ({exit}):\n{tail}"
+                            ),
+                        };
+                        return Err(BackendError::new(detail));
                     }
                 }
                 if !already_running
@@ -1464,12 +1570,15 @@ mod runtime {
                                 health_target.1,
                                 Duration::from_secs(2),
                             );
-                            bind_host = "0.0.0.0".to_string();
+                            // Bind resolved WSL IPv4 directly (never 0.0.0.0).
+                            bind_host = ip.clone();
                             state.env.host = bind_host.clone();
+                            state.connect_host = ip.clone();
+                            state.force_host_rewrite = true;
                             nat_ip = Some(ip.clone());
                             health_target.0 = ip;
                             *config::lock_unpoisoned(&self.state) = Some(state.clone());
-                            self.spawn_serve(&state, &bind_host, health_target.1)?;
+                            serve_log_offset = self.spawn_serve(&state, &bind_host, health_target.1)?;
                             start = Instant::now();
                             deadline = ProgressDeadline::new(HEALTH_DEADLINE, HEALTH_HARD_DEADLINE);
                             continue;
@@ -1480,7 +1589,7 @@ mod runtime {
                     slow_notice = true;
                     progress(Progress::Status("First launch can take a minute…".into(), 85));
                 }
-                let log_size = std::fs::metadata(self.config.logs_dir().join("wsl-serve.log"))
+                let log_size = std::fs::metadata(&serve_log_path)
                     .map(|m| m.len())
                     .unwrap_or(0);
                 if deadline.expired(Instant::now(), log_size) {
@@ -1495,29 +1604,31 @@ mod runtime {
             }
             config::save_last_port(&self.config.data_dir, health_target.1);
 
+            state.connect_host = health_target.0.clone();
+            state.port = health_target.1;
+            state.force_host_rewrite = nat_ip.is_some();
             let url = self.resolve_launch_url(
                 &state,
                 &bundle,
                 &health_target.0,
                 health_target.1,
                 nat_ip.is_some(),
-                false,
             )?;
             *config::lock_unpoisoned(&self.state) = Some(state);
             progress(Progress::Status("Opening OpenSciDesk…".into(), 100));
-            self.logger.log(&format!(
-                "backend ready at {}",
-                logging::redact_url(&url)
-            ));
+            self.logger.log(&format!("backend ready at {}", url.base()));
             Ok(url)
         }
 
-        fn spawn_serve(&self, state: &RunState, bind_host: &str, port: u16) -> Result<(), BackendError> {
+        fn spawn_serve(&self, state: &RunState, bind_host: &str, port: u16) -> Result<u64, BackendError> {
             let port_text = port.to_string();
-            let args: Vec<String> = ["serve", &self.facts.bundle_dir, bind_host, &port_text]
+            let mut args: Vec<String> = ["serve", &self.facts.bundle_dir, bind_host, &port_text]
                 .iter()
                 .map(|s| s.to_string())
                 .collect();
+            if !matches!(bind_host, "127.0.0.1" | "::1" | "localhost") {
+                args.push("--allow-non-loopback".to_string());
+            }
             let existing_wslenv = std::env::var("WSLENV").ok();
             let inv = build_bootstrap_invocation(
                 &self.distro,
@@ -1530,6 +1641,7 @@ mod runtime {
             let log_path = self.config.logs_dir().join("wsl-serve.log");
             let _ = std::fs::create_dir_all(self.config.logs_dir());
             let _ = logging::rotate_if_larger(&log_path, logging::MAX_LOG_BYTES);
+            let log_offset = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
             let (stdout, stderr) = match std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
                 Ok(file) => match file.try_clone() {
                     Ok(clone) => (Stdio::from(file), Stdio::from(clone)),
@@ -1566,7 +1678,7 @@ mod runtime {
                 return Err(BackendError::new("OpenSciDesk is shutting down."));
             }
             *guard = Some(child);
-            Ok(())
+            Ok(log_offset)
         }
 
         /// Stop the server (`cli <bundle> stop`, <=5 s) and reap the serve child.
@@ -1952,11 +2064,10 @@ mod tests {
                 "root",
                 "--exec",
                 "env",
-                "OPENAI4S_HOST=127.0.0.1",
-                "OPENAI4S_PORT=8761",
+                "OPENSCIDESK_HOST=127.0.0.1",
+                "OPENSCIDESK_PORT=8761",
                 "OPENSCIDESK_SLIM_RUNTIME=1",
                 "OPENSCIDESK_LAUNCH_NONCE=nonce-1",
-                "OPENAI4S_DATA_DIR=/home/u/.openscidesk",
                 "OPENSCIDESK_DATA_DIR=/home/u/.openscidesk",
                 "NO_PROXY=127.0.0.1,localhost,::1",
                 "no_proxy=127.0.0.1,localhost,::1",
@@ -1992,7 +2103,8 @@ mod tests {
         let args = build_bootstrap_args("D", None, "/b.sh", &env, &[]);
         assert_eq!(&args[..3], ["-d", "D", "--exec"]);
         assert!(args.contains(&"OPENSCIDESK_SLIM_RUNTIME=0".to_string()));
-        assert!(!args.iter().any(|a| a.starts_with("OPENAI4S_DATA_DIR")));
+        assert!(!args.iter().any(|a| a.starts_with("OPENSCIDESK_DATA_DIR")));
+        assert!(!args.iter().any(|a| a.starts_with("OPENAI4S_")));
         assert_eq!(args.last().unwrap(), "/b.sh");
     }
 

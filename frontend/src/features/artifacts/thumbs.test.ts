@@ -312,7 +312,7 @@ describe("thumbnail read budget, concurrency and consumers (A1)", () => {
       .map((node) => node.src)
       .filter(Boolean);
     expect(sources).toEqual(["blob:preview"]);
-    expect(fetched.some((url) => url.includes("/api/v1/artifacts"))).toBe(true);
+    expect(fetched.some((url) => url.includes("/v2/artifacts"))).toBe(true);
     expect(sources.some((src) => src.includes("/api/"))).toBe(false);
     (tile as unknown as Node).isConnected = false;
   });

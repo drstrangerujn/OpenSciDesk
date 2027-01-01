@@ -3,7 +3,12 @@
 # on demand from Settings -> Compute & Servers, or bundled with BUNDLE_PROFILE=full
 # using desktop_packages_full.txt.
 
-# --- ChatGPT OAuth / networking / parsing ---
+# --- v1.0 runtime / ChatGPT OAuth / networking / parsing ---
+msgspec          msgspec
+starlette        starlette
+uvicorn          uvicorn
+websockets       websockets
+truststore       truststore
 PyJWT>=2.15.1,<3 jwt
 cryptography     cryptography
 requests         requests

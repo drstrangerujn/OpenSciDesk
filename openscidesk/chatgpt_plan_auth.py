@@ -92,13 +92,17 @@ def _jwt():
 
 
 def _require_owner_installation() -> None:
-    from openai4s.config import get_config
-
-    cfg = get_config(initialize_dirs=False)
+    host = os.environ.get("OPENSCIDESK_HOST", "127.0.0.1").strip().strip("[]").lower()
+    team_mode = os.environ.get("OPENSCIDESK_TEAM_MODE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
     if (
         os.name != "posix"
-        or cfg.team_mode
-        or cfg.host.strip("[]").lower() not in ("127.0.0.1", "::1", "localhost")
+        or team_mode
+        or host not in ("127.0.0.1", "::1", "localhost")
     ):
         raise PlanAuthError(
             "ChatGPT plan authorization requires a single-owner Unix installation "

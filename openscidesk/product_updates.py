@@ -19,8 +19,8 @@ try:  # POSIX-only; the Windows desktop bundle imports this module too.
 except ImportError:  # pragma: no cover - Windows
     fcntl = None
 
-from openai4s.server import team_policy
 from openscidesk import __version__
+from openscidesk.osd.compute_states import LIVE_STATES
 
 CONFIG_PATH = Path('/etc/openscidesk/local-update.json')
 _TAG = re.compile(r'openscidesk-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z')
@@ -181,38 +181,42 @@ _BASE_ACTIVE_STATES = (
 
 
 def _table_active_states(table: str, *, check_frame_processing: bool = True) -> tuple[str, ...]:
-    states = set(_BASE_ACTIVE_STATES)
-    if table == 'frames' and check_frame_processing:
-        states.add('processing')
-    elif table == 'compute_jobs':
-        try:
-            from openai4s.compute.states import LIVE_STATES
-            states.update(str(s).lower() for s in LIVE_STATES)
-        except Exception:  # noqa: BLE001
-            states.update(('staging', 'submitted', 'unknown'))
-    elif table in ('review_runs', 'repair_runs'):
-        states.add('started')
-    return tuple(sorted(states))
+    del check_frame_processing
+    if table == 'turn':
+        return ('running', 'waiting')
+    if table == 'run':
+        return ('running',)
+    if table == 'auto_run':
+        return ('running', 'waiting')
+    if table == 'compute_jobs':
+        states = set(_BASE_ACTIVE_STATES)
+        states.update(str(s).lower() for s in LIVE_STATES)
+        return tuple(sorted(states))
+    return tuple(sorted(_BASE_ACTIVE_STATES))
 
 
 def _require_idle(data_dir: Path, runner: Any = None) -> None:
     running_frames = getattr(runner, 'running_frames', None) if runner is not None else None
-    has_live_probe = callable(running_frames)
-    if has_live_probe and running_frames():
+    if callable(running_frames) and running_frames():
         raise UpdateError('work_in_progress')
-    database = data_dir / 'openai4s.db'
+    database = data_dir / 'openscidesk.db'
     if not database.exists():
         return
     try:
         with sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=1) as conn:
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            for table in ('frames', 'execution_log', 'compute_jobs', 'review_runs', 'repair_runs', 'auto_mode_runs'):
+            for table, col in (
+                ('turn', 'status'),
+                ('run', 'status'),
+                ('auto_run', 'state'),
+                ('compute_jobs', 'status'),
+            ):
                 if table not in tables:
                     continue
-                active = _table_active_states(table, check_frame_processing=not has_live_probe)
+                active = _table_active_states(table)
                 placeholders = ','.join('?' for _ in active)
                 busy = conn.execute(
-                    f"SELECT 1 FROM {table} WHERE lower(status) IN ({placeholders}) LIMIT 1",
+                    f"SELECT 1 FROM {table} WHERE lower({col}) IN ({placeholders}) LIMIT 1",
                     active,
                 ).fetchone()
                 if busy:
@@ -285,17 +289,13 @@ def _apply_locked(cfg: Any, *, runner: Any = None) -> dict:
 
 
 def handle(handler: Any, method: str, rest: str, query: dict, cfg: Any, store: Any, runner: Any) -> bool:
-    if method == 'GET' and rest == '/status':
+    del query, store
+    if method == 'GET' and rest in ('/', '/status'):
         result = status(cfg)
-        if not team_policy.may_change_instance_config(handler):
-            result['can_apply'] = False
         handler._json(result, 200)
         return True
     if method != 'POST' or rest != '/apply':
         return False
-    if not team_policy.may_change_instance_config(handler):
-        handler._json({'error': 'administrator permission required'}, 403)
-        return True
     if handler._body() not in ({}, None):
         handler._json({'error': 'update request must be empty'}, 400)
         return True

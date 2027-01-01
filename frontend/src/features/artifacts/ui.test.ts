@@ -288,7 +288,7 @@ it("fullscreen download keeps the selected immutable version", async () => {
   vi.stubGlobal("document", { querySelector: (selector: string) => selector === "#modal-download" ? download : null });
   try {
     openArtifact({ id: "a", filename: "table.csv", version_id: "v1", _exactVersion: true });
-    expect(download.href).toBe("/api/v1/artifacts/versions/v1");
+    expect(download.href).toBe("/v2/artifacts/a/versions?version_id=v1");
     expect(download.setAttribute).toHaveBeenCalledWith("download", "table.csv");
   } finally { vi.unstubAllGlobals(); }
 });
@@ -520,10 +520,10 @@ it("text comparison encodes artifact ids once and passes raw ids to artUrl (D16/
     expect(links.diffPath).toBe("/artifacts/art%2F1%20a/diff?from=v1&to=v2");
     expect(links.diffPath).not.toContain("%252F");
     expect(links.downloads).toEqual([
-      "/api/v1/artifacts/versions/v1",
-      "/api/v1/artifacts/versions/v2",
+      "/v2/artifacts/art%2F1%20a/versions?version_id=v1",
+      "/v2/artifacts/art%2F1%20a/versions?version_id=v2",
     ]);
-    expect(artUrl({ id: "art/1 a" })).toBe("/api/v1/artifacts/art%2F1%20a");
+    expect(artUrl({ id: "art/1 a" })).toBe("/v2/artifacts/art%2F1%20a");
   } finally {
     resetStoreFields();
   }

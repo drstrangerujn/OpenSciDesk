@@ -11,7 +11,7 @@ import { _modalMode, activeTab, openTabs, provMode } from "../stores/ui";
 import { abortPreviewReads, api, apiErrorText, beginPreviewRead, bytes } from "../features/artifacts/api";
 import { artifactMetadataTarget, artifactMetadataUrl, artifactTabKey, artUrl, syncArtifactVersion } from "../features/artifacts/cache";
 import { validateArtifactVersions } from "../features/artifacts/validation";
-import { validateLineage } from "../features/execution/validation";
+import { validateLineage } from "../features/artifacts/provenance/validation";
 import { filesT } from "../features/artifacts/copy";
 import { artifactDeepLinkHref, versionResolveMessage } from "../features/artifacts/deeplink";
 import { loadArtifacts } from "../features/artifacts/load";
@@ -47,7 +47,7 @@ import { detachArtifactEditor, renderArtifactEditor } from "../features/artifact
 import {
   decorateViewerWithProvenance,
   renderProvenanceInto,
-} from "../features/execution/provenance";
+} from "../features/artifacts/provenance";
 import { edacTeardown } from "../features/autocomplete/editor";
 import { copyFailedText, copyText } from "../features/chrome/clipboard";
 import { openModalEl } from "../features/chrome/modal";

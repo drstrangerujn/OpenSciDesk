@@ -32,7 +32,9 @@ import {
   sessionsLoading,
   sessionsLoadError,
 } from "../../stores/session";
-import { api, apiErrorText } from "./api";
+import { v2 } from "../../api/v2Client";
+import type { PagedList, ProjectRow, SessionRow } from "../../api/v2Types";
+import { apiErrorText } from "./api";
 import { binds } from "./binds";
 import { ensureActivateKeys, hint, openMenu, reportFailure } from "./chrome";
 import { $, el, setTitle } from "./dom";
@@ -62,6 +64,11 @@ export type ProjectLike = {
   project_id?: string;
   id?: string;
   name?: string;
+  root_path?: string;
+  folder_path?: string | null;
+  data_class?: "normal" | "restricted";
+  created_at?: number | string;
+  archived_at?: number | null;
   conversation_count?: number;
   last_active_at?: string;
   updated_at?: string;
@@ -69,6 +76,51 @@ export type ProjectLike = {
   latest_frame_id?: string | null;
   latest_frame_name?: string | null;
 };
+
+export function mapProjectRow(row: ProjectRow): ProjectLike {
+  const iso =
+    typeof row.created_at === "number" && Number.isFinite(row.created_at)
+      ? new Date(row.created_at).toISOString()
+      : "";
+  return {
+    id: row.id,
+    project_id: row.id,
+    name: row.name,
+    root_path: row.root_path,
+    folder_path: row.root_path,
+    data_class: row.data_class,
+    created_at: row.created_at,
+    archived_at: row.archived_at,
+    last_active_at: iso,
+    updated_at: iso,
+  };
+}
+
+export function mapSessionRow(row: SessionRow): SessionLike {
+  const updatedIso =
+    typeof row.updated_at === "number" && Number.isFinite(row.updated_at)
+      ? new Date(row.updated_at).toISOString()
+      : "";
+  const createdIso =
+    typeof row.created_at === "number" && Number.isFinite(row.created_at)
+      ? new Date(row.created_at).toISOString()
+      : "";
+  return {
+    id: row.id,
+    project_id: row.project_id,
+    parent_frame_id: null,
+    folder_id: null,
+    name: row.title,
+    task_summary: row.title,
+    updated_at: updatedIso,
+    created_at: createdIso,
+    last_seq: row.last_seq,
+    running: false,
+    readonly: row.readonly,
+    origin: row.origin,
+    deleted_at: row.deleted_at,
+  };
+}
 
 export type ProjectDashView =
   | { kind: "error" }
@@ -211,32 +263,34 @@ export async function loadProjects(opts?: { append?: boolean; q?: string }): Pro
   }
   const gen = ++list.gen;
   const q = append ? list.loadedQuery : query;
-  const cursor = append ? list.nextCursor.value : null;
-  const path = projectListQuery({ q, cursor });
   try {
     if (append) list.loadingMore.value = true;
     else {
       list.loadError.value = false;
       list.replaceInFlight = true;
     }
-    const d = (await api(`${path}&summary=1`)) as {
-      projects?: ProjectLike[];
-      next_cursor?: string | null;
-      has_more?: boolean;
-      total?: number;
-    } | null;
+    const res = await v2<PagedList<ProjectRow>>("/v2/projects");
     if (gen !== list.gen) return;
-    const incoming = (d && d.projects) || [];
+    const rawItems = Array.isArray(res.data?.items) ? res.data.items : [];
+    const mapped = rawItems.map(mapProjectRow);
+    const needle = q.toLowerCase();
+    const incoming = needle
+      ? mapped.filter(
+          (row) =>
+            (row.name || "").toLowerCase().includes(needle) ||
+            (row.root_path || "").toLowerCase().includes(needle),
+        )
+      : mapped;
     if (!append) list.loadedQuery = q;
     list.rows.value = mergeProjectPage(
       (list.rows.value as ProjectLike[]) || [],
       incoming,
       append ? "append" : "replace",
     );
-    list.hasMore.value = !!(d && d.has_more);
-    list.nextCursor.value = (d && d.next_cursor) || null;
-    list.total.value =
-      typeof d?.total === "number" ? d.total : (list.rows.value as ProjectLike[]).length;
+    const nextCursor = res.data?.next != null ? String(res.data.next) : null;
+    list.hasMore.value = !needle && !!nextCursor;
+    list.nextCursor.value = needle ? null : nextCursor;
+    list.total.value = (list.rows.value as ProjectLike[]).length;
     list.loadError.value = false;
   } catch {
     if (gen !== list.gen) return;
@@ -283,51 +337,15 @@ const listScope = (): ListOwner => {
   return () => project.value === pid;
 };
 
-/**
- * `render: false` when a sessions read drives this one: that read paints the
- * sidebar once both lists have settled, so painting here as well rebuilt the
- * whole list twice in a row.
- */
+/** Session folders are removed in v1.0; keep state empty with no API call. */
 export async function loadFolders(options: { render?: boolean } = {}): Promise<void> {
   const pid = project.value;
-  const request = ++foldersRequest;
-  const scope = listScope();
-  const current = () => scope() && request === foldersRequest;
-  if (!pid) {
-    folders.value = [];
-    _foldersFor.value = null;
-    foldersLoading.value = false;
-    foldersLoadError.value = false;
-    return;
-  }
-  if (_foldersFor.value === pid && folders.value) {
-    // Answering from cache still ends any read this call superseded, whose own
-    // `finally` will not fire once `foldersRequest` moved past it.
-    foldersLoading.value = false;
-    return;
-  }
-  foldersLoading.value = true;
+  foldersRequest++;
+  folders.value = [];
+  _foldersFor.value = pid || null;
+  foldersLoading.value = false;
   foldersLoadError.value = false;
-  try {
-    const data = await api(`/projects/${encodeURIComponent(pid)}/folders`) as { folders?: unknown[] } | null;
-    if (!current()) return;
-    if (!data || !Array.isArray(data.folders) || data.folders.some((row) =>
-      !row || typeof row !== "object" || typeof (row as { folder_id?: unknown }).folder_id !== "string")) {
-      throw new Error("invalid folders response");
-    }
-    folders.value = data.folders;
-    _foldersFor.value = pid;
-  } catch {
-    if (!current()) return;
-    // An unread list is not an empty one: keep whatever was confirmed and say
-    // the read failed, so renderSessions can offer Retry instead of "no rows".
-    foldersLoadError.value = true;
-  } finally {
-    if (current()) {
-      foldersLoading.value = false;
-      if (options.render !== false) renderSessions();
-    }
-  }
+  if (options.render !== false) renderSessions();
 }
 
 export function loadSessions(options: { more?: boolean } = {}): Promise<SessionRead> {
@@ -340,40 +358,45 @@ export function loadSessions(options: { more?: boolean } = {}): Promise<SessionR
   const continuing = previous?.pending && previous.owner() ? previous : null;
   const want = Math.max(sessionWalkBudget((sessionPages.value || 1) + (options.more ? 1 : 0)), continuing?.want || 1);
   const more = !!options.more || !!continuing?.more;
-  const query = pid ? `&project_id=${encodeURIComponent(pid)}` : "";
   sessionsLoading.value = true;
   sessionsLoadError.value = false;
   _sessionsLoadingMore.value = more;
   renderSessions();
   const promise = (async (): Promise<SessionRead> => {
-    let foldersPromise: Promise<void> | null = null;
     const state = emptySessionWalk();
     let cursor: string | null = null;
     try {
       while (state.walked < want) {
-        const frameReq = api(`/frames?limit=${SESSION_PAGE_SIZE}${query}` +
-          (cursor ? `&cursor=${encodeURIComponent(cursor)}` : "")) as Promise<{
-            frames?: SessionLike[]; has_more?: boolean; next_cursor?: string | null;
-          } | null>;
-        if (foldersPromise === null && pid && want === 1) {
-          foldersPromise = loadFolders({ render: false });
-        }
-        const data = await frameReq;
+        const params = new URLSearchParams();
+        params.set("limit", String(SESSION_PAGE_SIZE));
+        if (cursor) params.set("cursor", cursor);
+        const path: `/v2/${string}` = pid
+          ? `/v2/projects/${encodeURIComponent(pid)}/sessions?${params.toString()}`
+          : `/v2/sessions?${params.toString()}`;
+        const res = await v2<PagedList<SessionRow>>(path);
         if (!current()) return { status: "superseded", rows: [] };
-        if (!data || !Array.isArray(data.frames) || data.frames.some((row) =>
-          !row || typeof row !== "object" || typeof row.id !== "string") ||
-          (data.has_more != null && typeof data.has_more !== "boolean") ||
-          (data.has_more && (typeof data.next_cursor !== "string" || !data.next_cursor))) {
+        const data = res.data;
+        if (!data || !Array.isArray(data.items) || data.items.some((row) =>
+          !row || typeof row !== "object" || typeof row.id !== "string")) {
           throw new Error("invalid sessions response");
         }
-        const step = absorbSessionPage(state, data);
+        const mapped = data.items.map(mapSessionRow);
+        const nextCursor = data.next != null ? String(data.next) : null;
+        const step = absorbSessionPage(state, {
+          frames: mapped,
+          has_more: !!nextCursor,
+          next_cursor: nextCursor,
+        });
         if (step.stop) break;
         cursor = step.cursor;
       }
       sessions.value = state.rows;
       sessionPages.value = Math.max(1, state.walked);
       sessionsHasMore.value = state.hasMore;
-      await (foldersPromise ?? loadFolders({ render: false }));
+      folders.value = [];
+      _foldersFor.value = pid || null;
+      foldersLoading.value = false;
+      foldersLoadError.value = false;
       if (!current()) return { status: "superseded", rows: [] };
       syncCurrentTitle();
       const dash = $("#dashboard");
@@ -588,61 +611,11 @@ export function renderSessions(): void {
   list.appendChild(frag);
 }
 
-/**
- * A folder rename/delete, then a fresh read of both lists either way. A refused
- * write is usually a folder another tab already deleted (`404`): it used to be
- * swallowed before the re-read, so the stale row stayed and the menu did
- * nothing. Now the refusal is reported and the re-read still drops that row.
- */
-async function folderWrite(write: () => Promise<unknown>): Promise<void> {
-  try {
-    await write();
-  } catch (error) {
-    reportFailure(error);
-  }
-  try {
-    invalidateFolders();
-    await loadFolders({ render: false });
-    await loadSessions();
-  } catch {
-    /* ignore */
-  }
+/** Session folders are removed in v1.0. */
+function folderMenu(anchor: HTMLElement, _fold: { folder_id: string; name: string }): void {
+  openMenu(anchor, []);
 }
 
-function folderMenu(anchor: HTMLElement, fold: { folder_id: string; name: string }): void {
-  openMenu(anchor, [
-    {
-      label: t("folder.menu.rename"),
-      icon: "pencil",
-      onClick: async () => {
-        const n = prompt(t("folder.rename.prompt"), fold.name);
-        if (!n) return;
-        await folderWrite(() =>
-          api(`/folders/${fold.folder_id}`, {
-            method: "PATCH",
-            body: JSON.stringify({ name: n }),
-          }),
-        );
-      },
-    },
-    {
-      label: t("folder.menu.delete"),
-      icon: "trash-2",
-      danger: true,
-      onClick: async () => {
-        if (!confirm(t("folder.delete.confirm", fold.name))) return;
-        await folderWrite(() => api(`/folders/${fold.folder_id}`, { method: "DELETE" }));
-      },
-    },
-  ]);
-}
-
-export async function assignFolder(fid: string, folder_id: string | null): Promise<void> {
-  try {
-    await api(`/frames/${fid}/folder`, { method: "POST", body: JSON.stringify({ folder_id }) });
-    await loadSessions();
-    hint(folder_id ? t("folder.assigned.in") : t("folder.assigned.out"));
-  } catch (e) {
-    hint(t("folder.move.failed", apiErrorText(e)), true);
-  }
+export async function assignFolder(_fid: string, _folder_id: string | null): Promise<void> {
+  hint(t("folder.move.failed", apiErrorText(new Error("Session folders are not supported in v1.0"))), true);
 }

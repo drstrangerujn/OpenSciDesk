@@ -1,6 +1,6 @@
 import { useRef, useState } from "preact/hooks";
 import { LANG } from "../../i18n/runtime";
-import { fetchWithTimeout } from "../../lib/http";
+import { osd as osdFetch } from "../../api/v2Client";
 
 export type LabStarterTask = {
   id: string;
@@ -147,13 +147,8 @@ function normalizeTemplates(value: unknown): LabResearchTemplate[] {
 async function fetchResearchTemplates(): Promise<{
   templates?: LabResearchTemplate[];
 }> {
-  const response = await fetchWithTimeout("/api/v1/osd/templates", {
-    credentials: "same-origin",
-  });
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status}`);
-  }
-  return (await response.json()) as { templates?: LabResearchTemplate[] };
+  const { data } = await osdFetch<{ templates?: LabResearchTemplate[] }>("/osd/templates");
+  return data ?? {};
 }
 
 type FallbackTemplateEntry = {

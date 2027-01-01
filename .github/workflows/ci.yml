@@ -28,24 +28,17 @@ jobs:
           cache: "pip"
           cache-dependency-path: pyproject.toml
       - name: Install OpenSciDesk & test dependencies
-        run: python -m pip install -e ".[chatgpt-plan]" pytest "pytest-xdist>=3.6" pyyaml pillow pandas openpyxl "mypy>=2.3,<3"
+        run: python -m pip install -e . pytest "pytest-xdist>=3.6" pyyaml pillow pandas openpyxl "mypy>=2.3,<3" build
       - name: Typecheck strict core boundary
         run: mypy
-      - name: Run OpenSciDesk backend & contract suites
+      - name: Verify zero-legacy import boundary
+        run: python -c "import sys; sys.modules['openai4s']=None; import openscidesk, openscidesk.v1_app, openscidesk.cli; assert openscidesk.__version__ == '1.0.0'"
+      - name: Run full OpenSciDesk backend & contract suite
+        run: PYTHONPATH=. pytest -n auto tests/ -q
+      - name: Verify wheel packaging contents
         run: |
-          PYTHONPATH=. pytest -n auto \
-            tests/test_osd_*.py \
-            tests/test_open_source_audit.py \
-            tests/test_citation_metadata.py \
-            tests/test_real_data_dir_guard.py \
-            tests/test_ci_gate_independence.py \
-            tests/test_marker_policy.py \
-            tests/test_tools.py \
-            tests/test_tool_schema.py \
-            tests/test_webui_static_contract.py \
-            tests/e2e/test_full_workbench_flow.py -q
-          PYTHONPATH=. pytest tests/test_egress_surface.py \
-            -k test_openscidesk_non_connector_modules_have_no_raw_egress -q
+          python -m build --wheel --outdir dist-ci
+          python -c "import glob, zipfile; whl = glob.glob('dist-ci/openscidesk-*.whl')[0]; names = zipfile.ZipFile(whl).namelist(); assert 'openscidesk/webui/dist/index.html' in names, 'missing dist/index.html in wheel'; assert not any(n.startswith(('openai4s/', 'openai4s_compute_provider/', 'openai4s_worker_runtime/')) for n in names), 'legacy openai4s entries leaked into wheel'; assert not any(n.endswith('.map') for n in names), 'sourcemap leaked into wheel'"
 
   frontend:
     name: Frontend checks & bundle
@@ -68,9 +61,9 @@ jobs:
         run: npm test && npm run build
       - name: Verify committed dist/ bundle matches build output
         run: |
-          if [ -n "$(git status --porcelain -- openai4s/server/webui/dist)" ]; then
-            echo "openai4s/server/webui/dist/ is out of date; rebuild and commit it with frontend/ changes." >&2
-            git status --short -- openai4s/server/webui/dist >&2
+          if [ -n "$(git status --porcelain -- openscidesk/webui/dist)" ]; then
+            echo "openscidesk/webui/dist/ is out of date; rebuild and commit it with frontend/ changes." >&2
+            git status --short -- openscidesk/webui/dist >&2
             exit 1
           fi
 

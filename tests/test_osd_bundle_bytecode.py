@@ -35,7 +35,7 @@ def bundle(tmp_path, monkeypatch):
     for index in range(100):
         _module(lib, f"site-packages/dep/m{index:03}.py")
     _module(src, "openscidesk/__init__.py")
-    _module(src, "openai4s/server/gateway.py")
+    _module(src, "openscidesk/v1_app.py")
     return lib, src
 
 
@@ -77,18 +77,20 @@ def test_a_project_module_without_bytecode_is_refused(bundle):
 
 
 def test_bytecode_of_an_older_source_is_refused(bundle):
-    module = bundle[1] / "openai4s/server/gateway.py"
+    module = bundle[1] / "openscidesk/v1_app.py"
     # The size and the time stay the same; only the content tells.
     before = module.stat()
     module.write_text("VALUE = 2\n")
     os.utime(module, ns=(before.st_atime_ns, before.st_mtime_ns))
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     ran = subprocess.run(
-        [sys.executable, "-c", "from openai4s.server.gateway import VALUE; print(VALUE)"],
+        [sys.executable, "-c", "from openscidesk.v1_app import VALUE; print(VALUE)"],
         cwd=bundle[1],
+        env=env,
         capture_output=True,
         text=True,
     )
-    assert ran.stdout.strip() == "1", "python itself runs the old code"
+    assert ran.stdout.strip() == "1", f"python itself runs the old code: {ran.stderr}"
     with pytest.raises(contract.BundleCheckError, match="another source version"):
         contract.check_bytecode(list(bundle))
 
