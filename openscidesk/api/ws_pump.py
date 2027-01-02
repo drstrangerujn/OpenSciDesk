@@ -338,6 +338,7 @@ class WsPump:
         elif isinstance(frame, Pong):
             if self._awaiting_pong is not None and frame.n == self._awaiting_pong:
                 self._awaiting_pong = None
+                self._wake.set()
         else:
             return False
         return True
@@ -473,16 +474,22 @@ class WsPump:
                 await self.flush_once()
                 if not await self.check_heartbeat():
                     break
-                if self._dirty or self._pending_errors:
+                if (
+                    self._closed
+                    or self._dirty
+                    or self._pending_errors
+                    or self._latest_state
+                    or any(b.chunks for b in self._live.values())
+                ):
                     continue
                 self._wake.clear()
-                wait_s = max(
-                    0.01,
-                    min(
-                        self.hb_timeout_s if self._awaiting_pong is not None else self.hb_interval_s,
-                        0.05,
-                    ),
-                )
+                now = self._clock()
+                if self._awaiting_pong is not None:
+                    wait_s = max(0.0, (self._ping_sent_at + self.hb_timeout_s) - now)
+                else:
+                    wait_s = max(0.0, (self._last_ping_at + self.hb_interval_s) - now)
+                if wait_s <= 0.0:
+                    continue
                 try:
                     await asyncio.wait_for(self._wake.wait(), timeout=wait_s)
                 except asyncio.TimeoutError:

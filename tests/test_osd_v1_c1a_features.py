@@ -15,7 +15,6 @@ Covers:
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import json
 import threading
@@ -142,18 +141,9 @@ class _RecordingLlm:
 # ---------------------------------------------------------------------------
 
 
-def test_chatgpt_plan_auth_zero_openai4s_and_owner_check(
+def test_chatgpt_plan_auth_owner_check(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    auth_path = REPO_ROOT / "openscidesk" / "chatgpt_plan_auth.py"
-    tree = ast.parse(auth_path.read_text("utf-8"), filename=str(auth_path))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                assert not alias.name.startswith("openai4s")
-        elif isinstance(node, ast.ImportFrom):
-            assert not (node.module or "").startswith("openai4s")
-
     monkeypatch.setenv("OPENSCIDESK_HOST", "127.0.0.1")
     monkeypatch.delenv("OPENSCIDESK_TEAM_MODE", raising=False)
     plan_auth._require_owner_installation()
@@ -1220,7 +1210,9 @@ def test_uvicorn_run_uses_graceful_shutdown_timeout(
     def _fake_uvicorn_run(app: Any, **kwargs: Any) -> None:
         captured.update(kwargs)
 
-    monkeypatch.setattr(api_app.uvicorn, "run", _fake_uvicorn_run)
+    import uvicorn
+
+    monkeypatch.setattr(uvicorn, "run", _fake_uvicorn_run)
     store = StoreDB(tmp_path / "osd.db")
     try:
         app = api_app.create_app(store, security=SecurityConfig())

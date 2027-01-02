@@ -56,7 +56,7 @@ export function getOutgoingTurnOptions(): {
   return out;
 }
 
-function syncLlmOptionSignals(resp?: SlotResponse | null): void {
+export function syncLlmOptionSignals(resp?: SlotResponse | null): void {
   const slots = resp?.slots;
   if (!slots) return;
   if (slots.effort !== undefined) llmEffort.value = slots.effort ?? null;
@@ -73,6 +73,7 @@ export function reviewModeLabels(): Record<ReviewMode, string> {
   };
 }
 const revision = signal(0);
+export const slotsRevision = revision;
 const saved = signal<SlotResponse | null>(null);
 
 export function reviewerSelectionLabel(selection?: string): string {

@@ -37,8 +37,10 @@ def test_openscidesk_package_has_zero_openai4s_imports() -> None:
     assert offenders == [], "Forbidden legacy imports in openscidesk/:\n" + "\n".join(offenders)
 
 
-def test_version_is_1_0_0() -> None:
-    assert __version__ == "1.0.0"
+def test_version_is_1_0_1() -> None:
+    pyproject_text = (_REPO_ROOT / "pyproject.toml").read_text("utf-8")
+    assert __version__ == "1.0.1"
+    assert 'version = "1.0.1"' in pyproject_text
 
 
 def test_webui_static_and_dist_assets_exist_and_serve_200(tmp_path: Path) -> None:

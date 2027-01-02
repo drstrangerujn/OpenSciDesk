@@ -15,7 +15,16 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from openscidesk.export.redact import PreflightReport, preflight, redact_text, redaction_summary
+from openscidesk.export.redact import (
+    Hit,
+    PreflightReport,
+    RedactionResult,
+    apply_hits,
+    group_hits_by_file,
+    preflight,
+    redact_text,
+    redaction_summary,
+)
 from openscidesk.export.report_html import render_report_html
 from openscidesk.export.repro import (
     ArtifactRec,
@@ -155,19 +164,33 @@ def _iso_utc(ms: int | None) -> str | None:
 def redact_export_data(
     data: ExportData,
     keep: Collection[tuple[str, int]] = (),
+    *,
+    _preflight_texts: Mapping[str, str] | None = None,
+    _preflight_hits: Mapping[str, tuple[Hit, ...]] | None = None,
+    _decoded_cache: Mapping[str, tuple[bytes, str, str]] | None = None,
 ) -> tuple[ExportData, list[tuple[str, bytes]], dict[str, str]]:
     """Apply linear redaction to every text field in ExportData before writing bytes."""
+    use_cache = _preflight_texts is not None and _preflight_hits is not None
+
+    def clean_res(text: str, key: str) -> RedactionResult:
+        if use_cache:
+            assert _preflight_texts is not None and _preflight_hits is not None
+            cached = _preflight_texts.get(key)
+            if cached is not None and text is cached:
+                return apply_hits(text, _preflight_hits.get(key, ()), file=key, keep=keep)
+        return redact_text(text, file=key, keep=keep)
 
     def clean(text: str, key: str) -> str:
-        return redact_text(text, file=key, keep=keep).text
+        return clean_res(text, key).text
 
+    env_memo: dict[tuple[str | None, str], str] = {}
     new_runs: list[RunRec] = []
     for r in data.runs:
         new_reported: list[ReportedVal] = []
         for rv in r.reported:
-            res_raw = redact_text(rv.raw, file=f"run:{r.ledger_no}:reported:{rv.name}", keep=keep)
+            res_raw = clean_res(rv.raw, f"run:{r.ledger_no}:reported:{rv.name}")
             res_unit = (
-                redact_text(rv.unit, file=f"run:{r.ledger_no}:reported:{rv.name}:unit", keep=keep).text
+                clean(rv.unit, f"run:{r.ledger_no}:reported:{rv.name}:unit")
                 if rv.unit
                 else rv.unit
             )
@@ -180,6 +203,14 @@ def redact_export_data(
                     n=rv.n,
                 )
             )
+        if r.env_lock:
+            env_key = (r.env_sha256, r.env_lock)
+            red_env = env_memo.get(env_key)
+            if red_env is None:
+                red_env = clean(r.env_lock, f"env:{r.env_sha256}")
+                env_memo[env_key] = red_env
+        else:
+            red_env = None
         new_runs.append(
             RunRec(
                 **{
@@ -187,7 +218,7 @@ def redact_export_data(
                     "title": clean(r.title, f"run:{r.ledger_no}:title"),
                     "code": clean(r.code, f"run:{r.ledger_no}:code"),
                     "output": clean(r.output, f"run:{r.ledger_no}:output"),
-                    "env_lock": clean(r.env_lock, f"env:{r.env_sha256}") if r.env_lock else None,
+                    "env_lock": red_env,
                     "reported": tuple(new_reported),
                 }
             )
@@ -197,14 +228,19 @@ def redact_export_data(
     binary_entries: list[tuple[str, bytes]] = []
     for art in data.artifacts:
         safe_path = _validate_rel_path(art.path)
+        art_key = f"artifacts/{safe_path}"
         if _is_text_artifact(art):
-            text_val, enc = _decode_for_scan(art.data)
-            res = redact_text(text_val, file=f"artifacts/{safe_path}", keep=keep)
+            dec = _decoded_cache.get(art_key) if _decoded_cache is not None else None
+            if dec is not None and dec[0] is art.data:
+                text_val, enc = dec[1], dec[2]
+            else:
+                text_val, enc = _decode_for_scan(art.data)
+            res = clean_res(text_val, art_key)
             # Keep original bytes intact unless a hit was actually replaced (preserves Latin-1 etc.).
             raw = res.text.encode(enc) if res.replaced > 0 else art.data
         else:
             raw = art.data
-            binary_entries.append((f"artifacts/{safe_path}", raw))
+            binary_entries.append((art_key, raw))
         new_arts.append(
             ArtifactRec(
                 **{
@@ -257,6 +293,8 @@ _redact_export_data = redact_export_data
 def collect_preflight_inputs(
     data: ExportData,
     inputs: Mapping[str, bytes] | None = None,
+    *,
+    _decoded_out: dict[str, tuple[bytes, str, str]] | None = None,
 ) -> tuple[dict[str, str], list[str]]:
     """Collect unified text/binary preflight payloads shared across HTML, script, and ZIP exports."""
     texts: dict[str, str] = {
@@ -280,8 +318,10 @@ def collect_preflight_inputs(
         safe_path = _validate_rel_path(art.path)
         texts[f"artifact:{safe_path}:title"] = art.title
         if _is_text_artifact(art):
-            text_val, _enc = _decode_for_scan(art.data)
+            text_val, enc = _decode_for_scan(art.data)
             texts[f"artifacts/{safe_path}"] = text_val
+            if _decoded_out is not None:
+                _decoded_out[f"artifacts/{safe_path}"] = (art.data, text_val, enc)
         else:
             binaries.append(f"artifacts/{safe_path}")
     for f in data.findings:
@@ -295,8 +335,10 @@ def collect_preflight_inputs(
         if b"\x00" in raw[:4096]:
             binaries.append(f"work/{safe_rel}")
         else:
-            text_val, _enc = _decode_for_scan(raw)
+            text_val, enc = _decode_for_scan(raw)
             texts[f"work/{safe_rel}"] = text_val
+            if _decoded_out is not None:
+                _decoded_out[f"work/{safe_rel}"] = (raw, text_val, enc)
     return texts, binaries
 
 
@@ -342,6 +384,7 @@ def _build_rocrate(
     art_map: dict[str, ArtifactRec],
     license_text: str | None,
     orig_to_archived: Mapping[str, str] = (),
+    entry_shas: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     date_pub = _date_published(data)
     has_part: list[dict[str, str]] = []
@@ -389,7 +432,7 @@ def _build_rocrate(
                 "name": Path(rel).name,
                 "encodingFormat": mime,
                 "contentSize": str(len(raw)),
-                "sha256": _sha256(raw),
+                "sha256": entry_shas[rel] if entry_shas is not None and rel in entry_shas else _sha256(raw),
             }
         )
 
@@ -523,15 +566,39 @@ def build_bundle(
     expected_preflight_sha256: str | None = None,
     license_text: str | None = None,
     formats: tuple[str, ...] | None = None,
+    preflight_report: PreflightReport | None = None,
+    _preflight_texts: Mapping[str, str] | None = None,
+    _decoded_cache: Mapping[str, tuple[bytes, str, str]] | None = None,
 ) -> BundleResult:
     """Build a deterministic RO-Crate 1.2 ZIP share bundle after pre-flight redaction."""
     input_map: dict[str, bytes] = dict(inputs) if inputs else {}
-    texts, binaries = collect_preflight_inputs(data, input_map if include_inputs else {})
-    report = preflight(texts, binary_files=binaries)
+    pf_texts: dict[str, str] | None = None
+    pf_hits: dict[str, tuple[Hit, ...]] | None = None
+    dec_cache: Mapping[str, tuple[bytes, str, str]] | None = _decoded_cache
+    if preflight_report is not None:
+        report = preflight_report
+        if _preflight_texts is not None:
+            pf_texts = dict(_preflight_texts)
+            pf_hits = group_hits_by_file(report.hits)
+    else:
+        local_dec: dict[str, tuple[bytes, str, str]] = {}
+        texts, binaries = collect_preflight_inputs(
+            data, input_map if include_inputs else {}, _decoded_out=local_dec
+        )
+        report = preflight(texts, binary_files=binaries)
+        pf_texts = dict(texts)
+        pf_hits = group_hits_by_file(report.hits)
+        dec_cache = local_dec
     if expected_preflight_sha256 is not None and report.preflight_sha256 != expected_preflight_sha256:
         raise PreflightStaleError("preflight_stale")
 
-    clean_data, _bin_arts, _meta = redact_export_data(data, keep=keep)
+    clean_data, _bin_arts, _meta = redact_export_data(
+        data,
+        keep=keep,
+        _preflight_texts=pf_texts,
+        _preflight_hits=pf_hits,
+        _decoded_cache=dec_cache,
+    )
     selected, missing = select(clean_data.runs)
     chosen_formats = formats if formats is not None else export_formats_for(clean_data.runs)
 
@@ -558,7 +625,17 @@ def build_bundle(
     entries["code/osd.R"] = render_osd_r().encode("utf-8")
     entries["code/verify.py"] = render_verify_py().encode("utf-8")
     exp_text = expected_json(clean_data, selected=selected)
-    exp_res = redact_text(exp_text, file="code/expected.json", keep=keep)
+    if (
+        pf_texts is not None
+        and pf_hits is not None
+        and (cached_exp := pf_texts.get("code/expected.json")) is not None
+        and exp_text == cached_exp
+    ):
+        exp_res = apply_hits(
+            exp_text, pf_hits.get("code/expected.json", ()), file="code/expected.json", keep=keep
+        )
+    else:
+        exp_res = redact_text(exp_text, file="code/expected.json", keep=keep)
     entries["code/expected.json"] = exp_res.text.encode("utf-8")
 
     for r in clean_data.runs:
@@ -579,8 +656,21 @@ def build_bundle(
             safe_in, was_renamed = _sanitize_input_rel_path(rel_in)
             input_path_map[rel_in] = safe_in
             if b"\x00" not in raw_in[:4096]:
-                text_in, enc_in = _decode_for_scan(raw_in)
-                res_in = redact_text(text_in, file=f"work/{safe_in}", keep=keep)
+                work_key = f"work/{safe_in}"
+                dec_in = dec_cache.get(work_key) if dec_cache is not None else None
+                if dec_in is not None and dec_in[0] is raw_in:
+                    text_in, enc_in = dec_in[1], dec_in[2]
+                else:
+                    text_in, enc_in = _decode_for_scan(raw_in)
+                if (
+                    pf_texts is not None
+                    and pf_hits is not None
+                    and (cached_in := pf_texts.get(work_key)) is not None
+                    and text_in is cached_in
+                ):
+                    res_in = apply_hits(text_in, pf_hits.get(work_key, ()), file=work_key, keep=keep)
+                else:
+                    res_in = redact_text(text_in, file=work_key, keep=keep)
                 if res_in.replaced > 0:
                     raw_in = res_in.text.encode(enc_in)
             dest = f"work/{safe_in}"
@@ -605,17 +695,28 @@ def build_bundle(
     ).encode("utf-8")
 
     # Build RO-Crate metadata before checksumming so it is included in checksums.sha256.
+    entry_shas: dict[str, str] = {rel: _sha256(payload) for rel, payload in entries.items()}
     orig_to_archived = {orig_p: new_p for new_p, orig_p in case_renames.items()}
     crate = _build_rocrate(
-        clean_data, selected, entries, art_map, license_text, orig_to_archived=orig_to_archived
+        clean_data,
+        selected,
+        entries,
+        art_map,
+        license_text,
+        orig_to_archived=orig_to_archived,
+        entry_shas=entry_shas,
     )
-    entries["ro-crate-metadata.json"] = (json.dumps(crate, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    meta_bytes = (json.dumps(crate, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    entries["ro-crate-metadata.json"] = meta_bytes
+    entry_shas["ro-crate-metadata.json"] = _sha256(meta_bytes)
 
     checksum_lines = [
-        f"{_sha256(entries[rel])}  {rel}"
+        f"{entry_shas[rel]}  {rel}"
         for rel in sorted(entries)
     ]
-    entries["checksums.sha256"] = ("\n".join(checksum_lines) + "\n").encode("utf-8")
+    checksums_bytes = ("\n".join(checksum_lines) + "\n").encode("utf-8")
+    entries["checksums.sha256"] = checksums_bytes
+    entry_shas["checksums.sha256"] = _sha256(checksums_bytes)
 
     ordered_rels = ["ro-crate-metadata.json"] + sorted(k for k in entries if k != "ro-crate-metadata.json")
     buf = io.BytesIO()
@@ -630,7 +731,7 @@ def build_bundle(
             zf.writestr(zi, payload)
             entry_meta: dict[str, Any] = {
                 "path": rel,
-                "sha256": _sha256(payload),
+                "sha256": entry_shas[rel],
                 "size": len(payload),
                 "ref": arcname,
             }

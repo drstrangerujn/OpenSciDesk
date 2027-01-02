@@ -45,7 +45,6 @@ import {
   EndpointModelPanel,
   LocalEndpointRow,
   ModelsTab,
-  OpenCodeSubscriptionCard,
   ProfileGroup,
   ProfileRow,
   profileKeyLabel,
@@ -639,10 +638,6 @@ function byText(node: unknown, text: string): Node | null {
   return findNode(node, (n) => n.type === "button" && content(n).includes(text));
 }
 
-async function openWith(routes: Record<string, () => Response>): Promise<Node> {
-  return open(routes);
-}
-
 function byPlaceholder(tree: unknown, placeholder: string): Node {
   const found = findNode(
     tree,
@@ -686,7 +681,7 @@ const TAB_READS = {
 
 describe("endpoint model panel: fetch, check, save once", () => {
   it("probes models via /v2/providers/probe, clears API key immediately, and saves models to /v2/settings without secret", async () => {
-    await openWith({
+    await open({
       ...TAB_READS,
       "/v2/providers/probe": () =>
         response({ ok: true, model_ids: ["m-a", "m-b", "m-c"], models: [{ id: "m-a" }, { id: "m-b" }, { id: "m-c" }] }),
@@ -739,7 +734,7 @@ describe("endpoint model panel: fetch, check, save once", () => {
 
   it("names the endpoint a fetch failure belongs to, redacts any secret, and retries clean", async () => {
     let fail = true;
-    await openWith({
+    await open({
       ...TAB_READS,
       "/v2/providers/probe": () =>
         fail
@@ -763,7 +758,7 @@ describe("endpoint model panel: fetch, check, save once", () => {
   });
 
   it("keeps manual entry usable when the endpoint returns no models", async () => {
-    await openWith({
+    await open({
       ...TAB_READS,
       "/v2/providers/probe": () => response({ ok: true, model_ids: [], models: [] }),
     });
@@ -776,7 +771,7 @@ describe("endpoint model panel: fetch, check, save once", () => {
   });
 
   it("flags a list the endpoint truncated instead of calling it full", async () => {
-    await openWith({
+    await open({
       ...TAB_READS,
       "/v2/providers/probe": () =>
         response({
@@ -801,7 +796,7 @@ describe("endpoint model panel: fetch, check, save once", () => {
   });
 
   it("keeps hidden selections while filtering and names the filtered scope", async () => {
-    await openWith({
+    await open({
       ...TAB_READS,
       "/v2/providers/probe": () =>
         response({ ok: true, model_ids: ["m-a", "m-b", "m-c"], models: [{ id: "m-a" }, { id: "m-b" }, { id: "m-c" }] }),
@@ -862,7 +857,7 @@ describe("endpoint model panel: fetch, check, save once", () => {
   });
 
   it("says when the filter matches nothing", async () => {
-    await openWith({
+    await open({
       ...TAB_READS,
       "/v2/providers/probe": () => response({ ok: true, model_ids: ["m-a"], models: [{ id: "m-a" }] }),
     });
@@ -877,7 +872,7 @@ describe("endpoint model panel: fetch, check, save once", () => {
   });
 
   it("saves the manually entered model alone when nothing is checked", async () => {
-    await openWith({
+    await open({
       ...TAB_READS,
       "/v2/providers/probe": () => response({ ok: true, model_ids: ["m-a", "m-b"], models: [{ id: "m-a" }, { id: "m-b" }] }),
     });
@@ -907,7 +902,7 @@ describe("endpoint model panel: fetch, check, save once", () => {
   });
 
   it("clears fetched models, filter query, and warnings when opening Add provider or completing a batch save", async () => {
-    await openWith({
+    await open({
       ...TAB_READS,
       "/v2/providers/probe": () =>
         response({ ok: true, model_ids: ["cmd-a", "cmd-b"], models: [{ id: "cmd-a" }, { id: "cmd-b" }], truncated: true, truncation_reason: "page_budget" }),
@@ -959,7 +954,7 @@ describe("endpoint model panel: fetch, check, save once", () => {
         default_model: "relay/z-ai/glm-5.3-flash",
         reviewer_model: "",
       });
-    await openWith({
+    await open({
       ...TAB_READS,
       "/v2/providers": relayProviderProfiles,
       "/v2/providers/probe": () =>
@@ -996,7 +991,7 @@ describe("endpoint model panel: fetch, check, save once", () => {
 
   it("ignores an in-flight discovery response after resetting or changing Base URL", async () => {
     let resolveSlow!: (value: Response) => void;
-    await openWith(TAB_READS);
+    await open(TAB_READS);
     mocks.fetch.mockImplementation((url: string, init?: RequestInit) =>
       url === "/v2/providers/probe" && init?.method === "POST"
         ? new Promise<Response>((resolve) => (resolveSlow = resolve))
@@ -1029,7 +1024,7 @@ describe("configured list groups", () => {
     });
 
   it("collapses to the provider name alone; details live inside", async () => {
-    await openWith({ ...TAB_READS, "/v2/providers": providersPayload });
+    await open({ ...TAB_READS, "/v2/providers": providersPayload });
     const groups = tagged(renderAll(), "data-profile-group");
     expect(groups).toHaveLength(2);
     const primaryNames = groups.map((group) =>
@@ -1052,7 +1047,7 @@ describe("configured list groups", () => {
   });
 
   it("keeps edit and delete reachable inside a group and wraps row actions in .prof-row-actions", async () => {
-    await openWith({
+    await open({
       ...TAB_READS,
       "/v2/providers": providersPayload,
       "/v2/settings": () =>
@@ -1083,7 +1078,7 @@ describe("configured list groups", () => {
   });
 
   it("syncs models for a saved provider group reusing its stored provider credential via /v2/providers/probe", async () => {
-    await openWith({
+    await open({
       ...TAB_READS,
       "/v2/providers": providersPayload,
       "/v2/providers/probe": () => response({ ok: true, model_ids: ["m-a", "m-b", "m-d"], models: [] }),
@@ -1135,7 +1130,7 @@ describe("page layout: groups on the page, form in its own disclosure", () => {
     });
 
   it("shows the configured groups directly in Simple mode, with no wrapping disclosure", async () => {
-    await openWith({ ...TAB_READS, "/v2/providers": providersPayload });
+    await open({ ...TAB_READS, "/v2/providers": providersPayload });
     const tree = renderAll(false);
     expect(tagged(tree, "data-profile-group")).toHaveLength(1);
     expect(content(tree)).not.toContain("自定义 API 与模型配置档");
@@ -1146,7 +1141,7 @@ describe("page layout: groups on the page, form in its own disclosure", () => {
   });
 
   it("opens and targets the form when a row's edit is pressed", async () => {
-    await openWith({ ...TAB_READS, "/v2/providers": providersPayload });
+    await open({ ...TAB_READS, "/v2/providers": providersPayload });
     const group = tagged(renderAll(), "data-profile-group")[0]!;
     const editButton = findNode(group, (n) => n.type === "button" && content(n) === "common.edit")!;
     await (editButton.props!.onClick as () => Promise<void>)();
@@ -1188,7 +1183,7 @@ describe("page layout: groups on the page, form in its own disclosure", () => {
         default_model: "chatgpt_plan/gpt-6.2-sol",
         reviewer_model: "",
       });
-    await openWith({
+    await open({
       ...TAB_READS,
       "/v2/providers": catalogPayload,
       "/v2/auth/chatgpt-plan": () =>
@@ -1319,44 +1314,5 @@ describe("page layout: groups on the page, form in its own disclosure", () => {
     expect(patchCall).toBeTruthy();
     expect(JSON.parse(String((patchCall![1] as RequestInit).body))).toEqual({ providers: {} });
     expect(deleted).toEqual([["commandcode/m1", "commandcode/m2"]]);
-  });
-
-  it("syncs OpenCode Go subscription models via /osd/models/opencode/sync and clears the key input immediately", async () => {
-    mocks.fetch.mockImplementation((url: string, init?: RequestInit) => {
-      if (url === "/osd/models/opencode/sync" && init?.method === "POST") {
-        return Promise.resolve(
-          response({ ok: true, plan: "go", created_count: 27, updated_count: 0, skipped_count: 0 }),
-        );
-      }
-      return Promise.resolve(response({ providers: [], presets: [] }));
-    });
-    hookState.length = 0;
-    hookCursor = 0;
-    const renderCard = () => {
-      hookCursor = 0;
-      return expandTree(OpenCodeSubscriptionCard({ profiles: [] })) as Node;
-    };
-    const keyInput = findNode(
-      renderCard(),
-      (n) => n.type === "input" && n.props?.type === "password",
-    )!;
-    const keyRef = getRef(keyInput)!;
-    keyRef.current = { value: "oc-go-test-key" };
-    const syncBtn = findNode(
-      renderCard(),
-      (n) => n.type === "button" && n.props?.["data-opencode-sync-btn"] === "true",
-    )!;
-    await (syncBtn.props!.onClick as () => Promise<void>)();
-    expect(keyRef.current?.value).toBe("");
-    const call = mocks.fetch.mock.calls.find(
-      ([url, init]) =>
-        url === "/osd/models/opencode/sync" && (init as RequestInit)?.method === "POST",
-    );
-    expect(call).toBeTruthy();
-    expect(JSON.parse(String((call![1] as RequestInit).body))).toEqual({
-      plan: "go",
-      include_free: false,
-      api_key: "oc-go-test-key",
-    });
   });
 });

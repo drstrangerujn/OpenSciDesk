@@ -98,21 +98,6 @@ function focusPickerSearchOnce(el: HTMLInputElement | null): void {
   });
 }
 
-/** Tests: close the popover and forget its search text. */
-export function resetModelPickerState(): void {
-  pickerOpen.value = false;
-  pickerQuery.value = "";
-  pickerActive.value = 0;
-  focusedSearchEl = null;
-  unbindOutsideDismiss();
-  closeOptions();
-}
-
-/** Tests: close the unified model-options popover. */
-export function resetModelOptionsState(): void {
-  closeOptions();
-}
-
 function hostOf(url: string): string {
   try {
     return new URL(url).host;

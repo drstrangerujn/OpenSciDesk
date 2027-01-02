@@ -15,6 +15,16 @@ const MAX_STACK = 4;
 let nextId = 1;
 let stack: ToastEntry[] = [];
 let hovered = false;
+let showRaf: number | null = null;
+
+function cancelShowRaf(): void {
+  if (showRaf !== null) {
+    if (typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(showRaf);
+    }
+    showRaf = null;
+  }
+}
 
 function clearTimers(entries: ToastEntry[]): void {
   for (const item of entries) {
@@ -37,7 +47,8 @@ function removeToast(id: number): void {
 function scheduleToastTimer(item: ToastEntry): void {
   if (item.timer !== undefined) clearTimeout(item.timer);
   item.timer = setTimeout(() => {
-    const host = typeof document !== "undefined" ? document.getElementById("workbench-toast") : null;
+    if (typeof document === "undefined") return;
+    const host = document.getElementById("workbench-toast");
     if (hovered || host?.contains(document.activeElement)) {
       scheduleToastTimer(item);
       return;
@@ -47,6 +58,7 @@ function scheduleToastTimer(item: ToastEntry): void {
 }
 
 function renderStack(host: HTMLElement): void {
+  cancelShowRaf();
   host.replaceChildren();
   if (!stack.length) {
     host.className = "workbench-toast osd-toast-stack";
@@ -105,7 +117,9 @@ function renderStack(host: HTMLElement): void {
 
   host.hidden = false;
   if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-    window.requestAnimationFrame(() => {
+    showRaf = window.requestAnimationFrame(() => {
+      showRaf = null;
+      if (typeof document === "undefined") return;
       if (!host.hidden) host.dataset.show = "true";
     });
   }
@@ -152,6 +166,7 @@ export function showToast(message: string, error = false, action?: ToastAction):
 
 /** Test seam: dismiss all stacked toasts cleanly. */
 export function clearToasts(): void {
+  cancelShowRaf();
   clearTimers(stack);
   stack = [];
   hovered = false;

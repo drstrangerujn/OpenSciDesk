@@ -7,17 +7,14 @@ import os
 import secrets
 import stat
 import sys
-import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 
 from openscidesk.api.http_util import is_sensitive_name, is_sensitive_rel_path
 
 DIR_MODE = 0o700
 FILE_MODE = 0o600
-
-T = TypeVar("T")
 _POSIX = os.name == "posix"
 
 
@@ -91,20 +88,6 @@ def posture(data_dir: Path, db_path: Path) -> dict[str, Any]:
     }
 
 
-def fsync_dir(directory: Path) -> None:
-    """Best-effort fsync on a directory entry after atomic rename/link."""
-    try:
-        fd = os.open(directory, os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(fd)
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
-
-
 def publish_once(temporary: Path, path: Path) -> bool:
     """Atomically publish *temporary* at *path* iff *path* does not already exist."""
     temp_path = Path(temporary)
@@ -129,16 +112,6 @@ def publish_once(temporary: Path, path: Path) -> bool:
         dest_path.unlink(missing_ok=True)
         raise
     return True
-
-
-def read_published(read: Callable[[], T | None]) -> T | None:
-    """Poll briefly for a concurrent ``publish_once`` writer to finish."""
-    for _attempt in range(20):
-        value = read()
-        if value is not None:
-            return value
-        time.sleep(0.05)
-    return None
 
 
 # ---------------------------------------------------------------------------
@@ -183,20 +156,6 @@ def _normalize_relative_parts(relative: str | Path) -> tuple[str, ...]:
             f"access to secret files (.env / keys / credential directories) is blocked: {raw}"
         )
     return parts
-
-
-def _assert_not_inside_data_dir(target: Path, data_dir: Path | None) -> None:
-    if data_dir is None:
-        return
-    try:
-        resolved_data = data_dir.resolve()
-        resolved_target = target.resolve()
-    except OSError:
-        return
-    if resolved_target == resolved_data or resolved_target.is_relative_to(resolved_data):
-        # Allow reading files intentionally placed under osd-cache or artifact-versions
-        # only when the workspace root itself is that cache directory.
-        return
 
 
 def _dir_identity(path: Path) -> tuple[int, int] | None:
@@ -476,7 +435,6 @@ __all__ = [
     "UnsafeWorkspaceCandidate",
     "VerifiedWorkspaceFile",
     "WorkspaceFileService",
-    "fsync_dir",
     "harden_db",
     "harden_dir",
     "harden_file",
@@ -484,6 +442,5 @@ __all__ = [
     "open_verified_read",
     "posture",
     "publish_once",
-    "read_published",
     "verify",
 ]

@@ -204,6 +204,7 @@ export default defineConfig({
         // belong to one cacheable chunk; KaTeX is only needed once a formula
         // renders, so it never weighs down the entry script.
         manualChunks(id: string) {
+          if (/[\\/]src[\\/]i18n[\\/]runtime\.ts$/.test(id)) return "feature-i18n-runtime";
           if (/[\\/]src[\\/]features[\\/]osd[\\/]plain-copy\.ts$/.test(id)) return "feature-osd-copy";
           if (/[\\/]src[\\/]features[\\/]artifacts[\\/]viewer-core[\\/]/.test(id) && !id.includes("latex_blocks")) {
             return "feature-viewer-core";
@@ -240,6 +241,7 @@ export default defineConfig({
   },
   test: {
     environment: "node",
+    pool: "vmForks",
     include: ["src/**/*.test.ts", "src/**/*.test.tsx"],
   },
 });

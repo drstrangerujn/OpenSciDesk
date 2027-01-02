@@ -5,7 +5,10 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const api = vi.hoisted(() => ({ refreshAttention: vi.fn(async () => {}) }));
+const api = vi.hoisted(() => ({
+  refreshAttention: vi.fn(async () => {}),
+  setAttentionPollingActive: vi.fn(),
+}));
 vi.mock("./api", () => api);
 vi.mock("preact", async (original) => ({ ...await original<typeof import("preact")>(), render: vi.fn() }));
 

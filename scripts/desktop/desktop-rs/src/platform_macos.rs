@@ -166,18 +166,26 @@ impl MacBackend {
                 }
             }
         }
-        let nonce = health::generate_nonce();
-        let staging = data_dir.join(format!("v1.migrating-{nonce}"));
         let dest = self.runtime.config.v1_dir();
+        if dest.exists() {
+            return Err(format!(
+                "Cannot migrate into {}: target directory already exists.",
+                dest.display()
+            ));
+        }
+        // Keep staging outside `data_dir` so `v06_migrator` accepts `source == data_dir`
+        // while remaining on the parent directory/volume for atomic rename into `dest`.
+        let nonce = health::generate_nonce();
+        let staging = data_dir
+            .parent()
+            .unwrap_or(data_dir)
+            .join(format!("openscidesk-v1-migrating-{nonce}"));
         progress("Migrating data to OpenSciDesk 1.0…".into(), 45);
         let mut cmd = self.runtime.command(self.runtime.config.preferred_port, None);
-        cmd.args(["-P", "-m", "openscidesk.v06_migrator", "--source"])
-            .arg(&source)
-            .arg("--dest")
-            .arg(&staging);
+        cmd.args(config::migrator_args(&source, &staging));
         let out = run_with_timeout(&mut cmd, MIGRATE_TIMEOUT)
             .map_err(|e| format!("Failed to launch migrator: {e}"))?;
-        if !out.success() {
+        if !config::migrator_exit_ok(out.code) {
             let err = String::from_utf8_lossy(&out.stderr);
             return Err(format!(
                 "Migration failed (exit {:?}). Partial files were kept at {}.\n{}",
@@ -185,6 +193,14 @@ impl MacBackend {
                 staging.display(),
                 logging::redact_line(err.trim())
             ));
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Migration finished, but creating {} failed: {e}",
+                    parent.display()
+                )
+            })?;
         }
         std::fs::rename(&staging, &dest).map_err(|e| {
             format!(

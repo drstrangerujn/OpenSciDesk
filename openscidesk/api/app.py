@@ -16,7 +16,6 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from pathlib import Path
 from typing import Any, Literal, TextIO
 
-import uvicorn
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware import Middleware
@@ -36,6 +35,7 @@ from openscidesk.api.security import (
     ApiHttpError,
     SecurityConfig,
     SecurityMiddleware,
+    StaticGzipMiddleware,
     error_response,
 )
 from openscidesk.api.tools import ContextTurnLoop, ToolRegistry
@@ -575,7 +575,10 @@ def create_app(
 
     app = Starlette(
         routes=build_v2_routes(),
-        middleware=[Middleware(SecurityMiddleware, config=sec)],
+        middleware=[
+            Middleware(StaticGzipMiddleware),
+            Middleware(SecurityMiddleware, config=sec),
+        ],
         exception_handlers={
             ApiHttpError: _handle_api_error,
             CredentialStoreError: _handle_credential_store_error,
@@ -657,6 +660,8 @@ def run_server(
         )
         wrote_server_json = True
     try:
+        import uvicorn
+
         if bound_sock is not None:
             config = uvicorn.Config(
                 app,

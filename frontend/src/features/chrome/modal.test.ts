@@ -194,10 +194,6 @@ function matchSel(node: FakeEl, sel: string): boolean {
   if (sel.startsWith("#")) return node.id === sel.slice(1);
   if (sel.startsWith(".")) return node.classList.contains(sel.slice(1));
   if (sel === "[data-autofocus]") return node.hasAttribute("data-autofocus");
-  if (sel === ".modal-box") return node.classList.contains("modal-box");
-  if (sel === ".palette-item") return node.classList.contains("palette-item");
-  if (sel === ".col-resizer-side") return node.classList.contains("col-resizer-side");
-  if (sel === ".col-resizer-dock") return node.classList.contains("col-resizer-dock");
   if (sel.includes(",")) return sel.split(",").some((part) => matchSel(node, part.trim()));
   return node.tagName === sel.toUpperCase();
 }

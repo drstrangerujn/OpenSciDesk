@@ -8,6 +8,7 @@ import json
 import mimetypes
 import os
 import re
+import stat
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -220,13 +221,17 @@ class OsdStore:
         cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         harden_dir(cache_dir)
         target = cache_dir / f"{sha256}{ext}"
+        blob_row = self._store.fetchone("SELECT size FROM blob WHERE sha256 = ?", (sha256,))
+        if blob_row is None:
+            raise KeyError(sha256)
+        expected_size = int(blob_row["size"])
+        try:
+            st = os.lstat(target)
+        except OSError:
+            st = None
+        if st is not None and stat.S_ISREG(st.st_mode) and st.st_size == expected_size:
+            return target
         raw = self._store.get_blob(sha256, verify=True)
-        if target.is_file():
-            try:
-                if target.stat().st_size == len(raw):
-                    return target
-            except OSError:
-                pass
         tmp = cache_dir / f".{sha256}.{uuid.uuid4().hex[:8]}.tmp"
         fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, FILE_MODE)
         try:
@@ -474,11 +479,12 @@ class _OsdArtifactsAdapter:
             rel_path = file_path.name
 
         raw = file_path.read_bytes()
-        digest = hashlib.sha256(raw).hexdigest()
-        if expected_checksum is not None and digest != str(expected_checksum).lower():
-            raise ValueError(
-                f"checksum mismatch for {rel_path}: expected {expected_checksum}, got {digest}"
-            )
+        if expected_checksum is not None:
+            digest = hashlib.sha256(raw).hexdigest()
+            if digest != str(expected_checksum).lower():
+                raise ValueError(
+                    f"checksum mismatch for {rel_path}: expected {expected_checksum}, got {digest}"
+                )
 
         ext = file_path.suffix.lower()
         eff_mime = mime or mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"

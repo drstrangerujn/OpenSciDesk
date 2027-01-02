@@ -3,18 +3,15 @@ import { _openGen, currentId } from "../../stores/session";
 import {
   cancelAuto,
   classifyAutoError,
-  getAuto,
   getSessionAuto,
   pauseAuto,
   resumeAuto,
-  setAutoState,
   startAuto,
   type AutoApiOptions,
 } from "./api";
 import type {
   AutoErrorState,
   AutoRunRow,
-  AutoSet,
   AutoStartFormValues,
   CapsPatch,
 } from "./types";
@@ -67,31 +64,6 @@ export async function refreshAutoMode(
     const row = await getSessionAuto(sid, opts);
     if (ownEpoch !== epoch || ownSeq !== requestSeq) return autoRun.value;
     autoRun.value = row;
-    autoError.value = null;
-    return row;
-  } catch (err) {
-    if (ownEpoch !== epoch || ownSeq !== requestSeq) return autoRun.value;
-    autoError.value = classifyAutoError(err);
-    return null;
-  } finally {
-    if (ownEpoch === epoch && ownSeq === requestSeq) {
-      autoLoading.value = false;
-    }
-  }
-}
-
-export async function refreshAutoRunById(
-  aid: string,
-  opts: AutoApiOptions = {},
-): Promise<AutoRunRow | null> {
-  const ownEpoch = epoch;
-  const ownSeq = ++requestSeq;
-  autoLoading.value = true;
-  try {
-    const row = await getAuto(aid, opts);
-    if (ownEpoch !== epoch || ownSeq !== requestSeq) return autoRun.value;
-    autoRun.value = row;
-    autoSessionId.value = row.session_id;
     autoError.value = null;
     return row;
   } catch (err) {
@@ -159,18 +131,6 @@ export function cancelAutoRun(
   opts: AutoApiOptions = {},
 ): Promise<AutoRunRow | null> {
   return runMutation(() => cancelAuto(aid, opts));
-}
-
-export function transitionAutoState(
-  aid: string,
-  body: AutoSet,
-  opts: AutoApiOptions = {},
-): Promise<AutoRunRow | null> {
-  return runMutation(() => setAutoState(aid, body, opts));
-}
-
-export function clearAutoError(): void {
-  autoError.value = null;
 }
 
 export function resetAutoModeStore(): void {

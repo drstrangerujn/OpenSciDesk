@@ -58,14 +58,3 @@ def test_licenses_and_tracked_files_have_no_credentials() -> None:
     )
     assert result.returncode in (0, 1), result.stderr
     assert result.stdout.splitlines() == []
-
-
-def test_retired_legacy_ui_and_experiments_are_absent() -> None:
-    for rel in (
-        "experiments",
-        "frontend/src/components/customize/UpdateCheck.tsx",
-        "frontend/src/i18n/extract-i18n.mjs",
-        "scripts/extract_webui_contract.mjs",
-        "tests/webui-contract.md",
-    ):
-        assert not (ROOT / rel).exists(), f"{rel} should have been removed"

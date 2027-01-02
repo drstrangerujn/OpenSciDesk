@@ -16,7 +16,35 @@ import {
   pendingApprovals,
   standingGrants,
 } from "./state";
-import type { AttentionItem, AttentionPage, ProjectLike } from "./types";
+import type { AttentionCardModel, AttentionItem, ProjectLike } from "./types";
+
+export interface AttentionListener {
+  onSnapshot: (cards: AttentionCardModel[], hasMore: boolean) => void;
+  onError: () => void;
+}
+
+let attentionListener: AttentionListener | null = null;
+let attentionPollingActive = false;
+let attentionHasSnapshot = false;
+let attentionInFlight: Promise<void> | null = null;
+let attentionInFlightFetch: unknown = null;
+let attentionInFlightReq = -1;
+
+export function registerAttentionListener(listener: AttentionListener | null): void {
+  attentionListener = listener;
+}
+
+export function setAttentionPollingActive(active: boolean): void {
+  attentionPollingActive = active;
+}
+
+export function isAttentionPollingActive(): boolean {
+  return attentionPollingActive;
+}
+
+export function hasAttentionSnapshot(): boolean {
+  return attentionHasSnapshot;
+}
 
 export interface ApprovalsApiOptions {
   signal?: AbortSignal;
@@ -27,6 +55,7 @@ export interface ListApprovalsQuery {
   pid?: string;
   sid?: string;
   status?: ApprovalRow["status"];
+  active?: boolean;
 }
 
 export interface RevokeGrantResult {
@@ -53,6 +82,7 @@ export async function listApprovals(
   if (query.pid) params.set("pid", query.pid);
   if (query.sid) params.set("sid", query.sid);
   if (query.status) params.set("status", query.status);
+  if (query.active) params.set("active", "1");
   const qs = params.toString();
   const path: `/v2/${string}` = qs ? `/v2/approvals?${qs}` : "/v2/approvals";
   const res = await v2<PagedList<ApprovalRow>>(path, opts);
@@ -126,22 +156,6 @@ export function applyApprovalsSnapshot(rows: readonly ApprovalRow[]): void {
   });
 }
 
-/** Fetch approvals from `GET /v2/approvals` and shape as an AttentionPage. */
-export async function fetchAttentionPage(
-  _cursor?: string | null,
-  opts: ApprovalsApiOptions = {},
-): Promise<AttentionPage> {
-  const page = await listApprovals({}, opts);
-  const items = page.items
-    .filter((row) => row.status === "pending")
-    .map(approvalToAttentionItem);
-  return {
-    items,
-    next_cursor: page.next != null ? String(page.next) : null,
-    has_more: page.next != null,
-  };
-}
-
 /** Force-refresh pending approvals & standing grants from `GET /v2/approvals`. */
 export async function refreshApprovals(
   opts: ApprovalsApiOptions = {},
@@ -167,26 +181,50 @@ export async function refreshApprovals(
   }
 }
 
-export async function refreshAttention(): Promise<void> {
-  if (!shouldFetchAttention(readPollFlags())) return;
+export function refreshAttention(): Promise<void> {
+  if (!shouldFetchAttention(readPollFlags())) return Promise.resolve();
+  const currentFetch = typeof globalThis.fetch === "function" ? globalThis.fetch : null;
+  if (
+    attentionInFlight !== null &&
+    attentionInFlightFetch === currentFetch &&
+    attentionInFlightReq === attentionReq.value
+  ) {
+    return attentionInFlight;
+  }
   const mine = attentionReq.value + 1;
   attentionReq.value = mine;
   attentionLoading.value = true;
-  try {
-    const page = await listApprovals({});
-    if (mine !== attentionReq.value) return;
-    if (!shouldFetchAttention(readPollFlags())) return;
-    applyApprovalsSnapshot(page.items);
-    attentionHasMore.value = page.next != null;
-    attentionNextCursor.value = page.next != null ? String(page.next) : null;
-    attentionError.value = null;
-  } catch (err) {
-    if (mine !== attentionReq.value) return;
-    const message = err instanceof Error ? err.message : String(err);
-    attentionError.value = message;
-  } finally {
-    if (mine === attentionReq.value) attentionLoading.value = false;
-  }
+  const p = (async () => {
+    try {
+      const page = await listApprovals({ active: true });
+      if (mine !== attentionReq.value) return;
+      if (!shouldFetchAttention(readPollFlags())) return;
+      applyApprovalsSnapshot(page.items);
+      const hasMore = page.next != null;
+      attentionHasMore.value = hasMore;
+      attentionNextCursor.value = hasMore ? String(page.next) : null;
+      attentionError.value = null;
+      attentionHasSnapshot = true;
+      attentionListener?.onSnapshot(attentionCards.value, hasMore);
+    } catch (err) {
+      if (mine !== attentionReq.value) return;
+      const message = err instanceof Error ? err.message : String(err);
+      attentionError.value = message;
+      attentionListener?.onError();
+    } finally {
+      if (mine === attentionReq.value) attentionLoading.value = false;
+    }
+  })().finally(() => {
+    if (attentionInFlight === p) {
+      attentionInFlight = null;
+      attentionInFlightFetch = null;
+      attentionInFlightReq = -1;
+    }
+  });
+  attentionInFlight = p;
+  attentionInFlightFetch = currentFetch;
+  attentionInFlightReq = mine;
+  return p;
 }
 
 /**

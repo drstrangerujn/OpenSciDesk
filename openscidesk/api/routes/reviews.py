@@ -100,6 +100,19 @@ async def create_review(request: Request) -> Response:
             except Exception:
                 pass
 
+    run_stage2 = False
+    if ctx.stage2_reviewer is not None:
+        prow = ctx.store.fetchone(
+            "SELECT data_class FROM project WHERE id = ?", (sess["project_id"],)
+        )
+        restricted = prow is not None and str(prow["data_class"]) == "restricted"
+        s2_local_ok = (
+            ctx.is_model_local(ctx.reviewer_model or ctx.default_model)
+            if ctx.is_model_local is not None
+            else False
+        )
+        run_stage2 = not restricted or s2_local_ok
+
     stage1_payload, subject_sha = gather_review_payload(
         ctx.store,
         sid=sid,
@@ -109,6 +122,9 @@ async def create_review(request: Request) -> Response:
         subject_av_id=subject_av_id,
         turn_id=turn_id,
         subject_bindings=subject_bindings,
+        include_stage2_context=run_stage2,
+        include_known_dismissed=True,
+        include_subject_sha=True,
     )
     known_dismissed = set(stage1_payload.get("known_dismissed", ()))
     stage1_out = await asyncio.to_thread(ctx.stage1_reviewer, stage1_payload)
@@ -138,36 +154,26 @@ async def create_review(request: Request) -> Response:
     latency_ms = int(round(float(stage1_out.get("elapsed_ms", 0.0))))
     cost_uusd = 0
 
-    if ctx.stage2_reviewer is not None:
-        prow = ctx.store.fetchone(
-            "SELECT data_class FROM project WHERE id = ?", (sess["project_id"],)
-        )
-        restricted = prow is not None and str(prow["data_class"]) == "restricted"
-        s2_local_ok = (
-            ctx.is_model_local(ctx.reviewer_model or ctx.default_model)
-            if ctx.is_model_local is not None
-            else False
-        )
-        if not restricted or s2_local_ok:
-            t_s2 = time.perf_counter()
-            try:
-                s2_out = await ctx.stage2_reviewer(
-                    {**stage1_payload, "stage1": stage1_out, "subject_sha256": subject_sha}
-                )
-                llm_status = s2_out.get("llm_status", "done")
-                model_name = s2_out.get("model")
-                model_findings = list(s2_out.get("findings", ()))
-                dropped.extend(str(d) for d in s2_out.get("dropped", ()))
-                latency_ms = int(
-                    s2_out.get("latency_ms", int((time.perf_counter() - t_s2) * 1000))
-                )
-                cost_uusd = max(0, int(s2_out.get("cost_uusd", 0)))
-            except (TimeoutError, asyncio.TimeoutError):
-                llm_status = "timeout"
-                latency_ms = int((time.perf_counter() - t_s2) * 1000)
-            except Exception:
-                llm_status = "error"
-                latency_ms = int((time.perf_counter() - t_s2) * 1000)
+    if run_stage2 and ctx.stage2_reviewer is not None:
+        t_s2 = time.perf_counter()
+        try:
+            s2_out = await ctx.stage2_reviewer(
+                {**stage1_payload, "stage1": stage1_out, "subject_sha256": subject_sha}
+            )
+            llm_status = s2_out.get("llm_status", "done")
+            model_name = s2_out.get("model")
+            model_findings = list(s2_out.get("findings", ()))
+            dropped.extend(str(d) for d in s2_out.get("dropped", ()))
+            latency_ms = int(
+                s2_out.get("latency_ms", int((time.perf_counter() - t_s2) * 1000))
+            )
+            cost_uusd = max(0, int(s2_out.get("cost_uusd", 0)))
+        except (TimeoutError, asyncio.TimeoutError):
+            llm_status = "timeout"
+            latency_ms = int((time.perf_counter() - t_s2) * 1000)
+        except Exception:
+            llm_status = "error"
+            latency_ms = int((time.perf_counter() - t_s2) * 1000)
 
     rid = f"rv_{uuid.uuid4().hex[:12]}"
     stamp = now_ms()
@@ -195,6 +201,7 @@ async def create_review(request: Request) -> Response:
         )
         seen_fps: set[str] = set()
         open_sevs: list[str] = []
+        inserted_findings: list[dict[str, Any]] = []
 
         def _insert_finding(source: Literal["gate", "model"], raw_f: dict[str, Any]) -> None:
             rule = str(raw_f.get("rule") or raw_f.get("gate") or "check")
@@ -206,17 +213,39 @@ async def create_review(request: Request) -> Response:
             if fp in seen_fps or fp in known_dismissed:
                 return
             seen_fps.add(fp)
+            fid = f"f_{uuid.uuid4().hex[:12]}"
+            item_id_val = subject_item_id if subject_av_id is None else None
+            ev_json = canonical_json(list(raw_f.get("evidence", ()))).decode("utf-8")
+            problem = str(raw_f.get("problem") or "Check failed.")
+            fix = str(raw_f.get("fix") or "")
             db.execute(
                 """INSERT INTO finding
                    (id, review_id, source, rule, severity, item_id, run_id,
                     artifact_version_id, quote, evidence, problem, fix, fingerprint, status)
                    VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 'open')""",
                 (
-                    f"f_{uuid.uuid4().hex[:12]}", rid, source, rule, sev,
-                    subject_item_id if subject_av_id is None else None, subject_av_id,
-                    quote, canonical_json(list(raw_f.get("evidence", ()))).decode("utf-8"),
-                    str(raw_f.get("problem") or "Check failed."), str(raw_f.get("fix") or ""), fp,
+                    fid, rid, source, rule, sev,
+                    item_id_val, subject_av_id,
+                    quote, ev_json, problem, fix, fp,
                 ),
+            )
+            inserted_findings.append(
+                {
+                    "id": fid,
+                    "review_id": rid,
+                    "source": source,
+                    "rule": rule,
+                    "severity": sev,
+                    "item_id": item_id_val,
+                    "run_id": None,
+                    "artifact_version_id": subject_av_id,
+                    "quote": quote,
+                    "evidence": ev_json,
+                    "problem": problem,
+                    "fix": fix,
+                    "fingerprint": fp,
+                    "status": "open",
+                }
             )
             open_sevs.append(sev)
 
@@ -240,7 +269,8 @@ async def create_review(request: Request) -> Response:
             )
 
     ctx.ws_hub.notify(sid)
-    return json_response(serialize_review(ctx.store, rid), status_code=201)
+    inserted_findings.sort(key=lambda r: (str(r["severity"]), str(r["rule"])))
+    return json_response(serialize_review_row(rev_row, inserted_findings), status_code=201)
 
 
 async def list_session_reviews(request: Request) -> Response:

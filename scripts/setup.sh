@@ -59,20 +59,30 @@ echo "· environment ready → .venv/"
 
 # 3) optionally build the comprehensive, persistent Python + R kernel envs
 if [ "$kernel_envs_mode" != "none" ]; then
-  setup_args=(setup --profile standard)
-  if [ "$kernel_envs_mode" = "update" ]; then
-    setup_args+=(--update)
-  fi
-
-  if uv run openai4s "${setup_args[@]}"; then
-    echo "· Python + R kernel environments ready"
-  else
-    echo "warn: kernel environments are incomplete (see above)." >&2
-    echo "      the control .venv is ready — ./scripts/start.sh still works, and the" >&2
-    echo "      agent falls back to the base kernel. retry with:" >&2
-    echo "        uv run openai4s ${setup_args[*]}" >&2
+  conda_exe=""
+  for candidate in micromamba mamba conda; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+      conda_exe="$candidate"
+      break
+    fi
+  done
+  if [ -z "$conda_exe" ]; then
+    echo "error: micromamba, mamba, or conda not found on PATH." >&2
     exit 1
   fi
+  env_verb="create"
+  if [ "$kernel_envs_mode" = "update" ]; then
+    env_verb="update"
+  fi
+  for spec in envs/python.yml envs/r.yml; do
+    if [ ! -f "$spec" ]; then
+      echo "warn: missing $spec, skipping" >&2
+      continue
+    fi
+    "$conda_exe" env "$env_verb" -f "$spec"
+  done
+  uv run openscidesk doctor || true
+  echo "· Python + R kernel environments ready"
 fi
 
 echo "· setup complete — launch with ./scripts/start.sh"

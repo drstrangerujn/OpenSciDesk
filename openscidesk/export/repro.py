@@ -401,12 +401,89 @@ def load_export_data(
             (project_id,),
         )
 
+    kept_arts = [
+        row
+        for row in raw_arts
+        if row["id"] not in skip and row["version_id"] not in skip
+    ]
+
+    # Batch-fetch all needed blobs (chunks <= 500) and reported_values to collapse 4N+M queries.
+    sha_refcount: dict[str, int] = {}
+    for row in kept_arts:
+        s = row["sha256"]
+        if s:
+            sha_refcount[s] = sha_refcount.get(s, 0) + 1
+    for r in kept_raw_runs:
+        for col in ("code_sha256", "output_sha256", "env_sha256"):
+            s = r[col]
+            if s:
+                sha_refcount[s] = sha_refcount.get(s, 0) + 1
+
+    unique_shas = list(sha_refcount.keys())
+    inline_blobs: dict[str, bytes] = {}
+    disk_shas: set[str] = set()
+    for i in range(0, len(unique_shas), 500):
+        chunk = unique_shas[i : i + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        for brow in _query_dicts(
+            conn,
+            f"SELECT sha256, inline, size FROM blob WHERE sha256 IN ({placeholders})",
+            tuple(chunk),
+        ):
+            bsha = brow["sha256"]
+            if brow["inline"] is not None:
+                inline_blobs[bsha] = bytes(brow["inline"])
+            else:
+                disk_shas.add(bsha)
+
+    disk_cache: dict[str, bytes] = {}
+    disk_missing: set[str] = set()
+
+    def _consume_blob(sha256: str | None) -> bytes | None:
+        if not sha256:
+            return None
+        rem = sha_refcount.get(sha256, 0)
+        if rem > 0:
+            rem -= 1
+            sha_refcount[sha256] = rem
+        if sha256 in inline_blobs:
+            data = inline_blobs[sha256] if rem > 0 else inline_blobs.pop(sha256)
+            return data
+        if sha256 not in disk_shas or sha256 in disk_missing:
+            return None
+        if sha256 in disk_cache:
+            return disk_cache[sha256] if rem > 0 else disk_cache.pop(sha256)
+        if blob_dir is not None:
+            candidate = blob_dir / sha256[:2] / sha256[2:4] / sha256
+            if candidate.is_file():
+                data = candidate.read_bytes()
+                if rem > 0:
+                    disk_cache[sha256] = data
+                return data
+        disk_missing.add(sha256)
+        return None
+
+    kept_run_ids = list(dict.fromkeys(r["id"] for r in kept_raw_runs))
+    reported_by_run: dict[str, list[ReportedVal]] = {}
+    for i in range(0, len(kept_run_ids), 500):
+        chunk = kept_run_ids[i : i + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        for rv in _query_dicts(
+            conn,
+            f"""SELECT run_id, name, raw, value, unit, n
+                  FROM reported_value
+                 WHERE run_id IN ({placeholders})
+                 ORDER BY run_id, name""",
+            tuple(chunk),
+        ):
+            reported_by_run.setdefault(rv["run_id"], []).append(
+                ReportedVal(rv["name"], rv["raw"], rv["value"], rv["unit"], rv["n"])
+            )
+
     all_artifacts: list[ArtifactRec] = []
     arts_by_run: dict[str, list[ArtifactRec]] = {}
-    for row in raw_arts:
-        if row["id"] in skip or row["version_id"] in skip:
-            continue
-        raw_bytes = _read_blob(conn, row["sha256"], blob_dir) or b""
+    for row in kept_arts:
+        raw_bytes = _consume_blob(row["sha256"]) or b""
         meta = json.loads(row["meta"]) if row["meta"] else {}
         rec = ArtifactRec(
             id=row["id"],
@@ -427,24 +504,16 @@ def load_export_data(
 
     runs: list[RunRec] = []
     for r in kept_raw_runs:
-        code = _decode_text(_read_blob(conn, r["code_sha256"], blob_dir))
-        output = _decode_text(_read_blob(conn, r["output_sha256"], blob_dir))
+        code = _decode_text(_consume_blob(r["code_sha256"]))
+        output = _decode_text(_consume_blob(r["output_sha256"]))
         env_lock = (
-            _decode_text(_read_blob(conn, r["env_sha256"], blob_dir))
+            _decode_text(_consume_blob(r["env_sha256"]))
             if r["env_sha256"]
             else None
         )
         inputs_raw = json.loads(r["inputs"]) if r["inputs"] else []
         inputs = tuple(x for x in inputs_raw if isinstance(x, dict))
-        rv_rows = _query_dicts(
-            conn,
-            "SELECT name, raw, value, unit, n FROM reported_value WHERE run_id = ? ORDER BY name",
-            (r["id"],),
-        )
-        reported = tuple(
-            ReportedVal(rv["name"], rv["raw"], rv["value"], rv["unit"], rv["n"])
-            for rv in rv_rows
-        )
+        reported = tuple(reported_by_run.get(r["id"], ()))
         runs.append(
             RunRec(
                 id=r["id"],

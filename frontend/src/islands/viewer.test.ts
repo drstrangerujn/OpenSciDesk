@@ -521,7 +521,7 @@ describe("versions modal ownership (AUDIT A29)", () => {
     const { body, rows } = mountModal();
     let listReads = 0;
     setArtifactsFetch(async (url) => {
-      if (url.endsWith("/restore")) return new Response(JSON.stringify({ artifact: { id: "A", version_id: "A-v1" } }));
+      if (url.endsWith("/restore")) return new Response(JSON.stringify({ id: "A-v3", version_no: 3, sha256: "abc123" }));
       listReads += 1;
       return new Response(JSON.stringify(listFor("A", 2)));
     });

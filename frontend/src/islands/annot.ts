@@ -8,7 +8,6 @@ import { artifacts as artifactsSignal, dockArtifact } from "../stores/artifacts"
 import { _annotDraft, annotations, currentId } from "../stores/session";
 import { filesT } from "../features/artifacts/copy";
 import {
-  api,
   apiErrorText,
   artifactMediaType,
   isArtifactReadAborted,
@@ -382,19 +381,6 @@ async function saveAnnotation(
   hint(translate("annot.added"));
 }
 
-/** Older servers may accept the request but bind it to whichever version is now head. */
-export async function verifyAnnotationBinding(an: Annotation, a: ArtifactRow): Promise<void> {
-  const target = artifactBinding(a);
-  if (!target.version_id || an.version_id === target.version_id &&
-      (!an.checksum || !target.checksum || an.checksum === target.checksum)) return;
-  const id = annotationId(an);
-  if (id) {
-    try { await api(`/annotations/${encodeURIComponent(id)}`, { method: "DELETE" }); }
-    catch { throw new Error("服务端将批注绑定到其他版本，撤回失败。请检查批注列表。"); }
-  }
-  throw new Error("服务端未能保存到当前显示的版本。");
-}
-
 /* Re-render pins on every visible image stage for this artifact (dock + modal). */
 export function refreshAllStages(): void {
   if (typeof document === "undefined") return;
@@ -592,22 +578,13 @@ function toggleAnnotList(anchor: HTMLElement): void {
 export async function deleteAnnotations(ids: Array<string | undefined | null>): Promise<void> {
   const wanted = [...new Set((ids || []).filter(Boolean))] as string[];
   if (!wanted.length) return;
-  const results = await Promise.allSettled(
-    wanted.map((id) => api(`/annotations/${encodeURIComponent(id)}`, { method: "DELETE" }).then(() => id)),
+  // v1.0 image annotations are local-only (`local-...`) with no /v2 DELETE route.
+  const gone = new Set(wanted);
+  annotations.value = asAnnotations(annotations.value).filter(
+    (an) => !gone.has(String(annotationId(an) || "")),
   );
-  const deleted = results
-    .filter((r): r is PromiseFulfilledResult<string> => r.status === "fulfilled")
-    .map((r) => r.value);
-  if (deleted.length) {
-    const gone = new Set(deleted);
-    annotations.value = asAnnotations(annotations.value).filter(
-      (an) => !gone.has(String(annotationId(an) || "")),
-    );
-    refreshAllStages();
-    updateAnnotBadge();
-  }
-  const failed = results.find((r) => r.status === "rejected");
-  if (failed && failed.status === "rejected") throw failed.reason || new Error("delete failed");
+  refreshAllStages();
+  updateAnnotBadge();
 }
 
 export async function loadAnnotations(fid: string): Promise<boolean> {

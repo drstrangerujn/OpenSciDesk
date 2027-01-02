@@ -45,13 +45,9 @@ impl CmdOutput {
 /// Build a command that never flashes a console window on Windows.
 #[cfg(target_os = "windows")]
 pub fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
-    #[allow(unused_mut)]
+    use std::os::windows::process::CommandExt;
     let mut cmd = Command::new(program);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
 }
 
@@ -334,24 +330,19 @@ pub fn send_sigkill(pid: u32) -> bool {
     signal_pid_or_group(pid, libc::SIGKILL)
 }
 
-/// Terminate a managed child: SIGTERM, wait `grace`, then SIGKILL (Unix);
-/// immediate kill elsewhere. Returns the final exit status when known.
+/// Terminate a managed child: SIGTERM, wait `grace`, then SIGKILL.
+/// Returns the final exit status when known.
 #[cfg(all(test, unix))]
 pub fn terminate_child(child: &mut Child, grace: Duration) -> Option<ExitStatus> {
     if let Ok(Some(status)) = child.try_wait() {
         return Some(status);
     }
-    #[cfg(unix)]
-    {
-        if send_sigterm(child.id()) {
-            if let Some(status) = wait_timeout(child, grace) {
-                return Some(status);
-            }
+    if send_sigterm(child.id()) {
+        if let Some(status) = wait_timeout(child, grace) {
+            return Some(status);
         }
-        let _ = send_sigkill(child.id());
     }
-    #[cfg(not(unix))]
-    let _ = grace;
+    let _ = send_sigkill(child.id());
     let _ = child.kill();
     child.wait().ok()
 }

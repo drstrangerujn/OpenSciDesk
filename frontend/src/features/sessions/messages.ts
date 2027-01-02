@@ -17,11 +17,12 @@ import { hint } from "./chrome";
 import { $, el } from "./dom";
 import { syncMessagesReadingNav } from "../md/reading-nav";
 import {
-  fetchOlderMessages,
-  fetchStepsWindow,
+  fetchAllItems,
   messageIdentity,
   OLDER_MESSAGE_PAGE_SIZE,
   OLDER_STEP_PAGE_SIZE,
+  olderMessagesFromItems,
+  stepsWindowFromItems,
   uniqueMessages,
 } from "../messages/fetch";
 import {
@@ -114,10 +115,11 @@ export async function loadEarlierMessages(): Promise<void> {
   _msgEarlierLoading.value = true;
   paintEarlierControl();
   try {
-    const data = await fetchOlderMessages(fid, msgCursor.value, OLDER_MESSAGE_PAGE_SIZE);
+    const { items } = await fetchAllItems(fid);
     if (gen !== _openGen.value || currentId.value !== fid || historyMutation.value !== mutationBefore) {
       return;
     }
+    const data = olderMessagesFromItems(items, msgCursor.value, OLDER_MESSAGE_PAGE_SIZE);
     const held = historyContent.value?.fid === fid ? historyContent.value : null;
     const known = new Set((held?.messages || []).map(messageIdentity).filter(Boolean));
     const incoming = uniqueMessages(data.messages).filter((row) => {
@@ -131,14 +133,11 @@ export async function loadEarlierMessages(): Promise<void> {
     let incomingSteps: Array<Record<string, unknown>> = [];
     if (prevWindowStart != null) {
       try {
-        const fetchedSteps = await fetchStepsWindow(fid, {
+        const fetchedSteps = stepsWindowFromItems(items, {
           sinceTs: data.has_earlier ? nextWindowStart : null,
           beforeTs: prevWindowStart,
           limit: OLDER_STEP_PAGE_SIZE,
         });
-        if (gen !== _openGen.value || currentId.value !== fid || historyMutation.value !== mutationBefore) {
-          return;
-        }
         const knownSteps = new Set(
           (held?.steps || [])
             .map((s) => (typeof s.step_id === "string" ? s.step_id : ""))

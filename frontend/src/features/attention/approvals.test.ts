@@ -141,4 +141,13 @@ describe("v2 approvals & standing grants API", () => {
     expect(ok).toBe(true);
     expect(standingGrants.value.map((a) => a.id)).toEqual(["g_project"]);
   });
+
+  it("encodes active=1 on listApprovals when requested", async () => {
+    const fetchMock = vi.fn(async (input: string) => {
+      expect(input).toBe("/v2/approvals?active=1");
+      return jsonResponse({ items: [], next: null });
+    });
+    await listApprovals({ active: true }, { fetchImpl: fetchMock });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });

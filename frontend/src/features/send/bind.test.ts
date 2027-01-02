@@ -1,10 +1,10 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { UPLOAD_STATE } from "../chrome/upload";
 import { installSend } from "./index";
 import { bindComposer } from "./send";
 import * as chrome from "../sessions/chrome";
 
-const hintSpy = vi.spyOn(chrome, "hint").mockImplementation(() => {});
+let hintSpy: ReturnType<typeof vi.spyOn>;
 
 type KeyEvent = {
   key?: string;
@@ -57,7 +57,12 @@ const enter = (target: unknown, extra: Partial<KeyEvent> = {}): KeyEvent => ({
 });
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+beforeEach(() => {
+  hintSpy = vi.spyOn(chrome, "hint").mockImplementation(() => {});
+});
+
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 

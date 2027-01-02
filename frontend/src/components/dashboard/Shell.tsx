@@ -94,13 +94,6 @@ export function Shell() {
                 <span class="ic" data-icon="plus" data-icon-size="16" />
                 <span data-i18n="palette.action.newProject">New project</span>
               </button>
-              {expert ? (
-                <button id="dash-import-operon" class="outline-btn" type="button" aria-haspopup="dialog"
-                  onClick={() => { osdOverlay.value = "import"; }}>
-                  <span class="ic" data-icon="download" data-icon-size="16" />
-                  <span><DashText k="dash.hero.importHistory" /></span>
-                </button>
-              ) : null}
               <button id="dash-import-session" class="outline-btn" type="button">
                 <span class="ic" data-icon="cloud-upload" data-icon-size="16" />
                 <span data-i18n="sessionPackage.import">Import session</span>

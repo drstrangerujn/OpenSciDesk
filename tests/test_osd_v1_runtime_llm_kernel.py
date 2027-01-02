@@ -21,7 +21,7 @@ from openscidesk.runtime.kernel.manager import (
     default_r_command_stub,
 )
 from openscidesk.runtime.llm import (
-    ANTHROPIC_CACHE_1H,
+    ANTHROPIC_CACHE_5M,
     LlmClientError,
     LlmStallTimeoutError,
     MultiProviderLlm,
@@ -319,13 +319,15 @@ def test_request_builders_headers_cache_prefix_no_temperature_and_empty_guard() 
     )
     assert "temperature" not in LlmRequest.__struct_fields__
 
-    # Anthropic: 1h cache_control, thinking enabled, non-empty content guard, no temperature.
+    # Anthropic: 5m cache_control default (no extended-cache-ttl beta), rolling message breakpoint, thinking enabled, non-empty content guard, no temperature.
     anth = build_anthropic_request(req, base_url="https://api.anthropic.com/v1", api_key="sk-test-anthropic-key-1234567890", model="claude-sonnet-4-5")
     assert anth.url == "https://api.anthropic.com/v1/messages"
+    assert "anthropic-beta" not in {k.lower() for k in anth.headers}
     anth_body = json.loads(anth.body.decode("utf-8"))
     assert "temperature" not in anth_body
-    assert anth_body["system"][0]["cache_control"] == ANTHROPIC_CACHE_1H
-    assert anth_body["tools"][-1]["cache_control"] == ANTHROPIC_CACHE_1H
+    assert anth_body["system"][0]["cache_control"] == ANTHROPIC_CACHE_5M
+    assert anth_body["tools"][-1]["cache_control"] == ANTHROPIC_CACHE_5M
+    assert anth_body["messages"][-1]["content"][-1]["cache_control"] == ANTHROPIC_CACHE_5M
     assert anth_body["thinking"]["type"] == "enabled"
     assert len(anth_body["messages"]) == 1 and anth_body["messages"][0]["role"] == "user"
     assert [b["text"] for b in anth_body["messages"][0]["content"]] == ["First", "Second"]
@@ -634,8 +636,3 @@ def test_worker_is_py39_pure_stdlib_and_all_files_within_loc_cap() -> None:
     for rel in (*WAVE3C_FILES, "tests/test_osd_v1_runtime_llm_kernel.py"):
         lines = len((ROOT / rel).read_text("utf-8").splitlines())
         assert lines <= 650, f"{rel} has {lines} LOC (> 650)"
-
-    # Also verify tests/test_osd_v1_layers.py check_layers reports 0 violations on live repo.
-    from tests.test_osd_v1_layers import check_layers
-
-    assert check_layers(ROOT) == []

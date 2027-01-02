@@ -188,13 +188,6 @@ def save_writing_profile(store: Any, patch: Mapping[str, Any]) -> dict[str, Any]
     return normalized
 
 
-def learn_banned_phrase(store: Any, phrase: str) -> dict[str, Any]:
-    """Append a user-corrected phrase to persistent dont_use_words."""
-    if not isinstance(phrase, str) or not phrase.strip():
-        raise ValueError("phrase must be a non-empty string")
-    return save_writing_profile(store, {"learn_dont_use": [phrase.strip()]})
-
-
 def render_writing_profile_prompt(profile: Mapping[str, Any]) -> str:
     """Format persisted Voice x Tone x Surface preferences for session prompt synthesis."""
     normalized = normalize_writing_profile(profile)

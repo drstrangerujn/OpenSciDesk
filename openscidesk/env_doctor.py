@@ -89,6 +89,33 @@ def _store_get_setting(store: Any, key: str) -> Any:
     return _safe_call(store, "get_setting", key)
 
 
+def _store_get_settings_batch(store: Any, keys: tuple[str, ...]) -> dict[str, Any]:
+    """Fetch multiple settings in one SQLite query when supported, else fall back per key."""
+    if not keys:
+        return {}
+    raw_store = getattr(store, "raw_store", None)
+    fetchall = getattr(raw_store, "fetchall", None)
+    if callable(fetchall):
+        try:
+            placeholders = ",".join("?" for _ in keys)
+            rows = fetchall(
+                f"SELECT key, value FROM setting WHERE key IN ({placeholders})",
+                keys,
+            )
+            found: dict[str, Any] = {k: None for k in keys}
+            for row in rows:
+                k = str(row["key"])
+                raw_val = row["value"]
+                try:
+                    found[k] = json.loads(raw_val) if isinstance(raw_val, str) else raw_val
+                except (ValueError, TypeError):
+                    found[k] = raw_val
+            return found
+        except Exception:  # noqa: BLE001
+            pass
+    return {k: _store_get_setting(store, k) for k in keys}
+
+
 def _store_get_secret(store: Any, key: str) -> Any:
     return _safe_call(store, "get_secret_setting", key)
 
@@ -285,22 +312,31 @@ def _check_model(cfg: Any, store: Any) -> dict:
     ):
         if _is_usable_key(_store_get_secret(store, secret_name)):
             sources.append(secret_name)
-    if _is_usable_key(_store_get_setting(store, "llm_api_key")):
+    model_keys = (
+        "llm_api_key",
+        "active_model_profile",
+        "model_profiles",
+        "osd.model_profiles",
+        "osd.model_slots",
+        *tuple(_CHATGPT_FLAG_KEYS),
+    )
+    batch = _store_get_settings_batch(store, model_keys)
+    if _is_usable_key(batch.get("llm_api_key")):
         sources.append("llm_api_key")
     if _cfg_api_key_present(cfg):
         sources.append("config")
     if _list_profiles(store):
         sources.append("profiles")
-    active_profile = _store_get_setting(store, "active_model_profile")
+    active_profile = batch.get("active_model_profile")
     if isinstance(active_profile, str) and active_profile.strip():
         sources.append("active_model_profile")
     for setting_name in ("model_profiles", "osd.model_profiles"):
-        if _json_has_entries(_store_get_setting(store, setting_name)):
+        if _json_has_entries(batch.get(setting_name)):
             sources.append(setting_name)
-    if _slots_configured(_store_get_setting(store, "osd.model_slots")):
+    if _slots_configured(batch.get("osd.model_slots")):
         sources.append("model_slots")
     for flag_name in _CHATGPT_FLAG_KEYS:
-        if _truthy_flag(_store_get_setting(store, flag_name)):
+        if _truthy_flag(batch.get(flag_name)):
             sources.append(flag_name)
             break
 
@@ -491,25 +527,28 @@ def _pubmed_ready(store: Any) -> bool:
             return bool(enabled_map["pubmed"])
     except Exception:  # noqa: BLE001
         pass
-    for setting_name in (
+    pubmed_flag_keys = (
         "pubmed",
         "pubmed_enabled",
         "osd.pubmed",
         "osd.pubmed_enabled",
         "pubmed_preset",
-    ):
-        if _truthy_flag(_store_get_setting(store, setting_name)):
-            return True
-    for env_name in ("OPENSCIDESK_PUBMED_ENABLED", "OPENAI4S_PUBMED_ENABLED"):
-        if _truthy_flag(os.environ.get(env_name)):
-            return True
-    for setting_name in (
+    )
+    pubmed_mcp_keys = (
         "osd.mcp_servers",
         "mcp_servers",
         "mcp_presets",
         "osd.mcp_presets",
-    ):
-        if _mcp_json_has_pubmed(_store_get_setting(store, setting_name)):
+    )
+    batch = _store_get_settings_batch(store, (*pubmed_flag_keys, *pubmed_mcp_keys))
+    for setting_name in pubmed_flag_keys:
+        if _truthy_flag(batch.get(setting_name)):
+            return True
+    for env_name in ("OPENSCIDESK_PUBMED_ENABLED", "OPENAI4S_PUBMED_ENABLED"):
+        if _truthy_flag(os.environ.get(env_name)):
+            return True
+    for setting_name in pubmed_mcp_keys:
+        if _mcp_json_has_pubmed(batch.get(setting_name)):
             return True
     try:
         from openscidesk.mcp_registry import presets as preset_module

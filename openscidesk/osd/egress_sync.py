@@ -129,6 +129,7 @@ def fetch(
     user_agent: str | None = None,
     allowed_loopback_origins: Collection[str] = (),
     egress: EgressClient | None = None,
+    pretty_json: bool = True,
 ) -> dict[str, Any]:
     """Fetch *url* synchronously via ``EgressClient`` with ``max_redirects=0`` and byte cap.
 
@@ -209,15 +210,18 @@ def fetch(
 
     decoded = reply.body.decode("utf-8", errors="replace")
     fmt_low = str(fmt or "text").strip().lower()
-    is_html = ("html" in ctype.lower()) or bool(re.search(r"(?i)<html", decoded[:2000]))
+    ctype_low = ctype.lower()
     if fmt_low == "html":
         content = decoded
-    elif fmt_low == "json" or "json" in ctype.lower():
-        try:
-            content = json.dumps(json.loads(decoded), ensure_ascii=False, indent=2)
-        except (TypeError, ValueError):
+    elif fmt_low == "json" or "json" in ctype_low:
+        if pretty_json:
+            try:
+                content = json.dumps(json.loads(decoded), ensure_ascii=False, indent=2)
+            except (TypeError, ValueError):
+                content = decoded
+        else:
             content = decoded
-    elif is_html:
+    elif ("html" in ctype_low) or bool(re.search(r"(?i)<html", decoded[:2000])):
         content = _strip_tags(decoded)
     else:
         content = decoded
@@ -234,43 +238,6 @@ def fetch(
     }
 
 
-def web_fetch(
-    url: str,
-    fmt: str = "markdown",
-    timeout: float = 30.0,
-    max_chars: int = 20_000,
-    *,
-    method: str = "GET",
-    user_agent: str | None = None,
-) -> dict[str, Any]:
-    """Drop-in replacement for ``openai4s.webtools.web_fetch``."""
-    return fetch(
-        url,
-        fmt=fmt,
-        timeout=timeout,
-        max_chars=max_chars,
-        method=method,
-        user_agent=user_agent,
-    )
-
-
-def web_probe(
-    url: str,
-    *,
-    timeout: float = 15.0,
-    user_agent: str | None = None,
-) -> dict[str, Any]:
-    """Drop-in HEAD probe replacement for ``openai4s.webtools.web_probe``."""
-    return fetch(
-        url,
-        fmt="text",
-        timeout=timeout,
-        max_chars=0,
-        method="HEAD",
-        user_agent=user_agent,
-    )
-
-
 __all__ = [
     "DEFAULT_MAX_BYTES",
     "EgressBlocked",
@@ -279,6 +246,4 @@ __all__ = [
     "HttpStatusError",
     "check_url",
     "fetch",
-    "web_fetch",
-    "web_probe",
 ]

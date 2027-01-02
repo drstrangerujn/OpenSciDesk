@@ -523,7 +523,7 @@ def test_p1_31_and_p1_32_longest_prefix_pricing_and_4tuple_usage() -> None:
     p_opus45 = llm.price("claude-opus-4-5-20251101")
     assert p_opus45 is not None
     assert (p_opus45.in_uusd_per_mtok, p_opus45.out_uusd_per_mtok) == (5_000_000, 25_000_000)
-    assert p_opus45.cache_write_uusd_per_mtok == 10_000_000
+    assert p_opus45.cache_write_uusd_per_mtok == 6_250_000
 
     for model in (
         "claude-haiku-5-5",

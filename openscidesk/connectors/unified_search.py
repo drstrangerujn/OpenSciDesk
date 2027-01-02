@@ -26,7 +26,12 @@ from .extended_catalog import (
     search_extended,
 )
 from .state import ConnectorPreferences
-from .pubmed_pmc import fetch_pmc_fulltext_sections, fetch_pubmed_by_pmids, search_pubmed
+from .pubmed_pmc import (
+    fetch_pmc_fulltext_sections,
+    fetch_pubmed_by_pmids,
+    normalize_pmid,
+    search_pubmed,
+)
 from .scholarly_extra import search_biorxiv, search_semanticscholar
 
 __all__ = [
@@ -416,8 +421,15 @@ class UnifiedScienceConnector:
         else:
             raise ConnectorError("id_type must be 'doi' or 'pmid'")
 
+        canonical_pmid = normalize_pmid(identifier) if norm_kind == "pmid" else None
+        canonical_doi = normalize_doi(identifier) if norm_kind == "doi" else ""
+        cache_ident = (
+            canonical_pmid
+            if canonical_pmid is not None
+            else (canonical_doi or identifier)
+        )
         cache_key = (
-            make_cache_key("verify_citation", norm_kind, identifier)
+            make_cache_key("verify_citation", norm_kind, cache_ident)
             if self._cache is not None
             else None
         )
@@ -425,6 +437,7 @@ class UnifiedScienceConnector:
             hit = self._cache.get(cache_key)
             if hit is not None:
                 hit["cached"] = True
+                hit["value"] = identifier
                 return hit
 
         if norm_kind == "doi":
@@ -458,23 +471,22 @@ class UnifiedScienceConnector:
                     return missing
                 raise
         else:
-            if not identifier.isdigit():
+            if canonical_pmid is None:
                 missing = {"exists": False, "verified": False, "is_retracted": False, "id_type": "pmid", "value": identifier, "error": "invalid_pmid"}
                 if cache_key is not None and self._cache is not None:
                     self._cache.set(cache_key, missing, ttl_s=300.0)
                 return missing
-            records = search_pubmed(
-                f"{identifier}[uid]",
-                limit=1,
+            fetched = fetch_pubmed_by_pmids(
+                [canonical_pmid],
                 transport=self._transport,
                 timeout=self._timeout,
             )
-            if not records:
+            record = fetched.get(canonical_pmid)
+            if not record:
                 missing = {"exists": False, "verified": False, "is_retracted": False, "id_type": "pmid", "value": identifier}
                 if cache_key is not None and self._cache is not None:
                     self._cache.set(cache_key, missing, ttl_s=300.0)
                 return missing
-            record = records[0]
         result = dict(record)
         result.update({"exists": True, "verified": True, "id_type": norm_kind, "value": identifier})
         if cache_key is not None and self._cache is not None:
@@ -492,8 +504,8 @@ class UnifiedScienceConnector:
         uncached: list[str] = []
         seen: set[str] = set()
         for raw in pmids:
-            ident = str(raw or "").strip()
-            if not ident.isdigit() or ident in seen:
+            ident = normalize_pmid(raw)
+            if ident is None or ident in seen:
                 continue
             seen.add(ident)
             cache_key = make_cache_key("verify_citation", "pmid", ident)

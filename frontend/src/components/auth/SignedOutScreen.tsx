@@ -7,14 +7,14 @@ type DesktopIpcWindow = {
   };
 };
 
-export function hasDesktopIpc(win?: unknown): boolean {
+function hasDesktopIpc(win?: unknown): boolean {
   const target = (win ?? (typeof window !== "undefined" ? window : undefined)) as
     | DesktopIpcWindow
     | undefined;
   return typeof target?.ipc?.postMessage === "function";
 }
 
-export function requestDesktopRelogin(win?: unknown): boolean {
+function requestDesktopRelogin(win?: unknown): boolean {
   const target = (win ?? (typeof window !== "undefined" ? window : undefined)) as
     | DesktopIpcWindow
     | undefined;

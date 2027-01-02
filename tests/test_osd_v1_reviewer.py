@@ -1,7 +1,6 @@
 """Comprehensive tests for OpenSciDesk v1.0 Wave 1C: Deterministic Pre-Gates & Fast Reviewer."""
 from __future__ import annotations
 
-import ast
 import asyncio
 from pathlib import Path
 import sqlite3
@@ -9,7 +8,6 @@ import time
 
 import msgspec
 
-import openscidesk
 from openscidesk.control import tokens
 from openscidesk.review import gates, lookups, packet, reviewer
 
@@ -1139,44 +1137,3 @@ def test_section_36_calibration_switch_on_harness() -> None:
     assert rep_noisy.under_5s_fraction < 0.95
     assert any("clean_false_positives" in r for r in rep_noisy.reasons)
     assert any("under_5000ms_fraction" in r for r in rep_noisy.reasons)
-
-
-# ---------------------------------------------------------------------------
-# 9. Zero `openai4s` imports & O16 §6.3 layer boundaries across all new files
-# ---------------------------------------------------------------------------
-
-
-def test_zero_openai4s_imports_and_layer_isolation() -> None:
-    assert Path(openscidesk.__file__).resolve().is_relative_to(REPO_ROOT)
-
-    new_py_files = [
-        REPO_ROOT / "openscidesk" / "control" / "tokens.py",
-        REPO_ROOT / "openscidesk" / "review" / "gates.py",
-        REPO_ROOT / "openscidesk" / "review" / "lookups.py",
-        REPO_ROOT / "openscidesk" / "review" / "packet.py",
-        REPO_ROOT / "openscidesk" / "review" / "reviewer.py",
-        REPO_ROOT / "tests" / "test_osd_v1_reviewer.py",
-    ]
-    review_files = set(new_py_files[1:5])
-
-    for path in new_py_files:
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        imported: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    imported.add(alias.name)
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                imported.add(node.module)
-
-        for mod in imported:
-            assert not (mod == "openai4s" or mod.startswith("openai4s.")), (
-                f"Forbidden openai4s import {mod!r} in {path}"
-            )
-            if path in review_files:
-                # O16 §6.3: openscidesk.review may not import sqlite3, httpx, control, store, or runtime
-                assert mod != "sqlite3", f"Forbidden sqlite3 import in {path}"
-                assert mod != "httpx", f"Forbidden httpx import in {path}"
-                assert not mod.startswith("openscidesk.control"), f"Forbidden control import in {path}"
-                assert not mod.startswith("openscidesk.store"), f"Forbidden store import in {path}"
-                assert not mod.startswith("openscidesk.runtime"), f"Forbidden runtime import in {path}"

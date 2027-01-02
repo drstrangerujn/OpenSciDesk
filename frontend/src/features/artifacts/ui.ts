@@ -2,7 +2,7 @@ import {
   dockArtifact,
   filesScope,
 } from "../../stores/artifacts";
-import { currentId, sessions } from "../../stores/session";
+import { currentId, project, sessions } from "../../stores/session";
 import { activeTab, dock, openTabs, provMode } from "../../stores/ui";
 import { LANG } from "../../i18n/runtime";
 import { api, bytes, callWindow, el, icon, translate } from "./api";
@@ -188,7 +188,6 @@ function viewerEl(): HTMLElement | null {
 }
 
 let deferredExecutionLogFor: string | null = null;
-let deferredWorkbenchFor: string | null = null;
 
 export function isRightDockCollapsed(): boolean {
   if (typeof document === "undefined") return false;
@@ -200,24 +199,14 @@ export function isRightDockCollapsed(): boolean {
 
 export function resetDeferredDockLoads(frameId: string | null, deferred = true): void {
   deferredExecutionLogFor = deferred && frameId ? frameId : null;
-  deferredWorkbenchFor = deferred && frameId ? frameId : null;
 }
 
-export function hydrateDockForTab(tab: string, _fromSetActiveTab = false): void {
+export function hydrateDockForTab(tab: string): void {
   const fid = currentId.value;
   if (!fid) return;
   if (deferredExecutionLogFor === fid && tab === "notebook") {
     deferredExecutionLogFor = null;
     callWindow("loadExecutionLog", fid);
-  }
-  const needsWorkbench =
-    tab === "timeline" ||
-    tab === "notebook" ||
-    tab === "osd-docs" ||
-    tab === "osd-review" ||
-    tab === "osd-lineage";
-  if (deferredWorkbenchFor === fid && needsWorkbench) {
-    deferredWorkbenchFor = null;
   }
 }
 
@@ -225,7 +214,7 @@ export function dockOpen(): void {
   const d = dock.value as { open: boolean; tab: string };
   dock.value = { ...d, open: true, tab: d.tab };
   dockEl()?.classList.remove("collapsed");
-  hydrateDockForTab(activeTab.value || "notebook", false);
+  hydrateDockForTab(activeTab.value || "notebook");
 }
 
 export function dockClose(): void {
@@ -261,7 +250,7 @@ export function setActiveTab(tab: string, selectArtifact = true): void {
   const pane = panes.includes(tab) ? tab : "viewer";
   if (pane !== "viewer") abortPreviewReads(viewerEl());
   showDockPane(pane);
-  hydrateDockForTab(tab, true);
+  hydrateDockForTab(tab);
   if (tab === "notebook") callWindow("renderNotebook");
   else if (tab === "files") {
     void (async () => {
@@ -633,6 +622,7 @@ function mountLocalPreviewRow(file: File): ArtifactRow | null {
     filename: String(file.name || "upload"),
     content_type: String(file.type || "") || null,
     size_bytes: typeof file.size === "number" ? file.size : null,
+    project_id: project.value || null,
     is_user_upload: true,
     _localPreview: true,
     _localKind: kind,
@@ -774,14 +764,30 @@ export function replaceLocalPreviewTab(artifactId: string, art: Record<string, u
   const key = artifactTabKey(local);
   const wasActive = activeTab.value === key || dockArtifact.value === local;
   revokeLocalPreview(local);
+  const path = typeof art.path === "string" && art.path ? art.path : (filename || local.filename || "artifact");
+  const checksum =
+    (typeof art.checksum === "string" && art.checksum) ||
+    (typeof art.latest_sha256 === "string" && art.latest_sha256) ||
+    (typeof art.sha256 === "string" && art.sha256) ||
+    null;
+  const contentType =
+    (typeof art.content_type === "string" && art.content_type) ||
+    (typeof art.latest_mime === "string" && art.latest_mime) ||
+    (typeof art.mime === "string" && art.mime) ||
+    null;
+  const versionId = art.version_id || art.latest_version_id || null;
+  const projectId =
+    typeof art.project_id === "string" ? art.project_id : (local.project_id ?? null);
   const replacement: ArtifactRow = {
     id: artifactId,
-    filename: filename || local.filename || "artifact",
-    ...(typeof art.content_type === "string" ? { content_type: art.content_type } : {}),
-    ...(art.version_id ? { version_id: String(art.version_id) } : {}),
+    filename: filename || local.filename || path,
+    path,
+    ...(contentType ? { content_type: contentType } : {}),
+    ...(versionId ? { version_id: String(versionId) } : {}),
+    ...(checksum ? { checksum, latest_sha256: checksum } : {}),
     ...(typeof art.size_bytes === "number" ? { size_bytes: art.size_bytes } : {}),
     ...(local.root_frame_id != null ? { root_frame_id: local.root_frame_id } : {}),
-    ...(local.project_id != null ? { project_id: local.project_id } : {}),
+    ...(projectId != null ? { project_id: projectId } : {}),
     is_user_upload: true,
   };
   const remaining = tabs.filter((row) => row && artifactTabKey(row) !== key);

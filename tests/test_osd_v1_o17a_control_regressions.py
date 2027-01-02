@@ -792,7 +792,8 @@ def test_p1_26_unified_blob_limit_item_hooks_and_tx_rollback(
 
     monkeypatch.setattr(store_mod, "after_commit", fake_after_commit, raising=False)
     fired: list[int] = []
-    register_item_hook(db, lambda it: fired.append(it.id))
+    fired_hook = lambda it: fired.append(it.id)  # noqa: E731
+    register_item_hook(db, fired_hook)
     try:
         append_item(db, "s1", "user", UserMsg(), text="with store.after_commit")
         assert len(after_commit_cbs) == 1
@@ -800,7 +801,7 @@ def test_p1_26_unified_blob_limit_item_hooks_and_tx_rollback(
         after_commit_cbs[0]()
         assert len(fired) == 1
     finally:
-        unregister_item_hook(db, fired.append)
+        unregister_item_hook(db, fired_hook)
 
     # P0 #6 defense: if underlying store tx fails on COMMIT, ledger.tx rolls back cleanly.
     import openscidesk.control.ledger as ledger_mod

@@ -339,14 +339,14 @@ class V1SkillVersionRepository:
 
     @staticmethod
     def _version_record(row: Mapping[str, Any]) -> dict[str, Any]:
-        item = {k: row[k] for k in row.keys()}  # type: ignore[union-attr]
+        item = {k: row[k] for k in row.keys()}
         raw = item.get("manifest")
         item["manifest"] = json.loads(raw) if isinstance(raw, str) else raw
         return item
 
     @staticmethod
     def _installation_record(row: Mapping[str, Any]) -> dict[str, Any]:
-        return {k: row[k] for k in row.keys()}  # type: ignore[union-attr]
+        return {k: row[k] for k in row.keys()}
 
     def put_version(self, manifest: dict[str, Any], files: Mapping[str, bytes]) -> dict[str, Any]:
         if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:

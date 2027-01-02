@@ -54,7 +54,6 @@ const SKIP_COMMANDS = new Map([
   ['printbibliography', 0],
 ]);
 
-const BLOCK_TYPES = Object.freeze(['title', 'heading', 'math', 'figure', 'table', 'list', 'code', 'paragraph']);
 
 // ─────────────────────────────────────────────────────────────────────────────
 // FNV-1a 64-bit (16-bit limb arithmetic, no BigInt) over UTF-8 bytes
@@ -2417,4 +2416,4 @@ export function parseTexLog(logText, options = {}) {
   return [...errors, ...warnings].slice(0, max);
 }
 
-export { BLOCK_TYPES, isSafeAssetPath };
+export { isSafeAssetPath };

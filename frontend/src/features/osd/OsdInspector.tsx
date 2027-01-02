@@ -398,7 +398,7 @@ function ScienceExportButton({ scope, review }: { scope: Scope; review?: ReviewR
   if (url) {
     try {
       const parsed = new URL(url, location.origin);
-      if (parsed.origin === location.origin && parsed.pathname.startsWith("/api/")) download = parsed.href;
+      if (parsed.origin === location.origin && (parsed.pathname.startsWith("/v2/exports/") || parsed.pathname.startsWith("/osd/"))) download = parsed.href;
     } catch { /* only application downloads */ }
   }
   return <Section title={plainCopy("osd.handoff.title")}>

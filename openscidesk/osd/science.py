@@ -400,6 +400,7 @@ class ScienceConnectorService:
             fmt=fmt,
             timeout=timeout,
             max_chars=max_chars,
+            pretty_json=(fmt != "json"),
         )
         if response.get("truncated"):
             raise ScienceConnectorError("scientific database response exceeded 5 MB")
@@ -435,12 +436,6 @@ class ScienceConnectorService:
             raise ScienceConnectorError(
                 "scientific database returned invalid JSON"
             ) from exc
-
-    def read_json(self, url: str, timeout: float) -> tuple[Any, list[dict[str, Any]]]:
-        """Read one fixed JSON endpoint with isolated per-call provenance receipts."""
-        worker = self._isolated_copy()
-        value = worker._json(url, timeout)
-        return value, list(worker._responses)
 
     def _text(self, url: str, timeout: float) -> str:
         raw, observed = self._retrieve(url, "text", timeout, _MAX_RESPONSE_CHARS)

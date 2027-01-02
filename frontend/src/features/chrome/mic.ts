@@ -86,14 +86,3 @@ export function bindMic(): void {
   const btn = $("#mic-btn");
   if (btn) btn.addEventListener("click", () => micDictate());
 }
-
-export function resetMic(): void {
-  if (_rec) {
-    try {
-      _rec.stop();
-    } catch {
-      /* ignore */
-    }
-  }
-  _rec = null;
-}

@@ -1,4 +1,3 @@
-import { osd as osdFetch } from "../../api/v2Client";
 import type { ProviderKind } from "../../api/v2Types";
 import { isPlanConnected, osd } from "../../features/osd/api";
 import { ModelSettings } from "../../features/osd/ModelSettings";
@@ -31,7 +30,6 @@ import {
 import {
   endpointHost,
   groupProfiles,
-  opencodePlanOf,
   readDiscovery,
   type EndpointDiscovery,
   type EndpointProfile,
@@ -89,19 +87,6 @@ const COPY = {
     deletingGroup: "Deleting…",
     deleteGroupQuestion: "Delete all {1} models and saved key in “{0}”?",
     groupDeleted: "Deleted {0} models from {1}",
-    syncOpencodeGroupBtn: "Sync subscription models",
-    opencodeTitle: "OpenCode Go / Zen Subscription",
-    opencodeSub: "Enter your OpenCode Console API key once. Each model is automatically routed to its matching protocol (OpenAI Chat, Responses, Anthropic, Gemini) and grouped under one subscription card.",
-    opencodePlanLabel: "Subscription tier",
-    opencodePlanGo: "OpenCode Go (Subscription)",
-    opencodePlanZen: "OpenCode Zen (Pay-as-you-go)",
-    opencodeKeyPh: "OpenCode Console API Key",
-    opencodeKeyReusePh: "Leave blank to reuse saved key, or enter a new key to rotate",
-    opencodeIncludeFree: "Include *-free models (usually restricted to OpenCode client)",
-    opencodeSyncBtn: "Sync {0} models",
-    opencodeSyncing: "Syncing {0}…",
-    opencodeSynced: "Synced {0}: added {1}, updated {2}, skipped {3}",
-    opencodeKeyRequired: "Enter your OpenCode Console API key first",
   },
   zh: {
     liveSource: "当前在用 · 来自环境变量或已保存设置",
@@ -142,19 +127,6 @@ const COPY = {
     deletingGroup: "正在删除…",
     deleteGroupQuestion: "确认删除「{0}」下的全部 {1} 个模型及其保存的密钥？",
     groupDeleted: "已从「{1}」删除 {0} 个模型",
-    syncOpencodeGroupBtn: "同步该订阅模型",
-    opencodeTitle: "OpenCode Go / Zen 订阅",
-    opencodeSub: "填一次 OpenCode 控制台 API Key，自动按各模型协议（OpenAI Chat / Responses / Anthropic / Gemini）分流并归入同一个订阅分组。",
-    opencodePlanLabel: "订阅类型",
-    opencodePlanGo: "OpenCode Go（订阅制）",
-    opencodePlanZen: "OpenCode Zen（按量）",
-    opencodeKeyPh: "OpenCode 控制台 API Key",
-    opencodeKeyReusePh: "留空复用已保存密钥，或填新 Key 一键更新",
-    opencodeIncludeFree: "包含 *-free 免费模型（服务端通常限制仅 OpenCode 客户端可用）",
-    opencodeSyncBtn: "一键同步 {0} 模型",
-    opencodeSyncing: "正在同步 {0}…",
-    opencodeSynced: "已同步 {0}：新增 {1} 个，更新密钥 {2} 个，已存在 {3} 个",
-    opencodeKeyRequired: "请先填写 OpenCode 控制台 API Key",
   },
 } as const;
 
@@ -354,7 +326,7 @@ export function ModelsTab({ expert = true }: { expert?: boolean } = {}) {
   const startEdit = (p: Profile) => {
     setEditing(p);
     setName(asString(p.provider_name || p.name));
-    setProvider(protocolIds.has(asString(p.provider)) ? asString(p.provider) : asString(p.provider));
+    setProvider(asString(p.provider));
     setBaseUrl(asString(p.base_url));
     setModel(asString(p.model));
     if (keyInputRef.current) keyInputRef.current.value = "";
@@ -655,7 +627,6 @@ export function ModelsTab({ expert = true }: { expert?: boolean } = {}) {
     <div>
       <Hdr title={plainCopy("settings.tab.models")} sub={sub} />
       <ModelSettings expert={expert} />
-      <OpenCodeSubscriptionCard profiles={data.profiles} />
       {expert ? (
         <>
           <Subhead>{t("cust.models.local.title")}</Subhead>
@@ -938,97 +909,6 @@ export function EndpointModelPanel({
   );
 }
 
-export function OpenCodeSubscriptionCard({ profiles }: { profiles: Profile[] }) {
-  const [plan, setPlan] = useState<"go" | "zen">("go");
-  const keyInputRef = useRef<HTMLInputElement>(null);
-  const [includeFree, setIncludeFree] = useState(false);
-  const [syncing, setSyncing] = useState(false);
-  const planCount = profiles.filter((p) => !p.deleted_at && opencodePlanOf(p.base_url) === plan).length;
-  const planLabel = plan === "go" ? "OpenCode Go" : "OpenCode Zen";
-
-  const runSync = async () => {
-    const key = keyInputRef.current?.value.trim() ?? "";
-    if (!key && planCount === 0) {
-      hint(copy("opencodeKeyRequired"), true);
-      return;
-    }
-    if (keyInputRef.current) keyInputRef.current.value = "";
-    setSyncing(true);
-    try {
-      const body: Record<string, unknown> = { plan, include_free: includeFree };
-      if (key) body.api_key = key;
-      const { data: res } = await osdFetch<Record<string, unknown>>("/osd/models/opencode/sync", {
-        method: "POST",
-        body,
-      });
-      const created = Math.max(0, Math.floor(Number(res.created_count) || 0));
-      const updated = Math.max(0, Math.floor(Number(res.updated_count) || 0));
-      const skipped = Math.max(0, Math.floor(Number(res.skipped_count) || 0));
-      hint(copy("opencodeSynced", planLabel, created, updated, skipped));
-      await loadModels();
-      await refreshKeyBanner();
-      refreshCustTab("models");
-    } catch (e) {
-      const rawMsg = apiErrorText(e);
-      hint(key.length >= 4 ? rawMsg.split(key).join("[REDACTED]") : rawMsg, true);
-    } finally {
-      if (keyInputRef.current) keyInputRef.current.value = "";
-      setSyncing(false);
-    }
-  };
-
-  return (
-    <details id="osd-opencode-sync" class="osd-section" data-opencode-sync="true">
-      <summary style={{ cursor: "pointer", fontWeight: 600 }}>
-        {copy("opencodeTitle")}
-        {planCount > 0 ? ` · ${copy("groupModels", planCount)}` : ""}
-      </summary>
-      <div class="skill-form" style={{ marginTop: "8px" }}>
-        <p class="cust-sub" style={{ marginTop: 0 }}>{copy("opencodeSub")}</p>
-        <label class="skill-lbl">{copy("opencodePlanLabel")}</label>
-        <select
-          class="cust-input"
-          value={plan}
-          disabled={syncing}
-          onChange={(e) => setPlan(((e.target as HTMLSelectElement).value === "zen" ? "zen" : "go"))}
-        >
-          <option value="go">{copy("opencodePlanGo")}</option>
-          <option value="zen">{copy("opencodePlanZen")}</option>
-        </select>
-        <label class="skill-lbl">{copy("keyLabel")}</label>
-        <input
-          ref={keyInputRef}
-          class="cust-input"
-          type="password"
-          autocomplete="new-password"
-          placeholder={planCount > 0 ? copy("opencodeKeyReusePh") : copy("opencodeKeyPh")}
-          disabled={syncing}
-        />
-        <label class="osd-check" style={{ marginTop: "4px" }}>
-          <input
-            type="checkbox"
-            checked={includeFree}
-            disabled={syncing}
-            onChange={(e) => setIncludeFree((e.target as HTMLInputElement).checked)}
-          />
-          <span>{copy("opencodeIncludeFree")}</span>
-        </label>
-        <div class="form-actions">
-          <button
-            type="button"
-            class="solid-btn"
-            data-opencode-sync-btn="true"
-            disabled={syncing}
-            onClick={() => void runSync()}
-          >
-            {syncing ? copy("opencodeSyncing", planLabel) : copy("opencodeSyncBtn", planLabel)}
-          </button>
-        </div>
-      </div>
-    </details>
-  );
-}
-
 /**
  * One actual provider + endpoint's saved profiles, as a bordered card. The
  * collapsed summary bar carries the group's name, its host when the name does
@@ -1059,7 +939,6 @@ export function ProfileGroup({
 }) {
   const [filter, setFilter] = useState("");
   const [refreshingPlan, setRefreshingPlan] = useState(false);
-  const [syncingOpenCode, setSyncingOpenCode] = useState(false);
   const [confirmDeleteGroup, setConfirmDeleteGroup] = useState(false);
   const [deletingGroup, setDeletingGroup] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
@@ -1077,12 +956,11 @@ export function ProfileGroup({
       ? names[0]!
       : "";
   const isPlan = group.provider === "chatgpt_plan";
-  const isOpenCode = group.opencodePlan === "go" || group.opencodePlan === "zen";
   const title = isPlan ? copy("planGroup") : group.labelSource === "host" && sharedName ? sharedName : group.label;
   const hostTag = !isPlan && group.host && title !== group.host ? group.host : "";
   // The sync button only makes sense for a real endpoint with a stored
   // credential of its own (a plan profile has neither).
-  const canSync = !!onSync && !!group.endpoint && !isPlan && !isOpenCode;
+  const canSync = !!onSync && !!group.endpoint && !isPlan;
   const canDeleteGroup = !isPlan && group.profiles.some((p) => !p.managed_by_plan);
   const showFilter = group.profiles.length > 12;
   const needle = showFilter ? filter.trim().toLowerCase() : "";
@@ -1116,35 +994,6 @@ export function ProfileGroup({
             ) : null}
           </div>
           <div class="prof-group-actions">
-            {isOpenCode ? (
-              <button
-                type="button"
-                class="outline-btn small"
-                disabled={syncingOpenCode || deletingGroup}
-                onClick={async () => {
-                  setSyncingOpenCode(true);
-                  try {
-                    const { data: res } = await osdFetch<Record<string, unknown>>("/osd/models/opencode/sync", {
-                      method: "POST",
-                      body: { plan: group.opencodePlan },
-                    });
-                    const created = Math.max(0, Math.floor(Number(res.created_count) || 0));
-                    const updated = Math.max(0, Math.floor(Number(res.updated_count) || 0));
-                    const skipped = Math.max(0, Math.floor(Number(res.skipped_count) || 0));
-                    hint(copy("opencodeSynced", title, created, updated, skipped));
-                    await loadModels();
-                    await refreshKeyBanner();
-                    refreshCustTab("models");
-                  } catch (e) {
-                    hint(apiErrorText(e), true);
-                  } finally {
-                    setSyncingOpenCode(false);
-                  }
-                }}
-              >
-                {syncingOpenCode ? copy("opencodeSyncing", title) : copy("syncOpencodeGroupBtn")}
-              </button>
-            ) : null}
             {canSync ? (
               <button
                 type="button"

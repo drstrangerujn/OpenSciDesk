@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import concurrent.futures
 import json
 import os
@@ -69,37 +68,7 @@ def _headers(sec: SecurityConfig, *, mutate: bool = False) -> dict[str, str]:
 
 
 # ---------------------------------------------------------------------------
-# 1. AST zero-openai4s guard
-# ---------------------------------------------------------------------------
-
-
-def test_zero_openai4s_imports_in_osd_cli_and_v1_app() -> None:
-    targets: list[Path] = sorted((REPO_ROOT / "openscidesk" / "osd").rglob("*.py"))
-    targets.extend(
-        [
-            REPO_ROOT / "openscidesk" / "cli.py",
-            REPO_ROOT / "openscidesk" / "v1_app.py",
-        ]
-    )
-    assert len(targets) >= 12
-    violations: list[str] = []
-    for py_file in targets:
-        tree = ast.parse(py_file.read_text("utf-8"), filename=str(py_file))
-        rel = py_file.relative_to(REPO_ROOT).as_posix()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name == "openai4s" or alias.name.startswith("openai4s."):
-                        violations.append(f"{rel}:{node.lineno}: import {alias.name}")
-            elif isinstance(node, ast.ImportFrom):
-                mod = node.module or ""
-                if mod == "openai4s" or mod.startswith("openai4s."):
-                    violations.append(f"{rel}:{node.lineno}: from {mod} import ...")
-    assert violations == [], f"Forbidden openai4s imports: {violations}"
-
-
-# ---------------------------------------------------------------------------
-# 2. OsdHandler & osd_endpoint contract (JSON, binary, 304, 400, 404, 413, 500)
+# 1. OsdHandler & osd_endpoint contract (JSON, binary, 304, 400, 404, 413, 500)
 # ---------------------------------------------------------------------------
 
 

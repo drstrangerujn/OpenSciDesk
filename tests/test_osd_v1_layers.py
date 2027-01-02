@@ -48,11 +48,11 @@ SEE: dict[str, tuple[str, ...]] = {
     ),
 }
 
-# Active Wave 1A v1 layers scanned on the live repo (openscidesk/review still holds
-# v0.6.3 legacy files until Wave 1B cutover, while synthetic tests cover review too).
+# Active v1 layers scanned on the live repo (includes openscidesk.review).
 LIVE_V1_LAYERS: tuple[str, ...] = (
     "openscidesk.store",
     "openscidesk.control",
+    "openscidesk.review",
     "openscidesk.runtime",
     "openscidesk.export",
     "openscidesk.api",
@@ -122,13 +122,6 @@ def extract_imports(root: pathlib.Path, py_file: pathlib.Path) -> list[tuple[int
 
 def _matches_prefix(target: str, prefix: str) -> bool:
     return target == prefix or target.startswith(prefix + ".")
-
-
-def _layer_for_module(module_name: str, layers: tuple[str, ...]) -> str | None:
-    for layer in layers:
-        if _matches_prefix(module_name, layer):
-            return layer
-    return None
 
 
 def check_layers(
@@ -218,10 +211,9 @@ def test_v06_migrator_is_pure_stdlib() -> None:
     assert non_stdlib == [], f"v06_migrator.py must import stdlib only, found: {non_stdlib}"
 
 
-def test_cell_host_is_pure_stdlib_when_present() -> None:
+def test_cell_host_is_pure_stdlib() -> None:
     cell_host = REPO_ROOT / "openscidesk" / "runtime" / "kernel" / "cell_host.py"
-    if not cell_host.is_file():
-        pytest.skip("cell_host.py not yet present in this wave")
+    assert cell_host.is_file()
     imports = extract_imports(REPO_ROOT, cell_host)
     non_stdlib = [
         (ln, mod) for ln, mod in imports if mod.split(".", 1)[0] not in STDLIB_MODULES

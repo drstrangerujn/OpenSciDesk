@@ -188,7 +188,8 @@ def _text_findings(
             ):
                 continue
             if rule == "private-domain" and (
-                path.startswith(("docs/", "openai4s/server/webui/", "openscidesk/webui/", "frontend/src/features/timeline/"))
+                path.startswith(("docs/", "openscidesk/webui/", "frontend/src/features/timeline/"))
+                or (revision is not None and path.startswith("openai4s/server/webui/"))
                 or path in _PRIVATE_DOMAIN_ALLOWLIST
             ):
                 continue
@@ -334,8 +335,9 @@ def _rule_exempt(path: str, rule: str, revision: str | None) -> bool:
         return True
     if rule == "private-domain" and (
         path.startswith(
-            ("docs/", "openai4s/server/webui/", "openscidesk/webui/", "frontend/src/features/timeline/")
+            ("docs/", "openscidesk/webui/", "frontend/src/features/timeline/")
         )
+        or (revision is not None and path.startswith("openai4s/server/webui/"))
         or path in _PRIVATE_DOMAIN_ALLOWLIST
     ):
         return True

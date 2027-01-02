@@ -218,13 +218,6 @@ class MCPRegistryManager:
             self._save_and_sync(rows, rows)
         return rows
 
-    def migrate_legacy_secrets(self) -> None:
-        """Remove credentials from older settings JSON when opening the daemon."""
-        with self._lock:
-            rows, ref = self._record()
-            if not ref and any(row.get("env") or row.get("headers") for row in rows):
-                self._save_and_sync(rows, rows)
-
     def _save(self, rows: list[dict[str, Any]]) -> None:
         if self._store is None:  # ephemeral registry with no disk or broker
             self._set_setting(_SETTINGS_KEY, json.dumps(rows, ensure_ascii=False))

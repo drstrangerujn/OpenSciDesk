@@ -611,9 +611,6 @@ pub fn run_gui_shell<H: GuiHost, K: 'static>(
                 ShellEffect::MintAndOpenBrowser => {
                     host.on_mint_and_open_browser();
                 }
-                ShellEffect::OpenExternal(url) => {
-                    let _ = url_policy::open_external(&url);
-                }
                 ShellEffect::RevealLogs => reveal(&logs_dir),
                 ShellEffect::CopyDiagnostics { app_url, wsl_kind } => {
                     let port = app_url

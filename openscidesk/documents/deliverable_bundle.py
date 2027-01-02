@@ -827,8 +827,6 @@ def _unique_name(
     path = Path(name)
     stem = path.stem
     suffix = "".join(path.suffixes) or path.suffix
-    if not suffix and path.suffix:
-        suffix = path.suffix
     counter = 2 if next_counters is None else next_counters.get(name, 2)
     while True:
         candidate = f"{stem}_{counter}{suffix}"

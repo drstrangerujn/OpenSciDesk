@@ -3,7 +3,7 @@ import { bindNotebookArtifact } from "../notebook/cells";
 import { activeTab, dock } from "../../stores/ui";
 import { artifactTabKey, syncArtifactVersion } from "./cache";
 import { browseFiles } from "./files-index";
-import { loadProjectArtifacts, markProjectListingStale } from "./load";
+import { loadProjectArtifacts, markProjectListingStale, setCancelProjectRefreshImpl } from "./load";
 import { replaceLocalPreviewTab, renderFilesGrid, renderViewer } from "./ui";
 import { notifyViewerVersion } from "./viewer-session";
 import type { ArtifactRow } from "./types";
@@ -23,6 +23,13 @@ function filesVisible(): boolean {
 /** A burst of artifact_created (one cell writing many files) refreshes once. */
 export const PROJECT_REFRESH_DELAY_MS = 250;
 let projectRefresh: ReturnType<typeof setTimeout> | null = null;
+
+setCancelProjectRefreshImpl(() => {
+  if (projectRefresh !== null) {
+    clearTimeout(projectRefresh);
+    projectRefresh = null;
+  }
+});
 
 /**
  * Project scope lists every session's files, so every session's

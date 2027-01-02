@@ -272,13 +272,19 @@ class _RunCellHost:
             row = self._store.fetchone(
                 """SELECT a.path, av.sha256 FROM artifact a
                    JOIN artifact_version av ON av.artifact_id = a.id
-                   WHERE a.project_id = ? AND (av.id = ? OR a.id = ? OR a.path = ?)
+                   WHERE a.project_id = ? AND a.deleted_at IS NULL
+                     AND (av.id = ? OR a.id = ? OR a.path = ?)
                    ORDER BY av.version_no DESC LIMIT 1""",
                 (self._project_id, ref, ref, ref),
             )
             if row is None:
                 raise FileNotFoundError(f"Artifact reference not found: {ref}")
-            dest = resolve_workspace_path(self._project_root, str(row["path"]))
+            rel_path = validate_rel_path(str(row["path"]))
+            assert_not_sensitive_path(rel_path)
+            dest = resolve_workspace_path(self._project_root, rel_path)
+            assert_resolved_not_sensitive(self._project_root, dest, rel_path)
+            if dest.is_symlink():
+                raise PermissionError(f"Refusing to overwrite symlink: {rel_path}")
             if not dest.is_file():
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(self._store.get_blob(str(row["sha256"]), verify=True))

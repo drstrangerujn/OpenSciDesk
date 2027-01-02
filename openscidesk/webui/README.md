@@ -10,7 +10,6 @@ Bundled static assets and built Preact/Vite workbench shell served by `openscide
 | --- | --- |
 | `favicon.js` | Dynamic status-aware favicon controller. |
 | `favicon_anim_64.gif` | Animated workbench icon served at `/static/favicon_anim_64.gif`. |
-| `ketcher-page.js` | Bridge script for the embedded `/ketcher` structure editor. |
 | `scientific_renderers.js` | UMD scientific artifact parsers loaded by the artifact viewer. |
 | `style.css` | Shared design tokens and workbench stylesheet. |
 | `theme-bootstrap.js` | Blocking classic script setting `data-theme` and `html[lang]` before first paint. |

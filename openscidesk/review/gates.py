@@ -95,11 +95,6 @@ _TBL_P_CELL_RE = re.compile(
 )
 _TBL_NUM_CELL_RE = re.compile(rf"\A{N}[ \t]*(%?)\Z")
 
-STAGE1_GATES: tuple[str, ...] = (
-    "G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8",
-    "G9", "G10", "G11", "G12", "G13", "G14", "G15", "G16",
-)
-
 
 class Num(Struct, frozen=True):
     """A printed number and the half-ULP rounding interval it stands for."""

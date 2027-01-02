@@ -378,6 +378,17 @@ def search_pubmed(
     return records[:requested]
 
 
+def normalize_pmid(raw: Any) -> str | None:
+    """Return canonical positive ASCII PMID string (leading zeros stripped), or None."""
+    val = str(raw or "").strip()
+    if not val or not val.isascii() or not val.isdigit():
+        return None
+    canon = val.lstrip("0")
+    if not canon or len(canon) > 12:
+        return None
+    return canon
+
+
 def fetch_pubmed_by_pmids(
     pmids: list[str] | tuple[str, ...],
     transport: Transport | None = None,
@@ -389,8 +400,8 @@ def fetch_pubmed_by_pmids(
     clean: list[str] = []
     seen: set[str] = set()
     for raw in pmids:
-        val = str(raw or "").strip()
-        if val.isdigit() and val not in seen:
+        val = normalize_pmid(raw)
+        if val is not None and val not in seen:
             seen.add(val)
             clean.append(val)
     if not clean:
@@ -406,6 +417,8 @@ def fetch_pubmed_by_pmids(
             root = ET.fromstring(response.text)
         except ET.ParseError as exc:
             raise ConnectorError("PubMed returned invalid XML") from exc
+        if root.find(".//ERROR") is not None:
+            raise ConnectorError("PubMed returned an error response")
         for record in _parse_pubmed_articles(root):
             if record.get("pmid"):
                 found[str(record["pmid"])] = record

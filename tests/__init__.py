@@ -1,1 +1,1 @@
-"""OpenAI4S and OpenSciDesk test helpers."""
+"""OpenSciDesk test helpers."""

@@ -7,18 +7,6 @@ from typing import Any
 from openscidesk.osd.errors import OsdError
 
 
-def _guard_meta(handler: Any, store: Any, meta: dict[str, Any]) -> None:
-    """Enforce the served-artifact visibility rule through the handler.
-
-    In single-owner v1.0 mode there are no multi-user private sessions; if a
-    custom handler supplies ``_team_guard_served_artifact``, delegate to it.
-    """
-    del store
-    guard = getattr(handler, "_team_guard_served_artifact", None)
-    if callable(guard):
-        guard(meta)
-
-
 def handle(
     handler: Any,
     method: str,
@@ -40,7 +28,6 @@ def handle(
             parent = store.get_artifact(str(version["artifact_id"]))
             if parent is None:
                 raise OsdError(404, "artifact not found")
-            _guard_meta(handler, store, parent)
             handler._json(
                 {
                     "ok": True,
@@ -60,7 +47,6 @@ def handle(
             matched_by = "filename"
         if artifact is None:
             raise OsdError(404, "artifact not found")
-        _guard_meta(handler, store, artifact)
         handler._json(
             {
                 "ok": True,

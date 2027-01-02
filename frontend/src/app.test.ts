@@ -1,18 +1,10 @@
-import { effect, signal } from "@preact/signals";
+import { effect } from "@preact/signals";
 import { describe, expect, it, vi } from "vitest";
 
 vi.mock("./components/dashboard/Shell", () => ({ Shell: () => null }));
 
 import { App } from "./app";
 import { languageRevision } from "./i18n/runtime";
-
-describe("F-03 scaffold", () => {
-  it("wires @preact/signals", () => {
-    const ready = signal(false);
-    ready.value = true;
-    expect(ready.value).toBe(true);
-  });
-});
 
 describe("the app root", () => {
   it("repaints when the language on screen changes", () => {

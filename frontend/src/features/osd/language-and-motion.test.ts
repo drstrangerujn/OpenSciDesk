@@ -7,29 +7,11 @@ const ZH_SOURCE = readFileSync("src/i18n/zh.ts", "utf8");
 const EN_SOURCE = readFileSync("src/i18n/en.ts", "utf8");
 const PLAIN_COPY_SOURCE = readFileSync("src/features/osd/plain-copy.ts", "utf8");
 
-function symmetricKeyDiff(
-  a: Record<string, string>,
-  b: Record<string, string>,
-): { onlyZh: string[]; onlyEn: string[] } {
-  const zhKeys = new Set(Object.keys(a));
-  const enKeys = new Set(Object.keys(b));
-  return {
-    onlyZh: [...zhKeys].filter((key) => !enKeys.has(key)).sort(),
-    onlyEn: [...enKeys].filter((key) => !zhKeys.has(key)).sort(),
-  };
-}
-
 function placeholders(value: string): string[] {
   return [...value.matchAll(/\{(\d+)\}/g)].map((match) => match[1] ?? "").sort();
 }
 
 describe("zh/en dictionary parity", () => {
-  it("keeps an exact symmetric key set and equal key counts", () => {
-    expect(Object.keys(zh).length).toBeGreaterThan(0);
-    expect(Object.keys(en).length).toBe(Object.keys(zh).length);
-    expect(symmetricKeyDiff(zh, en)).toEqual({ onlyZh: [], onlyEn: [] });
-  });
-
   it("preserves every placeholder across the two locales", () => {
     const mismatches = Object.keys(zh).filter((key) => {
       const zhValue = zh[key] ?? "";

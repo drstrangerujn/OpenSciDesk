@@ -1,4 +1,26 @@
+import { fetchChatGPTPlanShared, fetchProvidersShared } from "../../api/session";
 import { ApiError as V2ApiError, osd as osdFetch, v2 } from "../../api/v2Client";
+
+function withCallerAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
 import type {
   ArtifactRow as V2ArtifactRow,
   ArtifactVersionRow as V2ArtifactVersionRow,
@@ -181,8 +203,6 @@ export type ChatGPTPlanLoginStatus = {
   activated_profile_id?: string | null;
   reloaded?: boolean;
 };
-type Vendor = { provider: string; protocol: string; base_url: string; models: string[] };
-type ModelEndpoint = { provider: string; base_url: string; api_key?: string; kind?: ProviderKind; credential_name?: string };
 export type ModelResult = {
   profile_id?: string;
   model?: string;
@@ -540,8 +560,6 @@ export type ArchiveHit = {
   artifact_id?: string;
   title?: string;
 };
-type MigrationCounts = Partial<Record<"projects" | "memories" | "frames" | "compaction_slices" | "artifacts", number>>;
-type ImportCounts = Partial<Record<`${keyof MigrationCounts}_imported`, number>>;
 
 export type DomainPack = {
   id: string;
@@ -619,15 +637,6 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
-}
-
-function coerceProviderKind(raw?: string): ProviderKind {
-  const val = String(raw || "").trim().toLowerCase();
-  if (val === "anthropic" || val === "claude") return "anthropic";
-  if (val === "openai_responses") return "openai_responses";
-  if (val === "gemini") return "gemini";
-  if (val === "chatgpt_plan" || val === "codex_oauth") return "chatgpt_plan";
-  return "openai_chat";
 }
 
 function buildProfilesFromV2(resp: V2ProvidersResponse): ModelProfile[] {
@@ -717,7 +726,7 @@ function readLlmPrefsFromSettings(
   return { default_model: defaultModel, reviewer_model: reviewerModel, effort, thinking, speed };
 }
 
-function buildSlotResponse(
+export function buildSlotResponse(
   prov: V2ProvidersResponse,
   settings: Record<string, unknown>,
 ): SlotResponse {
@@ -807,8 +816,10 @@ export const osd = {
   capabilities: (signal?: AbortSignal) => get<OsdCapabilities>("/capabilities", signal),
   providers: {
     list: async (signal?: AbortSignal): Promise<V2ProvidersResponse> => {
-      const { data } = await v2<V2ProvidersResponse>("/v2/providers", { signal });
-      return data;
+      return withCallerAbort(
+        fetchProvidersShared<V2ProvidersResponse>().then((r) => r.data),
+        signal,
+      );
     },
     probe: async (body: V2ProbeRequest, signal?: AbortSignal): Promise<V2ProbeResponse> => {
       // Strictly send only fields accepted by ProviderProbeBody (forbid_unknown_fields=True).
@@ -935,21 +946,11 @@ export const osd = {
     },
   },
   models: {
-    catalog: async (signal?: AbortSignal): Promise<{ catalog: Vendor[] }> => {
-      const prov = await osd.providers.list(signal);
-      return {
-        catalog: (prov.presets ?? []).map((p) => ({
-          provider: p.id,
-          protocol: p.kind,
-          base_url: p.base_url,
-          models: [p.default_model, p.reviewer_model].filter(Boolean),
-        })),
-      };
-    },
     chatgptPlan: async (signal?: AbortSignal, refresh = false): Promise<ChatGPTPlanStatus> => {
-      const path = refresh ? "/v2/auth/chatgpt-plan?refresh=1" : "/v2/auth/chatgpt-plan";
-      const { data } = await v2<ChatGPTPlanStatus>(path, { signal });
-      return data;
+      return withCallerAbort(
+        fetchChatGPTPlanShared<ChatGPTPlanStatus>(refresh).then((r) => r.data),
+        signal,
+      );
     },
     startChatGPTPlanLogin: async (
       body: { mode?: "loopback" | "manual"; reconsent?: boolean; add?: boolean; account?: string; timeout?: number } = {},
@@ -990,11 +991,14 @@ export const osd = {
       return { profiles: buildProfilesFromV2(prov) };
     },
     slots: async (signal?: AbortSignal): Promise<SlotResponse> => {
-      const [prov, settingsRes] = await Promise.all([
-        osd.providers.list(signal),
+      const [provRes, settingsRes] = await Promise.all([
+        fetchProvidersShared<V2ProvidersResponse>(),
         osd.settings.get(signal).catch(() => ({ settings: {} })),
       ]);
-      return buildSlotResponse(prov, settingsRes.settings ?? {});
+      if (signal?.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      return buildSlotResponse(provRes.data, settingsRes.settings ?? {});
     },
     setSlots: async (slots: Partial<ModelSlots>): Promise<SlotResponse> => {
       const patch: Record<string, unknown> = {};
@@ -1022,35 +1026,6 @@ export const osd = {
       const { settings } = await osd.settings.patch(patch);
       const prov = await osd.providers.list();
       return buildSlotResponse(prov, settings ?? {});
-    },
-    discover: async (body: ModelEndpoint): Promise<{ models: string[] }> => {
-      const res = await osd.providers.probe({
-        kind: body.kind ?? coerceProviderKind(body.provider),
-        base_url: body.base_url,
-        api_key: body.api_key,
-        credential_name: body.credential_name,
-      });
-      if (!res.ok) throw new Error(res.error || "Model discovery failed");
-      return { models: res.model_ids ?? res.models.map((m) => m.id) };
-    },
-    probe: async (body: { profile_id: string } | (ModelEndpoint & { model: string })): Promise<ModelResult> => {
-      const req: V2ProbeRequest =
-        "profile_id" in body
-          ? { provider: body.profile_id.split("/", 1)[0] }
-          : {
-              kind: body.kind ?? coerceProviderKind(body.provider),
-              base_url: body.base_url,
-              api_key: body.api_key,
-              credential_name: body.credential_name,
-            };
-      const res = await osd.providers.probe(req);
-      return {
-        profile_id: "profile_id" in body ? body.profile_id : undefined,
-        model: "model" in body ? body.model : res.model_ids?.[0],
-        ok: res.ok,
-        error: res.error ?? undefined,
-        latency_ms: res.latency_ms,
-      };
     },
     compare: (profileIds: [string, string], prompt: string) =>
       send<{ results: ModelResult[] }>("/models/compare", { profile_ids: profileIds, prompt }, "POST", undefined, 180_000),
@@ -1164,11 +1139,40 @@ export const osd = {
     pdfPages: (body: DocumentInput) => send<{ pages: PdfPage[] }>("/docs/pdf/pages", body),
     findPdfQuote: (body: DocumentInput & { quote: string }) =>
       send<{ matches?: PdfMatch[]; found?: boolean; page_number?: number }>("/docs/pdf/find-quote", body),
-    exportScience: (body: Scope & JsonObject & { include?: ScienceExportInclude }) => send<ScienceExport>("/docs/export-rocrate", body, "POST", undefined, 120_000),
+    exportScience: async (body: Scope & JsonObject & { include?: ScienceExportInclude }): Promise<ScienceExport> => {
+      const sessionId = String(body.session_id ?? "").trim();
+      if (!sessionId) throw new Error("session_id is required");
+      const includeInputs = body.include?.artifacts !== false;
+      const pf = await v2<{ preflight_sha256: string }>("/v2/exports/preflight", {
+        method: "POST",
+        body: {
+          session_id: sessionId,
+          formats: ["zip"],
+          include_inputs: includeInputs,
+        },
+        timeoutMs: 120_000,
+      });
+      const created = await v2<{ id: string; file_sha256: string }>("/v2/exports", {
+        method: "POST",
+        body: {
+          spec: {
+            session_id: sessionId,
+            formats: ["zip"],
+            include_inputs: includeInputs,
+          },
+          preflight_sha256: pf.data.preflight_sha256,
+        },
+        timeoutMs: 120_000,
+      });
+      return {
+        id: created.data.id,
+        filename: `session-${sessionId.slice(0, 8)}.science.zip`,
+        sha256: created.data.file_sha256,
+        download_url: `/v2/exports/${encodeURIComponent(created.data.id)}/file`,
+      } as ScienceExport & { ok?: boolean; id?: string };
+    },
   },
   migration: {
-    importOperon: (dbPath: string) => send<{ result: ImportCounts }>("/migration/import-operon", { db_path: dbPath }, "POST", undefined, 120_000),
-    stats: (signal?: AbortSignal) => get<{ exists: boolean; counts?: MigrationCounts }>("/migration/stats", signal),
     memories: (query: { tier?: Tier; project_id?: string; include_superseded?: boolean; scope?: MemoryScope }, signal?: AbortSignal) =>
       get<{ memories: EvidenceMemory[] }>("/migration/memories", signal, query),
     addMemory: (body: { body: string; evidence_tier: Tier; project_id?: string; origin?: string; scope?: MemoryScope }) =>

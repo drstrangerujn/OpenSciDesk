@@ -1001,17 +1001,13 @@ def test_o19_p3_1_2_3_credentials_strip_permissions_400_and_auto_model_persisten
 
     # P3-3: Auto run's chosen model persists across daemon restart & resumes with same model
     dd_auto = tmp_path / "dd_auto"
-    seen_before: list[str] = []
     seen_after: list[str] = []
 
     llm1 = _ScriptedLlm(
-        lambda _n, r: (
-            seen_before.append(r.model)
-            or [
-                LlmEvent(kind="text", text="Pre-restart."),
-                LlmEvent(kind="end", usage=(10, 5, 0), stop="end"),
-            ]
-        )
+        lambda _n, _r: [
+            LlmEvent(kind="text", text="Pre-restart."),
+            LlmEvent(kind="end", usage=(10, 5, 0), stop="end"),
+        ]
     )
     rt1 = _with_llm_runtime(ws, dd_auto, llm1)
     app1 = v1_app.build_v1_app(

@@ -28,7 +28,11 @@ def test_offered_file_types_are_supported(tmp_path, extension) -> None:
     path.write_bytes(b"a,b\n1,2\n")
     try:
         kind = inspect_data_health(path)["kind"]
-    except ValueError:  # Not a real workbook, but the type was recognised.
+    except ValueError as exc:  # Not a real workbook, but the type must still be recognised.
+        msg = str(exc).lower()
+        assert "unsupported" not in msg and "unknown" not in msg, (
+            f"unexpected unsupported-format ValueError for .{extension}: {exc}"
+        )
         return
     assert kind != "unknown"
 

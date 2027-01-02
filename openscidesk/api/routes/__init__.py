@@ -13,6 +13,9 @@ from openscidesk.api.routes.approvals import (
 from openscidesk.api.routes.artifacts import (
     create_project_artifact,
     get_artifact,
+    get_artifact_diff,
+    get_artifact_environment,
+    get_artifact_lineage,
     get_blob_route,
     list_artifact_versions,
     list_project_artifacts,
@@ -214,6 +217,9 @@ def build_v2_routes() -> list[BaseRoute]:
         Route("/v2/artifacts/{aid}", get_artifact, methods=["GET"]),
         Route("/v2/artifacts/{aid}", patch_artifact, methods=["PATCH"]),
         Route("/v2/artifacts/{aid}/versions", list_artifact_versions, methods=["GET"]),
+        Route("/v2/artifacts/{aid}/lineage", get_artifact_lineage, methods=["GET"]),
+        Route("/v2/artifacts/{aid}/environment", get_artifact_environment, methods=["GET"]),
+        Route("/v2/artifacts/{aid}/diff", get_artifact_diff, methods=["GET"]),
         Route("/v2/artifacts/{aid}/restore", restore_artifact_version, methods=["POST"]),
         Route("/v2/blobs/{sha}", get_blob_route, methods=["GET"]),
         # Review

@@ -5,6 +5,7 @@
  * quota). Capability-receipt badges read the B-04 additive field when present.
  */
 import { effect } from "@preact/signals";
+import { consumeBootSettings, fetchProvidersShared } from "../../api/session";
 import { v2 } from "../../api/v2Client";
 import type { ChatGPTPlanStatus, V2ProvidersResponse } from "../osd/api";
 import { llmEffort, llmSpeed, llmThinking } from "../osd/DualSlotBar";
@@ -603,9 +604,12 @@ function buildV2ComposerModels(
 export async function loadModels(): Promise<void> {
   const choice = choiceSeq;
   try {
+    const hydratedSettings = consumeBootSettings();
     const [{ data: prov }, settingsRes] = await Promise.all([
-      v2<V2ProvidersResponse>("/v2/providers"),
-      v2<{ settings?: Record<string, unknown> }>("/v2/settings").catch(() => ({ data: { settings: {} } })),
+      fetchProvidersShared<V2ProvidersResponse>(),
+      hydratedSettings !== null
+        ? Promise.resolve({ data: { settings: hydratedSettings } })
+        : v2<{ settings?: Record<string, unknown> }>("/v2/settings").catch(() => ({ data: { settings: {} } })),
     ]);
     let plan: ChatGPTPlanStatus | null = null;
     if (prov?.chatgpt_plan?.available || prov?.chatgpt_plan?.state === "connected" || prov?.chatgpt_plan?.state === "ready") {

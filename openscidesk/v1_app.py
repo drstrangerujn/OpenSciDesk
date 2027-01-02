@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -686,26 +687,33 @@ def make_stage1_reviewer(store: StoreDB) -> Stage1ReviewerFn:
         linked_files, cite_keys = cited(rendered_text)
         files: dict[str, dict[str, Any] | None] = {}
         if linked_files and project_id:
+            unique_paths = list(dict.fromkeys(linked_files))
+            for rel_path in unique_paths:
+                files[rel_path] = None
+            placeholders = ",".join("?" for _ in unique_paths)
             with store._lock:
-                for rel_path in linked_files:
-                    arow = store.conn.execute(
-                        """SELECT av.meta, b.size, r.status AS run_status
-                           FROM artifact a
-                           JOIN artifact_version av ON av.artifact_id = a.id
-                           JOIN blob b ON b.sha256 = av.sha256
-                           LEFT JOIN run r ON r.id = av.run_id
-                           WHERE a.project_id = ? AND a.path = ? AND a.deleted_at IS NULL
-                           ORDER BY av.version_no DESC LIMIT 1""",
-                        (project_id, rel_path),
-                    ).fetchone()
-                    if arow is None:
-                        files[rel_path] = None
-                    else:
-                        files[rel_path] = {
-                            "meta": arow["meta"],
-                            "size": int(arow["size"]),
-                            "run_status": arow["run_status"],
-                        }
+                arows = store.conn.execute(
+                    f"""SELECT a.path, av.meta, b.size, r.status AS run_status, av.version_no
+                        FROM artifact a
+                        JOIN artifact_version av ON av.artifact_id = a.id
+                        JOIN blob b ON b.sha256 = av.sha256
+                        LEFT JOIN run r ON r.id = av.run_id
+                        WHERE a.project_id = ? AND a.deleted_at IS NULL
+                          AND a.path IN ({placeholders})
+                        ORDER BY av.version_no DESC""",
+                    (project_id, *unique_paths),
+                ).fetchall()
+            seen_paths: set[str] = set()
+            for arow in arows:
+                rel_path = str(arow["path"])
+                if rel_path in seen_paths:
+                    continue
+                seen_paths.add(rel_path)
+                files[rel_path] = {
+                    "meta": arow["meta"],
+                    "size": int(arow["size"]),
+                    "run_status": arow["run_status"],
+                }
 
         cites: Mapping[str, Any] = {}
         if cite_keys:
@@ -1417,6 +1425,14 @@ def build_v1_app(
             mount_frontend(app, resolved_webui)
         return app
     except BaseException:
+        if owns_runtime and rt is not None:
+            with contextlib.suppress(BaseException):
+                try:
+                    running_loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    asyncio.run(close_runtime(rt))
+                else:
+                    running_loop.create_task(close_runtime(rt))
         if owns_store and store_obj is not None:
             store_obj.close()
         if data_lock is not None:

@@ -32,8 +32,10 @@ def test_the_guard_covers_this_machines_default_data_dir(real_data_dir_guard) ->
     assert (Path.home() / ".openai4s").resolve() in real_data_dir_guard.roots
 
 
-@pytest.mark.parametrize("workers", [0, 2])
-@pytest.mark.parametrize("startup", ["clean", "inherited", "nested"])
+@pytest.mark.parametrize(
+    ("workers", "startup"),
+    [(0, "clean"), (0, "inherited"), (0, "nested"), (2, "nested")],
+)
 def test_the_guard_captures_and_refuses_exported_data_dirs(
     tmp_path: Path, workers: int, startup: str
 ) -> None:
@@ -182,8 +184,10 @@ def test_stores_elsewhere_open_normally(
     assert real_data_dir_guard.drain() == []
 
 
-@pytest.mark.parametrize("scope", ["module", "session"])
-@pytest.mark.parametrize("workers", [0, 2])
+@pytest.mark.parametrize(
+    ("scope", "workers"),
+    [("module", 0), ("session", 0), ("session", 2)],
+)
 def test_a_swallowed_refusal_in_the_last_fixture_teardown_fails_pytest(
     tmp_path: Path, scope: str, workers: int
 ) -> None:

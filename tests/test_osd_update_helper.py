@@ -38,7 +38,7 @@ def release(tmp_path):
     command(repo, "reset", "--hard", old)
     data = tmp_path / "data"
     data.mkdir()
-    updater = helper.Updater({"source_repo": str(source), "install_repo": str(repo), "data_dir": str(data), "unit": "openscidesk.service", "health_url": "http://127.0.0.1:8000/api/v1/osd/health"})
+    updater = helper.Updater({"source_repo": str(source), "install_repo": str(repo), "data_dir": str(data), "unit": "openscidesk.service", "health_url": "http://127.0.0.1:8000/osd/health"})
     actions = []
     updater.service = actions.append
     updater.healthy = lambda version: True
@@ -134,3 +134,33 @@ def test_refusal_after_stop_restarts_daemon(release):
     updater.idle = idle
     assert updater.run() == 1
     assert actions == ["stop", "start"]
+
+
+def test_v1_openscidesk_db_active_work_blocks_update_and_bearer_header(release):
+    import sqlite3
+
+    updater, old, commit, actions = release
+    run_dir = updater.data / "run"
+    run_dir.mkdir(mode=0o700)
+    (run_dir / "server.json").write_text(json.dumps({"bearer": "tok-123"}), encoding="utf-8")
+    assert updater._health_headers() == {"Authorization": "Bearer tok-123"}
+
+    db_path = updater.data / "openscidesk.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE turn (id TEXT, status TEXT)")
+        conn.execute("CREATE TABLE auto_run (id TEXT, state TEXT)")
+        conn.execute("INSERT INTO turn VALUES ('t1', 'running')")
+    assert updater.run() == 1
+    assert not actions
+    assert json.loads((updater.folder / "product-result.json").read_text())["code"] == "active_work"
+
+    # Also refuses when only auto_run.state is active (column is `state`, not `status`).
+    request = updater.folder / "product-request.json"
+    request.write_text(json.dumps({"version": "0.0.2", "commit": commit}))
+    request.chmod(0o600)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("DELETE FROM turn")
+        conn.execute("INSERT INTO auto_run VALUES ('a1', 'running')")
+    assert updater.run() == 1
+    assert not actions
+    assert json.loads((updater.folder / "product-result.json").read_text())["code"] == "active_work"

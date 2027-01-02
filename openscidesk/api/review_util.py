@@ -12,6 +12,8 @@ from openscidesk.control.ledger import canonical_json, now_ms, sha256_bytes
 from openscidesk.store import DbRow, StoreDB
 
 MAX_PACKET_RUNS = 8
+MAX_PACKET_TABLES = 6
+MAX_PACKET_FIGURES = 6
 
 
 def compute_badge(
@@ -80,8 +82,11 @@ def gather_review_payload(
     subject_av_id: str | None,
     turn_id: str | None,
     subject_bindings: Sequence[Mapping[str, Any]] = (),
+    include_stage2_context: bool = True,
+    include_known_dismissed: bool = False,
+    include_subject_sha: bool = False,
 ) -> tuple[dict[str, Any], str]:
-    """Build Stage 1 & Stage 2 review payload with subject-turn & newest-first ordering."""
+    """Build Stage 1 (& optionally Stage 2) review payload with subject-turn & newest-first ordering."""
     # N-P1-8: newest runs first, prioritizing subject turn's runs FIRST (up to 8 in packet).
     all_runs = store.fetchall(
         """SELECT id, turn_id, status, lang, code_sha256, output_sha256, result_digest, ledger_no
@@ -97,18 +102,51 @@ def gather_review_payload(
     ]
     ordered_runs = subject_runs + other_runs
 
+    blob_texts: dict[str, str] = {}
+
+    def _fetch_blob_texts(shas: Sequence[str]) -> None:
+        needed = list(dict.fromkeys(s for s in shas if s and s not in blob_texts))
+        if not needed:
+            return
+        rows_by_sha: dict[str, DbRow] = {}
+        for i in range(0, len(needed), 500):
+            chunk = needed[i : i + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            for brow in store.fetchall(
+                f"SELECT sha256, size, inline FROM blob WHERE sha256 IN ({placeholders})",
+                tuple(chunk),
+            ):
+                rows_by_sha[str(brow["sha256"])] = brow
+        for sha in needed:
+            brow = rows_by_sha.get(sha)
+            if brow is None:
+                raise KeyError(f"blob not found: {sha}")
+            blob_texts[sha] = store.get_blob_from_row(sha, brow, verify=True).decode(
+                "utf-8", "replace"
+            )
+
+    run_shas: list[str] = []
+    for idx, r in enumerate(ordered_runs):
+        want_out = bool(r["output_sha256"]) and (
+            r["status"] == "ok" or (include_stage2_context and idx < MAX_PACKET_RUNS)
+        )
+        if want_out:
+            run_shas.append(str(r["output_sha256"]))
+        if include_stage2_context and idx < MAX_PACKET_RUNS:
+            run_shas.append(str(r["code_sha256"]))
+    _fetch_blob_texts(run_shas)
+
     source_texts: list[str] = []
     run_blocks: list[dict[str, Any]] = []
     for idx, r in enumerate(ordered_runs):
-        out_txt = (
-            store.get_blob(r["output_sha256"]).decode("utf-8", "replace")
-            if r["output_sha256"]
-            else ""
+        want_out = bool(r["output_sha256"]) and (
+            r["status"] == "ok" or (include_stage2_context and idx < MAX_PACKET_RUNS)
         )
+        out_txt = blob_texts[str(r["output_sha256"])] if want_out else ""
         if r["status"] == "ok" and out_txt:
             source_texts.append(out_txt)
-        if idx < MAX_PACKET_RUNS:
-            code_txt = store.get_blob(r["code_sha256"]).decode("utf-8", "replace")
+        if include_stage2_context and idx < MAX_PACKET_RUNS:
+            code_txt = blob_texts[str(r["code_sha256"])]
             run_blocks.append(
                 {
                     "run_id": str(r["id"]),
@@ -179,33 +217,50 @@ def gather_review_payload(
         for rv in rv_ordered
     ]
 
-    # N-P1-8: order tables & figures subject-turn first, then newest artifact_version first.
-    art_rows = store.fetchall(
-        """SELECT a.id, a.path, a.kind, a.title, av.id AS version_id,
-                  av.sha256, av.meta, av.created_at AS av_created_at,
-                  r.turn_id AS run_turn_id
-           FROM artifact a
-           JOIN artifact_version av ON av.artifact_id = a.id
-           LEFT JOIN run r ON r.id = av.run_id
-           WHERE a.project_id = ? AND a.deleted_at IS NULL
-             AND av.version_no = (SELECT MAX(version_no) FROM artifact_version WHERE artifact_id = a.id)
-           ORDER BY av.created_at DESC, a.path ASC""",
-        (pid,),
-    )
-    art_ordered = sorted(
-        art_rows,
-        key=lambda ar: (
-            0 if (turn_id is not None and ar["run_turn_id"] == turn_id) else 1,
-            -int(ar["av_created_at"]),
-            str(ar["path"]),
-        ),
-    )
     tables: list[dict[str, Any]] = []
     figures: list[dict[str, Any]] = []
-    for ar in art_ordered:
-        meta = json.loads(ar["meta"]) if ar["meta"] else {}
-        if ar["kind"] == "table":
-            snippet = store.get_blob(ar["sha256"]).decode("utf-8", "replace")[:1500]
+    sources: list[dict[str, Any]] = []
+    req_item = None
+    known_dismissed: list[str] = []
+    subject_sha = ""
+    if include_stage2_context:
+        # N-P1-8: order tables & figures subject-turn first, then newest artifact_version first.
+        art_rows = store.fetchall(
+            """SELECT a.id, a.path, a.kind, a.title, av.id AS version_id,
+                      av.sha256, av.meta, av.created_at AS av_created_at,
+                      r.turn_id AS run_turn_id
+               FROM artifact a
+               JOIN artifact_version av ON av.artifact_id = a.id
+               LEFT JOIN run r ON r.id = av.run_id
+               WHERE a.project_id = ? AND a.deleted_at IS NULL
+                 AND av.version_no = (SELECT MAX(version_no) FROM artifact_version WHERE artifact_id = a.id)
+               ORDER BY av.created_at DESC, a.path ASC""",
+            (pid,),
+        )
+        art_ordered = sorted(
+            art_rows,
+            key=lambda ar: (
+                0 if (turn_id is not None and ar["run_turn_id"] == turn_id) else 1,
+                -int(ar["av_created_at"]),
+                str(ar["path"]),
+            ),
+        )
+        selected_tables: list[DbRow] = []
+        selected_figures: list[DbRow] = []
+        for ar in art_ordered:
+            if (
+                len(selected_tables) >= MAX_PACKET_TABLES
+                and len(selected_figures) >= MAX_PACKET_FIGURES
+            ):
+                break
+            if ar["kind"] == "table" and len(selected_tables) < MAX_PACKET_TABLES:
+                selected_tables.append(ar)
+            elif ar["kind"] == "figure" and len(selected_figures) < MAX_PACKET_FIGURES:
+                selected_figures.append(ar)
+
+        _fetch_blob_texts([str(ar["sha256"]) for ar in selected_tables])
+        for ar in selected_tables:
+            meta = json.loads(ar["meta"]) if ar["meta"] else {}
             tables.append(
                 {
                     "artifact_version_id": str(ar["version_id"]),
@@ -213,10 +268,11 @@ def gather_review_payload(
                     "path": str(ar["path"]),
                     "rows": int(meta.get("rows", 0)),
                     "cols": int(meta.get("cols", 0)),
-                    "snippet": snippet,
+                    "snippet": blob_texts[str(ar["sha256"])][:1500],
                 }
             )
-        elif ar["kind"] == "figure":
+        for ar in selected_figures:
+            meta = json.loads(ar["meta"]) if ar["meta"] else {}
             figures.append(
                 {
                     "artifact_version_id": str(ar["version_id"]),
@@ -228,38 +284,40 @@ def gather_review_payload(
                 }
             )
 
-    sources = [
-        {
-            "key": f"rv:{rv['name']}",
-            "snippet": f"{rv['name']} = {rv['raw']} (run {rv['run_id']}, n={rv['n']})",
-        }
-        for rv in reported_list
-        if rv["latest"]
-    ]
-    req_item = None
-    if turn_id is not None:
-        urow = store.fetchone(
-            "SELECT id, text FROM item WHERE session_id = ? AND turn_id = ? AND kind = 'user_msg' ORDER BY seq ASC LIMIT 1",
-            (sid, turn_id),
-        )
-        if urow is not None and urow["text"]:
-            req_item = {"item_id": int(urow["id"]), "text": str(urow["text"])}
-
-    dismissed_rows = store.fetchall(
-        """SELECT DISTINCT f.fingerprint FROM finding f
-           JOIN review rev ON rev.id = f.review_id
-           WHERE rev.session_id = ? AND f.status = 'dismissed'""",
-        (sid,),
-    )
-    subject_sha = sha256_bytes(
-        canonical_json(
+        sources = [
             {
-                "text": subject_text,
-                "runs": [str(r["result_digest"] or r["id"]) for r in ordered_runs],
-                "artifact_version_id": subject_av_id,
+                "key": f"rv:{rv['name']}",
+                "snippet": f"{rv['name']} = {rv['raw']} (run {rv['run_id']}, n={rv['n']})",
             }
+            for rv in reported_list
+            if rv["latest"]
+        ]
+        if turn_id is not None:
+            urow = store.fetchone(
+                "SELECT id, text FROM item WHERE session_id = ? AND turn_id = ? AND kind = 'user_msg' ORDER BY seq ASC LIMIT 1",
+                (sid, turn_id),
+            )
+            if urow is not None and urow["text"]:
+                req_item = {"item_id": int(urow["id"]), "text": str(urow["text"])}
+
+    if include_stage2_context or include_known_dismissed:
+        dismissed_rows = store.fetchall(
+            """SELECT DISTINCT f.fingerprint FROM finding f
+               JOIN review rev ON rev.id = f.review_id
+               WHERE rev.session_id = ? AND f.status = 'dismissed'""",
+            (sid,),
         )
-    )
+        known_dismissed = [str(r["fingerprint"]) for r in dismissed_rows]
+    if include_stage2_context or include_subject_sha:
+        subject_sha = sha256_bytes(
+            canonical_json(
+                {
+                    "text": subject_text,
+                    "runs": [str(r["result_digest"] or r["id"]) for r in ordered_runs],
+                    "artifact_version_id": subject_av_id,
+                }
+            )
+        )
     payload = {
         "session_id": sid,
         "project_id": pid,
@@ -276,6 +334,6 @@ def gather_review_payload(
         "figures": figures,
         "sources": sources,
         "bindings": [dict(b) for b in subject_bindings],
-        "known_dismissed": [str(r["fingerprint"]) for r in dismissed_rows],
+        "known_dismissed": known_dismissed,
     }
     return payload, subject_sha

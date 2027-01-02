@@ -13,6 +13,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
+from openscidesk.runtime.llm._cache import ANTHROPIC_CACHE_1H, ANTHROPIC_CACHE_5M, mark_anthropic_message_cache_breakpoints, merge_anthropic_beta_header  # noqa: F401
 from openscidesk.runtime.llm.sse import SseEvent
 from openscidesk.runtime.ports import LlmEvent, LlmRequest
 
@@ -22,9 +23,7 @@ StopReason = Literal["end", "tool_use", "length", "refusal", "schema_failed", "p
 _THINKING_BUDGETS: dict[str, int] = {"minimal": 1024, "low": 1024, "medium": 4096, "high": 10240, "xhigh": 16384, "max": 24576}
 _GEMINI_THINKING_BUDGETS: dict[str, int] = {"none": 0, "minimal": 512, "low": 1024, "medium": 4096, "high": 10240, "xhigh": 16384, "max": 24576}
 _ANTHROPIC_ADAPTIVE_EFFORT: dict[str, str] = {"none": "low", "minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}
-ANTHROPIC_CACHE_1H: dict[str, str] = {"type": "ephemeral", "ttl": "1h"}
 ANTHROPIC_VERSION = "2023-06-01"
-ANTHROPIC_EXTENDED_CACHE_BETA = "extended-cache-ttl-2025-04-11"
 _ANTHROPIC_VER_RE = re.compile(r"(opus|sonnet|haiku|fable)[-_](\d+)(?:[-._](\d+))?")
 _OPENAI_REASONING_RE = re.compile(r"^(?:gpt-[5-9]|o\d(?:$|[-.]))")
 _GEMINI_DROP_SCHEMA_KEYS = frozenset({"additionalProperties", "$schema", "$id", "$defs", "definitions", "$comment", "default", "examples", "const"})
@@ -194,14 +193,15 @@ def sanitize_anthropic_messages(messages: Sequence[Mapping[str, Any]]) -> list[d
     return out
 
 
-def build_anthropic_request(
-    req: LlmRequest, *, base_url: str, api_key: str, model: str,
-    extra_headers: Mapping[str, str] | None = None, json_schema: Mapping[str, Any] | None = None,
-) -> BuiltHttpRequest:
+def build_anthropic_request(req: LlmRequest, *, base_url: str, api_key: str, model: str, extra_headers: Mapping[str, str] | None = None, json_schema: Mapping[str, Any] | None = None, cache_ttl: Literal["5m", "1h"] = "5m") -> BuiltHttpRequest:
     url = f"{_strip_suffix(base_url, '/v1')}/v1/messages"
-    body: dict[str, Any] = {"model": model, "max_tokens": req.max_output_tokens, "messages": sanitize_anthropic_messages(req.messages), "stream": True}
+    cache_ctrl = ANTHROPIC_CACHE_1H if cache_ttl == "1h" else ANTHROPIC_CACHE_5M
+    messages = sanitize_anthropic_messages(req.messages)
+    body: dict[str, Any] = {"model": model, "max_tokens": req.max_output_tokens, "messages": messages, "stream": True}
+    used_bp = 0
     if req.system:
-        body["system"] = [{"type": "text", "text": req.system, "cache_control": dict(ANTHROPIC_CACHE_1H)}]
+        body["system"] = [{"type": "text", "text": req.system, "cache_control": dict(cache_ctrl)}]
+        used_bp += 1
     tools = [{"name": n, "description": d, "input_schema": s} for n, d, s in _tool_specs(req.tools)]
     output_config: dict[str, Any] = {}
     if json_schema is not None:
@@ -223,9 +223,12 @@ def build_anthropic_request(
     if output_config:
         body["output_config"] = output_config
     if tools:
-        tools[-1]["cache_control"] = dict(ANTHROPIC_CACHE_1H)
+        tools[-1]["cache_control"] = dict(cache_ctrl)
         body["tools"] = tools
-    headers = _base_headers(extra_headers, **{"anthropic-version": ANTHROPIC_VERSION, "anthropic-beta": ANTHROPIC_EXTENDED_CACHE_BETA, "x-api-key": api_key})
+        used_bp += 1
+    mark_anthropic_message_cache_breakpoints(messages, cache_ctrl, max_breakpoints=max(0, 4 - used_bp))
+    merged_extra = merge_anthropic_beta_header(extra_headers, cache_ttl=cache_ttl)
+    headers = _base_headers(merged_extra, **{"anthropic-version": ANTHROPIC_VERSION, "x-api-key": api_key})
     return BuiltHttpRequest("POST", url, headers, _raw_bytes(body))
 
 

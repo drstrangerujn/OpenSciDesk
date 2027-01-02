@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import ast
 import hashlib
 import sqlite3
-import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -65,17 +63,6 @@ OWNED_MODULES: tuple[str, ...] = (
 )
 
 
-def _iter_owned_py_files() -> list[Path]:
-    files: list[Path] = []
-    for rel in OWNED_PATHS:
-        p = REPO_ROOT / rel
-        if p.is_dir():
-            files.extend(sorted(p.rglob("*.py")))
-        elif p.is_file():
-            files.append(p)
-    return files
-
-
 def _sec() -> SecurityConfig:
     return SecurityConfig(
         auth_token="c3b-test-bearer-tok",
@@ -132,49 +119,6 @@ def _seed_project_session(app: Any, ws_dir: Path, name: str = "proj-a") -> tuple
 def test_openscidesk_resolves_inside_repo_root() -> None:
     resolved = Path(openscidesk.__file__).resolve()
     assert resolved.is_relative_to(REPO_ROOT), f"Unexpected openscidesk.__file__: {resolved}"
-
-
-def test_zero_openai4s_imports_ast_all_owned_files() -> None:
-    files = _iter_owned_py_files()
-    assert len(files) >= 18
-    violations: list[str] = []
-    for py_file in files:
-        tree = ast.parse(py_file.read_text("utf-8"), filename=str(py_file))
-        rel = py_file.relative_to(REPO_ROOT).as_posix()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name == "openai4s" or alias.name.startswith("openai4s."):
-                        violations.append(f"{rel}:{node.lineno}: import {alias.name}")
-            elif isinstance(node, ast.ImportFrom):
-                mod = node.module or ""
-                if mod == "openai4s" or mod.startswith("openai4s."):
-                    violations.append(f"{rel}:{node.lineno}: from {mod} import ...")
-    assert violations == [], f"Forbidden openai4s imports: {violations}"
-
-
-def test_runtime_import_all_owned_modules_without_openai4s() -> None:
-    script = (
-        "import importlib, sys\n"
-        "sys.modules['openai4s'] = None\n"
-        f"mods = {list(OWNED_MODULES)!r}\n"
-        "for name in mods:\n"
-        "    importlib.import_module(name)\n"
-        "print('OK', len(mods))\n"
-    )
-    import subprocess
-
-    proc = subprocess.run(
-        [sys.executable, "-c", script],
-        cwd=str(REPO_ROOT),
-        env={**dict(__import__("os").environ), "PYTHONPATH": str(REPO_ROOT)},
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
-    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
-    assert proc.stdout.strip() == f"OK {len(OWNED_MODULES)}"
 
 
 def test_mount_lazy_table_covers_all_c3b_prefixes() -> None:

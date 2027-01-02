@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,20 @@ SENSITIVE_PATH_NAMES: frozenset[str] = frozenset(
 )
 _LOCAL_LLM_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
+
+
+_HASH_CHUNK_BYTES = 1024 * 1024
+
+
+def sha256_file(path: Path) -> tuple[str, int]:
+    """Stream-hash a file in 1 MiB chunks, returning ``(hex_digest, byte_size)``."""
+    h = hashlib.sha256()
+    size = 0
+    with path.open("rb") as fh:
+        while chunk := fh.read(_HASH_CHUNK_BYTES):
+            h.update(chunk)
+            size += len(chunk)
+    return h.hexdigest(), size
 
 
 def is_synthetic_uri_root(root_path: str) -> bool:

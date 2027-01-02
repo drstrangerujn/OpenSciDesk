@@ -39,6 +39,8 @@ export type PaletteState = {
   gen: number;
   /** The latest query's skills + /search read, while it is in flight. */
   pending: Promise<void> | null;
+  debounceTimer: ReturnType<typeof setTimeout> | null;
+  flushRemote: (() => void) | null;
 };
 
 /** app.js:10940 */
@@ -50,6 +52,8 @@ export const PAL: PaletteState = {
   listEl: null,
   gen: 0,
   pending: null,
+  debounceTimer: null,
+  flushRemote: null,
 };
 
 export function isPaletteOpen(): boolean {
@@ -289,7 +293,7 @@ export function openPalette(): void {
     if (e.target === ov) closePalette();
   };
   inp.addEventListener("input", () => {
-    void palSearch(inp.value);
+    void palSearch(inp.value, { debounceMs: 150 });
   });
   inp.addEventListener("keydown", (e) => {
     if (e.isComposing || e.keyCode === 229) return;
@@ -319,15 +323,23 @@ export function openPalette(): void {
  */
 export async function palEnter(): Promise<void> {
   const gen = PAL.gen;
-  if (!PAL.items.length && PAL.pending) {
-    await PAL.pending;
-    if (!PAL.open || gen !== PAL.gen) return;
+  if (!PAL.items.length) {
+    if (PAL.flushRemote) PAL.flushRemote();
+    if (PAL.pending) {
+      await PAL.pending;
+      if (!PAL.open || gen !== PAL.gen) return;
+    }
   }
   palPick(PAL.idx);
 }
 
 /** app.js:11062 */
 export function closePalette(): void {
+  if (PAL.debounceTimer !== null) {
+    clearTimeout(PAL.debounceTimer);
+    PAL.debounceTimer = null;
+  }
+  PAL.flushRemote = null;
   if (PAL.el) PAL.el.remove();
   PAL.el = null;
   PAL.listEl = null;
@@ -369,9 +381,17 @@ function skillItems(q: string, sk: SkillRow[]): PaletteItem[] {
 }
 
 /** app.js:11015-11041 */
-export async function palSearch(query: string): Promise<void> {
+export async function palSearch(
+  query: string,
+  opts?: { debounceMs?: number },
+): Promise<void> {
   const q = (query || "").trim().toLowerCase();
   const gen = (PAL.gen = (PAL.gen || 0) + 1);
+  if (PAL.debounceTimer !== null) {
+    clearTimeout(PAL.debounceTimer);
+    PAL.debounceTimer = null;
+  }
+  PAL.flushRemote = null;
   const items: PaletteItem[] = [];
   palActions().forEach((a) => {
     if (!q || a.label.toLowerCase().includes(q)) items.push(a);
@@ -390,11 +410,48 @@ export async function palSearch(query: string): Promise<void> {
   if (PAL.items.length || !remote) palRender();
   else if (PAL.listEl) PAL.listEl.replaceChildren();
   if (!remote) return;
+  const debounceMs = opts?.debounceMs ?? 0;
+  if (debounceMs > 0 && q) {
+    let started = false;
+    let resolveDeferred!: () => void;
+    const deferred = new Promise<void>((resolve) => {
+      resolveDeferred = resolve;
+    });
+    const startNow = (): void => {
+      if (started) return;
+      started = true;
+      if (PAL.debounceTimer !== null) {
+        clearTimeout(PAL.debounceTimer);
+        PAL.debounceTimer = null;
+      }
+      if (PAL.flushRemote === startNow) PAL.flushRemote = null;
+      if (gen !== PAL.gen || !PAL.open) {
+        resolveDeferred();
+        return;
+      }
+      void palSearchRemote(q, gen, items, !cached).finally(() => {
+        if (PAL.pending === deferred) PAL.pending = null;
+        resolveDeferred();
+      });
+    };
+    PAL.pending = deferred;
+    PAL.flushRemote = startNow;
+    PAL.debounceTimer = setTimeout(startNow, debounceMs);
+    await deferred;
+    return;
+  }
   const pending = palSearchRemote(q, gen, items, !cached);
   PAL.pending = pending;
   await pending;
   if (PAL.pending === pending) PAL.pending = null;
 }
+
+type TranscriptHit = {
+  id?: number | string;
+  session_id?: string;
+  seq?: number;
+  text?: string;
+};
 
 async function palSearchRemote(
   q: string,
@@ -410,8 +467,11 @@ async function palSearchRemote(
       const r = (await api("/search?q=" + encodeURIComponent(q))) as {
         sessions?: SessionHit[];
         artifacts?: ArtifactHit[];
+        items?: TranscriptHit[];
       };
-      (r.sessions || []).slice(0, 8).forEach((s) =>
+      const seenSessionIds = new Set<string>();
+      (r.sessions || []).slice(0, 8).forEach((s) => {
+        if (s.id) seenSessionIds.add(s.id);
         items.push({
           group: t("conv.title.default"),
           label: s.name || s.task_summary || t("conv.title.default"),
@@ -420,8 +480,8 @@ async function palSearchRemote(
             closePalette();
             invokeHost(hostFn("openConversation"), s.id, s.project_id || null);
           },
-        }),
-      );
+        });
+      });
       (r.artifacts || []).slice(0, 8).forEach((a) =>
         items.push({
           group: t("palette.group.artifacts"),
@@ -431,6 +491,22 @@ async function palSearchRemote(
           run: () => openPaletteArtifact(a),
         }),
       );
+      (r.items || []).slice(0, 8).forEach((it) => {
+        if (!it.session_id || !it.text) return;
+        if (seenSessionIds.has(it.session_id)) return;
+        const preview = it.text.replace(/\s+/g, " ").trim().slice(0, 96);
+        if (!preview) return;
+        const sid = it.session_id;
+        items.push({
+          group: LANG === "zh" ? "对话记录" : "Transcript",
+          label: preview,
+          icon: "message-square",
+          run: () => {
+            closePalette();
+            invokeHost(hostFn("openConversation"), sid, null);
+          },
+        });
+      });
     } catch {
       /* search is best-effort */
     }

@@ -7,7 +7,9 @@ import concurrent.futures
 import hashlib
 import importlib
 import json
+import threading
 import time
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -16,11 +18,10 @@ from openscidesk.runtime.ports import EgressPort
 
 PLAN_PROVIDER = "chatgpt_plan"
 LEGACY_PLAN_PROVIDER = "codex_oauth"
-PLAN_PROVIDERS = frozenset({PLAN_PROVIDER, LEGACY_PLAN_PROVIDER})
 PLAN_BASE = "https://api.openai.com/v1"
 
 _MAX_CATALOG_BYTES = 1024 * 1024
-_CATALOG_TTL_S = 30.0
+_CATALOG_TTL_S = 300.0
 _CATALOG_CACHE_MAX = 16
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
@@ -224,14 +225,37 @@ def _fetch_catalog(
 
 # Only token SHA-256 digests and catalog data stay in the cache.
 # Switching accounts or refreshing a credential uses a new digest. Failures are never cached.
+_catalog_lock = threading.Lock()
+_cache_epoch = 0
 _catalog_cache: dict[
     str, tuple[float, tuple[tuple[str, str], ...], CatalogMeta]
 ] = {}
+_inflight_by_loop: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop,
+    dict[tuple[str, int], asyncio.Task[tuple[tuple[tuple[str, str], ...], CatalogMeta]]],
+] = weakref.WeakKeyDictionary()
 
 
 def clear_plan_catalog() -> None:
     """Clear the in-memory ChatGPT plan model catalog cache."""
-    _catalog_cache.clear()
+    global _cache_epoch
+    with _catalog_lock:
+        _cache_epoch += 1
+        _catalog_cache.clear()
+
+
+def _store_catalog(
+    digest: str,
+    start_epoch: int,
+    models: tuple[tuple[str, str], ...],
+    meta: CatalogMeta,
+) -> None:
+    with _catalog_lock:
+        if _cache_epoch != start_epoch:
+            return
+        if len(_catalog_cache) >= _CATALOG_CACHE_MAX:
+            _catalog_cache.clear()
+        _catalog_cache[digest] = (time.monotonic() + _CATALOG_TTL_S, models, meta)
 
 
 def _copy_meta(meta: CatalogMeta) -> CatalogMeta:
@@ -252,7 +276,9 @@ def _cached_catalog(
 ) -> tuple[tuple[tuple[str, str], ...], CatalogMeta]:
     digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
     now = time.monotonic()
-    cached = _catalog_cache.get(digest)
+    with _catalog_lock:
+        start_epoch = _cache_epoch
+        cached = _catalog_cache.get(digest)
     if not refresh and cached is not None and cached[0] > now:
         return cached[1], cached[2]
     try:
@@ -261,9 +287,7 @@ def _cached_catalog(
         raise
     except (ValueError, OSError):
         raise PlanAccessError("catalog_unavailable") from None
-    if len(_catalog_cache) >= _CATALOG_CACHE_MAX:
-        clear_plan_catalog()
-    _catalog_cache[digest] = (now + _CATALOG_TTL_S, models, meta)
+    _store_catalog(digest, start_epoch, models, meta)
     return models, meta
 
 
@@ -274,16 +298,38 @@ async def plan_catalog_full_async(
     egress: EgressPort | None = None,
     timeout_s: float = 5.0,
 ) -> tuple[tuple[tuple[str, str], ...], CatalogMeta]:
-    """Async variant returning ``(models, meta)`` with 30s SHA-256-keyed cache."""
+    """Async variant returning ``(models, meta)`` with 5m SHA-256-keyed cache & in-flight coalescing."""
     digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
     now = time.monotonic()
-    cached = _catalog_cache.get(digest)
+    with _catalog_lock:
+        start_epoch = _cache_epoch
+        cached = _catalog_cache.get(digest)
     if not refresh and cached is not None and cached[0] > now:
         return cached[1], _copy_meta(cached[2])
-    models, meta = await _fetch_catalog_async(token, egress=egress, timeout_s=timeout_s)
-    if len(_catalog_cache) >= _CATALOG_CACHE_MAX:
-        clear_plan_catalog()
-    _catalog_cache[digest] = (now + _CATALOG_TTL_S, models, meta)
+
+    loop = asyncio.get_running_loop()
+    key = (digest, id(egress) if egress is not None else 0)
+    loop_map = _inflight_by_loop.setdefault(loop, {})
+
+    async def _run_and_store() -> tuple[tuple[tuple[str, str], ...], CatalogMeta]:
+        models, meta = await _fetch_catalog_async(
+            token, egress=egress, timeout_s=timeout_s
+        )
+        _store_catalog(digest, start_epoch, models, meta)
+        return models, meta
+
+    task = None if refresh else loop_map.get(key)
+    if task is None or task.done():
+        task = loop.create_task(_run_and_store())
+        if not refresh:
+            loop_map[key] = task
+
+            def _cleanup(done: asyncio.Task[Any]) -> None:
+                if loop_map.get(key) is done:
+                    loop_map.pop(key, None)
+
+            task.add_done_callback(_cleanup)
+    models, meta = await asyncio.shield(task)
     return models, _copy_meta(meta)
 
 
@@ -292,23 +338,15 @@ def plan_catalog(token: str, *, refresh: bool = False) -> tuple[tuple[str, str],
     return _cached_catalog(token, refresh=refresh)[0]
 
 
+_DEFAULT_PLAN_CATALOG = plan_catalog
+
+
 def plan_catalog_full(
     token: str, *, refresh: bool = False
 ) -> tuple[tuple[tuple[str, str], ...], CatalogMeta]:
     """Return both catalog pairs and a safe copy of per-model official metadata."""
     models, meta = _cached_catalog(token, refresh=refresh)
     return models, _copy_meta(meta)
-
-
-def plan_catalog_meta(
-    token: str, *, refresh: bool = False
-) -> dict[str, dict[str, Any]]:
-    """Per-model catalog metadata; ``{}`` when the catalog is unavailable."""
-    try:
-        _, meta = plan_catalog_full(token, refresh=refresh)
-    except PlanAccessError:
-        return {}
-    return meta
 
 
 def local_plan_status(data_dir: Path) -> tuple[str, str | None]:
@@ -342,14 +380,4 @@ def plan_token(data_dir: Path | None, *, team_mode: bool = False) -> str:
         raise PlanAccessError(
             "reauthorization_required" if state == "connected" else state
         )
-    return token
-
-
-def authorized_plan_model(
-    data_dir: Path | None, model: str, *, team_mode: bool = False
-) -> str:
-    """Verify the authorized ChatGPT plan exposes ``model`` and return the live token."""
-    token = plan_token(data_dir, team_mode=team_mode)
-    if model not in dict(plan_catalog(token)):
-        raise PlanAccessError("model_unavailable")
     return token

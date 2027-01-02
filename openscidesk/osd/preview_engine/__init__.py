@@ -10,7 +10,7 @@ from .cache import (
     if_none_match,
 )
 from .executor import PreviewExecutor, Saturated
-from .matrix_codec import SampleIndexCache, encode_columnar_points
+from .matrix_codec import encode_columnar_points
 from .table_cache import TableMaterializationCache
 
 __all__ = [
@@ -18,7 +18,6 @@ __all__ = [
     "PreviewExecutor",
     "PreviewKey",
     "PreviewResult",
-    "SampleIndexCache",
     "Saturated",
     "TableMaterializationCache",
     "encode_columnar_points",

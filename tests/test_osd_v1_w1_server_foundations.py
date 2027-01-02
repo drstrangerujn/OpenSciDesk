@@ -698,7 +698,9 @@ def test_g5_instance_locked_stderr_and_atomic_server_json(
         observed["mode"] = stat.S_IMODE(sf.stat().st_mode) if os.name == "posix" else 0o600
         observed["data"] = json.loads(sf.read_text(encoding="utf-8"))
 
-    monkeypatch.setattr("openscidesk.api.app.uvicorn.run", _fake_uvicorn_run)
+    import uvicorn
+
+    monkeypatch.setattr(uvicorn, "run", _fake_uvicorn_run)
     run_server(app, host="127.0.0.1", port=8899, emit_token=False)
     assert observed["exists"] is True
     assert observed["mode"] == 0o600

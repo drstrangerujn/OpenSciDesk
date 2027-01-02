@@ -1,10 +1,9 @@
 // @vitest-environment jsdom
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { animateCount, resetAnimatedCount } from "../../components/dashboard/animatedCount";
 import { PAL, palActions } from "../chrome/palette";
-import { ApiError as SessionsApiError } from "../sessions/api";
 
 const SRC = resolve(process.cwd(), "src");
 
@@ -13,6 +12,13 @@ function readSrc(rel: string): string {
 }
 
 describe("2026-12-29 Wave 1 P1/P2 frontend audit regressions", () => {
+  afterEach(() => {
+    PAL.open = false;
+    PAL.el = null;
+    document.body.innerHTML = "";
+    vi.restoreAllMocks();
+  });
+
   it("animateCount uses performance.now() rather than Date.now() when available", () => {
     const el = document.createElement("span");
     const perfNow = vi.spyOn(performance, "now").mockReturnValue(1000);
@@ -44,9 +50,6 @@ describe("2026-12-29 Wave 1 P1/P2 frontend audit regressions", () => {
     const src = readSrc("features/sessions/project-files.ts");
     expect(src).toContain('from "./api"');
     expect(src).not.toContain('from "../artifacts/api"');
-    expect(new SessionsApiError(403, "local_project_folders_only", "Local project folders only")).toBeInstanceOf(
-      SessionsApiError,
-    );
   });
 
   it("DocxViewerEditor preserves source.path on in_place saves", () => {
@@ -74,12 +77,5 @@ describe("2026-12-29 Wave 1 P1/P2 frontend audit regressions", () => {
   it("dashboard folder preview opens project before viewer so viewer is not wiped", () => {
     const src = readSrc("features/sessions/dashboard-folders.ts");
     expect(src).toContain("void openProject(pid).then(() => openViewer(row)).catch(reportFailure);");
-  });
-
-  it("sameSnapshot compares review_status and non-string content", () => {
-    const src = readSrc("features/messages/open.ts");
-    expect(src).toContain("sameField(a?.review_status ?? null, b?.review_status ?? null)");
-    expect(src).toContain("sameField(a?.content ?? null, b?.content ?? null)");
-    expect(src).toContain("JSON.stringify(a) === JSON.stringify(b)");
   });
 });

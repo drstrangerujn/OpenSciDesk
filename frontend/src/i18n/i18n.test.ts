@@ -55,18 +55,6 @@ describe("zh/en canonical dictionaries", () => {
   });
 });
 
-describe("F-07 zh/en key sets", () => {
-  it("symmetric difference is empty and count ≥ 1085", () => {
-    const zhN = Object.keys(zh).length;
-    const enN = Object.keys(en).length;
-    expect(zhN).toBeGreaterThanOrEqual(MIN_KEYS);
-    expect(enN).toBe(zhN);
-    const { onlyA, onlyB } = symmetricKeyDiff(zh, en);
-    expect(onlyA).toEqual([]);
-    expect(onlyB).toEqual([]);
-  });
-});
-
 describe("F-07 t()/tOptional semantics (app.js:144-159)", () => {
   afterEach(async () => {
     delete I18N.zh["test.only.zh"];

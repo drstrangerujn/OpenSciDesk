@@ -180,8 +180,7 @@ _BASE_ACTIVE_STATES = (
 )
 
 
-def _table_active_states(table: str, *, check_frame_processing: bool = True) -> tuple[str, ...]:
-    del check_frame_processing
+def _table_active_states(table: str) -> tuple[str, ...]:
     if table == 'turn':
         return ('running', 'waiting')
     if table == 'run':

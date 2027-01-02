@@ -4,7 +4,7 @@ import { beginNavigation } from "./navigation";
 import { effect, signal } from "@preact/signals";
 import { LANG, t } from "../../i18n";
 import { animateCount, resetAnimatedCount } from "../../components/dashboard/animatedCount";
-import { _openGen, currentId, projects, projectsQuery } from "../../stores/session";
+import { _openGen, currentId, projects, projectSearchLoadError, projectsQuery } from "../../stores/session";
 import { _dashPoll } from "../../stores/ui";
 import { captureFlipRects, playFlipRects } from "../motion/kernel";
 import { unsub } from "../ws/connect";
@@ -18,10 +18,12 @@ import { dashProjectView, renderProjectFolders } from "./dashboard-folders";
 import {
   canLoadMoreProjects,
   dashProjectList,
+  hasLoadedProjectsDirectory,
   loadProjects,
   mapSessionRow,
   normalizeProjectQuery,
   projectDashView,
+  syncProjectSearchFromDirectory,
   type ProjectLike,
 } from "./load";
 import {
@@ -58,9 +60,15 @@ function searchProjectsNow(): void {
     clearTimeout(searchTimer);
     searchTimer = 0;
   }
-  void loadProjects({ q: String(projectsQuery.value || "") }).then(() =>
-    renderDashProjects(),
-  );
+  if (hasLoadedProjectsDirectory() && !projectSearchLoadError.value) {
+    syncProjectSearchFromDirectory();
+    renderDashProjects();
+    return;
+  }
+  void loadProjects().then(() => {
+    syncProjectSearchFromDirectory();
+    renderDashProjects();
+  });
 }
 
 export function bindProjectSearch(): void {
@@ -200,7 +208,8 @@ export async function loadDashboard(): Promise<void> {
     .catch(() => {
       dashFramesFailed = true;
     });
-  await Promise.all([loadProjects({ q }), q ? loadProjects() : null, framesRead]);
+  await Promise.all([loadProjects(), framesRead]);
+  if (q) syncProjectSearchFromDirectory(q);
   renderDashProjects();
   renderDashRunning(_dashFrames);
   renderDashRecent(_dashFrames);

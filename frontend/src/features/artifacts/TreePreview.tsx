@@ -6,7 +6,7 @@ type Clade = { name: string; branch_length?: number | null; confidence?: number 
 type Positioned = { id: number; clade: Clade; level: number; distance: number; slot: number; parent?: Positioned; match: boolean };
 type Tree = { root: Clade; leaf_count: number; node_count: number; truncated?: boolean };
 
-export function treeLayout(root: Clade, query: string) {
+function treeLayout(root: Clade, query: string) {
   const positions: Positioned[] = [];
   let leaves = 0, validLengths = true;
   const visit = (clade: Clade, parent: Positioned | undefined, level = 0): Positioned => {

@@ -909,6 +909,51 @@ def _count_hits(hits: Sequence[Hit]) -> dict[str, int]:
     return dict(sorted(counts.items()))
 
 
+def group_hits_by_file(hits: Sequence[Hit]) -> dict[str, tuple[Hit, ...]]:
+    """Group ordered preflight hits by exact ``Hit.file`` key."""
+    grouped: dict[str, list[Hit]] = {}
+    for hit in hits:
+        grouped.setdefault(hit.file, []).append(hit)
+    return {k: tuple(v) for k, v in grouped.items()}
+
+
+def apply_hits(
+    text: str,
+    hits: Sequence[Hit],
+    *,
+    file: str = "<text>",
+    keep: Collection[tuple[str, int]] = (),
+) -> RedactionResult:
+    """Apply pre-scanned ordered non-overlapping hits. Only `ask` hits in `keep` may remain."""
+    if not hits:
+        return RedactionResult(text=text, hits=(), counts={}, replaced=0)
+    hits_tuple = tuple(hits)
+    keep_set = frozenset(keep)
+    parts: list[str] = []
+    cursor = 0
+    replaced = 0
+    text_len = len(text)
+    for hit in hits_tuple:
+        if hit.file != file:
+            raise ValueError(f"Hit file mismatch: expected {file!r}, got {hit.file!r}")
+        end = hit.replace_offset + hit.replace_length
+        if hit.replace_length < 0 or hit.replace_offset < cursor or end > text_len:
+            raise ValueError(f"Invalid or overlapping hit span for {file!r}")
+        if hit.action == "ask" and (file, hit.offset) in keep_set:
+            continue
+        parts.append(text[cursor : hit.replace_offset])
+        parts.append(f"[removed:{hit.rule}]")
+        cursor = end
+        replaced += 1
+    parts.append(text[cursor:])
+    return RedactionResult(
+        text="".join(parts),
+        hits=hits_tuple,
+        counts=_count_hits(hits_tuple),
+        replaced=replaced,
+    )
+
+
 def redact_text(
     text: str,
     *,
@@ -916,27 +961,7 @@ def redact_text(
     keep: Collection[tuple[str, int]] = (),
 ) -> RedactionResult:
     """Replace matched spans. Only `ask` hits listed in `keep` may remain."""
-    hits = tuple(scan_text(text, file=file))
-    if not hits:
-        return RedactionResult(text=text, hits=(), counts={}, replaced=0)
-    keep_set = set(keep)
-    parts: list[str] = []
-    cursor = 0
-    replaced = 0
-    for hit in hits:
-        if hit.action == "ask" and (file, hit.offset) in keep_set:
-            continue
-        parts.append(text[cursor : hit.replace_offset])
-        parts.append(f"[removed:{hit.rule}]")
-        cursor = hit.replace_offset + hit.replace_length
-        replaced += 1
-    parts.append(text[cursor:])
-    return RedactionResult(
-        text="".join(parts),
-        hits=hits,
-        counts=_count_hits(hits),
-        replaced=replaced,
-    )
+    return apply_hits(text, scan_text(text, file=file), file=file, keep=keep)
 
 
 def preflight(

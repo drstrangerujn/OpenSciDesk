@@ -39,7 +39,7 @@ from pathlib import Path
 DEVELOPER_ID_AUTHORITY = "Developer ID Application"
 
 #: Signing identity the builder and the notary script both require.
-SIGNING_IDENTITY_VAR = "OPENAI4S_MACOS_SIGNING_IDENTITY"
+SIGNING_IDENTITY_VAR = "OPENSCIDESK_MACOS_SIGNING_IDENTITY"
 
 #: One complete Apple-ID notary set. An app-specific password, not the
 #: account password.

@@ -25,6 +25,7 @@ import { iconEl } from "./icon";
 import { callLane } from "./lane";
 import {
   loadProjects,
+  syncProjectSearchFromDirectory,
   loadSessions,
   loadSessionsForScope,
   normalizeProjectQuery,
@@ -516,7 +517,8 @@ export async function submitProjectModal(): Promise<void> {
       // dashboard showing a search reloads the page its box describes too.
       const dashVisible = !$("#dashboard")?.classList.contains("hidden");
       const q = dashVisible ? normalizeProjectQuery(String(projectsQuery.value || "")) : "";
-      await Promise.all([loadProjects(), q ? loadProjects({ q }) : null]);
+      await loadProjects();
+      if (q) syncProjectSearchFromDirectory(q);
       renderProjMenu();
       if (dashVisible) binds.renderDashProjects();
       closeProjectModal();

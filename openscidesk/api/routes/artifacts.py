@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import difflib
+import json
 import re
 import uuid
 from pathlib import Path
@@ -18,9 +20,11 @@ from openscidesk.api.bodies import (
 )
 from openscidesk.api.context import ApiContext
 from openscidesk.api.http_util import (
+    assert_not_sensitive_path,
     decode_body,
     get_ctx,
     get_project_or_404,
+    parse_int_param,
     row_dict,
     validate_rel_path,
 )
@@ -94,6 +98,7 @@ def persist_project_artifact(
 ) -> dict[str, Any]:
     """Store a versioned project artifact + blob and optionally emit ArtifactSaved."""
     safe_path = validate_rel_path(rel_path)
+    assert_not_sensitive_path(safe_path)
     safe_mime = _validate_mime(mime)
     if session_id is not None:
         pre_sess = ctx.store.fetchone(
@@ -185,7 +190,13 @@ async def list_project_artifacts(request: Request) -> Response:
     ctx = get_ctx(request)
     pid = request.path_params["pid"]
     get_project_or_404(ctx.store, pid)
-    rows = ctx.store.fetchall(
+    raw_limit = (request.query_params.get("limit") or "").strip()
+    raw_cursor = (request.query_params.get("cursor") or "").strip()
+    has_client_filter = any(
+        (request.query_params.get(k) or "").strip()
+        for k in ("q", "content_type", "origin")
+    )
+    base_sql = (
         """SELECT a.*,
                   av.id AS latest_version_id,
                   av.version_no AS latest_version_no,
@@ -198,9 +209,30 @@ async def list_project_artifacts(request: Request) -> Response:
                SELECT MAX(version_no) FROM artifact_version WHERE artifact_id = a.id
              )
            WHERE a.project_id = ? AND a.deleted_at IS NULL
-           ORDER BY a.path ASC""",
-        (pid,),
+           ORDER BY a.path ASC, a.id ASC"""
     )
+    if raw_limit and not has_client_filter:
+        limit = parse_int_param(raw_limit, default=50, lo=1, hi=100, name="limit")
+        offset = 0
+        if raw_cursor:
+            if not raw_cursor.isascii() or not raw_cursor.isdigit():
+                raise ApiHttpError(400, "invalid_cursor", "Invalid pagination cursor.")
+            offset = int(raw_cursor)
+        rows = ctx.store.fetchall(
+            base_sql + " LIMIT ? OFFSET ?",
+            (pid, limit + 1, offset),
+        )
+        has_more = len(rows) > limit
+        page = rows[:limit]
+        next_cursor = str(offset + len(page)) if has_more else None
+        return json_response(
+            {
+                "items": [row_dict(r) for r in page],
+                "next": next_cursor,
+                "has_more": has_more,
+            }
+        )
+    rows = ctx.store.fetchall(base_sql, (pid,))
     return json_response({"items": [row_dict(r) for r in rows], "next": None})
 
 
@@ -319,6 +351,225 @@ async def restore_artifact_version(request: Request) -> Response:
     return json_response(row_dict(new_row), status_code=201)
 
 
+_MAX_DIFF_BYTES = 2 * 1024 * 1024
+
+
+def _resolve_artifact_and_version(
+    ctx: ApiContext, aid: str, version_id: str | None = None
+) -> tuple[Any, Any]:
+    art = ctx.store.fetchone("SELECT * FROM artifact WHERE id = ?", (aid,))
+    if art is None:
+        raise ApiHttpError(404, "not_found", f"Artifact {aid!r} not found.")
+    if version_id:
+        av = ctx.store.fetchone(
+            "SELECT * FROM artifact_version WHERE artifact_id = ? AND id = ?",
+            (aid, version_id),
+        )
+    else:
+        av = ctx.store.fetchone(
+            "SELECT * FROM artifact_version WHERE artifact_id = ? ORDER BY version_no DESC LIMIT 1",
+            (aid,),
+        )
+    if av is None:
+        raise ApiHttpError(
+            404, "not_found", f"Version {version_id or 'latest'!r} of {aid!r} not found."
+        )
+    return art, av
+
+
+def _parse_json_safe(raw: Any, fallback: Any) -> Any:
+    if not raw:
+        return fallback
+    if isinstance(raw, (dict, list)):
+        return raw
+    try:
+        return json.loads(str(raw))
+    except (ValueError, TypeError):
+        return fallback
+
+
+def _extract_input_paths(run_row: Any) -> list[str]:
+    items = _parse_json_safe(run_row["inputs"], [])
+    out: list[str] = []
+    if isinstance(items, list):
+        for entry in items:
+            if isinstance(entry, str) and entry:
+                out.append(entry)
+            elif isinstance(entry, dict) and isinstance(entry.get("path"), str) and entry["path"]:
+                out.append(entry["path"])
+    return out
+
+
+async def get_artifact_lineage(request: Request) -> Response:
+    ctx = get_ctx(request)
+    aid = request.path_params["aid"]
+    version_id = (
+        request.query_params.get("version_id")
+        or request.query_params.get("version")
+        or None
+    )
+    art, av = _resolve_artifact_and_version(ctx, aid, version_id)
+    run_row = (
+        ctx.store.fetchone("SELECT * FROM run WHERE id = ?", (av["run_id"],))
+        if av["run_id"]
+        else None
+    )
+    input_paths = _extract_input_paths(run_row) if run_row is not None else []
+    interactions: list[dict[str, Any]] = []
+    captures: list[dict[str, Any]] = []
+    producer: dict[str, Any] | None = None
+    if run_row is not None:
+        source_text = ""
+        if run_row["code_sha256"]:
+            try:
+                source_text = ctx.store.get_blob(str(run_row["code_sha256"]), verify=True).decode(
+                    "utf-8", errors="replace"
+                )
+            except (KeyError, FileNotFoundError):
+                source_text = ""
+        status_str = str(run_row["status"] or "")
+        producer = {
+            "kind": "cell",
+            "source": source_text,
+            "language": str(run_row["lang"] or ""),
+            "status": status_str,
+            "exit_status": status_str,
+            "kernel_id": str(run_row["kernel_id"]) if run_row["kernel_id"] else None,
+            "frame_id": str(run_row["session_id"]) if run_row["session_id"] else None,
+            "producing_cell_id": str(run_row["id"]),
+            "cell_recorded": True,
+            "version_id": str(av["id"]),
+            "files_written": [str(art["path"])],
+            "inputs": input_paths,
+        }
+        interactions.append(producer)
+        captures.append(
+            {
+                "capture_kind": "artifact_version",
+                "version_id": str(av["id"]),
+                "producing_cell_id": str(run_row["id"]),
+                "cell_recorded": True,
+            }
+        )
+    return json_response(
+        {
+            "artifact_id": str(art["id"]),
+            "version_id": str(av["id"]),
+            "filename": str(art["path"]),
+            "interactions": interactions,
+            "dependency_mappings": {"inputs": input_paths},
+            "producer": producer,
+            "capture_observations": captures,
+        }
+    )
+
+
+async def get_artifact_environment(request: Request) -> Response:
+    ctx = get_ctx(request)
+    aid = request.path_params["aid"]
+    version_id = (
+        request.query_params.get("version_id")
+        or request.query_params.get("version")
+        or None
+    )
+    art, av = _resolve_artifact_and_version(ctx, aid, version_id)
+    run_row = (
+        ctx.store.fetchone("SELECT * FROM run WHERE id = ?", (av["run_id"],))
+        if av["run_id"]
+        else None
+    )
+    if run_row is None or not run_row["env_sha256"]:
+        raise ApiHttpError(
+            404,
+            "environment_snapshot_unavailable",
+            "No captured environment snapshot for this artifact.",
+        )
+    try:
+        env_bytes = ctx.store.get_blob(str(run_row["env_sha256"]), verify=True)
+        env_raw = _parse_json_safe(env_bytes.decode("utf-8", errors="replace"), None)
+    except (KeyError, FileNotFoundError):
+        env_raw = None
+    if not isinstance(env_raw, dict):
+        raise ApiHttpError(
+            404,
+            "environment_snapshot_unavailable",
+            "No captured environment snapshot for this artifact.",
+        )
+    raw_pkgs = env_raw.get("packages")
+    pkgs: list[dict[str, Any]] = []
+    if isinstance(raw_pkgs, list):
+        for item in raw_pkgs:
+            if isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"]:
+                ver = item.get("version")
+                pkgs.append({"name": item["name"], "version": str(ver) if ver is not None else None})
+            elif isinstance(item, (list, tuple)) and len(item) >= 1 and isinstance(item[0], str) and item[0]:
+                ver = item[1] if len(item) >= 2 else None
+                pkgs.append({"name": item[0], "version": str(ver) if ver is not None else None})
+            elif isinstance(item, str) and item.strip():
+                if "==" in item:
+                    n, _, v = item.partition("==")
+                    pkgs.append({"name": n.strip(), "version": v.strip() or None})
+                else:
+                    pkgs.append({"name": item.strip(), "version": None})
+    elif isinstance(raw_pkgs, dict):
+        for k, v in raw_pkgs.items():
+            if k:
+                pkgs.append({"name": str(k), "version": str(v) if v is not None else None})
+    if not pkgs and not env_raw.get("python_version") and not env_raw.get("platform"):
+        raise ApiHttpError(
+            404,
+            "environment_snapshot_unavailable",
+            "No captured environment snapshot for this artifact.",
+        )
+    out: dict[str, Any] = {
+        "source": "captured",
+        "artifact_id": str(art["id"]),
+        "version_id": str(av["id"]),
+        "kind": str(env_raw.get("lang") or run_row["lang"] or ""),
+        "packages": pkgs,
+        "package_count": len(pkgs),
+    }
+    for field in ("python_version", "platform", "environment_name", "interpreter", "implementation"):
+        if isinstance(env_raw.get(field), str) and env_raw[field]:
+            out[field] = env_raw[field]
+    return json_response(out)
+
+
+async def get_artifact_diff(request: Request) -> Response:
+    ctx = get_ctx(request)
+    aid = request.path_params["aid"]
+    from_vid = (request.query_params.get("from") or "").strip()
+    to_vid = (request.query_params.get("to") or "").strip()
+    if not from_vid or not to_vid:
+        raise ApiHttpError(
+            422, "validation_error", "Query parameters 'from' and 'to' are required."
+        )
+    _, v_from = _resolve_artifact_and_version(ctx, aid, from_vid)
+    _, v_to = _resolve_artifact_and_version(ctx, aid, to_vid)
+    try:
+        raw_from = ctx.store.get_blob(str(v_from["sha256"]), verify=True)
+        raw_to = ctx.store.get_blob(str(v_to["sha256"]), verify=True)
+    except (KeyError, FileNotFoundError) as exc:
+        raise ApiHttpError(404, "not_found", "Artifact version blob not found.") from exc
+    if len(raw_from) > _MAX_DIFF_BYTES or len(raw_to) > _MAX_DIFF_BYTES:
+        raise ApiHttpError(
+            413, "payload_too_large", "Artifact version exceeds 2 MiB diff limit."
+        )
+    from_lines = raw_from.decode("utf-8", errors="replace").splitlines(keepends=True)
+    to_lines = raw_to.decode("utf-8", errors="replace").splitlines(keepends=True)
+    diff_text = "".join(
+        difflib.unified_diff(
+            from_lines,
+            to_lines,
+            fromfile=f"v{v_from['version_no']}",
+            tofile=f"v{v_to['version_no']}",
+        )
+    )
+    return json_response(
+        {"from": from_vid, "to": to_vid, "changed": bool(diff_text), "diff": diff_text}
+    )
+
+
 async def get_blob_route(request: Request) -> Response:
     ctx = get_ctx(request)
     sha = request.path_params["sha"].lower()
@@ -326,11 +577,12 @@ async def get_blob_route(request: Request) -> Response:
         raise ApiHttpError(
             422, "validation_error", "Blob digest must be 64 lowercase hex chars."
         )
-    try:
-        data = ctx.store.get_blob(sha, verify=True)
-    except (KeyError, FileNotFoundError) as exc:
-        raise ApiHttpError(404, "not_found", f"Blob {sha} not found.") from exc
     if _if_none_match_matches(request, sha):
+        row = ctx.store.fetchone(
+            "SELECT inline IS NULL AS on_disk FROM blob WHERE sha256 = ?", (sha,)
+        )
+        if row is None or (row["on_disk"] and not ctx.store.blob_path(sha).is_file()):
+            raise ApiHttpError(404, "not_found", f"Blob {sha} not found.")
         return Response(
             content=b"",
             status_code=304,
@@ -340,6 +592,15 @@ async def get_blob_route(request: Request) -> Response:
                 "ETag": f'"{sha}"',
             },
         )
+    blob_row = ctx.store.fetchone(
+        "SELECT size, inline FROM blob WHERE sha256 = ?", (sha,)
+    )
+    if blob_row is None:
+        raise ApiHttpError(404, "not_found", f"Blob {sha} not found.")
+    try:
+        data = ctx.store.get_blob_from_row(sha, blob_row, verify=True)
+    except (KeyError, FileNotFoundError) as exc:
+        raise ApiHttpError(404, "not_found", f"Blob {sha} not found.") from exc
     av = ctx.store.fetchone(
         "SELECT mime FROM artifact_version WHERE sha256 = ? ORDER BY created_at DESC LIMIT 1",
         (sha,),

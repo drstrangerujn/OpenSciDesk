@@ -45,12 +45,6 @@ pub fn own_server_state(v1_dir: &Path) -> Option<ServerState> {
     pid_alive(state.pid).then_some(state)
 }
 
-/// Port of the live v1 server that owns `v1_dir`, or `None` when there is none.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn own_server_port(v1_dir: &Path) -> Option<u16> {
-    own_server_state(v1_dir).map(|st| st.port)
-}
-
 /// Legacy v0.6 server reader (`openai4s.pid` + `daemon.json`), used only
 /// before migration. Returns `None` unless `daemon.json` matches the live PID.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
@@ -400,7 +394,6 @@ mod tests {
         let tmp = TempDir::new("reuse-own");
         let port = healthy_server();
         record_v1(tmp.path(), std::process::id(), port);
-        assert_eq!(own_server_port(&tmp.path().join("v1")), Some(port));
         let ReuseOutcome::Reused(url) = try_reuse(tmp.path(), port) else {
             panic!("our own server must be reused");
         };

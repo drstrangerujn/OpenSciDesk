@@ -318,3 +318,21 @@ describe("first-run wizard: model discovery on the cloud path", () => {
     expect(onSaveNew).toHaveBeenCalledWith(expect.objectContaining({ name: "Renamed", model: "gpt-5" }), "");
   });
 });
+
+describe("saveModelProfile settings read failure (BUG-008)", () => {
+  it("propagates settings.get failure without calling settings.patch", async () => {
+    const { saveModelProfile } = await vi.importActual<typeof import("./api")>("./api");
+    const { osd } = await import("../osd/api");
+    const getSpy = vi.spyOn(osd.settings, "get").mockRejectedValueOnce(new Error("settings offline"));
+    const patchSpy = vi.spyOn(osd.settings, "patch").mockResolvedValueOnce({ settings: {} });
+    try {
+      await expect(
+        saveModelProfile({ name: "OpenAI", kind: "openai_chat", model: "gpt-5" }),
+      ).rejects.toThrow("settings offline");
+      expect(patchSpy).not.toHaveBeenCalled();
+    } finally {
+      getSpy.mockRestore();
+      patchSpy.mockRestore();
+    }
+  });
+});

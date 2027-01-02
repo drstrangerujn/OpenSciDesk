@@ -8,7 +8,7 @@
 import { _artBust, _editing, dockArtifact } from "../stores/artifacts";
 import { currentId } from "../stores/session";
 import { _modalMode, activeTab, openTabs, provMode } from "../stores/ui";
-import { abortPreviewReads, api, apiErrorText, beginPreviewRead, bytes } from "../features/artifacts/api";
+import { abortPreviewReads, api, apiErrorText, asVersionList, beginPreviewRead, bytes, restoreArtifactVersion } from "../features/artifacts/api";
 import { artifactMetadataTarget, artifactMetadataUrl, artifactTabKey, artUrl, syncArtifactVersion } from "../features/artifacts/cache";
 import { validateArtifactVersions } from "../features/artifacts/validation";
 import { validateLineage } from "../features/artifacts/provenance/validation";
@@ -66,6 +66,7 @@ type VersionRow = {
   ordinal?: number;
   is_latest?: boolean;
   size_bytes?: number;
+  checksum?: string | null;
   created_at?: string;
   retrieval_source?: Record<string, unknown>;
 };
@@ -265,8 +266,12 @@ async function renameArtifact(a: ArtifactRow): Promise<void> {
     typeof prompt === "function" ? prompt(translate("artifact.rename.prompt"), a.filename || "") : null;
   if (!name || name === a.filename) return;
   try {
-    await api(`/artifacts/${encodeURIComponent(a.id)}/rename`, { method: "PATCH", body: JSON.stringify({ filename: name }) });
+    await api(`/artifacts/${encodeURIComponent(a.id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title: name }),
+    });
     a.filename = name;
+    (a as ArtifactRow & { title?: string }).title = name;
     if (currentId.value) void loadArtifacts(currentId.value);
     renderViewer();
     hint(translate("artifact.renamed"));
@@ -279,7 +284,10 @@ async function deleteArtifact(a: ArtifactRow): Promise<void> {
   const ok = typeof confirm === "function" ? confirm(translate("artifact.delete.confirm")) : false;
   if (!ok) return;
   try {
-    await api(`/artifacts/${encodeURIComponent(a.id)}`, { method: "DELETE" });
+    await api(`/artifacts/${encodeURIComponent(a.id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ trash: true }),
+    });
     closeTab(artifactTabKey(a));
     if (currentId.value) void loadArtifacts(currentId.value);
     hint(translate("artifact.deleted", a.filename || ""));
@@ -288,13 +296,17 @@ async function deleteArtifact(a: ArtifactRow): Promise<void> {
   }
 }
 
-async function setArtPriority(a: ArtifactRow, p: number, closeAfter?: boolean): Promise<void> {
+async function setArtPriority(a: ArtifactRow, p: number): Promise<void> {
   try {
-    await api(`/artifacts/${encodeURIComponent(a.id)}/priority`, { method: "POST", body: JSON.stringify({ priority: p }) });
-    a.priority = p;
-    hint(p > 0 ? translate("artifact.starred") : p < 0 ? translate("artifact.hidden") : translate("artifact.unstarred"));
+    const pinned = p > 0;
+    await api(`/artifacts/${encodeURIComponent(a.id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ pinned }),
+    });
+    a.priority = pinned ? 1 : 0;
+    (a as ArtifactRow & { pinned?: boolean }).pinned = pinned;
+    hint(pinned ? translate("artifact.starred") : translate("artifact.unstarred"));
     if (currentId.value) void loadArtifacts(currentId.value);
-    if (closeAfter && dockArtifact.value === a) closeTab(artifactTabKey(a));
   } catch (e) {
     hint(translate("artifact.priority.err", apiErrorText(e)), true);
   }
@@ -341,7 +353,6 @@ function artifactMenu(anchor: Element, a: ArtifactRow): void {
       icon: "star",
       onClick: () => void setArtPriority(a, starred ? 0 : 1),
     },
-    { label: translate("menu.hideFromList"), icon: "eye-off", onClick: () => void setArtPriority(a, -1, true) },
     {
       label: translate("menu.copyLink"),
       icon: "link",
@@ -429,16 +440,16 @@ export async function showVersions(a: ArtifactRow): Promise<void> {
   openModalEl($("#modal"));
   const render = async (): Promise<void> => {
     const owner = shown;
-    let d: { versions?: VersionRow[] } | null = null;
+    let d: unknown = null;
     try {
-      d = (await api(`/artifacts/${encodeURIComponent(a.id)}/versions`)) as { versions?: VersionRow[] };
+      d = await api(`/artifacts/${encodeURIComponent(a.id)}/versions`);
     } catch (e) {
       if (!owner.isConnected) return;
       body.textContent = translate("versions.load.err", (e as { message?: string }).message || String(e));
       return;
     }
     if (!owner.isConnected) return;
-    const vs = (d && d.versions) || [];
+    const vs = asVersionList(d) as VersionRow[];
     body.replaceChildren();
     const wrap = el("div", "ver-list"),
       diffPanel = el("section", "ver-diff hidden") as DiffPanel;
@@ -454,7 +465,7 @@ export async function showVersions(a: ArtifactRow): Promise<void> {
       row.appendChild(info);
       const acts = el("div", "ver-acts");
       const view = el("a", "outline-btn small", translate("common.view"));
-      view.href = artUrl({ id: a.id, version_id: v.version_id, _exactVersion: true });
+      view.href = artUrl({ id: a.id, version_id: v.version_id, checksum: v.checksum ?? null, _exactVersion: true });
       view.target = "_blank";
       acts.appendChild(view);
       const previous = isTextEditable(a)
@@ -478,17 +489,14 @@ export async function showVersions(a: ArtifactRow): Promise<void> {
           );
         acts.appendChild(compare);
       }
-      if (!v.is_latest) {
+      if (!v.is_latest && v.ordinal != null) {
         const rb = el("button", "solid-btn small", translate("versions.restore"));
         rb.onclick = async () => {
           rb.disabled = true;
           rb.textContent = translate("versions.restoring");
           try {
-            const restored = (await api(
-              `/artifacts/${encodeURIComponent(a.id)}/versions/${encodeURIComponent(v.version_id)}/restore`,
-              { method: "POST" },
-            )) as { artifact?: ArtifactRow } | null;
-            syncArtifactVersion((restored && restored.artifact) || { id: a.id, version_id: v.version_id }, true);
+            const restored = await restoreArtifactVersion(a.id, Number(v.ordinal));
+            syncArtifactVersion({ id: a.id, version_id: restored.version_id, checksum: restored.checksum ?? null }, true);
             hint(translate("versions.restored", v.ordinal));
             _artBust.value = { ..._artBust.value, [a.id]: Date.now() };
             if (currentId.value) void loadArtifacts(currentId.value);

@@ -12,11 +12,11 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 use std::time::Instant;
 use std::time::{Duration, SystemTime};
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 const MAX_TOKEN_FILE_BYTES: u64 = 8192;
 const MAX_EXIT_LOG_SLICE_BYTES: u64 = 256 * 1024;
 #[cfg(any(unix, test))]
@@ -174,7 +174,7 @@ pub fn read_server_state(v1_dir: &Path) -> Option<ServerState> {
 /// Wait up to `wait` for a 0600 token file at `path`, verify ownership and mode
 /// (with `O_NOFOLLOW` on Unix), read the trimmed URL, and unlink the file
 /// immediately (including on validation or read errors).
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 pub fn take_token_file(path: &Path, wait: Duration) -> Result<String, String> {
     let deadline = Instant::now() + wait;
     let mut sleep = Duration::from_millis(10);
@@ -231,19 +231,15 @@ pub fn take_token_file(path: &Path, wait: Duration) -> Result<String, String> {
     }
 }
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 fn open_token_file_nofollow(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
     let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
+    opts.read(true).custom_flags(libc::O_NOFOLLOW);
     opts.open(path)
 }
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 fn read_and_validate_token_file(file: &mut File, path: &Path) -> Result<String, String> {
     let meta = file
         .metadata()

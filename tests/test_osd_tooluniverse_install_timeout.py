@@ -49,7 +49,7 @@ def test_the_processes_it_started_are_stopped_too(tmp_path):
     child = f"import os,time; open({str(pid_file)!r},'w').write(str(os.getpid())); time.sleep(12)"
     outcome = _run(
         f"import subprocess,sys; subprocess.run([sys.executable,'-c',{child!r}])",
-        timeout=2,
+        timeout=1.0,
     )
     assert outcome["returned"]
     assert isinstance(outcome["error"], TimeoutError)

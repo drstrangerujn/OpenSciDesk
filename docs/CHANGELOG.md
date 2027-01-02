@@ -4,6 +4,25 @@ All notable changes to OpenSciDesk are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2027-01-02
+
+### Changed
+- **Codebase cleanup & bug fixes**: Completed a full-repository audit removing legacy compatibility wrappers, unused files, and dead tests (`-23,040 LOC` net) while fixing verified correctness issues across Python, TypeScript, and Rust.
+- **Test acceleration & reliability**: Switched pytest CI execution to `--dist loadfile` (`-27.6%` mean wall clock), eliminated teardown flakes in the frontend suite, and moved Vitest to `vmForks` (`-40.1%` mean wall clock, `10/10` clean runs).
+- **Cost & latency optimizations**:
+  - Added immutable `Cache-Control` headers for fingerprinted assets and a bounded-LRU pure-ASGI gzip middleware (`-66.5%` wire size on main workbench bundle; `/v2/*` JSON kept uncompressed).
+  - Eliminated redundant blob reads on HTTP 304 and warm materialization (`41.8×` faster warm hit), batched SQL queries across evidence, orphan GC (`21 → 1`), exports (`~90+ → 9`), run hydration (`?include=code,output`), branch cell lookup, and review context gathering.
+  - Replaced `WsPump` idle polling with exact deadline waiting (`8 → 1` checks per 400 ms), fast-pathed ASCII token estimation, reused export preflight `scan_text()` hits, and unified normalized PMID/DOI citation cache keys.
+  - Deduplicated frontend boot/settings/providers/projects/attention/artifacts fetches, removed duplicate update polling timers, eliminated Vite circular chunk warnings, and switched transcript loading to single-walk pagination.
+- **Anthropic prompt cache default & billing alignment (`openscidesk/runtime/llm/`)**: Defaulted Anthropic Messages caching to 5-minute TTL (keeping 1-hour TTL opt-in via `cache_ttl="1h"`), added up to 2 rolling message cache breakpoints skipping `thinking`/`redacted_thinking` blocks (total `<= 4`), omitted `extended-cache-ttl` beta header on 5m default, and aligned Claude `cache_write_uusd_per_mtok` pricing to 1.25× input.
+- **ChatGPT-plan catalog caching (`openscidesk/runtime/llm/chatgpt_plan.py`, `client.py`)**: Raised catalog TTL to 5 minutes with thread-safe epoch invalidation, per-loop `asyncio.shield` in-flight coalescing, and non-blocking async catalog resolution inside `MultiProviderLlm`.
+- **Additive SQLite indexes (`openscidesk/store/`)**: Added `artifact_project_live`, `artifact_version_blob_created`, `review_session_created`, and `share_export_project_created` while keeping `user_version = 1` with idempotent in-place creation for existing `v1.0.0` databases.
+
+### Fixed
+- **Live `exportScience` route (`frontend/src/features/osd/`)**: Migrated from removed `POST /docs/export-rocrate` to `POST /v2/exports/preflight` → `POST /v2/exports`, and allowed `/v2/exports/` and `/osd/` download links in `OsdInspector`.
+- **Command palette search (`openscidesk/api/routes/system.py`, `openscidesk/store/db.py`, `frontend/src/features/chrome/palette.ts`)**: Added `sessions` and `artifacts` matches (respecting tenant/deletion/redaction rules) to `GET /v2/search`, added 150 ms input debouncing with immediate Enter flush, and rendered clickable transcript hits from `items`.
+- **Review settings routes (`openscidesk/osd/review_routes.py`, `mount.py`)**: Mounted `/osd/review/prompt`, `/osd/review/writing-profile`, and `/osd/review/lint-style` against the standalone review modules.
+
 ## [1.0.0] - 2027-01-01
 
 ### Added

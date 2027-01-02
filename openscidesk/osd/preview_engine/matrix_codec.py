@@ -1,78 +1,13 @@
-"""Deterministic point sampling and compact columnar point encoding."""
+"""Compact columnar point encoding."""
 
 from __future__ import annotations
 
 import math
 import numbers
-import random
-import threading
-from collections import OrderedDict
 from collections.abc import Sequence
 from typing import Any
 
-__all__ = ["SampleIndexCache", "encode_columnar_points"]
-
-
-class SampleIndexCache:
-    """LRU of sorted sampled point indices."""
-
-    def __init__(self, max_entries: int = 64) -> None:
-        if max_entries < 1:
-            raise ValueError("max_entries must be >= 1")
-        self.max_entries = int(max_entries)
-        self._data: OrderedDict[tuple[str, int, int, int], tuple[int, ...]] = OrderedDict()
-        self._lock = threading.Lock()
-        self._hits = 0
-        self._misses = 0
-
-    def get(
-        self, version_id: str, total_points: int, max_points: int, seed: int = 0
-    ) -> tuple[int, ...]:
-        total_points, max_points, seed = int(total_points), int(max_points), int(seed)
-        if total_points < 0 or max_points < 0:
-            raise ValueError("total_points and max_points must be >= 0")
-        key = (str(version_id), total_points, max_points, seed)
-        with self._lock:
-            cached = self._data.get(key)
-            if cached is not None:
-                self._data.move_to_end(key)
-                self._hits += 1
-                return cached
-            self._misses += 1
-        indices = self._sample(total_points, max_points, seed)
-        with self._lock:
-            existing = self._data.get(key)
-            if existing is not None:
-                return existing
-            self._data[key] = indices
-            while len(self._data) > self.max_entries:
-                self._data.popitem(last=False)
-        return indices
-
-    indices = get
-
-    @staticmethod
-    def _sample(total: int, k: int, seed: int) -> tuple[int, ...]:
-        if total <= k:
-            return tuple(range(total))
-        if k == 0:
-            return ()
-        if seed == 0:
-            return tuple((i * total) // k for i in range(k))
-        return tuple(sorted(random.Random(seed).sample(range(total), k)))
-
-    def stats(self) -> dict[str, int]:
-        with self._lock:
-            return {
-                "entries": len(self._data),
-                "hits": self._hits,
-                "misses": self._misses,
-                "max_entries": self.max_entries,
-            }
-
-    def clear(self) -> None:
-        with self._lock:
-            self._data.clear()
+__all__ = ["encode_columnar_points"]
 
 
 def _to_number(value: Any) -> float | int | None:

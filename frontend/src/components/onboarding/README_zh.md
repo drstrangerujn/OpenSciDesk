@@ -11,7 +11,6 @@ M-01 首次运行向导视图。四个决策步骤、skip/清单，以及三态�
 | [`CapabilityBadges.tsx`](CapabilityBadges.tsx) | `true` / `false` / `unknown` 胶囊；unknown 原因原样展示。 |
 | [`HelpFaq.tsx`](HelpFaq.tsx) | 唯一的场景帮助 FAQ，由向导的「选择模型路径」一步与设置页共用（各自按主题取用）。每条都是原生 `<details>` 折叠（键盘/触控无需额外处理）。文案只描述当前行为：ChatGPT 订阅授权是在运行服务的那台电脑上，由应用所有者用 `openscidesk chatgpt-plan login` 完成的本机个人授权（网页界面没有远程登录入口）；拉取不到模型列表就直接手填模型 ID；更新来自本机配置的更新源。 |
 | [`HelpFaq.test.tsx`](HelpFaq.test.tsx) | 恰好渲染请求的主题为折叠项；plan 的答案包含本机登录命令、不暗示远程登录；models 的答案是手动填写；updates 的答案是本机更新源；zh 走中文文案；无主题时什么都不渲染。 |
-| [`index.ts`](index.ts) | 再导出 host、badge 与 readiness 面板。 |
 | [`onboarding.css`](onboarding.css) | 车道本地遮罩；≤900px 时触控目标 ≥40px。 |
 | [`ReadinessPanel.tsx`](ReadinessPanel.tsx) | 来自 GET `/onboarding` 的 standard-profile + 网络姿态。`EnvironmentCard` / `CopyCommand` 与「设置 → 计算」共用；复制走 `copyText`。 |
 | [`ReadinessPanel.test.tsx`](ReadinessPanel.test.tsx) | 就绪卡片的复制在纯 http 下通过选区复制完成，没复制成功时如实提示；卡片头部带上宿主传入的操作按钮。 |

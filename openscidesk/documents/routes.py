@@ -240,16 +240,49 @@ def _branch_cells(store: Any, session_id: str) -> list[dict[str, Any]]:
         )
     except Exception:  # noqa: BLE001
         return []
+    code_cache: dict[str, str] = {}
+    unique_shas = list(
+        dict.fromkeys(str(r["code_sha256"]) for r in rows if r["code_sha256"])
+    )
+    if unique_shas and hasattr(raw_store, "get_blob_from_row"):
+        try:
+            rows_by_sha: dict[str, Any] = {}
+            for i in range(0, len(unique_shas), 500):
+                chunk = unique_shas[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                for brow in raw_store.fetchall(
+                    f"SELECT sha256, size, inline FROM blob WHERE sha256 IN ({placeholders})",
+                    tuple(chunk),
+                ):
+                    rows_by_sha[str(brow["sha256"])] = brow
+            for sha in unique_shas:
+                brow = rows_by_sha.get(sha)
+                if brow is None:
+                    code_cache[sha] = ""
+                    continue
+                try:
+                    raw_bytes = raw_store.get_blob_from_row(sha, brow, verify=False)
+                    code_cache[sha] = raw_bytes.decode("utf-8", errors="replace")
+                except Exception:  # noqa: BLE001
+                    code_cache[sha] = ""
+        except Exception:  # noqa: BLE001
+            code_cache.clear()
+
     cells: list[dict[str, Any]] = []
     for row in rows:
         code = ""
         code_sha = row["code_sha256"]
-        if code_sha and hasattr(raw_store, "get_blob"):
-            try:
-                raw_bytes = raw_store.get_blob(str(code_sha), verify=False)
-                code = raw_bytes.decode("utf-8", errors="replace")
-            except Exception:  # noqa: BLE001
-                code = ""
+        if code_sha:
+            sha_str = str(code_sha)
+            if sha_str in code_cache:
+                code = code_cache[sha_str]
+            elif hasattr(raw_store, "get_blob"):
+                try:
+                    raw_bytes = raw_store.get_blob(sha_str, verify=False)
+                    code = raw_bytes.decode("utf-8", errors="replace")
+                except Exception:  # noqa: BLE001
+                    code = ""
+                code_cache[sha_str] = code
         cells.append(
             {
                 "producing_cell_id": str(row["id"]),

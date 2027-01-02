@@ -64,8 +64,6 @@ pub enum ShellEffect {
     SkipMigration,
     MintAndLoad,
     MintAndOpenBrowser,
-    #[allow(dead_code)]
-    OpenExternal(String),
     RevealLogs,
     CopyDiagnostics {
         app_url: Option<String>,

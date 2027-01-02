@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { invalidateBootCaches } from "../../api/session";
 import { LANG } from "../../i18n/runtime";
 import { refreshCustTab } from "../customize/actions";
 import { customizeRefresh } from "../customize/state";
 import { loadModels, refreshKeyBanner } from "../customize/host";
 import {
+  buildSlotResponse,
   isPlanConnected,
   osd,
   type ChatGPTPlanLoginStart,
@@ -27,8 +29,9 @@ import {
   sameModel,
   SameModelNote,
   saveSlots,
+  slotsRevision,
   SPEED_TIER_OPTIONS,
-  useSlots,
+  syncLlmOptionSignals,
 } from "./DualSlotBar";
 import { Feedback, Section, useAction, useRead } from "./ui";
 
@@ -51,10 +54,24 @@ function modelServiceTiers(model: ChatGPTPlanModel): string[] {
 
 export function ModelSettings({ expert = true }: { expert?: boolean } = {}) {
   const isEn = LANG === "en";
-  const slots = useSlots();
-  const providersRead = useRead(osd.providers.list);
+  const providersRead = useRead(osd.providers.list, slotsRevision.value);
   const credentialsRead = useRead(osd.credentials.list);
-  const settingsRead = useRead(osd.settings.get);
+  const settingsRead = useRead(osd.settings.get, slotsRevision.value);
+  const slotsData = useMemo(
+    () =>
+      providersRead.data && settingsRead.data
+        ? buildSlotResponse(providersRead.data, settingsRead.data.settings ?? {})
+        : undefined,
+    [providersRead.data, settingsRead.data],
+  );
+  useEffect(() => {
+    if (slotsData?.slots) syncLlmOptionSignals(slotsData);
+  }, [slotsData]);
+  const slots = {
+    data: slotsData,
+    busy: providersRead.busy || settingsRead.busy,
+    error: providersRead.error || settingsRead.error,
+  };
   const [planRefreshKey, setPlanRefreshKey] = useState(0);
   const plan = useRead(
     (signal) => osd.models.chatgptPlan(signal, planRefreshKey > 0),
@@ -109,7 +126,6 @@ export function ModelSettings({ expert = true }: { expert?: boolean } = {}) {
       providersRead.reload();
       credentialsRead.reload();
       settingsRead.reload();
-      slots.reload();
     }
   }, [modelsRefresh]);
 
@@ -202,7 +218,6 @@ export function ModelSettings({ expert = true }: { expert?: boolean } = {}) {
     providersRead.reload();
     credentialsRead.reload();
     settingsRead.reload();
-    slots.reload();
     await loadModels();
     await refreshKeyBanner();
     refreshCustTab("models");
@@ -239,6 +254,7 @@ export function ModelSettings({ expert = true }: { expert?: boolean } = {}) {
           setLoginStatus(null);
           setCallbackInput("");
           setShowManualPaste(false);
+          invalidateBootCaches("/v2/auth/chatgpt-plan");
           await refreshAllModels(true);
         }
       } catch {
@@ -479,12 +495,12 @@ export function ModelSettings({ expert = true }: { expert?: boolean } = {}) {
         {planConnected && (
           <div class="cust-sub">
             <p>
-              {plan.data?.models.length
+              {plan.data?.models?.length
                 ? plainCopy("osd.model.planReadyModels")
                 : plainCopy("osd.model.planReadyNone")}
               {plan.data?.account_id ? ` (${plan.data.account_id})` : ""}
             </p>
-            {plan.data?.models.length ? (
+            {plan.data?.models?.length ? (
               <ul class="osd-list" data-chatgpt-plan-catalog="true" style={{ marginTop: "8px" }}>
                 {plan.data.models.map((pm) => {
                   const reasoning = modelReasoningLevels(pm);
@@ -761,13 +777,13 @@ export function ModelSettings({ expert = true }: { expert?: boolean } = {}) {
         )}
         {sameModelBinding && <SameModelNote />}
         <Feedback
-          busy={slots.busy || providersRead.busy || save.busy}
-          error={save.error || slots.error || providersRead.error}
+          busy={slots.busy || save.busy}
+          error={save.error || providersRead.error || settingsRead.error}
           retry={
-            slots.error || providersRead.error
+            providersRead.error || settingsRead.error
               ? () => {
-                  slots.reload();
                   providersRead.reload();
+                  settingsRead.reload();
                 }
               : undefined
           }
@@ -776,7 +792,7 @@ export function ModelSettings({ expert = true }: { expert?: boolean } = {}) {
           <button
             type="button"
             class="osd-primary"
-            disabled={save.busy || !bound || Boolean(reviewerId && !reviewerProfile)}
+            disabled={save.busy || settingsRead.busy || Boolean(settingsRead.error) || !bound || Boolean(reviewerId && !reviewerProfile)}
             onClick={async () => {
               if (
                 await save.run(() =>
@@ -967,7 +983,7 @@ export function ModelSettings({ expert = true }: { expert?: boolean } = {}) {
             <button
               type="button"
               class="osd-primary"
-              disabled={providerSaveBusy}
+              disabled={providerSaveBusy || settingsRead.busy || Boolean(settingsRead.error)}
               onClick={() => void saveProviderConfig()}
             >
               {providerSaveBusy

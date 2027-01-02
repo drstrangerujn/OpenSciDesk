@@ -1,26 +1,5 @@
 /** F-16 execution-view records. Shapes match app.js executed-code / lineage / inspector. */
 
-export type ExecFrame = {
-  frame_id?: string;
-  parent_id?: string | null;
-  name?: string;
-  depth?: number;
-  counts?: { cells?: number; error?: number };
-  [key: string]: unknown;
-};
-
-export type ExecSourcesState = {
-  open: boolean;
-  data: { frames?: ExecFrame[] } | null;
-  selected: string | null;
-  cells: Record<string, unknown[]>;
-  loading: boolean;
-  error: string;
-  request: number;
-  /** The session's saved cells when the snapshot was last read (executedCellsStamp). */
-  stamp?: string;
-};
-
 export type LineageInteraction = {
   kind?: string;
   source?: string;

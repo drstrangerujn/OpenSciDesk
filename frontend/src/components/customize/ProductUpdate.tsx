@@ -6,16 +6,17 @@ import { ApiError } from "../../features/customize/api";
 import { CustRow } from "./ui";
 
 import {
+  clearProductUpdateBadge,
   productUpdateStatus,
-  useProductUpdateChecks,
+  syncProductUpdateBadge,
   type ProductUpdateStatus as UpdateStatus,
 } from "../../features/customize/product-update";
 import { HelpFaq } from "../onboarding/HelpFaq";
 
 const WAITING = new Set(["updating", "applying", "pending", "restarting", "queued"]);
+const CHECK_MS = 300000;
 
 export function ProductUpdate() {
-  useProductUpdateChecks();
   const [status, setStatus] = useState<UpdateStatus | undefined>(productUpdateStatus.value);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -26,12 +27,24 @@ export function ProductUpdate() {
   const alive = useRef(true);
   const originalVersion = useRef<string>();
   const zh = LANG === "zh";
-  useEffect(() => () => { alive.current = false; }, []);
+  useEffect(() => () => {
+    alive.current = false;
+    clearProductUpdateBadge();
+  }, []);
   useEffect(() => {
     const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     let attempts = 0;
+    let lastChecked = 0;
+    const schedule = () => {
+      if (timer !== undefined) clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (!recovering && document.hidden) return;
+        void read();
+      }, recovering ? 2000 : CHECK_MS);
+    };
     const read = async () => {
+      lastChecked = Date.now();
       try {
         const { data } = await osdFetch<UpdateStatus>("/osd/updates/status", { signal: controller.signal });
         if (controller.signal.aborted) return;
@@ -40,6 +53,7 @@ export function ProductUpdate() {
         }
         originalVersion.current ??= data.running_version;
         productUpdateStatus.value = data;
+        syncProductUpdateBadge(data);
         setStatus(data);
         setError(data.status === "failed"
           ? (zh ? "更新失败，当前运行版本如上。可检查更新后重试。" : "Update failed. The running version is shown above. Check and retry.")
@@ -68,10 +82,20 @@ export function ProductUpdate() {
         setError(zh ? "尚未连接到更新后的服务，请稍后重新检查。" : "The service has not reconnected. Check again shortly.");
         return;
       }
-      timer = setTimeout(() => void read(), recovering ? 2000 : 300000);
+      schedule();
     };
+    const onVisible = () => {
+      if (!recovering && !document.hidden && Date.now() - lastChecked >= CHECK_MS) {
+        void read();
+      }
+    };
+    if (!recovering) document.addEventListener("visibilitychange", onVisible);
     void read();
-    return () => { controller.abort(); clearTimeout(timer); };
+    return () => {
+      controller.abort();
+      if (timer !== undefined) clearTimeout(timer);
+      if (!recovering) document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [check, recovering, zh]);
 
   const apply = async () => {

@@ -22,23 +22,10 @@ export type {
 
 export type AutoRunState = AutoRunRow["state"];
 
-export const AUTO_RUN_STATES: readonly AutoRunState[] = [
-  "running",
-  "waiting",
-  "paused",
-  "done",
-  "cancelled",
-] as const;
-
 export const ACTIVE_AUTO_STATES: ReadonlySet<AutoRunState> = new Set([
   "running",
   "waiting",
   "paused",
-]);
-
-export const TERMINAL_AUTO_STATES: ReadonlySet<AutoRunState> = new Set([
-  "done",
-  "cancelled",
 ]);
 
 export const EFFORT_LEVELS: readonly EffortLevel[] = [

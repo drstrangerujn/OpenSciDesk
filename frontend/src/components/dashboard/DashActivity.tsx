@@ -41,9 +41,9 @@ export const ALL_PROJECTS_SCOPE = "__all__";
 const HEATMAP_WEEKS = 52;
 const HEAT_ACCENT_STORAGE_KEY = "osd-heat-accent";
 
-export type HeatSwatchId = "emerald" | "cobalt" | "amber" | "rose";
+type HeatSwatchId = "emerald" | "cobalt" | "amber" | "rose";
 
-export const HEAT_SWATCHES: ReadonlyArray<{
+const HEAT_SWATCHES: ReadonlyArray<{
   id: HeatSwatchId;
   swatchColor: string;
   cssAccent: string;

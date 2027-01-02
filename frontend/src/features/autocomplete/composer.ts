@@ -617,6 +617,7 @@ function attachComposer(c: HTMLTextAreaElement): void {
 export function bindComposerAutocomplete(): void {
   if (typeof document === "undefined") return;
   const tryBind = (): boolean => {
+    if (typeof document === "undefined") return false;
     const c = document.getElementById("composer") as HTMLTextAreaElement | null;
     if (!c) return false;
     attachComposer(c);
@@ -626,6 +627,11 @@ export function bindComposerAutocomplete(): void {
   if (autocompleteWatching || typeof MutationObserver !== "function") return;
   autocompleteWatching = true;
   const ob = new MutationObserver(() => {
+    if (typeof document === "undefined") {
+      autocompleteWatching = false;
+      ob.disconnect();
+      return;
+    }
     if (!tryBind()) return;
     autocompleteWatching = false;
     ob.disconnect();

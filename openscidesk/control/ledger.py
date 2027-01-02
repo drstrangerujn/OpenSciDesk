@@ -262,14 +262,12 @@ def _write_blob_file(blob_dir: Path, sha: str, data: bytes) -> Path:
     return dest
 
 
-def put_blob(
-    db: DbConnection,
+def _prepare_blob_row(
     data: bytes,
     *,
     blob_dir: Path | None = None,
-    ts: int | None = None,
-) -> str:
-    """Store ``data`` content-addressed in ``blob`` (inline <= 64 KB, else disk)."""
+) -> tuple[str, int, bytes | None]:
+    """Hash ``data`` and write >INLINE_BLOB_LIMIT files to disk outside tx()."""
     sha = sha256_bytes(data)
     size = len(data)
     inline: bytes | None = data if size <= INLINE_BLOB_LIMIT else None
@@ -279,6 +277,18 @@ def put_blob(
                 f"blob_dir is required for blobs larger than {INLINE_BLOB_LIMIT} bytes"
             )
         _write_blob_file(blob_dir, sha, data)
+    return sha, size, inline
+
+
+def put_blob(
+    db: DbConnection,
+    data: bytes,
+    *,
+    blob_dir: Path | None = None,
+    ts: int | None = None,
+) -> str:
+    """Store ``data`` content-addressed in ``blob`` (inline <= 64 KB, else disk)."""
+    sha, size, inline = _prepare_blob_row(data, blob_dir=blob_dir)
     with tx(db):
         db.execute(
             "INSERT OR IGNORE INTO blob (sha256, size, inline, created_at) VALUES (?, ?, ?, ?)",
@@ -389,15 +399,7 @@ def append_item(
                 pending = _PENDING_AFTER_COMMIT.get(key)
                 if pending is not None:
                     pending.append(lambda _k=key, _it=item: _fire_item_hooks(_k, _it))
-                else:
-                    # External transaction outside ledger.tx without store.after_commit
-                    pass
     assert item is not None
-    if store_after_commit is None:
-        conn = getattr(db, "conn", db)
-        if not getattr(conn, "in_transaction", False):
-            # Already flushed by outermost ledger.tx; handle case where db had no ledger.tx bucket.
-            pass
     return item
 
 
@@ -479,12 +481,25 @@ def record_run_start(
 ) -> int:
     """Create a ``run`` ledger entry with monotonic ``ledger_no`` inside ``tx(db)``."""
     stamp = now_ms() if ts is None else ts
+    # Write >INLINE_BLOB_LIMIT files before entering tx() so fsync never holds BEGIN IMMEDIATE.
+    code_row = _prepare_blob_row(code.encode("utf-8"), blob_dir=blob_dir)
+    env_row: tuple[str, int, bytes | None] | None = None
+    if env_lock is not None:
+        _, lock_bytes = env_sha256(env_lock)
+        env_row = _prepare_blob_row(lock_bytes, blob_dir=blob_dir)
     with tx(db):
-        c_sha = put_blob(db, code.encode("utf-8"), blob_dir=blob_dir, ts=stamp)
+        c_sha = code_row[0]
+        db.execute(
+            "INSERT OR IGNORE INTO blob (sha256, size, inline, created_at) VALUES (?, ?, ?, ?)",
+            (code_row[0], code_row[1], code_row[2], stamp),
+        )
         e_sha: str | None = None
-        if env_lock is not None:
-            _, lock_bytes = env_sha256(env_lock)
-            e_sha = put_blob(db, lock_bytes, blob_dir=blob_dir, ts=stamp)
+        if env_row is not None:
+            e_sha = env_row[0]
+            db.execute(
+                "INSERT OR IGNORE INTO blob (sha256, size, inline, created_at) VALUES (?, ?, ?, ?)",
+                (env_row[0], env_row[1], env_row[2], stamp),
+            )
         max_row = db.execute(
             "SELECT COALESCE(MAX(ledger_no), 0) FROM run WHERE project_id = ?",
             (project_id,),
@@ -579,6 +594,14 @@ def finish_run(
 ) -> str:
     """Finalize an open ``run`` with canonical ``output_sha256`` and ``result_digest``."""
     stamp = now_ms() if ts is None else ts
+    # Pre-check run existence before writing >INLINE_BLOB_LIMIT files so LookupError leaves no orphan file.
+    if db.execute("SELECT 1 FROM run WHERE id = ?", (run_id,)).fetchone() is None:
+        raise LookupError(f"run not found: {run_id}")
+    env_row: tuple[str, int, bytes | None] | None = None
+    if env_lock is not None:
+        _, lock_bytes = env_sha256(env_lock)
+        env_row = _prepare_blob_row(lock_bytes, blob_dir=blob_dir)
+    out_row = _prepare_blob_row(output_bytes, blob_dir=blob_dir)
     with tx(db):
         run_row = db.execute(
             "SELECT env_sha256 FROM run WHERE id = ?",
@@ -587,10 +610,17 @@ def finish_run(
         if run_row is None:
             raise LookupError(f"run not found: {run_id}")
         e_sha = run_row[0]
-        if env_lock is not None:
-            _, lock_bytes = env_sha256(env_lock)
-            e_sha = put_blob(db, lock_bytes, blob_dir=blob_dir, ts=stamp)
-        o_sha = put_blob(db, output_bytes, blob_dir=blob_dir, ts=stamp)
+        if env_row is not None:
+            e_sha = env_row[0]
+            db.execute(
+                "INSERT OR IGNORE INTO blob (sha256, size, inline, created_at) VALUES (?, ?, ?, ?)",
+                (env_row[0], env_row[1], env_row[2], stamp),
+            )
+        o_sha = out_row[0]
+        db.execute(
+            "INSERT OR IGNORE INTO blob (sha256, size, inline, created_at) VALUES (?, ?, ?, ?)",
+            (out_row[0], out_row[1], out_row[2], stamp),
+        )
         rep_rows = db.execute(
             "SELECT name, raw FROM reported_value WHERE run_id = ?",
             (run_id,),
@@ -736,9 +766,13 @@ def latest_reported_values(
     rows = db.execute(
         """SELECT rv.id, rv.name, rv.value, rv.raw
            FROM reported_value rv
-           JOIN run r ON r.id = rv.run_id
-           WHERE r.session_id = ?
-           ORDER BY rv.id ASC""",
+           JOIN (
+               SELECT rv2.name, MAX(rv2.id) AS max_id
+               FROM reported_value rv2
+               JOIN run r2 ON r2.id = rv2.run_id
+               WHERE r2.session_id = ?
+               GROUP BY rv2.name
+           ) m ON rv.id = m.max_id""",
         (session_id,),
     ).fetchall()
     latest: dict[str, tuple[int, float]] = {}
@@ -771,6 +805,14 @@ def session_evidence(
                WHERE t.auto_run_id = ?""",
             (auto_run_id,),
         ).fetchall()
+        rv_rows = db.execute(
+            """SELECT rv.name, rv.raw
+               FROM reported_value rv
+               JOIN run r ON r.id = rv.run_id
+               JOIN turn t ON t.id = r.turn_id
+               WHERE t.auto_run_id = ? AND r.status = 'ok'""",
+            (auto_run_id,),
+        ).fetchall()
         item_rows = db.execute(
             """SELECT i.kind, i.data
                FROM item i
@@ -783,22 +825,25 @@ def session_evidence(
             "SELECT id, result_digest, status FROM run WHERE session_id = ?",
             (session_id,),
         ).fetchall()
+        rv_rows = db.execute(
+            """SELECT rv.name, rv.raw
+               FROM reported_value rv
+               JOIN run r ON r.id = rv.run_id
+               WHERE r.session_id = ? AND r.status = 'ok'""",
+            (session_id,),
+        ).fetchall()
         item_rows = db.execute(
             """SELECT kind, data FROM item
                WHERE session_id = ? AND kind IN ('artifact', 'tool_result', 'code_result')""",
             (session_id,),
         ).fetchall()
 
-    for run_id, digest, status in run_rows:
-        if status != "ok":
-            continue
-        if digest:
+    for _run_id, digest, status in run_rows:
+        if status == "ok" and digest:
             seen.add(f"run:{digest}")
-        for name, raw in db.execute(
-            "SELECT name, raw FROM reported_value WHERE run_id = ?", (run_id,)
-        ).fetchall():
-            seen.add(f"{name}={raw}")
-            seen.add(f"rv:{name}={raw}")
+    for name, raw in rv_rows:
+        seen.add(f"{name}={raw}")
+        seen.add(f"rv:{name}={raw}")
 
     for kind, data_raw in item_rows:
         data = json.loads(data_raw)

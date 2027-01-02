@@ -49,7 +49,6 @@ __all__ = [
     "DEFAULT_MAX_TOKENS",
     "DEFAULT_MAX_UNVERIFIED",
     "Finish",
-    "ORPHANS",
     "RECOVER",
     "Stop",
     "TICK",
@@ -89,12 +88,6 @@ TICK = (
     "active_ms = active_ms + CASE state WHEN 'running' THEN max(0, :now - heartbeat_at) ELSE 0 END,"
     " heartbeat_at = :now"
 )
-
-ORPHANS = """SELECT i.session_id, i.turn_id, i.kind, json_extract(i.data,'$.call_id') AS call_id FROM item i
-  JOIN turn t ON t.id = i.turn_id AND t.status IN ('running','waiting')
-  WHERE i.kind IN ('tool_call','code') AND NOT EXISTS (SELECT 1 FROM item r WHERE r.turn_id = i.turn_id
-    AND r.kind IN ('tool_result','code_result') AND json_extract(r.data,'$.call_id') = json_extract(i.data,'$.call_id'))
-  ORDER BY i.id"""
 
 RECOVER = (
     """UPDATE auto_run SET state='paused', reason='recovered', spent_uusd=spent_uusd+reserved_uusd, reserved_uusd=0
@@ -633,11 +626,10 @@ class AutoMode:
             elif k.startswith("auto_speed:") and isinstance(val, str) and val in SPEED_TIERS:
                 speed_val = val  # type: ignore[assignment]
         opts = (effort_val, thinking_val, speed_val)
-        if any(x is not None for x in opts):
-            self._run_options[auto_id] = opts
-            self._run_options.move_to_end(auto_id)
-            while len(self._run_options) > 1024:
-                self._run_options.popitem(last=False)
+        self._run_options[auto_id] = opts
+        self._run_options.move_to_end(auto_id)
+        while len(self._run_options) > 1024:
+            self._run_options.popitem(last=False)
         return opts
 
     def model_for(self, auto_id: str) -> str | None:

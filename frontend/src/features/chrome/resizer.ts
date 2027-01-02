@@ -125,7 +125,3 @@ function makeColResizer(host: HTMLElement, kind: "side" | "dock"): void {
     document.addEventListener("pointercancel", onUp);
   });
 }
-
-export function resetColClampBound(): void {
-  _colClampBound = false;
-}

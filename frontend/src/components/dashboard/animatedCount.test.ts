@@ -5,7 +5,7 @@
  * and reduced motion skips the animation entirely. The animation itself is
  * driven through an injected frame clock, so the numbers stay deterministic.
  */
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
 import { ANIMATED_COUNT_DURATION_MS, animateCount, resetAnimatedCount } from "./animatedCount";
 
@@ -16,7 +16,6 @@ function fakeRuntime() {
   let clock = 0;
   return {
     queue,
-    reduced: false,
     runtime: {
       requestFrame: (cb: (time: number) => void) => {
         queue.push({ time: clock, cb });
@@ -41,6 +40,11 @@ function el(): Element {
 }
 
 describe("animateCount", () => {
+  afterEach(() => {
+    document.querySelectorAll("span").forEach((node) => resetAnimatedCount(node));
+    document.body.innerHTML = "";
+  });
+
   it("writes the final value immediately on first paint", () => {
     const node = el();
     animateCount(node, 3, (n) => `${n} running`);

@@ -38,10 +38,6 @@ export function getBadgeMeta(badge: ReviewBadge): ReviewBadgeMeta {
   }
 }
 
-export function formatReviewBadgeLabel(badge: ReviewBadge): string {
-  return getBadgeMeta(badge).label;
-}
-
 export function countOpenFindings(
   findings: readonly FindingRow[],
 ): { total: number; blocker: number; major: number; advisory: number } {

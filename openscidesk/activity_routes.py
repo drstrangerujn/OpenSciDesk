@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
@@ -189,74 +188,72 @@ def _heatmap_payload(
     ):
         bump_proj(str(row[0]), str(row[1] or row[0]), "sessions", int(row[2] or 0))
 
-    # Messages & tool actions from `item`
-    item_day_counts: dict[tuple[str, str], int] = Counter()
-    item_proj_counts: dict[tuple[str, str], int] = Counter()
+    def _sql_local_day(col: str) -> str:
+        return (
+            f"date(CASE WHEN typeof({col}) IN ('integer', 'real') THEN "
+            f"CASE WHEN {col} >= 1000000000000 THEN {col} / 1000.0 ELSE {col} END "
+            f"END, 'unixepoch', 'localtime')"
+        )
+
+    # Messages & tool actions from `item` (grouped in SQL; preserves unscoped top_projects)
+    item_day_expr = _sql_local_day("i.ts")
     for row in _fetchall(
         store,
-        """SELECT s.project_id, i.kind, i.ts
-           FROM item i
-           JOIN session s ON s.id = i.session_id
-           WHERE s.deleted_at IS NULL AND i.ts >= ?
-             AND i.kind IN ('user_msg', 'assistant_msg', 'tool_call')""",
+        f"""SELECT s.project_id,
+                   CASE WHEN i.kind = 'tool_call' THEN 'actions' ELSE 'messages' END AS field,
+                   {item_day_expr} AS day_str,
+                   COUNT(*) AS c
+            FROM item i
+            JOIN session s ON s.id = i.session_id
+            WHERE s.deleted_at IS NULL AND i.ts >= ?
+              AND i.kind IN ('user_msg', 'assistant_msg', 'tool_call')
+            GROUP BY s.project_id, field, day_str""",
         (start_ms,),
     ):
         pid = str(row[0])
-        kind = str(row[1])
-        field = "actions" if kind == "tool_call" else "messages"
-        item_proj_counts[(pid, field)] += 1
-        if scope_pid is None or pid == scope_pid:
-            day_str = _local_day(row[2])
-            if day_str:
-                item_day_counts[(day_str, field)] += 1
-
-    for (day_str, field), cnt in item_day_counts.items():
-        bump_day(day_str, field, cnt)
-    for (pid, field), cnt in item_proj_counts.items():
+        field = str(row[1])
+        day_str = row[2]
+        cnt = int(row[3] or 0)
         if pid in project_names:
             bump_proj(pid, project_names[pid], field, cnt)
+        if day_str and (scope_pid is None or pid == scope_pid):
+            bump_day(str(day_str), field, cnt)
 
     # Code steps from `run`
-    run_day_counts: Counter[str] = Counter()
-    run_proj_counts: Counter[str] = Counter()
+    run_day_expr = _sql_local_day("created_at")
     for row in _fetchall(
         store,
-        "SELECT project_id, created_at FROM run WHERE created_at >= ?",
+        f"""SELECT project_id, {run_day_expr} AS day_str, COUNT(*) AS c
+            FROM run
+            WHERE created_at >= ?
+            GROUP BY project_id, day_str""",
         (start_ms,),
     ):
         pid = str(row[0])
-        run_proj_counts[pid] += 1
-        if scope_pid is None or pid == scope_pid:
-            day_str = _local_day(row[1])
-            if day_str:
-                run_day_counts[day_str] += 1
-
-    for day_str, cnt in run_day_counts.items():
-        bump_day(day_str, "steps", cnt)
-    for pid, cnt in run_proj_counts.items():
+        day_str = row[1]
+        cnt = int(row[2] or 0)
         if pid in project_names:
             bump_proj(pid, project_names[pid], "steps", cnt)
+        if day_str and (scope_pid is None or pid == scope_pid):
+            bump_day(str(day_str), "steps", cnt)
 
     # Artifacts from `artifact`
-    art_day_counts: Counter[str] = Counter()
-    art_proj_counts: Counter[str] = Counter()
+    art_day_expr = _sql_local_day("created_at")
     for row in _fetchall(
         store,
-        "SELECT project_id, created_at FROM artifact WHERE deleted_at IS NULL AND created_at >= ?",
+        f"""SELECT project_id, {art_day_expr} AS day_str, COUNT(*) AS c
+            FROM artifact
+            WHERE deleted_at IS NULL AND created_at >= ?
+            GROUP BY project_id, day_str""",
         (start_ms,),
     ):
         pid = str(row[0])
-        art_proj_counts[pid] += 1
-        if scope_pid is None or pid == scope_pid:
-            day_str = _local_day(row[1])
-            if day_str:
-                art_day_counts[day_str] += 1
-
-    for day_str, cnt in art_day_counts.items():
-        bump_day(day_str, "artifacts", cnt)
-    for pid, cnt in art_proj_counts.items():
+        day_str = row[1]
+        cnt = int(row[2] or 0)
         if pid in project_names:
             bump_proj(pid, project_names[pid], "artifacts", cnt)
+        if day_str and (scope_pid is None or pid == scope_pid):
+            bump_day(str(day_str), "artifacts", cnt)
 
     today = date.today()
     latest_day = today

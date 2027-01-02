@@ -134,42 +134,6 @@ def normalize_citation_key(raw: str) -> str:
     return key
 
 
-class InMemoryCitationCache:
-    """Offline in-memory citation cache for tests and ephemeral runs."""
-
-    def __init__(self, initial: Sequence[CitationRecord] = ()) -> None:
-        self._store: dict[str, CitationRecord] = {}
-        self.put_many(initial)
-
-    def get(self, key: str) -> CitationRecord | None:
-        return self._store.get(normalize_citation_key(key))
-
-    def get_many(self, keys: Sequence[str]) -> dict[str, CitationRecord | None]:
-        out: dict[str, CitationRecord | None] = {}
-        for k in keys:
-            nk = normalize_citation_key(k)
-            out[nk] = self._store.get(nk)
-        return out
-
-    def put(self, record: CitationRecord) -> None:
-        nk = normalize_citation_key(record.key)
-        self._store[nk] = CitationRecord(
-            key=nk,
-            lookup=record.lookup,
-            notice=record.notice,
-            csl=record.csl,
-            source=record.source,
-            checked_at=record.checked_at,
-        )
-
-    def put_many(self, records: Sequence[CitationRecord]) -> None:
-        for r in records:
-            self.put(r)
-
-    def delete(self, key: str) -> None:
-        self._store.pop(normalize_citation_key(key), None)
-
-
 def _row_to_citation(row: Any) -> CitationRecord:
     if isinstance(row, Mapping):
         key, lookup, notice, raw_csl, source, checked_at = (

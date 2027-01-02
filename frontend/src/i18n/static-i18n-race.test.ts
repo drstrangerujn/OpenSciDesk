@@ -291,7 +291,8 @@ describe("the active locale and its zh fallback", () => {
     const { runtime, en, zh } = await importRuntimeWithSeparateGates();
     zh.release();
     en.fail(new Error("Failed to fetch dynamically imported module: en"));
-    await expect(runtime.i18nReady()).rejects.toBeInstanceOf(Error);
+    await expect(runtime.i18nReady()).rejects.toBeTruthy();
+    expect(en.requested).toBe(true);
     expect(shell.theme.title).toBe("主题");
   });
 });

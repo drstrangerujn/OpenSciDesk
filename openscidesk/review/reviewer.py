@@ -73,11 +73,19 @@ BADGE_LABELS: dict[BadgeCode, str] = {
 }
 
 PROMPT_PATH = Path(__file__).with_name("prompt.txt")
+_PROMPT_CACHE: tuple[tuple[Path, int, int], str] | None = None
 
 
 def load_prompt() -> str:
-    """Load the production Stage 2 reviewer system prompt."""
-    return PROMPT_PATH.read_text(encoding="utf-8")
+    """Load the production Stage 2 reviewer system prompt (cached by mtime/size)."""
+    global _PROMPT_CACHE
+    st = PROMPT_PATH.stat()
+    key = (PROMPT_PATH, st.st_mtime_ns, st.st_size)
+    if _PROMPT_CACHE is not None and _PROMPT_CACHE[0] == key:
+        return _PROMPT_CACHE[1]
+    text = PROMPT_PATH.read_text(encoding="utf-8")
+    _PROMPT_CACHE = (key, text)
+    return text
 
 
 class Ref(Struct, forbid_unknown_fields=True):

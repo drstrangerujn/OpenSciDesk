@@ -39,7 +39,6 @@ from .ssh_setup import (
 _KEY = "NVIDIA_API_KEY"
 _SCOPE = "bionemo"
 _SSH_HOST_WRITE_LOCK = threading.Lock()
-_REMOTE_COMPUTE_CACHE: dict[str, Any] = {}
 
 
 class SecretBrokerError(RuntimeError):
@@ -143,10 +142,6 @@ def _status(key: str, source: str | None) -> dict:
         "masked": "********" if key else None,
         "source": source,
     }
-
-
-def _clear_ssh_probe_cache(alias: str) -> None:
-    _REMOTE_COMPUTE_CACHE.pop(alias, None)
 
 
 def _ssh_hosts(store, cfg=None) -> dict:
@@ -383,14 +378,11 @@ def handle(handler, method, rest, query, cfg, store, runner) -> bool:
                     proxy_jump=body.get("proxy_jump", ""),
                 )
                 alias = entry["alias"]
-                try:
-                    test_result = (
-                        test_ssh_host(alias, data_dir=Path(cfg.data_dir), store=store)
-                        if body.get("test", True)
-                        else None
-                    )
-                finally:
-                    _clear_ssh_probe_cache(alias)
+                test_result = (
+                    test_ssh_host(alias, data_dir=Path(cfg.data_dir), store=store)
+                    if body.get("test", True)
+                    else None
+                )
                 hosts_payload = _ssh_hosts(store, cfg)
             result = {
                 "ok": True,
@@ -410,7 +402,6 @@ def handle(handler, method, rest, query, cfg, store, runner) -> bool:
                 removed_cfg = remove_managed_ssh_host(alias)
                 removed_reg = registry.remove_host(alias, Path(cfg.data_dir))
                 removed_runbook = delete_runbook(store, f"ssh:{alias}")
-                _clear_ssh_probe_cache(alias)
                 hosts_payload = _ssh_hosts(store, cfg)
             result = {
                 "ok": True,
@@ -425,12 +416,9 @@ def handle(handler, method, rest, query, cfg, store, runner) -> bool:
             body = handler._body()
             alias = validate_alias(body.get("alias"))
             with _SSH_HOST_WRITE_LOCK:
-                try:
-                    probe = test_ssh_host(
-                        alias, data_dir=Path(cfg.data_dir), store=store
-                    )
-                finally:
-                    _clear_ssh_probe_cache(alias)
+                probe = test_ssh_host(
+                    alias, data_dir=Path(cfg.data_dir), store=store
+                )
                 hosts_payload = _ssh_hosts(store, cfg)
             result = {
                 **probe,
@@ -443,17 +431,14 @@ def handle(handler, method, rest, query, cfg, store, runner) -> bool:
             body = handler._body()
             alias = validate_alias(body.get("alias"))
             with _SSH_HOST_WRITE_LOCK:
-                try:
-                    deployed = deploy_ssh_key_with_onetime_password(
-                        alias=alias,
-                        hostname=body.get("hostname"),
-                        user=body.get("user"),
-                        password=body.get("password"),
-                        port=body.get("port", 22),
-                        proxy_jump=body.get("proxy_jump", ""),
-                    )
-                finally:
-                    _clear_ssh_probe_cache(alias)
+                deployed = deploy_ssh_key_with_onetime_password(
+                    alias=alias,
+                    hostname=body.get("hostname"),
+                    user=body.get("user"),
+                    password=body.get("password"),
+                    port=body.get("port", 22),
+                    proxy_jump=body.get("proxy_jump", ""),
+                )
                 hosts_payload = _ssh_hosts(store, cfg)
             result = {
                 **deployed,

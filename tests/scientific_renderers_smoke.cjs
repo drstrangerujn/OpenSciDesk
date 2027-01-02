@@ -1,7 +1,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const renderer = require("../openai4s/server/webui/scientific_renderers.js");
+const renderer = require("../openscidesk/webui/scientific_renderers.js");
 
 const fasta = renderer.parseSequence(">alpha first\nACGTACGT\n>beta\nACGU\n", "reads.fasta");
 assert.equal(fasta.format, "FASTA");

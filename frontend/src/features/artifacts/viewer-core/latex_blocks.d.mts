@@ -211,4 +211,3 @@ export declare function findLineForBlock(
 export declare function parseTexLog(logText: string, options?: { maxDiagnostics?: number }): TexDiagnostic[];
 export declare function fnv1a64(str: string): string;
 export declare function isSafeAssetPath(path: string): boolean;
-export declare const BLOCK_TYPES: readonly LatexBlockType[];

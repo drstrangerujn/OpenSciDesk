@@ -159,19 +159,42 @@ def estimate_tokens(text: str) -> int:
     """Estimate token count: ASCII at ~4 chars/token and CJK/non-ASCII at ~1 token/char."""
     if not text:
         return 0
+    if text.isascii():
+        return max(1, len(text) // 4)
     ascii_chars = sum(1 for ch in text if ord(ch) < 128)
     non_ascii_chars = len(text) - ascii_chars
     return max(1, ascii_chars // 4 + non_ascii_chars)
 
 
-def estimate_request_tokens(req: LlmRequest) -> int:
-    """Conservative fallback token estimate for an ``LlmRequest``."""
+def _estimate_request_tokens_single_pass(req: LlmRequest) -> tuple[int, int]:
+    """Return ``(token_estimate, char_count_estimate)`` serializing each message/tool once."""
+    chars = len(req.system) if req.system else 0
     total = estimate_tokens(req.system) if req.system else 0
     for msg in req.messages:
-        total += estimate_tokens(json.dumps(msg, ensure_ascii=False, default=str))
+        s = json.dumps(msg, ensure_ascii=False, default=str)
+        chars += len(s)
+        total += estimate_tokens(s)
     for tool in req.tools:
-        total += estimate_tokens(json.dumps(tool, ensure_ascii=False, default=str))
-    return max(1, total)
+        s = json.dumps(tool, ensure_ascii=False, default=str)
+        chars += len(s)
+        total += estimate_tokens(s)
+    return max(1, total), max(1, (chars + 3) // 4)
+
+
+def estimate_request_tokens(req: LlmRequest) -> int:
+    """Conservative fallback token estimate for an ``LlmRequest``."""
+    est, _char_est = _estimate_request_tokens_single_pass(req)
+    return est
+
+
+def _estimate_in_tokens(llm: LlmPort, req: LlmRequest) -> int:
+    est, char_est = _estimate_request_tokens_single_pass(req)
+    count_fn = getattr(type(llm), "count", None)
+    if getattr(count_fn, "_is_default_char_count", False) and "count" not in getattr(
+        llm, "__dict__", {}
+    ):
+        return max(char_est, est)
+    return max(int(llm.count(req)), est)
 
 
 class Finish(Struct, frozen=True):
@@ -525,9 +548,14 @@ def _build_history_messages(
     current_prompt: str,
     *,
     max_history_tokens: int = DEFAULT_MAX_HISTORY_TOKENS,
+    preloaded_items: list[Item] | None = None,
 ) -> list[dict[str, Any]]:
     """Build bounded initial ``messages`` from durable items since latest compaction."""
-    items = _read_items_from_latest_compaction(db, session_id)
+    items = (
+        preloaded_items
+        if preloaded_items is not None
+        else _read_items_from_latest_compaction(db, session_id)
+    )
     prior_items = [it for it in items if it.turn_id != current_turn_id]
 
     compaction_msg: dict[str, Any] | None = None
@@ -1096,18 +1124,21 @@ class TurnLoop:
     ) -> list[str]:
         errs: list[str] = []
         clean_reason = _sanitize_utf8(reason)
-        for call_id, name in list(pending_calls.items()):
-            append_item(
-                self.db,
-                session_id,
-                "system",
-                ToolResult(
-                    call_id=call_id,
-                    status="interrupted",
-                    preview=f"Interrupted before completion: {clean_reason}",
-                ),
-                turn_id=turn_id,
-            )
+        items = list(pending_calls.items())
+        with tx(self.db):
+            for call_id, name in items:
+                append_item(
+                    self.db,
+                    session_id,
+                    "system",
+                    ToolResult(
+                        call_id=call_id,
+                        status="interrupted",
+                        preview=f"Interrupted before completion: {clean_reason}",
+                    ),
+                    turn_id=turn_id,
+                )
+        for call_id, name in items:
             errs.append(error_signature(name, clean_reason))
             pending_calls.pop(call_id, None)
         return errs
@@ -1174,17 +1205,22 @@ class TurnLoop:
                 409,
             )
 
-    def _store_raw_blocks_blob(self, raw_blocks: list[dict[str, Any]]) -> str | None:
+    def _prepare_raw_blocks_blob(
+        self, raw_blocks: list[dict[str, Any]]
+    ) -> tuple[bytes | None, str | None]:
+        """Return (inline_bytes, external_sha); writes >INLINE_BLOB_LIMIT to disk outside tx()."""
         if not raw_blocks:
-            return None
+            return None, None
         raw_bytes = json.dumps(
             _sanitize_value(raw_blocks),
             ensure_ascii=False,
             separators=(",", ":"),
         ).encode("utf-8")
-        if len(raw_bytes) <= INLINE_BLOB_LIMIT or self.blob_dir is not None:
-            return put_blob(self.db, raw_bytes, blob_dir=self.blob_dir)
-        return None
+        if len(raw_bytes) <= INLINE_BLOB_LIMIT:
+            return raw_bytes, None
+        if self.blob_dir is not None:
+            return None, put_blob(self.db, raw_bytes, blob_dir=self.blob_dir)
+        return None, None
 
     def _render_assistant_text(
         self, session_id: str, raw_text: str
@@ -1199,13 +1235,16 @@ class TurnLoop:
         except Exception:
             return raw_text, []
 
-    def _maybe_compact_history(self, session_id: str) -> None:
-        """Write an automatic ``Compaction`` item when history approaches token budget (P2-1)."""
+    def _maybe_compact_history(self, session_id: str) -> list[Item] | None:
+        """Write an automatic ``Compaction`` item when history approaches token budget (P2-1).
+
+        Returns the fetched items when no compaction occurred so the caller can reuse them.
+        """
         if self.max_history_tokens <= 0:
-            return
+            return None
         items = _read_items_from_latest_compaction(self.db, session_id)
         if len(items) < 4:
-            return
+            return items
         total_tokens = 0
         for it in items:
             # O19 P1-3: Code and CodeResult items are never replayed into LLM messages.
@@ -1224,7 +1263,7 @@ class TurnLoop:
                 total_tokens += estimate_tokens(it.data.preview)
         threshold = max(64, int(self.max_history_tokens * 0.85))
         if total_tokens < threshold:
-            return
+            return items
 
         # Collect run IDs, reported values, and latest user/assistant exchange for continuity.
         run_ids: list[str] = []
@@ -1244,7 +1283,7 @@ class TurnLoop:
             elif isinstance(it.data, AssistantMsg) and it.text:
                 latest_assistant = _sanitize_utf8(it.text)
         if compacted_count < 3:
-            return
+            return items
 
         keep_run_ids = run_ids[-16:]
         rv_parts: list[str] = []
@@ -1283,6 +1322,7 @@ class TurnLoop:
                 summary=summary,
                 keep_run_ids=keep_run_ids,
             )
+        return None
 
     async def cell_host_call(
         self,
@@ -1318,7 +1358,7 @@ class TurnLoop:
                 ),
             )
             price = self.llm.price(req.model)
-            in_est = max(int(self.llm.count(req)), estimate_request_tokens(req))
+            in_est = _estimate_in_tokens(self.llm, req)
             worst_tok = in_est + max_tokens
             worst_usd = _worst_case_cost(
                 price,
@@ -1512,7 +1552,7 @@ class TurnLoop:
 
     async def run_turn(self, req: TurnRequest, budget: Budget) -> TurnOutcome:
         """Execute one turn under ``budget`` with strict 1:1 tool pairing & clean cancel."""
-        self._maybe_compact_history(req.session_id)
+        preloaded_items = self._maybe_compact_history(req.session_id)
         turn_id = f"t_{uuid.uuid4().hex[:16]}"
         model = req.model or self.default_model
         project_id = self._create_turn_row(req, turn_id, model)
@@ -1527,6 +1567,7 @@ class TurnLoop:
             turn_id,
             req.prompt,
             max_history_tokens=self.max_history_tokens,
+            preloaded_items=preloaded_items,
         )
         effective_system = (
             _sanitize_utf8(req.system) if req.system.strip() else DEFAULT_SYSTEM_PROMPT
@@ -1577,7 +1618,7 @@ class TurnLoop:
                     ),
                 )
                 price = self.llm.price(model)
-                in_est = max(int(self.llm.count(llm_req)), estimate_request_tokens(llm_req))
+                in_est = _estimate_in_tokens(self.llm, llm_req)
                 worst_tokens = in_est + llm_req.max_output_tokens
                 worst_uusd = _worst_case_cost(
                     price,
@@ -1695,32 +1736,43 @@ class TurnLoop:
                     assistant_msg_round, raw_blocks_only = _build_assistant_round_message(
                         round_text, round_calls, round_raw_entries
                     )
+                    inline_raw_bytes: bytes | None = None
                     with contextlib.suppress(Exception):
-                        llm_blob_sha = self._store_raw_blocks_blob(raw_blocks_only)
-                    with contextlib.suppress(DbError):
-                        append_item(
-                            self.db,
-                            req.session_id,
-                            "assistant",
-                            LlmCall(
-                                provider=self.provider,
-                                model=model,
-                                purpose=(
-                                    "auto"
-                                    if req.origin == "auto"
-                                    else ("subagent" if req.origin == "subagent" else "chat")
-                                ),
-                                prompt_sha256=prompt_sha,
-                                ms=ms,
-                                stop=ev_stop,
-                                tokens_in=t_in,
-                                tokens_out=t_out,
-                                tokens_cache=t_cache + t_cw,
-                                cost_uusd=None if price is None else actual_uusd,
-                            ),
-                            turn_id=turn_id,
-                            blob_sha256=llm_blob_sha,
+                        inline_raw_bytes, llm_blob_sha = self._prepare_raw_blocks_blob(
+                            raw_blocks_only
                         )
+                    with contextlib.suppress(DbError):
+                        with tx(self.db):
+                            if inline_raw_bytes is not None:
+                                with contextlib.suppress(Exception):
+                                    llm_blob_sha = put_blob(
+                                        self.db,
+                                        inline_raw_bytes,
+                                        blob_dir=self.blob_dir,
+                                    )
+                            append_item(
+                                self.db,
+                                req.session_id,
+                                "assistant",
+                                LlmCall(
+                                    provider=self.provider,
+                                    model=model,
+                                    purpose=(
+                                        "auto"
+                                        if req.origin == "auto"
+                                        else ("subagent" if req.origin == "subagent" else "chat")
+                                    ),
+                                    prompt_sha256=prompt_sha,
+                                    ms=ms,
+                                    stop=ev_stop,
+                                    tokens_in=t_in,
+                                    tokens_out=t_out,
+                                    tokens_cache=t_cache + t_cw,
+                                    cost_uusd=None if price is None else actual_uusd,
+                                ),
+                                turn_id=turn_id,
+                                blob_sha256=llm_blob_sha,
+                            )
 
                 last_ev_stop = ev_stop
 
@@ -1746,23 +1798,24 @@ class TurnLoop:
                         "Retry with smaller or chunked arguments."
                     )
                     if round_calls:
-                        for cid, name, args in round_calls:
-                            append_item(
-                                self.db,
-                                req.session_id,
-                                "assistant",
-                                ToolCall(call_id=cid, name=name, args=args),
-                                turn_id=turn_id,
-                            )
-                            append_item(
-                                self.db,
-                                req.session_id,
-                                "system",
-                                ToolResult(
-                                    call_id=cid, status="error", preview=recovery_msg
-                                ),
-                                turn_id=turn_id,
-                            )
+                        with tx(self.db):
+                            for cid, name, args in round_calls:
+                                append_item(
+                                    self.db,
+                                    req.session_id,
+                                    "assistant",
+                                    ToolCall(call_id=cid, name=name, args=args),
+                                    turn_id=turn_id,
+                                )
+                                append_item(
+                                    self.db,
+                                    req.session_id,
+                                    "system",
+                                    ToolResult(
+                                        call_id=cid, status="error", preview=recovery_msg
+                                    ),
+                                    turn_id=turn_id,
+                                )
                         messages.append(assistant_msg_round)
                         for cid, name, _ in round_calls:
                             messages.append(
@@ -1793,7 +1846,7 @@ class TurnLoop:
                     )
                     if rendered_text != text:
                         # Keep final_text aligned with rendered assistant output.
-                        all_text[-len(round_text) :] = [rendered_text] if round_text else [rendered_text]
+                        all_text[-len(round_text) :] = [rendered_text]
                     append_item(
                         self.db,
                         req.session_id,
@@ -1836,21 +1889,23 @@ class TurnLoop:
                     )
                     unsaved_text.clear()
                     tool_msgs_cut: list[dict[str, Any]] = []
-                    for cid, name, args in round_calls:
-                        append_item(
-                            self.db,
-                            req.session_id,
-                            "assistant",
-                            ToolCall(call_id=cid, name=name, args=args),
-                            turn_id=turn_id,
-                        )
-                        append_item(
-                            self.db,
-                            req.session_id,
-                            "system",
-                            ToolResult(call_id=cid, status="error", preview=cut_msg),
-                            turn_id=turn_id,
-                        )
+                    with tx(self.db):
+                        for cid, name, args in round_calls:
+                            append_item(
+                                self.db,
+                                req.session_id,
+                                "assistant",
+                                ToolCall(call_id=cid, name=name, args=args),
+                                turn_id=turn_id,
+                            )
+                            append_item(
+                                self.db,
+                                req.session_id,
+                                "system",
+                                ToolResult(call_id=cid, status="error", preview=cut_msg),
+                                turn_id=turn_id,
+                            )
+                    for cid, name, _args in round_calls:
                         errors.append(error_signature(name, cut_msg))
                         tool_msgs_cut.append(
                             {
@@ -1886,14 +1941,16 @@ class TurnLoop:
                     unsaved_text.clear()
 
                 # Record every tool call first so pairing is exact even if interrupted.
-                for cid, name, args in round_calls:
-                    append_item(
-                        self.db,
-                        req.session_id,
-                        "assistant",
-                        ToolCall(call_id=cid, name=name, args=args),
-                        turn_id=turn_id,
-                    )
+                with tx(self.db):
+                    for cid, name, args in round_calls:
+                        append_item(
+                            self.db,
+                            req.session_id,
+                            "assistant",
+                            ToolCall(call_id=cid, name=name, args=args),
+                            turn_id=turn_id,
+                        )
+                for cid, name, _args in round_calls:
                     pending_calls[cid] = name
 
                 # Ask for ALL batch approvals before executing any tool call.

@@ -85,8 +85,13 @@ function armNextFrame(container: HTMLElement): void {
       : (cb: FrameRequestCallback) => window.setTimeout(() => cb(0), 16);
   // Two animation frames guarantee initial geometry commits before transitions turn on.
   schedule(() => {
+    if (typeof document === "undefined" || typeof window === "undefined") {
+      armedContainers.delete(container);
+      return;
+    }
     schedule(() => {
       armedContainers.delete(container);
+      if (typeof document === "undefined") return;
       if (container.isConnected) container.dataset.slideReady = "true";
     });
   });

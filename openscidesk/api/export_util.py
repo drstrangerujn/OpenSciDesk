@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from openscidesk.api.context import ApiContext
 from openscidesk.api.http_util import (
@@ -15,24 +15,20 @@ from openscidesk.api.http_util import (
     validate_rel_path,
 )
 from openscidesk.api.security import ApiHttpError, conflict_error
-from openscidesk.control.ledger import canonical_json, now_ms, sha256_bytes
-from openscidesk.export import (
-    ExportData,
-    PreflightReport,
-    PreflightStaleError,
-    RunRec,
-    build_bundle,
-    collect_preflight_inputs,
-    load_export_data,
-    preflight,
-    redact_export_data,
-    redaction_summary,
-    render_ipynb,
-    render_python,
-    render_qmd,
-    render_r,
-    render_report_html,
-)
+from openscidesk.control.ledger import canonical_json, now_ms
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from openscidesk.export import ExportData, PreflightReport
+
+
+def collect_preflight_inputs(
+    data: ExportData, inputs: Mapping[str, bytes] | None = None
+) -> tuple[dict[str, str], list[str]]:
+    from openscidesk.export import collect_preflight_inputs as _collect
+
+    return _collect(data, inputs=inputs)
 
 MAX_EXPORT_INPUT_FILES = 100
 MAX_EXPORT_INPUT_BYTES = 50 * 1024 * 1024
@@ -116,6 +112,8 @@ def load_scoped_export_data(
     through_seq: int | None = None,
 ) -> ExportData:
     """Load export data enforcing ``through_seq`` on items & runs and scoping artifacts to session."""
+    from openscidesk.export import ExportData, RunRec, load_export_data
+
     with ctx.store._lock:
         data = load_export_data(
             ctx.store.conn,
@@ -225,13 +223,19 @@ def _record_share_export(
     session_id: str | None,
     fmt: ExportFormat,
     through_seq: int | None,
-    manifest: list[dict[str, Any]],
+    manifest: list[dict[str, Any]] | None,
+    manifest_single_path: str | None = None,
     redaction: dict[str, Any],
     file_bytes: bytes,
 ) -> tuple[str, str]:
     eid = f"exp_{uuid.uuid4().hex[:12]}"
     stamp = now_ms()
     f_sha = ctx.store.put_blob(file_bytes, created_at=stamp)
+    final_manifest = (
+        [{"path": manifest_single_path, "sha256": f_sha, "size": len(file_bytes)}]
+        if manifest is None and manifest_single_path is not None
+        else (manifest or [])
+    )
     with ctx.store.tx() as db:
         db.execute(
             """INSERT INTO share_export
@@ -244,7 +248,7 @@ def _record_share_export(
                 session_id,
                 fmt,
                 through_seq,
-                canonical_json(manifest).decode("utf-8"),
+                canonical_json(final_manifest).decode("utf-8"),
                 canonical_json(redaction).decode("utf-8"),
                 f_sha,
                 len(file_bytes),
@@ -268,24 +272,45 @@ def execute_export(
     preflight_sha256: str | None = None,
     keep: Collection[tuple[str, int]] = (),
     license_text: str | None = None,
+    data: ExportData | None = None,
 ) -> RenderedExport:
     """Unified load -> preflight -> redact -> render -> record pipeline."""
-    try:
-        data = load_scoped_export_data(
-            ctx,
-            session_id=session_id,
-            run_ids=run_ids,
-            leave_out=leave_out,
-            through_seq=through_seq,
-        )
-    except ValueError as exc:
-        raise ApiHttpError(404, "not_found", str(exc)) from exc
+    from openscidesk.export import (
+        PreflightStaleError,
+        build_bundle,
+        preflight,
+        redact_export_data,
+        redaction_summary,
+        render_ipynb,
+        render_python,
+        render_qmd,
+        render_r,
+        render_report_html,
+    )
+    from openscidesk.export.bundle import collect_preflight_inputs as _collect_pf
+    from openscidesk.export.redact import group_hits_by_file
+
+    if data is None:
+        try:
+            data = load_scoped_export_data(
+                ctx,
+                session_id=session_id,
+                run_ids=run_ids,
+                leave_out=leave_out,
+                through_seq=through_seq,
+            )
+        except ValueError as exc:
+            raise ApiHttpError(404, "not_found", str(exc)) from exc
 
     input_files = load_export_inputs(ctx, data) if include_inputs else None
-    texts, binaries = collect_preflight_inputs(data, inputs=input_files)
+    decoded_cache: dict[str, tuple[bytes, str, str]] = {}
+    texts, binaries = _collect_pf(data, inputs=input_files, _decoded_out=decoded_cache)
     pf = preflight(texts, binary_files=binaries)
     enforce_preflight_gate(pf, preflight_sha256)
+    pf_texts = dict(texts)
 
+    manifest_single_path: str | None = None
+    manifest: list[dict[str, Any]] | None
     if target_format == "zip":
         try:
             bundle = build_bundle(
@@ -296,6 +321,9 @@ def execute_export(
                 expected_preflight_sha256=preflight_sha256,
                 license_text=license_text,
                 formats=bundle_formats,
+                preflight_report=pf,
+                _preflight_texts=pf_texts,
+                _decoded_cache=decoded_cache,
             )
         except PreflightStaleError as exc:
             raise conflict_error(
@@ -307,7 +335,13 @@ def execute_export(
         red_summary = bundle.redaction
         proj_id = data.project_id
     else:
-        clean_data, _, _ = redact_export_data(data, keep=keep)
+        clean_data, _, _ = redact_export_data(
+            data,
+            keep=keep,
+            _preflight_texts=pf_texts,
+            _preflight_hits=group_hits_by_file(pf.hits),
+            _decoded_cache=decoded_cache,
+        )
         red_summary = redaction_summary(pf, keep=keep)
         mime, fname = FORMAT_META[target_format]
         if target_format == "html":
@@ -321,7 +355,8 @@ def execute_export(
         else:
             rendered = render_python(clean_data)
         raw = rendered.encode("utf-8")
-        manifest = [{"path": fname, "sha256": sha256_bytes(raw), "size": len(raw)}]
+        manifest = None
+        manifest_single_path = fname
         proj_id = clean_data.project_id
 
     eid, f_sha = _record_share_export(
@@ -331,6 +366,7 @@ def execute_export(
         fmt=target_format,
         through_seq=through_seq,
         manifest=manifest,
+        manifest_single_path=manifest_single_path,
         redaction=red_summary,
         file_bytes=raw,
     )

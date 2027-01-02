@@ -10,6 +10,7 @@ Audits four surfaces across OpenSciDesk v1.0:
 from __future__ import annotations
 
 import ast
+import functools
 import hashlib
 import re
 from pathlib import Path
@@ -62,6 +63,7 @@ _DECLARED: dict[str, str] = {
 }
 
 
+@functools.lru_cache(maxsize=1)
 def _egress_sites() -> dict[str, list[tuple[int, str]]]:
     """Every reference to an outbound primitive under ``openscidesk/``, by module."""
     sites: dict[str, list[tuple[int, str]]] = {}

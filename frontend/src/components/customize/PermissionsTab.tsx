@@ -1,39 +1,49 @@
 import { useState } from "preact/hooks";
-import { t } from "../../i18n";
+import { LANG, t } from "../../i18n";
 import { api, apiErrorText } from "../../features/customize/api";
 import { refreshCustTab } from "../../features/customize/actions";
 import { confirmAction, hint } from "../../features/customize/host";
 import { currentId } from "../../stores/session";
-import { useOptimistic, useTabRead } from "./hooks";
+import { useTabRead } from "./hooks";
 import { Hdr, IconGhost, Note } from "./ui";
 
-type ScopeMeta = { scope: string; scope_id: string; label: string };
-type Rule = { rule_id: string; tool: string; pattern: string; decision: string };
+type ApprovalItem = {
+  id: string;
+  project_id?: string | null;
+  session_id?: string | null;
+  trigger?: string;
+  rule?: string;
+  summary?: string;
+  status?: string;
+  scope?: string;
+  action_sha256?: string;
+  revoked_at?: number | null;
+};
 
-function DecSelect({
-  value,
-  disabled,
-  onChange,
-}: {
-  value: string;
-  disabled?: boolean;
-  onChange: (v: string) => void;
-}) {
+function isPending(item: ApprovalItem): boolean {
+  return item.status === "pending";
+}
+
+function isActiveGrant(item: ApprovalItem): boolean {
   return (
-    <select
-      class="perm-dec"
-      value={value}
-      disabled={disabled}
-      onChange={(e) => onChange((e.target as HTMLSelectElement).value)}
-    >
-      <option value="allow">{t("perm.btn.allow")}</option>
-      <option value="ask">{t("cust.perm.decision.ask")}</option>
-      <option value="deny">{t("perm.btn.deny")}</option>
-    </select>
+    item.status === "approved" &&
+    (item.scope === "session" || item.scope === "project") &&
+    !item.revoked_at
   );
 }
 
-function ResetRow() {
+function parseApprovals(data: unknown): ApprovalItem[] {
+  if (!data || typeof data !== "object") return [];
+  const items = (data as { items?: unknown }).items;
+  if (!Array.isArray(items)) return [];
+  return items.filter(
+    (entry): entry is ApprovalItem =>
+      !!entry && typeof entry === "object" && typeof (entry as ApprovalItem).id === "string",
+  );
+}
+
+function ResetRow({ grants }: { grants: ApprovalItem[] }) {
+  const [busy, setBusy] = useState(false);
   return (
     <div class="cust-row">
       <div class="info">
@@ -43,14 +53,23 @@ function ResetRow() {
       <button
         type="button"
         class="outline-btn small"
+        disabled={busy || !grants.length}
         onClick={async () => {
-          if (!confirmAction(t("cust.perm.resetConfirm"))) return;
+          if (!grants.length || !confirmAction(t("cust.perm.resetConfirm"))) return;
+          setBusy(true);
           try {
-            await api("/permissions/reset", { method: "POST" });
+            const results = await Promise.allSettled(
+              grants.map((g) => api(`/v2/grants/${encodeURIComponent(g.id)}`, { method: "DELETE" })),
+            );
+            const failed = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
             refreshCustTab("permissions");
-            hint(t("toast.perm.resetDone"));
-          } catch (e) {
-            hint(t("toast.failed", apiErrorText(e)), true);
+            if (failed) {
+              hint(t("toast.failed", apiErrorText(failed.reason)), true);
+            } else {
+              hint(t("toast.perm.resetDone"));
+            }
+          } finally {
+            setBusy(false);
           }
         }}
       >
@@ -60,166 +79,142 @@ function ResetRow() {
   );
 }
 
-/**
- * One rule. The decision is optimistic: the select moves at once, and a
- * refused write puts it back. It used to stay on the refused choice -- nothing
- * re-rendered, so Preact never reset the select -- while the rule kept its
- * old decision.
- */
-function RuleRow({ g, r }: { g: ScopeMeta; r: Rule }) {
-  const decision = useOptimistic<string>(
-    r.decision,
-    (next) =>
-      api("/permissions", {
+function PendingApprovalRow({ item }: { item: ApprovalItem }) {
+  const [busy, setBusy] = useState(false);
+  const decide = async (decision: "approved" | "denied", scope: "once" | "session") => {
+    setBusy(true);
+    try {
+      await api(`/v2/approvals/${encodeURIComponent(item.id)}/decide`, {
         method: "POST",
         body: JSON.stringify({
-          scope: g.scope,
-          scope_id: g.scope_id,
-          tool: r.tool,
-          pattern: r.pattern,
-          decision: next,
+          decision,
+          action_sha256: item.action_sha256 || "",
+          scope,
         }),
-      }),
-    {
-      done: () => hint(t("toast.perm.ruleUpdated")),
-      failed: (e) => hint(t("toast.perm.updateFailed", apiErrorText(e)), true),
-    },
-  );
+      });
+      hint(t("toast.perm.ruleUpdated"));
+      refreshCustTab("permissions");
+    } catch (e) {
+      hint(t("toast.perm.updateFailed", apiErrorText(e)), true);
+      refreshCustTab("permissions");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
-    <div class="perm-rule">
-      <span class="perm-rtool">{r.tool}</span>
-      <span class="perm-rpat mono">{r.pattern}</span>
-      <DecSelect
-        value={decision.value ?? r.decision}
-        disabled={decision.busy}
-        onChange={decision.set}
-      />
-      <IconGhost
-        name="trash-2"
-        title={t("common.delete")}
-        onClick={async () => {
-          try {
-            await api(`/permissions/${r.rule_id}`, { method: "DELETE" });
-            refreshCustTab("permissions");
-          } catch (e) {
-            hint(t("toast.deleteFailed", apiErrorText(e)), true);
-          }
-        }}
-      />
+    <div class="perm-rule" data-approval-id={item.id}>
+      <span class="perm-rtool">{item.rule || item.trigger || "approval"}</span>
+      <span class="perm-rpat mono">{item.summary || item.id}</span>
+      <button
+        type="button"
+        class="outline-btn small"
+        data-decide="once"
+        disabled={busy}
+        onClick={() => void decide("approved", "once")}
+      >
+        {t("perm.btn.allow")}
+      </button>
+      <button
+        type="button"
+        class="outline-btn small"
+        data-decide="session"
+        disabled={busy}
+        onClick={() => void decide("approved", "session")}
+      >
+        {LANG === "en" ? "Allow session" : "本会话允许"}
+      </button>
+      <button
+        type="button"
+        class="outline-btn small"
+        data-decide="deny"
+        disabled={busy}
+        onClick={() => void decide("denied", "once")}
+      >
+        {t("perm.btn.deny")}
+      </button>
     </div>
   );
 }
 
-function AddRow({ g }: { g: ScopeMeta }) {
-  const [tool, setTool] = useState("");
-  const [pat, setPat] = useState("*");
-  const [dec, setDec] = useState("ask");
+function GrantRow({ item }: { item: ApprovalItem }) {
+  const [busy, setBusy] = useState(false);
   return (
-    <div class="perm-rule perm-add">
-      <input
-        class="perm-in"
-        placeholder={t("cust.perm.toolPlaceholder")}
-        value={tool}
-        onInput={(e) => setTool((e.target as HTMLInputElement).value)}
-      />
-      <input
-        class="perm-in"
-        placeholder={t("cust.perm.patternPlaceholder")}
-        value={pat}
-        onInput={(e) => setPat((e.target as HTMLInputElement).value)}
-      />
-      <DecSelect value={dec} onChange={setDec} />
-      <button
-        type="button"
-        class="outline-btn small"
+    <div class="perm-rule" data-grant-id={item.id}>
+      <span class="perm-rtool">{item.rule || item.trigger || "grant"}</span>
+      <span class="perm-rpat mono">{item.summary || item.scope || item.id}</span>
+      <span class="osd-badge">{item.scope}</span>
+      <IconGhost
+        name="trash-2"
+        title={t("common.delete")}
         onClick={async () => {
-          if (!tool.trim()) {
-            hint(t("toast.perm.enterTool"), true);
-            return;
-          }
+          if (busy) return;
+          setBusy(true);
           try {
-            await api("/permissions", {
-              method: "POST",
-              body: JSON.stringify({
-                scope: g.scope,
-                scope_id: g.scope_id,
-                tool: tool.trim(),
-                pattern: pat.trim() || "*",
-                decision: dec,
-              }),
-            });
-            setTool("");
-            setPat("*");
-            setDec("ask");
+            await api(`/v2/grants/${encodeURIComponent(item.id)}`, { method: "DELETE" });
             refreshCustTab("permissions");
           } catch (e) {
-            hint(t("toast.addFailed", apiErrorText(e)), true);
+            hint(t("toast.deleteFailed", apiErrorText(e)), true);
+          } finally {
+            setBusy(false);
           }
         }}
-      >
-        {t("common.add")}
-      </button>
+      />
     </div>
   );
 }
 
 export function PermissionsTab() {
   const [note, setNote] = useState<string | null>(null);
-  const [data, setData] = useState<Record<string, unknown> | null>(null);
+  const [items, setItems] = useState<ApprovalItem[] | null>(null);
 
   useTabRead(
     "permissions",
     async (current) => {
       if (!currentId.value) {
         setNote(t("cust.perm.noSessionNote"));
-        return;
+      } else {
+        setNote(null);
       }
       const next = await api("/v2/approvals");
       if (!current()) return;
-      setData(next);
+      setItems(parseApprovals(next));
     },
     setNote,
   );
 
-  const meta: Record<string, ScopeMeta> | null = data
-    ? {
-        global: { scope: "global", scope_id: "", label: t("cust.perm.scope.global") },
-        project: {
-          scope: "project",
-          scope_id: String(data.project_id || ""),
-          label: t("cust.perm.scope.project"),
-        },
-        conversation: {
-          scope: "conversation",
-          scope_id: String(data.root_frame_id || ""),
-          label: t("cust.perm.scope.conversation"),
-        },
-      }
-    : null;
+  const pending = (items || []).filter(isPending);
+  const grants = (items || []).filter(isActiveGrant);
 
   return (
     <div>
       <Hdr title={t("cust.perm.title")} sub={t("cust.perm.desc")} />
       {note ? <Note>{note}</Note> : null}
-      {meta
-        ? (["conversation", "project", "global"] as const).map((k) => {
-            const g = meta[k]!;
-            const rules = ((data!.rules as Record<string, Rule[]> | undefined) || {})[
-              k
-            ] || [];
-            return (
-              <div class="perm-sec" key={k}>
-                <div class="perm-sec-h">{g.label}</div>
-                {!rules.length ? <Note>{t("cust.perm.noRules")}</Note> : null}
-                {rules.map((r) => (
-                  <RuleRow key={r.rule_id} g={g} r={r} />
-                ))}
-                <AddRow g={g} />
-              </div>
-            );
-          })
-        : null}
-      <ResetRow />
+      {items ? (
+        <>
+          <div class="perm-sec">
+            <div class="perm-sec-h">
+              {LANG === "en" ? "Pending approvals" : "待审批请求"}
+            </div>
+            {!pending.length ? (
+              <Note>{LANG === "en" ? "No pending approvals." : "当前无待审批请求。"}</Note>
+            ) : null}
+            {pending.map((item) => (
+              <PendingApprovalRow key={item.id} item={item} />
+            ))}
+          </div>
+          <div class="perm-sec">
+            <div class="perm-sec-h">
+              {LANG === "en" ? "Active standing grants" : "已生效长期授权"}
+            </div>
+            {!grants.length ? <Note>{t("cust.perm.noRules")}</Note> : null}
+            {grants.map((item) => (
+              <GrantRow key={item.id} item={item} />
+            ))}
+          </div>
+        </>
+      ) : null}
+      <ResetRow grants={grants} />
     </div>
   );
 }

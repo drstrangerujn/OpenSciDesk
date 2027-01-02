@@ -1,7 +1,7 @@
 import { Component, type ComponentChildren } from "preact";
 import { useEffect } from "preact/hooks";
 import { ReviewStyleTab } from "../../features/osd/ReviewStyleTab";
-import { LANG, languageRevision, t } from "../../i18n";
+import { languageRevision, t } from "../../i18n";
 import { closeCust, custTab } from "../../features/customize/actions";
 import {
   backdropClicked,
@@ -166,7 +166,6 @@ function LoadStatus({ tab, generation }: { tab: CustTab; generation: number }) {
 
 export function Customize() {
   void languageRevision.value;
-  void LANG;
   const open = customizeOpen.value;
   const tab = customizeTab.value;
   const gen = customizeGeneration.value;

@@ -53,12 +53,21 @@ export class ApiError extends Error {
 const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
 let unauthorizedHandler: (() => void) | null = null;
+let bootCacheInvalidator: ((path: string) => void) | null = null;
 
 /**
  * Register a global 401 handler (called on any 401 except `/v2/auth/session`).
  */
 export function setUnauthorizedHandler(fn: (() => void) | null): void {
   unauthorizedHandler = fn;
+}
+
+/**
+ * Register a hook invoked after any successful mutating `/v2/*` request so
+ * one-shot boot hydration caches stay consistent without scattering calls.
+ */
+export function setBootCacheInvalidator(fn: ((path: string) => void) | null): void {
+  bootCacheInvalidator = fn;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -231,6 +240,14 @@ async function request<T>(path: string, init: V2Init = {}): Promise<V2Result<T>>
       }
     }
     throw new ApiError(response.status, code, message, detail, parsed);
+  }
+
+  if (MUTATING_METHODS.has(method)) {
+    try {
+      bootCacheInvalidator?.(stripQuery(path));
+    } catch {
+      // Never fail a successful mutation on cache-invalidation hooks.
+    }
   }
 
   return {

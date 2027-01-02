@@ -247,21 +247,6 @@ class PreparedTable:
             "filters": applied,
         }
 
-    def filtered(self, filters: Mapping[str, str] | None = None) -> dict[str, Any]:
-        if self.empty:
-            return materialize_table([])
-        applied = self.applied_filters(filters)
-        rows = self._pick(self._order(None, False, applied))
-        return {
-            "columns": list(self.columns),
-            "column_types": list(self.column_types),
-            "rows": rows,
-            "total_rows": len(rows),
-            "sorted_by": None,
-            "descending": False,
-            "filters": applied,
-        }
-
     def applied_filters(self, filters: Mapping[str, str] | None) -> dict[str, str]:
         return {
             name: str(needle)

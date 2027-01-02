@@ -5,15 +5,12 @@ from openscidesk.runtime.llm.chatgpt_plan import (
     PLAN_BASE,
     PLAN_MESSAGES,
     PLAN_PROVIDER,
-    PLAN_PROVIDERS,
     PlanAccessError,
-    authorized_plan_model,
     clear_plan_catalog,
     local_plan_status,
     plan_catalog,
     plan_catalog_full,
     plan_catalog_full_async,
-    plan_catalog_meta,
     plan_token,
 )
 from openscidesk.runtime.llm.client import (
@@ -39,6 +36,7 @@ from openscidesk.runtime.llm.discovery import (
 )
 from openscidesk.runtime.llm.providers import (
     ANTHROPIC_CACHE_1H,
+    ANTHROPIC_CACHE_5M,
     AnthropicStreamDecoder,
     BuiltHttpRequest,
     GeminiStreamDecoder,
@@ -58,6 +56,7 @@ from openscidesk.runtime.llm.sse import SseEvent, SseParser
 
 __all__ = [
     "ANTHROPIC_CACHE_1H",
+    "ANTHROPIC_CACHE_5M",
     "AnthropicStreamDecoder",
     "BuiltHttpRequest",
     "DEFAULT_PRICES",
@@ -79,7 +78,6 @@ __all__ = [
     "PLAN_BASE",
     "PLAN_MESSAGES",
     "PLAN_PROVIDER",
-    "PLAN_PROVIDERS",
     "PlanAccessError",
     "ProviderConfig",
     "ProviderKind",
@@ -88,7 +86,6 @@ __all__ = [
     "SseEvent",
     "SseParser",
     "StreamTransport",
-    "authorized_plan_model",
     "build_anthropic_request",
     "build_gemini_request",
     "build_openai_chat_request",
@@ -100,7 +97,6 @@ __all__ = [
     "plan_catalog",
     "plan_catalog_full",
     "plan_catalog_full_async",
-    "plan_catalog_meta",
     "plan_token",
     "probe_provider_models",
     "redact_secrets",

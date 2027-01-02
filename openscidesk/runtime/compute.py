@@ -31,6 +31,8 @@ __all__ = [
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@:\[\]-]{0,253}$")
 _REF_RE = re.compile(r"^[0-9]+(?:_[0-9]+)?$")
+_SAFE_FETCH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._+@~-]{1,255}$")
+_UNSAFE_REMOTE_PATH_CHARS_RE = re.compile(r"[\s\x00-\x1f\x7f;|&$()`*?\[\]'\"<>\\]")
 _MANIFEST_SCHEMA = 1
 _DEFAULT_CONTROL_DIR = Path(tempfile.gettempdir()) / "osd-ssh-ctrl"
 
@@ -147,6 +149,8 @@ def _validate_fetch_relpath(raw: str) -> PurePosixPath:
             continue
         if part == "..":
             raise ComputePathError(f"path traversal forbidden in fetch path: {raw!r}")
+        if part.startswith("-") or not _SAFE_FETCH_SEGMENT_RE.fullmatch(part):
+            raise ComputePathError(f"unsafe characters in fetch path: {raw!r}")
         cleaned.append(part)
     if not cleaned:
         raise ComputePathError(f"empty fetch path: {raw!r}")
@@ -269,7 +273,6 @@ class RemoteComputeManager:
         self._ssh_bin, self._scp_bin = ssh_executable, scp_executable
         self._runner: SshRunner = runner or SubprocessSshRunner(control_dir=self._control_dir)
         self._run_dirs: dict[tuple[str, str], str] = {}
-        self._run_ids: dict[tuple[str, str], str] = {}
 
     def _ssh_options(self) -> list[str]:
         opts = [
@@ -287,8 +290,8 @@ class RemoteComputeManager:
         return await self._runner.run(argv, stdin=stdin, timeout_s=self._command_timeout_s)
 
     def _record_job(self, host: str, ref: str, run_id: str, run_dir: str) -> None:
+        del run_id
         self._run_dirs[(host, ref)] = run_dir
-        self._run_ids[(host, ref)] = run_id
 
     async def _lookup_existing_job(self, host: str, job_name: str, run_dir: str) -> str | None:
         q_name = shlex.quote(job_name)
@@ -507,6 +510,8 @@ class RemoteComputeManager:
         q_root = shlex.quote(run_dir)
         for rel, local_target in validated:
             remote_path = f"{run_dir}/{rel.as_posix()}"
+            if _UNSAFE_REMOTE_PATH_CHARS_RE.search(remote_path):
+                raise ComputePathError(f"unsafe characters in remote fetch path: {remote_path!r}")
             q_rem = shlex.quote(remote_path)
             check_cmd = (
                 f"if [ -L {q_rem} ] || [ ! -f {q_rem} ]; then exit 2; fi; "

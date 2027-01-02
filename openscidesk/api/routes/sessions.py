@@ -224,15 +224,17 @@ async def list_session_values(request: Request) -> Response:
     get_session_or_404(ctx.store, sid)
     rows = ctx.store.fetchall(
         """SELECT rv.* FROM reported_value rv
-           JOIN run r ON r.id = rv.run_id
-           WHERE r.session_id = ?
+           JOIN (
+               SELECT MAX(rv2.id) AS max_id
+               FROM reported_value rv2
+               JOIN run r2 ON r2.id = rv2.run_id
+               WHERE r2.session_id = ?
+               GROUP BY rv2.name
+           ) latest ON rv.id = latest.max_id
            ORDER BY rv.id ASC""",
         (sid,),
     )
-    latest: dict[str, dict[str, Any]] = {}
-    for r in rows:
-        latest[str(r["name"])] = row_dict(r)
-    return json_response({"items": list(latest.values()), "next": None})
+    return json_response({"items": [row_dict(r) for r in rows], "next": None})
 
 
 async def redact_session_route(request: Request) -> Response:

@@ -2,7 +2,6 @@ include NOTICE
 include envs/*.yml
 include .github/CODE_OF_CONDUCT.md
 include .github/SECURITY.md
-include scripts/setup_envs.sh
 include scripts/*.py
 include scripts/bundled_packages.txt
 recursive-include docs *.md

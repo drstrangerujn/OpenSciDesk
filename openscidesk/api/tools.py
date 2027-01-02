@@ -7,7 +7,6 @@ import contextvars
 import fnmatch
 import json
 import os
-import re
 import stat
 import uuid
 from collections.abc import Awaitable, Callable
@@ -40,10 +39,11 @@ from openscidesk.control.turns import (
     TurnOutcome,
     TurnRequest,
 )
-from openscidesk.runtime.ports import JobSpec
+from openscidesk.runtime.ports import JobSpec, UnsafeRegexError, validate_safe_regex
 
 _MAX_READ_BYTES = 200_000
 _MAX_PREVIEW_CHARS = 12_000
+_MAX_GREP_FILE_BYTES = 2 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -63,9 +63,6 @@ _CURRENT_TOOL_CTX: contextvars.ContextVar[ToolRunContext | None] = (
 
 class ContextTurnLoop(TurnLoop):
     """TurnLoop subclass that binds per-task ``ToolRunContext`` for concrete tool execution."""
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
 
     def active_turn_for_session(self, session_id: str) -> str | None:
         for tid, act in self._active.items():
@@ -632,18 +629,58 @@ class ToolRegistry:
                     if not is_sensitive_rel_path(p)
                 ]
                 return ToolOutcome(status="ok", preview="\n".join(lines)[:_MAX_PREVIEW_CHARS] or "(no matches)")
-            rx = re.compile(pat_str)
+            try:
+                rx = validate_safe_regex(pat_str)
+            except UnsafeRegexError as exc:
+                return ToolOutcome(
+                    status="error",
+                    preview=f"Invalid or unsafe regex: {exc}",
+                    error_name="InvalidRegex",
+                )
             root = Path(tctx.root_path).resolve()
-            base = resolve_workspace_path(tctx.root_path, sub) if sub else root
+            try:
+                base = resolve_workspace_path(tctx.root_path, sub) if sub else root
+                if sub:
+                    assert_resolved_not_sensitive(tctx.root_path, base, sub)
+            except ApiHttpError as exc:
+                return ToolOutcome(
+                    status="error",
+                    preview=exc.message,
+                    error_name="SensitivePathError" if exc.code == "sensitive_path_blocked" else "InvalidPath",
+                )
+            if base.is_symlink():
+                return ToolOutcome(
+                    status="error",
+                    preview="Symlink targets are not allowed in grep.",
+                    error_name="InvalidPath",
+                )
             hits_out: list[str] = []
             candidates = [base] if base.is_file() else sorted(base.rglob("*"))
             for p in candidates:
-                if len(hits_out) >= limit or not p.is_file() or not fnmatch.fnmatch(p.name, glob_pat):
+                if len(hits_out) >= limit or p.is_symlink() or not p.is_file() or not fnmatch.fnmatch(p.name, glob_pat):
                     continue
-                rel_p = p.relative_to(root).as_posix()
+                try:
+                    rel_raw = p.relative_to(root)
+                except ValueError:
+                    continue
+                # Reject any symlink ancestor between workspace root and candidate.
+                cur = root
+                has_symlink_ancestor = False
+                for part in rel_raw.parts:
+                    cur = cur / part
+                    if cur.is_symlink():
+                        has_symlink_ancestor = True
+                        break
+                if has_symlink_ancestor:
+                    continue
+                rel_p = rel_raw.as_posix()
                 if is_sensitive_rel_path(rel_p):
                     continue
                 try:
+                    if not p.resolve().is_relative_to(root):
+                        continue
+                    if p.stat().st_size > _MAX_GREP_FILE_BYTES:
+                        continue
                     for lineno, line in enumerate(p.read_text("utf-8", errors="replace").splitlines(), 1):
                         if rx.search(line):
                             hits_out.append(f"{rel_p}:{lineno}: {line}")
@@ -755,6 +792,7 @@ class ToolRegistry:
                     subject_item_id=None,
                     subject_av_id=None,
                     turn_id=turn_id,
+                    include_stage2_context=False,
                 )
                 res = ctx.stage1_reviewer(payload)
                 if "unverified" in res:
@@ -784,6 +822,19 @@ class ToolRegistry:
                 if isinstance(ctx.turn_loop, ContextTurnLoop)
                 else None
             )
+            run_stage2 = False
+            if ctx.stage2_reviewer is not None:
+                prow = ctx.store.fetchone(
+                    "SELECT data_class FROM project WHERE id = ?", (tctx.project_id,)
+                )
+                restricted = prow is not None and str(prow["data_class"]) == "restricted"
+                local_ok = (
+                    ctx.is_model_local(ctx.reviewer_model or ctx.default_model)
+                    if ctx.is_model_local is not None
+                    else False
+                )
+                run_stage2 = not restricted or local_ok
+
             payload, subject_sha = gather_review_payload(
                 ctx.store,
                 sid=tctx.session_id,
@@ -792,6 +843,9 @@ class ToolRegistry:
                 subject_item_id=None,
                 subject_av_id=None,
                 turn_id=turn_id,
+                include_stage2_context=run_stage2,
+                include_known_dismissed=True,
+                include_subject_sha=run_stage2,
             )
             known_dismissed = set(payload.get("known_dismissed", ()))
             stage1_out = ctx.stage1_reviewer(payload)
@@ -806,41 +860,31 @@ class ToolRegistry:
                 findings.append(f"[{rule}/{sev}] {quote}: {gf.get('problem', 'Check failed.')}")
 
             # Run Stage 2 review if configured and permitted for project data_class.
-            if ctx.stage2_reviewer is not None:
-                prow = ctx.store.fetchone(
-                    "SELECT data_class FROM project WHERE id = ?", (tctx.project_id,)
-                )
-                restricted = prow is not None and str(prow["data_class"]) == "restricted"
-                local_ok = (
-                    ctx.is_model_local(ctx.reviewer_model or ctx.default_model)
-                    if ctx.is_model_local is not None
-                    else False
-                )
-                if not restricted or local_ok:
-                    try:
-                        s2_out = await ctx.stage2_reviewer(
-                            {
-                                **payload,
-                                "stage1": stage1_out,
-                                "subject_sha256": subject_sha,
-                                "user_clicked": False,
-                            }
+            if run_stage2 and ctx.stage2_reviewer is not None:
+                try:
+                    s2_out = await ctx.stage2_reviewer(
+                        {
+                            **payload,
+                            "stage1": stage1_out,
+                            "subject_sha256": subject_sha,
+                            "user_clicked": False,
+                        }
+                    )
+                    for mf in s2_out.get("findings", ()):
+                        rule = str(mf.get("rule") or "model")
+                        sev = str(mf.get("severity") or "major_methodological")
+                        quote = str(mf.get("quote") or "").strip() or "<subject>"
+                        fp = str(
+                            mf.get("fingerprint")
+                            or sha256_text(f"model|{rule}|{quote}")[:16]
                         )
-                        for mf in s2_out.get("findings", ()):
-                            rule = str(mf.get("rule") or "model")
-                            sev = str(mf.get("severity") or "major_methodological")
-                            quote = str(mf.get("quote") or "").strip() or "<subject>"
-                            fp = str(
-                                mf.get("fingerprint")
-                                or sha256_text(f"model|{rule}|{quote}")[:16]
-                            )
-                            if fp in known_dismissed or sev == "advisory":
-                                continue
-                            findings.append(
-                                f"[{rule}/{sev}] {quote}: {mf.get('problem', 'Model review finding.')}"
-                            )
-                    except Exception:
-                        pass
+                        if fp in known_dismissed or sev == "advisory":
+                            continue
+                        findings.append(
+                            f"[{rule}/{sev}] {quote}: {mf.get('problem', 'Model review finding.')}"
+                        )
+                except Exception:
+                    pass
             return findings
 
         return _review

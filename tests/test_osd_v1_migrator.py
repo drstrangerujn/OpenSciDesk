@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import pathlib
+import shutil
 import sqlite3
 import stat
 import tomllib
@@ -164,7 +165,7 @@ def _populate_real_v063_db(
     finally:
         try:
             con.close()
-        except Exception:
+        except sqlite3.Error:
             pass
 
     return db_path, {
@@ -302,12 +303,32 @@ def test_migrate_wal_mode_preserves_uncheckpointed_sidecars_and_all_invariants(
     assert verify_idempotence(db_path, tmp_path / "idempotence_check") is True
 
 
+@pytest.fixture(scope="module")
+def delete_mode_seed(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[pathlib.Path, dict[str, str]]:
+    """Build one read-only DELETE-mode v0.6.3 seed DB per module; tests copy before mutating."""
+    src_dir = tmp_path_factory.mktemp("v063_delete_seed")
+    return _populate_real_v063_db(src_dir, journal_mode="DELETE")
+
+
+def _copy_seed(
+    seed: tuple[pathlib.Path, dict[str, str]], dst_dir: pathlib.Path
+) -> tuple[pathlib.Path, dict[str, str]]:
+    seed_db, ids = seed
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    db_path = dst_dir / seed_db.name
+    shutil.copy2(seed_db, db_path)
+    return db_path, dict(ids)
+
+
 def test_migrate_rollback_journal_mode_with_hot_journal_prevents_dirty_rows(
     tmp_path: pathlib.Path,
+    delete_mode_seed: tuple[pathlib.Path, dict[str, str]],
 ) -> None:
     """Create a real v0.6.3 DB in DELETE mode with a hot -journal (simulated crash)."""
     src_dir = tmp_path / "src_rb"
-    db_path, ids = _populate_real_v063_db(src_dir, journal_mode="DELETE")
+    db_path, ids = _copy_seed(delete_mode_seed, src_dir)
 
     # Simulate a crashed writer leaving an uncommitted transaction + hot -journal on disk
     con = sqlite3.connect(db_path, isolation_level=None)
@@ -360,9 +381,10 @@ def test_migrate_rollback_journal_mode_with_hot_journal_prevents_dirty_rows(
 
 def test_simulated_mid_migration_crash_leaves_source_untouched_and_target_absent(
     tmp_path: pathlib.Path,
+    delete_mode_seed: tuple[pathlib.Path, dict[str, str]],
 ) -> None:
     src_dir = tmp_path / "src_crash"
-    db_path, _ = _populate_real_v063_db(src_dir, journal_mode="WAL")
+    db_path, _ = _copy_seed(delete_mode_seed, src_dir)
     src_sha_before = sha_file(db_path)
     target_dir = tmp_path / "v1_crash"
 
@@ -388,9 +410,12 @@ def test_simulated_mid_migration_crash_leaves_source_untouched_and_target_absent
     assert not stale_staging.exists()
 
 
-def test_quarantine_jsonl_0600_and_row_count_balance(tmp_path: pathlib.Path) -> None:
+def test_quarantine_jsonl_0600_and_row_count_balance(
+    tmp_path: pathlib.Path,
+    delete_mode_seed: tuple[pathlib.Path, dict[str, str]],
+) -> None:
     src_dir = tmp_path / "src_quarantine"
-    db_path, ids = _populate_real_v063_db(src_dir, journal_mode="DELETE")
+    db_path, ids = _copy_seed(delete_mode_seed, src_dir)
 
     # Inject 4 distinct corrupt/invalid rows into the real v0.6.3 database
     con = sqlite3.connect(db_path)
@@ -462,9 +487,12 @@ def test_quarantine_jsonl_0600_and_row_count_balance(tmp_path: pathlib.Path) -> 
     assert res.receipt["tables"]["messages"]["quarantined"] == 2
 
 
-def test_unknown_table_is_refused_with_exit_20(tmp_path: pathlib.Path) -> None:
+def test_unknown_table_is_refused_with_exit_20(
+    tmp_path: pathlib.Path,
+    delete_mode_seed: tuple[pathlib.Path, dict[str, str]],
+) -> None:
     src_dir = tmp_path / "src_unknown"
-    db_path, _ = _populate_real_v063_db(src_dir, journal_mode="DELETE")
+    db_path, _ = _copy_seed(delete_mode_seed, src_dir)
 
     con = sqlite3.connect(db_path)
     con.execute("CREATE TABLE unmapped_mystery_table (id TEXT PRIMARY KEY)")
@@ -484,9 +512,10 @@ def test_unknown_table_is_refused_with_exit_20(tmp_path: pathlib.Path) -> None:
 
 def test_unknown_column_running_pid_and_existing_target_refused(
     tmp_path: pathlib.Path,
+    delete_mode_seed: tuple[pathlib.Path, dict[str, str]],
 ) -> None:
     src_dir = tmp_path / "src_guards"
-    db_path, _ = _populate_real_v063_db(src_dir, journal_mode="DELETE")
+    db_path, _ = _copy_seed(delete_mode_seed, src_dir)
 
     # 1. Existing target directory containing a DB file (or non-empty state) refused
     existing = tmp_path / "already_exists"

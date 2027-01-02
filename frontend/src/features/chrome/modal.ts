@@ -86,6 +86,7 @@ export function openModalEl(modal: HTMLElement | null): void {
     });
     // Defer focus until content paints (cust tabs fill async)
     requestAnimationFrame(() => {
+      if (typeof document === "undefined") return;
       const box = (modal.querySelector(".modal-box") as HTMLElement | null) || modal;
       if (box && !box.hasAttribute("tabindex")) box.setAttribute("tabindex", "-1");
       // Focus that already moved into the modal before this frame -- a click,

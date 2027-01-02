@@ -18,6 +18,7 @@ import type { ArtifactRow } from "./types";
 
 let renderFilesGridImpl: (() => void) | null = null;
 let renderConversationArtifactsImpl: (() => void) | null = null;
+let cancelProjectRefreshImpl: (() => void) | null = null;
 
 export function setRenderFilesGridImpl(fn: (() => void) | null): void {
   renderFilesGridImpl = fn;
@@ -25,6 +26,10 @@ export function setRenderFilesGridImpl(fn: (() => void) | null): void {
 
 export function setRenderConversationArtifactsImpl(fn: (() => void) | null): void {
   renderConversationArtifactsImpl = fn;
+}
+
+export function setCancelProjectRefreshImpl(fn: (() => void) | null): void {
+  cancelProjectRefreshImpl = fn;
 }
 
 function dockOpenOnFiles(): boolean {
@@ -77,7 +82,8 @@ export async function loadArtifacts(id: string): Promise<void> {
   if (refreshProv && dockArtifact.value) callWindow("showProvenance", dockArtifact.value);
   if (dockOpenOnFiles()) {
     if (filesScope.value === "project") {
-      await browseFiles({ refresh: true });
+      cancelProjectRefreshImpl?.();
+      await loadProjectArtifacts(true);
     }
     if (renderFilesGridImpl) renderFilesGridImpl();
   }
@@ -85,6 +91,12 @@ export async function loadArtifacts(id: string): Promise<void> {
 
 /** An artifact arrived while Files was hidden: the next project load refreshes. */
 let projectListingStale = false;
+let projectLoadInFlight: {
+  pid: string;
+  refresh: boolean;
+  fetchFn: unknown;
+  promise: Promise<void>;
+} | null = null;
 
 export function markProjectListingStale(): void {
   projectListingStale = true;
@@ -100,11 +112,26 @@ export async function loadProjectArtifacts(force?: boolean): Promise<void> {
     _projArtFor.value = null;
     return;
   }
-  const refresh = force || projectListingStale;
+  const refresh = Boolean(force || projectListingStale);
   if (!refresh && _projArtFor.value === pid && filesScope.value === "project" && filesListingIsCurrent()) return;
+  const currentFetch = typeof globalThis.fetch === "function" ? globalThis.fetch : null;
+  if (
+    projectLoadInFlight !== null &&
+    projectLoadInFlight.pid === pid &&
+    projectLoadInFlight.refresh === refresh &&
+    projectLoadInFlight.fetchFn === currentFetch
+  ) {
+    return projectLoadInFlight.promise;
+  }
   projectListingStale = false;
-  await browseFiles(refresh ? { refresh: true } : { reset: true });
-  if (project.value === pid && filesScope.value === "project") _projArtFor.value = pid;
+  const promise = (async () => {
+    await browseFiles(refresh ? { refresh: true } : { reset: true });
+    if (project.value === pid && filesScope.value === "project") _projArtFor.value = pid;
+  })().finally(() => {
+    if (projectLoadInFlight?.promise === promise) projectLoadInFlight = null;
+  });
+  projectLoadInFlight = { pid, refresh, fetchFn: currentFetch, promise };
+  return promise;
 }
 
 export async function setFilesScope(scope: string): Promise<void> {

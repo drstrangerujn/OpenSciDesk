@@ -370,13 +370,6 @@ run_install() {
   echo "installed $APP"
 }
 
-is_truthy_sh() {
-  case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
-    1|true|yes|on) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
 prune_installs() {
   KEEP="$1"
   IN_USE="$(running_app)"
@@ -482,11 +475,9 @@ serve)
   configure_fake_ip_dns
 
   OPENSCIDESK_DATA_DIR="$V1_DATA_DIR"
-  OPENAI4S_HOST="$HOST"
-  OPENAI4S_PORT="$PORT"
   OPENAI4S_KERNEL_SANDBOX="${OPENAI4S_KERNEL_SANDBOX:-enforce}"
   OPENAI4S_NO_OPEN=1
-  export OPENSCIDESK_DATA_DIR OPENAI4S_HOST OPENAI4S_PORT OPENAI4S_KERNEL_SANDBOX OPENAI4S_NO_OPEN
+  export OPENSCIDESK_DATA_DIR OPENAI4S_KERNEL_SANDBOX OPENAI4S_NO_OPEN
   OPENAI4S_BUNDLE_ID="$(cat "$APP/.installed")"
   export OPENAI4S_BUNDLE_ID
 

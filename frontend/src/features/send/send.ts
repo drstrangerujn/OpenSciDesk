@@ -228,12 +228,6 @@ function setLocalAnnotationStatus(ids: string[], status: string): void {
   );
 }
 
-/** Annotations are local drafts only in v1.0 (no server GET/POST/DELETE). */
-async function loadAnnotationsLocal(_fid: string): Promise<boolean> {
-  callLane("updateAnnotBadge");
-  return true;
-}
-
 export function annotAttachment(anns: Annotation[]): HTMLElement {
   const box = el("div", "annot-attach");
   box.appendChild(iconEl("message-square", 13));
@@ -534,7 +528,6 @@ export async function send(
     if (!acceptTurnTicket(turnTicketToken, accepted)) retireTurnTicket(turnTicketToken);
     if (annIds.length) {
       clearLocalAnnotationDrafts();
-      void loadAnnotationsLocal(dispatchFrameId);
       callLane("refreshAllStages");
       callLane("updateAnnotBadge");
     }

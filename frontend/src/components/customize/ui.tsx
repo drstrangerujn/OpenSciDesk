@@ -32,17 +32,6 @@ export function CustRow({
   );
 }
 
-export function InfoRow({ name, detail }: { name: string; detail: string }) {
-  return (
-    <div class="cust-row">
-      <div class="info">
-        <div class="nm">{name}</div>
-        <div class="ds">{detail}</div>
-      </div>
-    </div>
-  );
-}
-
 export function Seg({
   value,
   options,

@@ -81,8 +81,7 @@ import { loadSessions, renderSessions } from "../sessions/load";
 import { projName, renderProjMenu } from "../sessions/projects";
 import { sub, unsub } from "../ws/connect";
 import {
-  fetchRecentMessages,
-  fetchRecentSteps,
+  fetchRecentMessagesAndSteps,
   INITIAL_MESSAGE_PAGE_SIZE,
   INITIAL_STEP_PAGE_SIZE,
   uniqueMessages,
@@ -202,9 +201,6 @@ export function oldestMessageTimestampMs(msgs: Array<{ created_at?: unknown }>):
   return Number.isFinite(oldest) ? oldest : null;
 }
 
-async function fetchSteps(fid: string): Promise<Array<Record<string, unknown>>> {
-  return fetchRecentSteps(fid, INITIAL_STEP_PAGE_SIZE);
-}
 async function fetchRunState(fid: string): Promise<{ running: boolean; status?: string }> {
   const res = await v2<PagedList<TurnRow>>(
     `/v2/sessions/${encodeURIComponent(fid)}/turns?limit=50`,
@@ -362,12 +358,20 @@ async function loadHistory(
   // first, then fetch a fresh transcript after the authoritative stopped
   // response; a parallel transcript could still precede the final write.
   const historyReady = streamAtRead ? runStateRead.then(() => {}, () => {}) : null;
-  const [page, steps, runState, fbSettled] = await Promise.allSettled([
-    historyReady ? historyReady.then(() => fetchRecentMessages(fid, INITIAL_MESSAGE_PAGE_SIZE)) : fetchRecentMessages(fid, INITIAL_MESSAGE_PAGE_SIZE),
-    historyReady ? historyReady.then(() => fetchSteps(fid)) : fetchSteps(fid),
+  const [historySettled, runState, fbSettled] = await Promise.allSettled([
+    historyReady
+      ? historyReady.then(() => fetchRecentMessagesAndSteps(fid, INITIAL_MESSAGE_PAGE_SIZE, INITIAL_STEP_PAGE_SIZE))
+      : fetchRecentMessagesAndSteps(fid, INITIAL_MESSAGE_PAGE_SIZE, INITIAL_STEP_PAGE_SIZE),
     runStateRead,
     opts?.feedbackRead ?? Promise.resolve(undefined),
   ]);
+  const [page, steps] =
+    historySettled.status === "fulfilled"
+      ? historySettled.value
+      : ([
+          { status: "rejected" as const, reason: historySettled.reason },
+          { status: "rejected" as const, reason: historySettled.reason },
+        ]);
   if (!current(fid, gen)) return obsolete();
   if (opts?.feedbackRead) {
     if (fbSettled.status === "fulfilled") {

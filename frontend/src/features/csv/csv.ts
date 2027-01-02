@@ -62,10 +62,6 @@ export function csvFields(line: string, sep?: string): string[] {
   return row.map((s) => s.trim());
 }
 
-export function csv(line: string, sep?: string): string[] {
-  return csvFields(line, sep);
-}
-
 /**
  * The delimiter a tabular artifact actually uses.
  * Port of app.js:12892-12904.

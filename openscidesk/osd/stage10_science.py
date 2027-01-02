@@ -186,13 +186,6 @@ def _cache_observations(service: Any, before: int) -> tuple[dict[str, Any], ...]
     return tuple(dict(item) for item in responses[before:] if isinstance(item, dict))
 
 
-def official_stage10_enabled(config: Any) -> bool:
-    flags = getattr(config, "roadmap_features", None)
-    if flags is None:
-        return True
-    return bool(getattr(flags, "stage10_scientific_connectors", True))
-
-
 def _ncbi_api_key() -> str:
     return str(os.environ.get("NCBI_API_KEY") or "").strip()
 
@@ -705,7 +698,6 @@ SEARCHERS = {
 __all__ = [
     "SEARCHERS",
     "STAGE10_DATABASES",
-    "official_stage10_enabled",
     "search_clinicaltrials",
     "search_clinvar",
     "search_pubmed",

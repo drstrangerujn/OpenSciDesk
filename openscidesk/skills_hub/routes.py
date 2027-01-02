@@ -1,4 +1,4 @@
-"""HTTP routes for ``/api/v1/osd/skills/*``."""
+"""HTTP routes for ``/osd/skills/*``."""
 
 from __future__ import annotations
 

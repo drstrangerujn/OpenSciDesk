@@ -7,7 +7,6 @@
 | [`api.ts`](api.ts) | 模型、审查、连接器、计算、文档、迁移和领域包的同源类型化请求。 |
 | [`ui.tsx`](ui.tsx) | 可取消的读取、操作反馈、对话框和安全链接。 |
 | [`WorkbenchOverlays.tsx`](WorkbenchOverlays.tsx) | 仪表盘和侧栏的对话框入口。 |
-| [`OperonImport.tsx`](OperonImport.tsx) | 数据库导入及计数回执。 |
 | [`ArchiveModal.tsx`](ArchiveModal.tsx) | 跨课题检索、记忆和参考文献导出。 |
 | [`EvidenceMemory.tsx`](EvidenceMemory.tsx) | 四层证据记忆及替代历史。 |
 | [`JobsDrawer.tsx`](JobsDrawer.tsx) | SSH 运行手册状态及托管计算入口。 |

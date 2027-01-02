@@ -32,6 +32,7 @@ import {
   sessionsLoading,
   sessionsLoadError,
 } from "../../stores/session";
+import { consumeBootProjects } from "../../api/session";
 import { v2 } from "../../api/v2Client";
 import type { PagedList, ProjectRow, SessionRow } from "../../api/v2Types";
 import { apiErrorText } from "./api";
@@ -223,6 +224,12 @@ const directory: ProjectList = {
   loadingMore: _projectsLoadingMore, loadError: projectsLoadError, keepOnFailure: true,
   gen: 0, loadedQuery: "", replaceInFlight: false,
 };
+let projectsDirectoryLoaded = false;
+
+/** True when the unfiltered projects directory is loaded in full and error-free. */
+export function hasLoadedProjectsDirectory(): boolean {
+  return projectsDirectoryLoaded && !projectsLoadError.value && !projectsHasMore.value;
+}
 
 /**
  * The dashboard search's pages. They used to replace the directory, so every
@@ -234,6 +241,42 @@ const search: ProjectList = {
   total: projectSearchTotal, loadingMore: _projectSearchLoadingMore, loadError: projectSearchLoadError,
   keepOnFailure: false, gen: 0, loadedQuery: "", replaceInFlight: false,
 };
+
+/** Synchronize `projectSearch` client-side from the loaded `projects` directory. */
+export function syncProjectSearchFromDirectory(q?: string): void {
+  const needleRaw = normalizeProjectQuery(
+    String(q !== undefined ? q : projectsQuery.value || ""),
+  );
+  search.gen += 1;
+  search.replaceInFlight = false;
+  search.loadingMore.value = false;
+  if (!needleRaw) {
+    search.loadedQuery = "";
+    return;
+  }
+  const allRows = (projects.value as ProjectLike[]) || [];
+  if (projectsLoadError.value && !allRows.length) {
+    search.rows.value = [];
+    search.loadedQuery = needleRaw;
+    search.hasMore.value = false;
+    search.nextCursor.value = null;
+    search.total.value = 0;
+    search.loadError.value = true;
+    return;
+  }
+  const needle = needleRaw.toLowerCase();
+  const filtered = allRows.filter(
+    (row) =>
+      (row.name || "").toLowerCase().includes(needle) ||
+      (row.root_path || "").toLowerCase().includes(needle),
+  );
+  search.rows.value = filtered;
+  search.loadedQuery = needleRaw;
+  search.hasMore.value = false;
+  search.nextCursor.value = null;
+  search.total.value = filtered.length;
+  search.loadError.value = false;
+}
 
 /** The list the dashboard card shows: the search while the box holds a query, else the directory. */
 export function dashProjectList(): ProjectList {
@@ -269,7 +312,10 @@ export async function loadProjects(opts?: { append?: boolean; q?: string }): Pro
       list.loadError.value = false;
       list.replaceInFlight = true;
     }
-    const res = await v2<PagedList<ProjectRow>>("/v2/projects");
+    const hydratedProjects = !append && !q ? consumeBootProjects() : null;
+    const res = hydratedProjects !== null
+      ? { data: { items: hydratedProjects, next: null } }
+      : await v2<PagedList<ProjectRow>>("/v2/projects");
     if (gen !== list.gen) return;
     const rawItems = Array.isArray(res.data?.items) ? res.data.items : [];
     const mapped = rawItems.map(mapProjectRow);
@@ -292,6 +338,12 @@ export async function loadProjects(opts?: { append?: boolean; q?: string }): Pro
     list.nextCursor.value = needle ? null : nextCursor;
     list.total.value = (list.rows.value as ProjectLike[]).length;
     list.loadError.value = false;
+    if (!append && list === directory) {
+      projectsDirectoryLoaded = true;
+      if (normalizeProjectQuery(String(projectsQuery.value || ""))) {
+        syncProjectSearchFromDirectory();
+      }
+    }
   } catch {
     if (gen !== list.gen) return;
     list.loadError.value = true;
@@ -300,6 +352,13 @@ export async function loadProjects(opts?: { append?: boolean; q?: string }): Pro
       list.hasMore.value = false;
       list.nextCursor.value = null;
       list.total.value = 0;
+    } else if (
+      !append &&
+      list === directory &&
+      normalizeProjectQuery(String(projectsQuery.value || "")) &&
+      !(projects.value as ProjectLike[]).length
+    ) {
+      syncProjectSearchFromDirectory();
     }
   } finally {
     // A superseded request leaves both flags to the newest one to clear.

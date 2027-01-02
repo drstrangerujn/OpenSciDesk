@@ -404,7 +404,21 @@ async def search_items(request: Request) -> Response:
         request.query_params.get("limit"), 50, lo=1, hi=200, name="limit"
     )
     rows = ctx.store.search(q, project_id=pid, session_id=sid, limit=limit)
-    return json_response({"items": [row_dict(r) for r in rows], "next": None})
+    sessions_out, artifacts_out = ctx.store.search_sessions_and_artifacts(
+        q,
+        item_rows=rows,
+        project_id=pid,
+        session_id=sid,
+        limit=min(limit, 20),
+    )
+    return json_response(
+        {
+            "items": [row_dict(r) for r in rows],
+            "sessions": sessions_out,
+            "artifacts": artifacts_out,
+            "next": None,
+        }
+    )
 
 
 def _get_chatgpt_plan_ops(request: Request) -> Any:

@@ -641,7 +641,7 @@ export async function loadExecutionLog(id: string): Promise<void> {
   const request = (_executionLoadReq.value = (_executionLoadReq.value || 0) + 1);
   let d: Record<string, unknown> | null = null;
   try {
-    d = await notebookFetch(`/v2/sessions/${encodeURIComponent(id)}/runs`);
+    d = await notebookFetch(`/v2/sessions/${encodeURIComponent(id)}/runs?include=code,output`);
   } catch {
     d = null;
   }

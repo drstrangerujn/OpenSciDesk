@@ -74,6 +74,7 @@ describe("window.S Proxy", () => {
 
 describe("window export layer", () => {
   it("installs every retained contract global as a defined own property", () => {
+    expect(CONTRACT_GLOBAL_NAMES.length).toBeGreaterThan(0);
     const target = freshTarget();
     installWindowExports(target);
     for (const name of CONTRACT_GLOBAL_NAMES) {

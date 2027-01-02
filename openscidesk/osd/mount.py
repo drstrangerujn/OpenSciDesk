@@ -53,6 +53,7 @@ _LAZY_C3B_MODULES: dict[str, str] = {
     "doctor": "openscidesk.env_doctor",
     "lab-profile": "openscidesk.lab_profile",
     "templates": "openscidesk.research_templates",
+    "review": "openscidesk.osd.review_routes",
 }
 
 # Parallel C3-A `/osd/<prefix>/*` modules loaded lazily via try/import so C3-B
@@ -118,11 +119,6 @@ def register_osd_handler(prefix: str, handler: OsdDispatchFn) -> None:
 def unregister_osd_handler(prefix: str) -> None:
     """Remove a previously registered `/osd/<prefix>/*` handler."""
     _GLOBAL_HANDLERS.pop(_normalize_prefix(prefix), None)
-
-
-def registered_osd_handlers() -> dict[str, OsdDispatchFn]:
-    """Return a shallow copy of currently registered global `/osd` prefix handlers."""
-    return dict(_GLOBAL_HANDLERS)
 
 
 class OsdHandler:
@@ -555,6 +551,5 @@ __all__ = [
     "mount_osd",
     "osd_endpoint",
     "register_osd_handler",
-    "registered_osd_handlers",
     "unregister_osd_handler",
 ]

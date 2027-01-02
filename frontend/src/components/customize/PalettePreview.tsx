@@ -7,7 +7,7 @@ import "../../styles/palettes.css";
  * picker. Native radio group (visually hidden inputs) for keyboard support.
  * Copy is feature-local: `i18n/en.ts` / `zh.ts` are byte-checked extracts.
  */
-export const PALETTE_COPY = {
+const PALETTE_COPY = {
   en: { name: "Color theme", desc: "Accent and surface colors. Works with both light and dark mode." },
   zh: { name: "配色主题", desc: "界面底色与强调色，浅色、深色模式都适用。" },
 } as const;

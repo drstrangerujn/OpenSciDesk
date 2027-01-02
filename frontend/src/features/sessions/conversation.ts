@@ -141,10 +141,15 @@ export async function routeInitialView(): Promise<void> {
     showWorkspace();
     await loadProjects();
     if (!ownsView(owner)) return;
-    await loadSessionsForScope(sessionListScope());
-    if (!ownsView(owner)) return;
     renderProjMenu();
-    await openConversation(fid, pid, { replaceUrl: true });
+    const scope = sessionListScope();
+    // Start openConversation before loadSessionsForScope so beginNavigation() does not reset sessionsLoading.
+    const convPromise = openConversation(fid, pid, {
+      replaceUrl: true,
+      parallelDirectory: "external",
+    });
+    const sessionsPromise = loadSessionsForScope(scope);
+    await Promise.all([sessionsPromise, convPromise]);
     return;
   }
   const pm = path.match(PROJECT_ROUTE);

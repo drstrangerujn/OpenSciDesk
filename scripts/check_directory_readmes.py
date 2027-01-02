@@ -15,7 +15,6 @@ ROOT = Path(__file__).resolve().parents[1]
 # parent README must describe the boundary, but documentation files must not be
 # injected into the trees themselves.
 EXCLUDED_PREFIXES = (
-    PurePosixPath("openai4s/server/webui/vendor"),
     PurePosixPath("openscidesk/webui/vendor"),
     PurePosixPath("tests/fixtures"),
 )
@@ -31,10 +30,6 @@ EXCLUDED_PARTS = frozenset(
     {
         ".git",
         ".venv",
-        ".openai4s-runtime",
-        # Kernel-readable scratch the runtime writes beside a workspace;
-        # `openai4s run` in the checkout puts it at the repo root.
-        ".openai4s",
         "node_modules",
         "__pycache__",
         ".pytest_cache",

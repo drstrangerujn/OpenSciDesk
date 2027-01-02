@@ -76,10 +76,6 @@ export function lineageCellInputs(cell: LineageInteraction | null): string[] {
   return cell && Array.isArray(cell.files_read) ? textList(cell.files_read) : [];
 }
 
-export function lineageCellWrites(cell: LineageInteraction | null): string[] {
-  return cell && Array.isArray(cell.files_written) ? textList(cell.files_written) : [];
-}
-
 /**
  * app.js:10807. `head_checksum_reused` always listed; other captures only
  * when there is no producing cell (otherwise they duplicate the cell card).

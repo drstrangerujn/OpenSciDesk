@@ -1,6 +1,14 @@
 import { signal } from "@preact/signals";
-import { approvalToAttentionItem, listApprovals } from "./api";
+import {
+  approvalToAttentionItem,
+  hasAttentionSnapshot,
+  isAttentionPollingActive,
+  listApprovals,
+  registerAttentionListener,
+} from "./api";
 import { cardsFromItems } from "./parse";
+import { readPollFlags, shouldFetchAttention } from "./poll";
+import { attentionCards, attentionHasMore } from "./state";
 import type { AttentionCardModel } from "./types";
 
 export const notificationCards = signal<AttentionCardModel[]>([]);
@@ -83,8 +91,30 @@ export async function refreshNotifications(): Promise<void> {
   }
 }
 
+function syncFromAttentionSnapshot(cards: AttentionCardModel[], hasMore: boolean): void {
+  if (users <= 0) return;
+  if (owner !== LOCAL_OWNER) {
+    owner = LOCAL_OWNER;
+    notificationRead.value = loadRead();
+  }
+  notificationCards.value = cards;
+  notificationMore.value = hasMore;
+  notificationError.value = false;
+}
+
+function syncFromAttentionError(): void {
+  if (users <= 0) return;
+  notificationCards.value = [];
+  notificationMore.value = false;
+  notificationError.value = true;
+}
+
+const isDashboardPolling = (): boolean =>
+  isAttentionPollingActive() && shouldFetchAttention(readPollFlags());
+
 const onVisible = () => {
   if (typeof document !== "undefined" && !document.hidden) {
+    if (isDashboardPolling()) return;
     void refreshNotifications();
   }
 };
@@ -92,8 +122,19 @@ const onVisible = () => {
 export function subscribeNotifications(): () => void {
   users += 1;
   if (users === 1) {
-    void refreshNotifications();
+    registerAttentionListener({
+      onSnapshot: syncFromAttentionSnapshot,
+      onError: syncFromAttentionError,
+    });
+    if (isDashboardPolling()) {
+      if (hasAttentionSnapshot()) {
+        syncFromAttentionSnapshot(attentionCards.value, attentionHasMore.value);
+      }
+    } else {
+      void refreshNotifications();
+    }
     timer = setInterval(() => {
+      if (isDashboardPolling()) return;
       void refreshNotifications();
     }, 15000);
     document.addEventListener("visibilitychange", onVisible);
@@ -106,6 +147,7 @@ export function subscribeNotifications(): () => void {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisible);
       window.removeEventListener("focus", onVisible);
+      registerAttentionListener(null);
       notificationCards.value = [];
       owner = "";
     }

@@ -63,7 +63,7 @@ function heatmap(trace: RecordValue): Value[] {
   return values;
 }
 
-export function parseChart(value: unknown): Series[] | null {
+function parseChart(value: unknown): Series[] | null {
   const spec = object(value);
   const traces = Array.isArray(spec.data) && !spec.marks ? spec.data : Array.isArray(spec.traces) ? spec.traces : null;
   if (traces) {

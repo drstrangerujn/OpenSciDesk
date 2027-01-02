@@ -158,6 +158,7 @@ CREATE TABLE artifact (
   created_at INTEGER NOT NULL, deleted_at INTEGER,
   UNIQUE (project_id, path)
 ) STRICT;
+CREATE INDEX artifact_project_live ON artifact(project_id) WHERE deleted_at IS NULL;
 
 CREATE TABLE artifact_version (        -- immutable
   id TEXT PRIMARY KEY,
@@ -172,6 +173,7 @@ CREATE TABLE artifact_version (        -- immutable
 ) STRICT;
 CREATE INDEX artifact_version_run ON artifact_version(run_id);
 CREATE INDEX artifact_version_blob ON artifact_version(sha256);
+CREATE INDEX artifact_version_blob_created ON artifact_version(sha256, created_at DESC);
 
 CREATE TABLE approval (                -- pending questions and standing grants
   id TEXT PRIMARY KEY,
@@ -213,6 +215,7 @@ CREATE TABLE review (
 ) STRICT;
 CREATE INDEX review_subject ON review(session_id, subject_sha256);         -- the newest row counts
 CREATE INDEX review_turn ON review(turn_id);
+CREATE INDEX review_session_created ON review(session_id, created_at DESC);
 
 CREATE TABLE finding (
   id TEXT PRIMARY KEY,
@@ -261,6 +264,7 @@ CREATE TABLE share_export (            -- what left the machine; never the conte
   file_sha256 TEXT NOT NULL, size INTEGER NOT NULL, app_version TEXT NOT NULL, created_at INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX share_export_session ON share_export(session_id);
+CREATE INDEX share_export_project_created ON share_export(project_id, created_at DESC);
 
 CREATE VIRTUAL TABLE search USING fts5(text, content='item', content_rowid='id',
   tokenize='trigram', detail=none, columnsize=0);

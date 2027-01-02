@@ -7,7 +7,6 @@
 | [`api.ts`](api.ts) | Typed same-origin models, review, connector, compute, document, migration and pack requests. |
 | [`ui.tsx`](ui.tsx) | Cancelable reads, action feedback, dialogs and safe links. |
 | [`WorkbenchOverlays.tsx`](WorkbenchOverlays.tsx) | Dashboard and sidebar dialog entry points. |
-| [`OperonImport.tsx`](OperonImport.tsx) | Database import and recorded counts. |
 | [`ArchiveModal.tsx`](ArchiveModal.tsx) | Cross-project search, memories and bibliographic exports. |
 | [`EvidenceMemory.tsx`](EvidenceMemory.tsx) | Four-tier memory with supersession history. |
 | [`JobsDrawer.tsx`](JobsDrawer.tsx) | SSH runbook status and hosted compute launcher. |

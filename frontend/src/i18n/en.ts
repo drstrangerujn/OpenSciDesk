@@ -287,7 +287,6 @@ const dict: Record<string, string> = {
   "cust.telemetry.name": "Anonymous usage statistics",
   "cust.telemetry.off": "Off — nothing leaves this machine",
   "cust.telemetry.on": "On — anonymous counts only (version, OS, success/failure); never prompts, file names, or data",
-  "cust.telemetry.envlock": "Disabled by the OPENAI4S_TELEMETRY environment variable",
   "cust.perm.decision.ask": "Ask",
   "cust.perm.desc": "Control which tools need your approval. Priority: the more specific, the higher; at equal specificity, This conversation > This project > Global. Safe by default: reads are allowed, writes / commands / network / package installs need approval, .env reads are denied.",
   "cust.perm.noRules": "(no rules)",

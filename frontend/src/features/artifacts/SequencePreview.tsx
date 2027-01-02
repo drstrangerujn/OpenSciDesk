@@ -11,7 +11,7 @@ const PROTEIN_MASS: Record<string, number> = {
 const DNA_MASS: Record<string, number> = { A: 313.21, T: 304.20, G: 329.21, C: 289.18 };
 const RNA_MASS: Record<string, number> = { A: 329.21, U: 306.17, G: 345.21, C: 305.18 };
 
-export function longestOpenReadingFrames(dna: string) {
+function longestOpenReadingFrames(dna: string) {
   const len = dna.length;
   // Code values: A=65, C=67, G=71, T=84. Scan forward and reverse complement
   // without allocating intermediate codon substrings or running regexes per base.

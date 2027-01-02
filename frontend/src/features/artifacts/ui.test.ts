@@ -626,10 +626,20 @@ describe("Wave 3A dock roving tablist & drag-and-drop local preview", () => {
       expect(localTab._localUrl).toBe("blob:drop-1");
       expect(dockArtifact.value).toBe(localTab);
 
-      replaceLocalPreviewTab("srv-1", { filename: "plot.png", content_type: "image/png", version_id: "v1" });
+      replaceLocalPreviewTab("srv-1", {
+        filename: "plot.png",
+        path: "plots/plot.png",
+        content_type: "image/png",
+        version_id: "v1",
+        latest_sha256: "a".repeat(64),
+        project_id: "proj-1",
+      });
       expect(revokeObjectURL).toHaveBeenCalledWith("blob:drop-1");
       const finalTab = (openTabs.value as ArtifactRow[])[0]!;
       expect(finalTab.id).toBe("srv-1");
+      expect(finalTab.checksum).toBe("a".repeat(64));
+      expect(finalTab.path).toBe("plots/plot.png");
+      expect(finalTab.project_id).toBe("proj-1");
       expect(finalTab._localPreview).toBeUndefined();
     } finally {
       createObjectURL.mockRestore();

@@ -31,7 +31,6 @@ from openscidesk.api.http_util import (
     row_dict,
 )
 from openscidesk.api.security import ApiHttpError, json_response
-from openscidesk.export import export_formats_for, preflight
 
 
 async def export_repro_route(request: Request) -> Response:
@@ -41,9 +40,12 @@ async def export_repro_route(request: Request) -> Response:
     body: ReproExportBody = await decode_body(
         request, ReproExportBody, allow_empty=True
     )
+    probe = None
     if body.format is not None:
         fmt: ExportFormat = body.format
     else:
+        from openscidesk.export import export_formats_for
+
         probe = load_scoped_export_data(
             ctx, session_id=sid, leave_out=body.leave_out, through_seq=body.through_seq
         )
@@ -56,6 +58,7 @@ async def export_repro_route(request: Request) -> Response:
         leave_out=body.leave_out,
         preflight_sha256=body.preflight_sha256,
         keep=body.keep,
+        data=probe,
     )
     return Response(
         content=res.raw,
@@ -146,6 +149,8 @@ async def export_preflight_route(request: Request) -> Response:
     except ValueError as exc:
         raise ApiHttpError(404, "not_found", str(exc)) from exc
     input_files = load_export_inputs(ctx, data) if spec.include_inputs else None
+    from openscidesk.export import preflight
+
     texts, binaries = collect_preflight_inputs(data, inputs=input_files)
     pf = preflight(texts, binary_files=binaries)
     open_findings = [

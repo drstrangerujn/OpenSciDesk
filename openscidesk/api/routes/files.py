@@ -23,6 +23,7 @@ from openscidesk.api.http_util import (
     is_sensitive_name,
     is_sensitive_rel_path,
     resolve_workspace_path,
+    sha256_file,
     validate_rel_path,
 )
 from openscidesk.api.security import (
@@ -140,7 +141,7 @@ async def put_project_file(request: Request) -> Response:
             if not target.is_file():
                 raise ApiHttpError(400, "invalid_path", "Target path is a directory.")
             orig_mode = target.stat().st_mode & 0o7777
-            current_sha = sha256_bytes(target.read_bytes())
+            current_sha, _ = sha256_file(target)
             require_if_match(request.headers, current_sha)
         else:
             check_optional_if_match(request.headers, None)
@@ -177,7 +178,7 @@ async def delete_project_file(request: Request) -> Response:
     async with ctx.file_lock(str(target)):
         if not target.is_file():
             raise ApiHttpError(404, "not_found", f"File {rel!r} not found.")
-        current_sha = sha256_bytes(target.read_bytes())
+        current_sha, _ = sha256_file(target)
         require_if_match(request.headers, current_sha)
         target.unlink()
     return json_response({"deleted": True, "path": safe_rel})

@@ -21,7 +21,7 @@ const MATRICES = {
 };
 let filterIds = 0;
 
-export function printDpi(width: number, millimeters: number): number {
+function printDpi(width: number, millimeters: number): number {
   return width * 25.4 / millimeters;
 }
 

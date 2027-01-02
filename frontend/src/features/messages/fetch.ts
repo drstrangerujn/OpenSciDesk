@@ -286,7 +286,7 @@ export function itemsToStepRows(items: ReadonlyArray<Item>): Array<Record<string
 }
 
 async function fetchAllRawItems(fid: string, maxPages = MESSAGE_WALK_MAX_PAGES): Promise<{ items: Item[]; complete: boolean }> {
-  let all: Item[] = [];
+  const all: Item[] = [];
   let after = 0;
   let pages = 0;
   let complete = true;
@@ -294,7 +294,7 @@ async function fetchAllRawItems(fid: string, maxPages = MESSAGE_WALK_MAX_PAGES):
     const page = await fetchSessionItems(fid, { after, limit: MESSAGE_PAGE_SIZE });
     pages += 1;
     if (!page.items.length) break;
-    all = all.concat(page.items);
+    all.push(...page.items);
     if (page.next == null) break;
     const nextAfter = Number(page.next);
     if (!Number.isFinite(nextAfter) || nextAfter <= after) break;
@@ -307,12 +307,15 @@ async function fetchAllRawItems(fid: string, maxPages = MESSAGE_WALK_MAX_PAGES):
   return { items: all, complete };
 }
 
-/** Newest page in reading order (seq ascending), backed by `/v2/sessions/{sid}/items`. */
-export async function fetchRecentMessages(
+/** Single paginated walk returning raw session items (shared by messages + steps). */
+export async function fetchAllItems(
   fid: string,
-  limit: number = MESSAGE_PAGE_SIZE,
-): Promise<MessagePage> {
-  const { items } = await fetchAllRawItems(fid);
+  maxPages = MESSAGE_WALK_MAX_PAGES,
+): Promise<{ items: Item[]; complete: boolean }> {
+  return fetchAllRawItems(fid, maxPages);
+}
+
+function recentMessagesFromItems(items: Item[], limit: number): MessagePage {
   const allMessages = itemsToHistoryMessages(items);
   const maxSeq = maxItemSeq(items);
   if (allMessages.length <= limit) {
@@ -333,14 +336,12 @@ export async function fetchRecentMessages(
   };
 }
 
-/** One page older than `beforeSeq`. */
-export async function fetchOlderMessages(
-  fid: string,
+export function olderMessagesFromItems(
+  items: Item[],
   beforeSeq: unknown,
   limit: number = MESSAGE_PAGE_SIZE,
-): Promise<MessagePage> {
+): MessagePage {
   const cutoff = Number(beforeSeq);
-  const { items } = await fetchAllRawItems(fid);
   const older = itemsToHistoryMessages(items).filter(
     (m) => !Number.isFinite(cutoff) || Number(m.seq || 0) < cutoff,
   );
@@ -359,6 +360,80 @@ export async function fetchOlderMessages(
     next_before_seq: slice[0]?.seq ?? null,
     max_seq: maxItemSeq(items),
   };
+}
+
+function recentStepsFromItems(
+  items: Item[],
+  limit: number = INITIAL_STEP_PAGE_SIZE,
+): Array<Record<string, unknown>> {
+  const steps = itemsToStepRows(items);
+  return steps.length <= limit ? steps : steps.slice(steps.length - limit);
+}
+
+export function stepsWindowFromItems(
+  items: Item[],
+  opts: { sinceTs?: number | null; beforeTs?: number | null; limit?: number } = {},
+): Array<Record<string, unknown>> {
+  let steps = itemsToStepRows(items);
+  if (opts.sinceTs != null && Number.isFinite(opts.sinceTs)) {
+    const floor = Math.floor(opts.sinceTs);
+    steps = steps.filter((s) => Number(s.created_at || 0) >= floor);
+  }
+  if (opts.beforeTs != null && Number.isFinite(opts.beforeTs)) {
+    const ceil = Math.floor(opts.beforeTs);
+    steps = steps.filter((s) => Number(s.created_at || 0) <= ceil);
+  }
+  const lim = opts.limit ?? OLDER_STEP_PAGE_SIZE;
+  return steps.length <= lim ? steps : steps.slice(steps.length - lim);
+}
+
+/** Single `/v2/sessions/{sid}/items` walk deriving messages and steps with separate failure isolation. */
+export async function fetchRecentMessagesAndSteps(
+  fid: string,
+  msgLimit: number = MESSAGE_PAGE_SIZE,
+  stepLimit: number = INITIAL_STEP_PAGE_SIZE,
+): Promise<[PromiseSettledResult<MessagePage>, PromiseSettledResult<Array<Record<string, unknown>>>]> {
+  let items: Item[];
+  try {
+    ({ items } = await fetchAllRawItems(fid));
+  } catch (reason) {
+    return [
+      { status: "rejected", reason },
+      { status: "rejected", reason },
+    ];
+  }
+  let msgResult: PromiseSettledResult<MessagePage>;
+  try {
+    msgResult = { status: "fulfilled", value: recentMessagesFromItems(items, msgLimit) };
+  } catch (reason) {
+    msgResult = { status: "rejected", reason };
+  }
+  let stepResult: PromiseSettledResult<Array<Record<string, unknown>>>;
+  try {
+    stepResult = { status: "fulfilled", value: recentStepsFromItems(items, stepLimit) };
+  } catch (reason) {
+    stepResult = { status: "rejected", reason };
+  }
+  return [msgResult, stepResult];
+}
+
+/** Newest page in reading order (seq ascending), backed by `/v2/sessions/{sid}/items`. */
+export async function fetchRecentMessages(
+  fid: string,
+  limit: number = MESSAGE_PAGE_SIZE,
+): Promise<MessagePage> {
+  const { items } = await fetchAllRawItems(fid);
+  return recentMessagesFromItems(items, limit);
+}
+
+/** One page older than `beforeSeq`. */
+export async function fetchOlderMessages(
+  fid: string,
+  beforeSeq: unknown,
+  limit: number = MESSAGE_PAGE_SIZE,
+): Promise<MessagePage> {
+  const { items } = await fetchAllRawItems(fid);
+  return olderMessagesFromItems(items, beforeSeq, limit);
 }
 
 export function validateStepRows(raw: unknown): Array<Record<string, unknown>> {
@@ -384,8 +459,7 @@ export async function fetchRecentSteps(
   limit: number = INITIAL_STEP_PAGE_SIZE,
 ): Promise<Array<Record<string, unknown>>> {
   const { items } = await fetchAllRawItems(fid);
-  const steps = itemsToStepRows(items);
-  return steps.length <= limit ? steps : steps.slice(steps.length - limit);
+  return recentStepsFromItems(items, limit);
 }
 
 /** Windowed activity steps aligned with an older transcript page. */
@@ -394,17 +468,7 @@ export async function fetchStepsWindow(
   opts: { sinceTs?: number | null; beforeTs?: number | null; limit?: number } = {},
 ): Promise<Array<Record<string, unknown>>> {
   const { items } = await fetchAllRawItems(fid);
-  let steps = itemsToStepRows(items);
-  if (opts.sinceTs != null && Number.isFinite(opts.sinceTs)) {
-    const floor = Math.floor(opts.sinceTs);
-    steps = steps.filter((s) => Number(s.created_at || 0) >= floor);
-  }
-  if (opts.beforeTs != null && Number.isFinite(opts.beforeTs)) {
-    const ceil = Math.floor(opts.beforeTs);
-    steps = steps.filter((s) => Number(s.created_at || 0) <= ceil);
-  }
-  const lim = opts.limit ?? OLDER_STEP_PAGE_SIZE;
-  return steps.length <= lim ? steps : steps.slice(steps.length - lim);
+  return stepsWindowFromItems(items, opts);
 }
 
 /** Whole conversation, oldest-first result. */

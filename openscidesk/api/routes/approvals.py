@@ -22,9 +22,11 @@ async def list_approvals_route(request: Request) -> Response:
     pid = request.query_params.get("pid") or None
     sid = request.query_params.get("sid") or None
     status = request.query_params.get("status") or None
+    active_raw = (request.query_params.get("active") or "").strip().lower()
+    active_only = active_raw in ("1", "true")
     with ctx.store._lock:
         items = ctx.approvals.list_approvals(
-            project_id=pid, session_id=sid, status=status
+            project_id=pid, session_id=sid, status=status, active_only=active_only
         )
     return json_response({"items": items, "next": None})
 

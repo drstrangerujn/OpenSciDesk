@@ -316,8 +316,6 @@ def handle(
                 result = manager.import_mcp_config(body["content"])
             elif isinstance(body.get("config"), Mapping):
                 result = manager.import_mcp_config(body["config"])
-            elif isinstance(body.get("mcpServers"), Mapping):
-                result = manager.import_mcp_config(body)
             else:
                 result = manager.import_mcp_config(body)
         except MCPRegistryError as error:

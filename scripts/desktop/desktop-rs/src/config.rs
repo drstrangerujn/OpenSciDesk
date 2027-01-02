@@ -197,7 +197,7 @@ pub fn expand_home_and_abs_with(
 }
 
 /// Normalize a data directory path from the environment: expand `~` and make absolute.
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 pub fn ensure_data_dir_path(path: &Path) -> PathBuf {
     let home = env_first_os_with(&["HOME", "USERPROFILE"], |name| std::env::var_os(name))
         .map(PathBuf::from);
@@ -334,6 +334,25 @@ pub fn mark_migration_skipped(data_dir: &Path) -> std::io::Result<()> {
     write_file_atomic(&path, b"{\"choice\":\"skipped\"}\n")
 }
 
+/// CLI arguments for `openscidesk.store.v06_migrator` (positional `<source_db> <target_dir>`).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn migrator_args(source_dir: &Path, target_dir: &Path) -> Vec<OsString> {
+    vec![
+        OsString::from("-P"),
+        OsString::from("-m"),
+        OsString::from("openscidesk.store.v06_migrator"),
+        source_dir.join("openai4s.db").into_os_string(),
+        target_dir.as_os_str().to_os_string(),
+    ]
+}
+
+/// Exit codes reported as success by `openscidesk.store.v06_migrator`:
+/// `0` (`EXIT_OK`) and `10` (`EXIT_QUARANTINED`, migrated with quarantine.jsonl).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn migrator_exit_ok(code: Option<i32>) -> bool {
+    matches!(code, Some(0) | Some(10))
+}
+
 /// Map a bind host to the host a local client should connect to.
 pub fn client_host_for(bind_host: &str) -> String {
     match bind_host.trim() {
@@ -467,17 +486,6 @@ pub fn allocate_port(bind_host: &str, preferred: u16) -> u16 {
 #[cfg(test)]
 pub fn allocate_loopback_port(preferred: u16) -> u16 {
     allocate_port("127.0.0.1", preferred)
-}
-
-/// True when an HTTP status line reports `200`.
-#[cfg(test)]
-pub fn is_http_ok_status_line(line: &str) -> bool {
-    let line = line.trim();
-    let mut parts = line.split_whitespace();
-    matches!(
-        (parts.next(), parts.next()),
-        (Some(version), Some("200")) if version.starts_with("HTTP/1.")
-    )
 }
 
 /// True when the launcher should export `OPENSCIDESK_SLIM_RUNTIME=1`, i.e. the
@@ -645,15 +653,6 @@ mod tests {
     }
 
     #[test]
-    fn status_line_detection() {
-        assert!(is_http_ok_status_line("HTTP/1.1 200 OK"));
-        assert!(is_http_ok_status_line("HTTP/1.0 200"));
-        assert!(!is_http_ok_status_line("HTTP/1.1 503 Service Unavailable"));
-        assert!(!is_http_ok_status_line("HTTP/1.1 2000 Weird"));
-        assert!(!is_http_ok_status_line(""));
-    }
-
-    #[test]
     fn atomic_write_and_lock_unpoisoned() {
         let tmp = crate::manifest::test_support::TempDir::new("atomic");
         let path = tmp.path().join("nested").join("state.json");
@@ -761,6 +760,24 @@ mod tests {
         assert!(!migration_skipped(&data));
         mark_migration_skipped(&data).unwrap();
         assert!(migration_skipped(&data));
+
+        let m_src = tmp.path().join("legacy-in");
+        let m_dst = tmp.path().join("v1-out");
+        assert_eq!(
+            migrator_args(&m_src, &m_dst),
+            vec![
+                OsString::from("-P"),
+                OsString::from("-m"),
+                OsString::from("openscidesk.store.v06_migrator"),
+                m_src.join("openai4s.db").into_os_string(),
+                m_dst.into_os_string(),
+            ]
+        );
+        assert!(migrator_exit_ok(Some(0)));
+        assert!(migrator_exit_ok(Some(10)));
+        assert!(!migrator_exit_ok(Some(20)));
+        assert!(!migrator_exit_ok(Some(1)));
+        assert!(!migrator_exit_ok(None));
 
         let cfg = Config {
             app_dir: tmp.path().to_path_buf(),

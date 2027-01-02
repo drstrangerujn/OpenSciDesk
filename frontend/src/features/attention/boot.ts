@@ -4,7 +4,7 @@ import { AttentionStream } from "../../components/attention/AttentionStream";
 import "../../components/attention/attention.css";
 import { LANG, onLanguageChange } from "../../i18n/runtime";
 import { onDashPoll } from "../sessions/dashboard";
-import { refreshAttention } from "./api";
+import { refreshAttention, setAttentionPollingActive } from "./api";
 import { readPollFlags, shouldFetchAttention } from "./poll";
 import {
   approvalActionError,
@@ -62,6 +62,7 @@ function mountStream(): void {
 export function bootAttention(): void {
   if (booted || typeof document === "undefined") return;
   booted = true;
+  setAttentionPollingActive(true);
   mountStream();
   onDashPoll(() => {
     void refreshAttention();

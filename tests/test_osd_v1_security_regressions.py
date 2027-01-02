@@ -969,7 +969,7 @@ def test_p1_12_credential_store_fifo_mode_check_fail_closed_fchmod_and_no_post_c
 
 
 # ---------------------------------------------------------------------------
-# P1-13..P1-16: api/security.py & routes_v2.py
+# P1-13..P1-16: api/security.py & api/routes/
 # ---------------------------------------------------------------------------
 
 

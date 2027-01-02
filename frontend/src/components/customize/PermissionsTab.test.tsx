@@ -1,9 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-// A rule's decision select is controlled. What the DOM shows after a change
-// is whatever the next render says -- and without a render, the user's own
-// choice, which the server may have refused.
-
 const hooks = vi.hoisted(() => {
   const stores = new Map<string, unknown[]>();
   const effects: Array<() => void> = [];
@@ -62,10 +58,11 @@ vi.mock("../../i18n", () => ({
 vi.mock("./use-timer-lease", () => ({ useAlive: () => mocks.alive, useTimerLease: () => ({}) }));
 vi.mock("../../features/customize/actions", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../features/customize/actions")>()),
-  custTab: vi.fn(),
+  refreshCustTab: vi.fn(),
 }));
 vi.mock("../../features/customize/host", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../features/customize/host")>()),
+  confirmAction: () => true,
   hint: mocks.hint,
 }));
 
@@ -75,12 +72,11 @@ import { PermissionsTab } from "./PermissionsTab";
 type Node = {
   type?: unknown;
   key?: unknown;
-  props?: Record<string, unknown> & { children?: unknown; value?: string; disabled?: boolean };
+  props?: Record<string, unknown> & { children?: unknown; disabled?: boolean; onClick?: () => unknown };
 };
 
 const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 
-/** Render `node` and every component under it, each with hooks of its own. */
 function expand(node: unknown, path: string): unknown {
   if (Array.isArray(node)) return node.map((child, i) => expand(child, `${path}/${i}`));
   if (!node || typeof node !== "object") return node;
@@ -108,9 +104,6 @@ function find(node: unknown, match: (node: Node) => boolean): Node | null {
 }
 
 const render = () => expand({ type: PermissionsTab, props: {} }, "root");
-const decision = () => find(render(), (node) => node.type === "select" && node.props?.class === "perm-dec")!;
-const choose = (value: string) =>
-  (decision().props!.onChange as (e: unknown) => void)({ target: { value } });
 
 async function settle(): Promise<void> {
   hooks.effects.splice(0).forEach((effect) => effect());
@@ -118,21 +111,28 @@ async function settle(): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-function serve(write: () => Promise<Response>) {
-  mocks.fetch.mockImplementation((url: string, init?: RequestInit) => {
-    if (init?.method === "POST") return write();
-    if (url === "/v2/approvals") {
-      return Promise.resolve(
-        response({
-          project_id: "",
-          root_frame_id: "f-1",
-          rules: { conversation: [{ rule_id: "r-1", tool: "bash", pattern: "*", decision: "ask" }] },
-        }),
-      );
-    }
-    return Promise.resolve(response({}));
-  });
-}
+const APPROVALS = {
+  items: [
+    {
+      id: "ap-1",
+      rule: "bash:exec",
+      summary: "rm tmp.txt",
+      status: "pending",
+      scope: "once",
+      action_sha256: "sha-1",
+    },
+    {
+      id: "gr-1",
+      rule: "fs:write",
+      summary: "results/",
+      status: "approved",
+      scope: "session",
+      action_sha256: "sha-2",
+      revoked_at: null,
+    },
+  ],
+  next: null,
+};
 
 beforeEach(() => {
   hooks.reset();
@@ -146,34 +146,79 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe("PermissionsTab rule decision", () => {
-  it("keeps showing a decision the server took", async () => {
-    serve(() => Promise.resolve(response({ ok: true })));
+describe("PermissionsTab /v2/approvals contract", () => {
+  it("renders pending approvals and decides them via POST /v2/approvals/{id}/decide", async () => {
+    mocks.fetch.mockImplementation((url: string, init?: RequestInit) => {
+      if (url === "/v2/approvals") return Promise.resolve(response(APPROVALS));
+      if (url === "/v2/approvals/ap-1/decide" && init?.method === "POST") {
+        return Promise.resolve(response({ id: "ap-1", status: "approved" }));
+      }
+      return Promise.resolve(response({}));
+    });
     render();
     await settle();
-    expect(decision().props!.value).toBe("ask");
 
-    choose("deny");
+    const tree = render();
+    expect(find(tree, (n) => n.props?.["data-approval-id"] === "ap-1")).not.toBeNull();
+    expect(find(tree, (n) => n.props?.["data-grant-id"] === "gr-1")).not.toBeNull();
+
+    const allowOnce = find(tree, (n) => n.type === "button" && n.props?.["data-decide"] === "once")!;
+    await allowOnce.props!.onClick!();
     await settle();
-    expect(decision().props!.value).toBe("deny");
+
+    const decideCall = mocks.fetch.mock.calls.find(([url]) => url === "/v2/approvals/ap-1/decide");
+    expect(decideCall).toBeTruthy();
+    expect(JSON.parse(String((decideCall![1] as RequestInit).body))).toEqual({
+      decision: "approved",
+      action_sha256: "sha-1",
+      scope: "once",
+    });
     expect(mocks.hint).toHaveBeenCalledWith("toast.perm.ruleUpdated");
   });
 
-  it("goes back to the rule's decision when the server refuses the change", async () => {
-    let refuse!: () => void;
-    serve(() => new Promise<Response>((resolve) => (refuse = () => resolve(response({ error: "locked" }, 409)))));
+  it("formats /v2 nested error envelope when decision fails with 409", async () => {
+    mocks.fetch.mockImplementation((url: string, init?: RequestInit) => {
+      if (url === "/v2/approvals") return Promise.resolve(response(APPROVALS));
+      if (url === "/v2/approvals/ap-1/decide" && init?.method === "POST") {
+        return Promise.resolve(
+          response({ error: { code: "action_changed", message: "action payload changed" } }, 409),
+        );
+      }
+      return Promise.resolve(response({}));
+    });
     render();
     await settle();
 
-    choose("deny");
-    expect(decision().props!.disabled).toBe(true);
-    const before = hooks.updates();
-    refuse();
+    const denyBtn = find(render(), (n) => n.type === "button" && n.props?.["data-decide"] === "deny")!;
+    await denyBtn.props!.onClick!();
     await settle();
-    // A render has to be asked for: without one Preact never resets the select.
-    expect(hooks.updates()).toBeGreaterThan(before);
-    expect(decision().props!.value).toBe("ask");
-    expect(decision().props!.disabled).toBe(false);
-    expect(mocks.hint).toHaveBeenCalledWith("toast.perm.updateFailed locked", true);
+
+    expect(mocks.hint).toHaveBeenCalledWith(
+      "toast.perm.updateFailed action payload changed",
+      true,
+    );
+  });
+
+  it("revokes standing grants via DELETE /v2/grants/{id} without calling legacy /osd/permissions", async () => {
+    mocks.fetch.mockImplementation((url: string, init?: RequestInit) => {
+      if (url === "/v2/approvals") return Promise.resolve(response(APPROVALS));
+      if (url === "/v2/grants/gr-1" && init?.method === "DELETE") {
+        return Promise.resolve(response({ id: "gr-1", revoked: true }));
+      }
+      return Promise.resolve(response({}));
+    });
+    render();
+    await settle();
+
+    const resetBtn = find(render(), (n) => n.type === "button" && n.props?.children === "cust.perm.resetBtn")!;
+    await resetBtn.props!.onClick!();
+    await settle();
+
+    expect(mocks.fetch).toHaveBeenCalledWith(
+      "/v2/grants/gr-1",
+      expect.objectContaining({ method: "DELETE" }),
+    );
+    expect(mocks.fetch.mock.calls.some(([url]) => String(url).includes("/permissions"))).toBe(false);
+    expect(mocks.hint).toHaveBeenCalledWith("toast.perm.resetDone");
   });
 });

@@ -242,7 +242,7 @@ html:lang(zh) .d-row .d-meta { font-size: 13px; line-height: 1.5; }
   opacity: 1;
 }
 .osd button.osd-primary:not(:disabled):hover { background: color-mix(in srgb, var(--osd-cobalt), var(--osd-ink) 12%); border-color: color-mix(in srgb, var(--osd-cobalt), var(--osd-ink) 12%); }
-.osd :focus-visible, #dash-import-operon:focus-visible, #osd-archive-btn:focus-visible, #osd-jobs-btn:focus-visible {
+.osd :focus-visible, #osd-archive-btn:focus-visible, #osd-jobs-btn:focus-visible {
   outline: 2px solid var(--osd-cobalt);
   outline-offset: 2px;
 }

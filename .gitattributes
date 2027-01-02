@@ -4,7 +4,7 @@
 # out on Windows.  Git for Windows defaults core.autocrlf=true, so without this
 # rule bootstrap.sh and the release scripts acquire CRLF and fail before their
 # first command can run.  The packaged Windows-side launchers are deliberately
-# CRLF; build_windows_zip.sh also enforces these endings in the release archive.
+# CRLF; scripts/desktop/build_windows_app.sh also enforces these endings in the release archive.
 *.sh text eol=lf
 
 # Preserve byte-exact vendored bioSkills payloads from the pinned upstream

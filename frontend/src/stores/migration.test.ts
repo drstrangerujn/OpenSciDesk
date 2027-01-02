@@ -2,7 +2,6 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { CONTRACT_GLOBAL_NAMES } from "../compat/window-exports";
 import { IDENTITY_S_FIELDS, S_FIELD_META, sSignals } from "./registry";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -97,9 +96,5 @@ describe("S field migration table vs S_FIELD_META", () => {
       const meta = S_FIELD_META.find((row) => row.name === name);
       expect(meta?.identity, name).toBe(true);
     }
-  });
-
-  it("retains the compatibility window export list", () => {
-    expect(CONTRACT_GLOBAL_NAMES.length).toBeGreaterThan(0);
   });
 });

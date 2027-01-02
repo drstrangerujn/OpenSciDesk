@@ -24,11 +24,4 @@ describe("conversation re-exports the owning lane's function", () => {
   it("resumeWatch is F-11's everywhere it can be reached", () => {
     expect(resumeWatch).toBe(ticketResume);
   });
-
-  it("the window name agrees with the bind", () => {
-    const target = globalThis as unknown as { openConversation?: unknown };
-    if (target.openConversation !== undefined) {
-      expect(target.openConversation).toBe(binds.openConversation);
-    }
-  });
 });

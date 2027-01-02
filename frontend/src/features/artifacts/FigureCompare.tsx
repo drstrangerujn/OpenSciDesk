@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { apiErrorText, artifactMediaType, readArtifactBytes } from "./api";
+import { apiErrorText, artifactMediaType, asVersionList, readArtifactBytes } from "./api";
 import { artUrl } from "./cache";
 import { ChartPreview } from "./ChartPreview";
 import { GridRevealImage } from "./image-reveal";
@@ -189,8 +189,8 @@ function ImagePair({ left, right, props }: { left: ArtifactVersionRow; right: Ar
 
 export function FigureCompare(props: ArtifactPreviewProps) {
   const id = encodeURIComponent(props.artifact.id);
-  const versions = useInspectorRead<{ versions?: ArtifactVersionRow[] }>(`/artifacts/${id}/versions`, props.signal);
-  const ordered = (versions.data?.versions || []).filter((row) => typeof row.version_id === "string")
+  const versions = useInspectorRead<unknown>(`/artifacts/${id}/versions`, props.signal);
+  const ordered = asVersionList(versions.data)
     .slice().sort((a, b) => Number(a.ordinal ?? 0) - Number(b.ordinal ?? 0));
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");

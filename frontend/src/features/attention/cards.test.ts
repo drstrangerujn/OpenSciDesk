@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { actionLabelFor, cardsFromItems, parseAttentionItem } from "./parse";
-import { mutationRouteForHint } from "./mutations";
 import { DOCK_FOR, SOURCE_KINDS, type AttentionSourceKind } from "./types";
 
 const NOW = 1_700_000_000_000;
@@ -150,33 +149,5 @@ describe("M-02 six-kind state → card mapping", () => {
     const blob = JSON.stringify(cards[0]);
     expect(blob).not.toMatch(/https?:/i);
     expect(blob).not.toContain("evil.example");
-  });
-});
-
-describe("M-02 / v2 mutation route descriptors", () => {
-  it("names v2 approval decide, grant revoke, and legacy recovery routes", () => {
-    expect(mutationRouteForHint("approve", "f1", "ap-1")).toEqual({
-      kind: "approve",
-      method: "POST",
-      path: "/v2/approvals/ap-1/decide",
-    });
-    expect(mutationRouteForHint("revoke", "f1", "g-1")).toEqual({
-      kind: "revoke",
-      method: "DELETE",
-      path: "/v2/grants/g-1",
-    });
-    expect(mutationRouteForHint("restore", "f1")).toEqual({
-      kind: "restore",
-      method: "POST",
-      path: "/v2/sessions/f1",
-    });
-    expect(mutationRouteForHint("retry", "f1")).toEqual({
-      kind: "retry",
-      method: "POST",
-      path: "/v2/sessions/f1",
-    });
-    expect(mutationRouteForHint("watch", "f1")).toBeNull();
-    expect(mutationRouteForHint("inspect", "f1")).toBeNull();
-    expect(mutationRouteForHint("queue:2", "f1")).toBeNull();
   });
 });

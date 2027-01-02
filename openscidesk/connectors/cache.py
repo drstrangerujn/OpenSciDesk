@@ -171,7 +171,7 @@ class ConnectorResultCache:
                 return None
 
             self._put_mem(key, expires_at, value)
-            return copy.deepcopy(value)
+            return value
 
     def _put_mem(self, key: str, expires_at: float, value: dict[str, Any]) -> None:
         self._mem[key] = (expires_at, copy.deepcopy(value))

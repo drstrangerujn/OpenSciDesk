@@ -40,7 +40,6 @@ export interface ConnectWsOptions {
 }
 
 type ConnectWS = ((opts?: ConnectWsOptions) => void) & {
-  _p?: ReturnType<typeof setInterval>;
 };
 
 let wsCtor: WsConstructor | undefined;
@@ -318,7 +317,5 @@ export function disconnectWS(): void {
 }
 
 export function clearWsPing(): void {
-  clearInterval(connectWS._p);
-  connectWS._p = undefined;
   disconnectWS();
 }

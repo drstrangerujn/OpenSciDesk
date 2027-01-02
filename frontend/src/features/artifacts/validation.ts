@@ -1,6 +1,6 @@
 /** Required export reads must fail as a whole, never silently drop bad rows. */
 import { filesT } from "./copy";
-import type { ArtifactRow, ArtifactVersionRow } from "./types";
+import type { ArtifactVersionRow } from "./types";
 
 function fail(): never { throw new Error(filesT("artifact.invalidMetadata")); }
 function record(value: unknown): Record<string, unknown> {
@@ -30,13 +30,4 @@ export function validateArtifactVersions(value: unknown, artifactId: string): Ar
     if (row.artifact_id != null && row.artifact_id !== artifactId) fail();
   }
   return versions as ArtifactVersionRow[];
-}
-
-export function validateSessionArtifacts(value: unknown, frameId: string): ArtifactRow[] {
-  const artifacts = rows(value);
-  for (const row of artifacts) {
-    validateRow(row, "id");
-    if (row.root_frame_id != null && row.root_frame_id !== frameId) fail();
-  }
-  return artifacts as ArtifactRow[];
 }

@@ -369,8 +369,9 @@ class ApprovalGate:
         project_id: str | None = None,
         session_id: str | None = None,
         status: str | None = None,
+        active_only: bool = False,
     ) -> list[dict[str, Any]]:
-        """List approval records filtered by project, session, or status."""
+        """List approval records filtered by project, session, status, or active-only."""
         clauses: list[str] = []
         params: list[Any] = []
         if project_id is not None:
@@ -382,6 +383,8 @@ class ApprovalGate:
         if status is not None:
             clauses.append("status = ?")
             params.append(status)
+        if active_only:
+            clauses.append("(status = 'pending' OR (status = 'approved' AND scope <> 'once'))")
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         rows = self.db.execute(
             f"""SELECT id, project_id, session_id, turn_id, trigger, rule, summary,

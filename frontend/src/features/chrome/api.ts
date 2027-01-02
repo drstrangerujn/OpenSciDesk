@@ -23,10 +23,22 @@ export class ApiError extends Error {
   body: unknown;
 
   constructor(body: Record<string, unknown> | null, httpStatus: number) {
-    const errorText = body && (body.error || body.detail);
-    super(String(errorText || "HTTP " + httpStatus));
+    const nested =
+      body && body.error && typeof body.error === "object" && !Array.isArray(body.error)
+        ? (body.error as Record<string, unknown>)
+        : null;
+    const errorText =
+      (nested && typeof nested.message === "string" && nested.message) ||
+      (body && typeof body.error === "string" && body.error) ||
+      (body && typeof body.detail === "string" && body.detail) ||
+      (body && typeof body.message === "string" && body.message) ||
+      "HTTP " + httpStatus;
+    super(String(errorText));
     this.name = "ApiError";
-    this.code = String((body && body.code) || "");
+    this.code =
+      nested && nested.code != null
+        ? String(nested.code)
+        : String((body && body.code) || "");
     this.status = Number((body && body.status) || httpStatus);
     this.requestId = String((body && body.request_id) || "");
     this.body = body;

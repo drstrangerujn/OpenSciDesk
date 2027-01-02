@@ -55,23 +55,18 @@ async def ws_endpoint(websocket: WebSocket) -> None:
 
     def _session_info(sid: str) -> tuple[int, State] | None:
         with ctx.store._lock:
-            sess = ctx.store.conn.execute(
-                "SELECT last_seq FROM session WHERE id = ?", (sid,)
+            info = ctx.store.conn.execute(
+                """SELECT
+                       s.last_seq AS last_seq,
+                       (SELECT id FROM turn WHERE session_id = s.id AND status IN ('running', 'waiting') LIMIT 1) AS active_turn,
+                       (SELECT state FROM auto_run WHERE session_id = s.id AND state IN ('running', 'waiting', 'paused') LIMIT 1) AS active_auto,
+                       (SELECT COUNT(*) FROM approval WHERE session_id = s.id AND status = 'pending') AS pending_count
+                   FROM session s
+                   WHERE s.id = ?""",
+                (sid,),
             ).fetchone()
-            if sess is None:
+            if info is None:
                 return None
-            turn_row = ctx.store.conn.execute(
-                "SELECT id FROM turn WHERE session_id = ? AND status IN ('running', 'waiting') LIMIT 1",
-                (sid,),
-            ).fetchone()
-            auto_row = ctx.store.conn.execute(
-                "SELECT state FROM auto_run WHERE session_id = ? AND state IN ('running', 'waiting', 'paused') LIMIT 1",
-                (sid,),
-            ).fetchone()
-            pend_row = ctx.store.conn.execute(
-                "SELECT COUNT(*) FROM approval WHERE session_id = ? AND status = 'pending'",
-                (sid,),
-            ).fetchone()
         kernel_state = (
             "busy"
             if any(kid.startswith(f"k_{sid}_") for kid in ctx.active_kernels)
@@ -80,12 +75,12 @@ async def ws_endpoint(websocket: WebSocket) -> None:
         )
         state = State(
             session_id=sid,
-            turn=str(turn_row["id"]) if turn_row is not None else None,
-            auto=str(auto_row["state"]) if auto_row is not None else None,
+            turn=str(info["active_turn"]) if info["active_turn"] is not None else None,
+            auto=str(info["active_auto"]) if info["active_auto"] is not None else None,
             kernel=kernel_state,
-            pending=int(pend_row[0]) if pend_row is not None else 0,
+            pending=int(info["pending_count"]) if info["pending_count"] is not None else 0,
         )
-        return int(sess["last_seq"]), state
+        return int(info["last_seq"]), state
 
     transport = _StarletteWsTransport(websocket)
     pump = WsPump(

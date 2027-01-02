@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { createHash, webcrypto } from "node:crypto";
 import { render } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,10 +10,8 @@ import { LatexSplitEditor, parseBibtex } from "./LatexSplitEditor";
 import { plainCopy } from "./plain-copy";
 import { setLang } from "../../i18n/runtime";
 
-const sha256 = async (text: string) => {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
-  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-};
+const sha256 = async (text: string) =>
+  createHash("sha256").update(text).digest("hex");
 
 function fill(input: HTMLInputElement | HTMLTextAreaElement, value: string) {
   input.value = value;
@@ -26,6 +25,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 let host: HTMLElement;
 
 beforeEach(async () => {
+  if (!globalThis.crypto?.subtle) vi.stubGlobal("crypto", webcrypto);
   host = document.createElement("div");
   document.body.appendChild(host);
   await setLang("zh");

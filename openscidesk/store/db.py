@@ -28,7 +28,7 @@ import tempfile
 import threading
 import time
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any, Literal
 
 try:
@@ -317,9 +317,60 @@ def _require_sqlite_version() -> None:
         )
 
 
+_ADDITIVE_INDEXES: tuple[tuple[str, str], ...] = (
+    (
+        "artifact_project_live",
+        "CREATE INDEX IF NOT EXISTS artifact_project_live "
+        "ON artifact(project_id) WHERE deleted_at IS NULL",
+    ),
+    (
+        "artifact_version_blob_created",
+        "CREATE INDEX IF NOT EXISTS artifact_version_blob_created "
+        "ON artifact_version(sha256, created_at DESC)",
+    ),
+    (
+        "review_session_created",
+        "CREATE INDEX IF NOT EXISTS review_session_created "
+        "ON review(session_id, created_at DESC)",
+    ),
+    (
+        "share_export_project_created",
+        "CREATE INDEX IF NOT EXISTS share_export_project_created "
+        "ON share_export(project_id, created_at DESC)",
+    ),
+)
+
+
 def _apply_schema(db: sqlite3.Connection) -> None:
     ddl_sql = DDL.read_text("utf-8")
     db.executescript(f"BEGIN IMMEDIATE;\n{ddl_sql}\nCOMMIT;")
+
+
+def _ensure_additive_indexes(db: sqlite3.Connection) -> None:
+    """Create non-breaking additive indexes on existing v1 databases idempotently."""
+    existing = {
+        str(row[0])
+        for row in db.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index'"
+        ).fetchall()
+    }
+    missing = [sql for name, sql in _ADDITIVE_INDEXES if name not in existing]
+    if not missing:
+        return
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            for sql in missing:
+                db.execute(sql)
+            db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:
+                with contextlib.suppress(sqlite3.Error):
+                    db.execute("ROLLBACK")
+            raise
+    except sqlite3.OperationalError as exc:
+        if "readonly" not in str(exc).lower():
+            raise
 
 
 def connect(
@@ -390,6 +441,7 @@ def connect(
                     f"(expected 0x{APPLICATION_ID:08x}), user_version={uv} "
                     f"(expected {SCHEMA_VERSION})"
                 )
+            _ensure_additive_indexes(db)
     except BaseException:
         db.close()
         raise
@@ -537,14 +589,17 @@ def find(
         if needle_cf != needle_lo:
             _collect(_run_candidate_query(needle_cf))
 
-        # 2) Query contains 'ss', which matches stored 'ß' / 'ẞ' under casefold()
+        # 2) Query contains 'ss', which matches stored 'ß' / 'ẞ' under casefold().
+        # FTS5 trigram folds ß <-> ẞ but not to ss; parenthesized OR preserves where_extra filters.
         if "ss" in needle_cf:
-            for sharp in ("ß", "ẞ"):
-                alt = needle_cf.replace("ss", sharp)
-                if alt != needle_cf:
-                    _collect(_run_candidate_query(alt))
-                # Also catch mixed occurrences (e.g. 'Gross-Straße' vs 'GROSS-STRASSE')
-                _collect(conn.execute(like_sql, [f"%{sharp}%", *params]).fetchall())
+            sharp_sql = (
+                "SELECT i.* FROM item i "
+                "JOIN session s ON s.id = i.session_id "
+                "WHERE i.text IS NOT NULL AND (i.text LIKE ? ESCAPE '\\' OR i.text LIKE ? ESCAPE '\\') "
+                f"AND {where_extra} "
+                "ORDER BY i.id DESC"
+            )
+            _collect(conn.execute(sharp_sql, ["%ß%", "%ẞ%", *params]).fetchall())
 
         candidates.sort(key=lambda r: int(r["id"]), reverse=True)
         return candidates[:limit]
@@ -781,13 +836,10 @@ class StoreDB:
                 created_at=created_at,
             )
 
-    def get_blob(self, sha256: str, *, verify: bool = True) -> bytes:
-        """Read blob bytes (inline or disk) and verify size + SHA-256."""
-        row = self.fetchone(
-            "SELECT size, inline FROM blob WHERE sha256 = ?", (sha256,)
-        )
-        if row is None:
-            raise KeyError(f"blob not found: {sha256}")
+    def get_blob_from_row(
+        self, sha256: str, row: DbRow, *, verify: bool = True
+    ) -> bytes:
+        """Read and optionally verify blob bytes from a pre-fetched (size, inline) row."""
         expected_size = int(row["size"])
         inline = row["inline"]
         if inline is not None:
@@ -810,6 +862,15 @@ class StoreDB:
                 )
         return data
 
+    def get_blob(self, sha256: str, *, verify: bool = True) -> bytes:
+        """Read blob bytes (inline or disk) and verify size + SHA-256."""
+        row = self.fetchone(
+            "SELECT size, inline FROM blob WHERE sha256 = ?", (sha256,)
+        )
+        if row is None:
+            raise KeyError(f"blob not found: {sha256}")
+        return self.get_blob_from_row(sha256, row, verify=verify)
+
     def cleanup_orphan_blobs(self, older_than_ms: int) -> int:
         """Delete unreferenced blobs older than `older_than_ms` (DB + disk)."""
         orphan_where = (
@@ -820,26 +881,17 @@ class StoreDB:
             "UNION SELECT sha256 FROM artifact_version "
             "UNION SELECT blob_sha256 FROM item WHERE blob_sha256 IS NOT NULL)"
         )
-        deleted_count = 0
         with self._lock:
-            candidates = self.conn.execute(
-                f"SELECT sha256, inline FROM blob WHERE {orphan_where}",
-                (older_than_ms,),
-            ).fetchall()
-            if not candidates:
-                return 0
             disk_to_unlink: list[str] = []
             with self.tx() as db:
-                for row in candidates:
-                    sha = row["sha256"]
-                    cur = db.execute(
-                        f"DELETE FROM blob WHERE sha256 = ? AND {orphan_where}",
-                        (sha, older_than_ms),
-                    )
-                    if cur.rowcount == 1:
-                        deleted_count += 1
-                        if row["inline"] is None:
-                            disk_to_unlink.append(sha)
+                deleted_rows = db.execute(
+                    f"DELETE FROM blob WHERE {orphan_where} RETURNING sha256, inline",
+                    (older_than_ms,),
+                ).fetchall()
+                deleted_count = len(deleted_rows)
+                for row in deleted_rows:
+                    if row["inline"] is None:
+                        disk_to_unlink.append(row["sha256"])
             for digest in disk_to_unlink:
                 with contextlib.suppress(OSError):
                     self.blob_path(digest).unlink(missing_ok=True)
@@ -917,10 +969,26 @@ class StoreDB:
         """Allocate ledger_no = max(ledger_no) + 1 inside the same BEGIN IMMEDIATE."""
         code_bytes = code.encode("utf-8") if isinstance(code, str) else bytes(code)
         ts = now_ms() if created_at is None else created_at
-        code_sha = self.put_blob(code_bytes, created_at=ts)
+        # Write >inline_limit blobs to disk before BEGIN IMMEDIATE so file fsync never holds the write lock.
+        external_code_sha = (
+            self.put_blob(code_bytes, created_at=ts)
+            if len(code_bytes) > self.inline_limit
+            else None
+        )
         inputs_json = json.dumps(inputs or [], ensure_ascii=False, separators=(",", ":"))
 
         with self.tx() as db:
+            code_sha = (
+                external_code_sha
+                if external_code_sha is not None
+                else put_blob_conn(
+                    db,
+                    self.blobs_dir,
+                    code_bytes,
+                    inline_limit=self.inline_limit,
+                    created_at=ts,
+                )
+            )
             next_no = db.execute(
                 "SELECT COALESCE(MAX(ledger_no), 0) + 1 FROM run WHERE project_id = ?",
                 (project_id,),
@@ -1527,3 +1595,122 @@ class StoreDB:
         return find(
             self, q, project_id=project_id, session_id=session_id, limit=limit
         )
+
+    def search_sessions_and_artifacts(
+        self,
+        q: str,
+        *,
+        item_rows: Sequence[sqlite3.Row] = (),
+        project_id: str | None = None,
+        session_id: str | None = None,
+        limit: int = 20,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Return matching non-deleted chat sessions and artifacts for palette search."""
+        needle = q.replace("\x00", "").strip()
+        cap = min(max(0, limit), 20)
+        if not needle or cap == 0:
+            return [], []
+
+        needle_cf = needle.casefold()
+        pattern = f"%{_escape_like(needle)}%"
+
+        with self._lock:
+            item_sids = list(
+                dict.fromkeys(
+                    str(r["session_id"])
+                    for r in item_rows
+                    if r["session_id"] is not None
+                )
+            )
+            sess_clauses: list[str] = ["deleted_at IS NULL", "kind = 'chat'"]
+            sess_params: list[Any] = []
+            if project_id is not None:
+                sess_clauses.append("project_id = ?")
+                sess_params.append(project_id)
+            if session_id is not None:
+                sess_clauses.append("id = ?")
+                sess_params.append(session_id)
+            sess_match = ["title LIKE ? ESCAPE '\\'"]
+            sess_match_params: list[Any] = [pattern]
+            if item_sids:
+                placeholders = ", ".join("?" for _ in item_sids)
+                sess_match.append(f"id IN ({placeholders})")
+                sess_match_params.extend(item_sids)
+            sess_sql = (
+                "SELECT id, title, project_id, updated_at FROM session "
+                f"WHERE {' AND '.join(sess_clauses)} AND ({' OR '.join(sess_match)}) "
+                "ORDER BY updated_at DESC"
+            )
+            item_sid_set = set(item_sids)
+            sessions_out: list[dict[str, Any]] = []
+            for row in self.conn.execute(
+                sess_sql, [*sess_params, *sess_match_params]
+            ).fetchall():
+                sid_val = str(row["id"])
+                title = str(row["title"] or "")
+                if sid_val in item_sid_set or needle_cf in title.casefold():
+                    sessions_out.append(
+                        {
+                            "id": sid_val,
+                            "name": title,
+                            "project_id": str(row["project_id"]),
+                            "updated_at": int(row["updated_at"]),
+                        }
+                    )
+                    if len(sessions_out) >= cap:
+                        break
+
+            art_clauses: list[str] = [
+                "a.deleted_at IS NULL",
+                "(a.path LIKE ? ESCAPE '\\' OR a.title LIKE ? ESCAPE '\\')",
+            ]
+            art_params: list[Any] = [pattern, pattern]
+            if project_id is not None:
+                art_clauses.append("a.project_id = ?")
+                art_params.append(project_id)
+            if session_id is not None:
+                art_clauses.append("r.session_id = ?")
+                art_params.append(session_id)
+            art_sql = (
+                "SELECT a.id, a.path, a.title, a.project_id, "
+                "av.id AS latest_version_id, av.mime AS content_type, "
+                "r.session_id AS root_frame_id, av.created_at AS latest_created_at "
+                "FROM artifact a "
+                "JOIN artifact_version av ON av.artifact_id = a.id "
+                "AND av.version_no = ("
+                "  SELECT MAX(av2.version_no) FROM artifact_version av2 "
+                "  WHERE av2.artifact_id = a.id"
+                ") "
+                "LEFT JOIN run r ON r.id = av.run_id "
+                f"WHERE {' AND '.join(art_clauses)} "
+                "ORDER BY av.created_at DESC"
+            )
+            artifacts_out: list[dict[str, Any]] = []
+            for row in self.conn.execute(art_sql, art_params).fetchall():
+                path_str = str(row["path"] or "")
+                title_str = str(row["title"] or "")
+                if (
+                    needle_cf in path_str.casefold()
+                    or needle_cf in title_str.casefold()
+                ):
+                    aid = str(row["id"])
+                    artifacts_out.append(
+                        {
+                            "id": aid,
+                            "artifact_id": aid,
+                            "filename": path_str,
+                            "title": title_str,
+                            "content_type": str(row["content_type"] or ""),
+                            "project_id": str(row["project_id"]),
+                            "root_frame_id": (
+                                str(row["root_frame_id"])
+                                if row["root_frame_id"] is not None
+                                else None
+                            ),
+                            "latest_version_id": str(row["latest_version_id"]),
+                        }
+                    )
+                    if len(artifacts_out) >= cap:
+                        break
+
+        return sessions_out, artifacts_out

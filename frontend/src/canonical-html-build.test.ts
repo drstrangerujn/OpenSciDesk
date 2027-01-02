@@ -53,8 +53,7 @@ afterEach(() => {
 it("builds LF and CRLF module-script input into identical canonical HTML bytes", async () => {
   const lf = fixture("\n");
   const crlf = fixture("\r\n");
-  await buildFixture(lf);
-  await buildFixture(crlf);
+  await Promise.all([buildFixture(lf), buildFixture(crlf)]);
   const expected = readFileSync(join(lf, "dist/index.html"));
   const actual = readFileSync(join(crlf, "dist/index.html"));
   expect(expected.includes(13)).toBe(false);

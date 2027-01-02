@@ -210,9 +210,9 @@ def handle(
         pmid = str(body.get("pmid") or "").strip()
         try:
             if doi:
-                result = UnifiedScienceConnector().verify_citation("doi", doi)
+                result = UnifiedScienceConnector(store=store).verify_citation("doi", doi)
             elif pmid:
-                result = UnifiedScienceConnector().verify_citation("pmid", pmid)
+                result = UnifiedScienceConnector(store=store).verify_citation("pmid", pmid)
             else:
                 raise ConnectorError("doi or pmid is required")
         except (ConnectorError, ScienceConnectorError, ValueError) as error:

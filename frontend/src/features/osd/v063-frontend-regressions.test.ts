@@ -72,6 +72,7 @@ describe("v0.6.3 Branch 6 frontend regressions", () => {
     expect(src).toContain("a?.failure ?? null");
     expect(src).toContain("a?.cancelled ?? null");
     expect(src).toContain("a?.artifact_refs ?? null");
+    expect(src).toContain("JSON.stringify(a) === JSON.stringify(b)");
     expect(src).not.toContain("a.content.length !== b.content.length");
   });
 

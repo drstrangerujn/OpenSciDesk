@@ -25,6 +25,7 @@ from openscidesk.api.http_util import (
     parse_int_param,
     resolve_workspace_path,
     row_dict,
+    sha256_file,
     validate_rel_path,
 )
 from openscidesk.api.security import ApiHttpError, conflict_error, json_response
@@ -51,9 +52,9 @@ def _resolve_attachments(
             raise ApiHttpError(
                 404, "not_found", f"Attachment file {safe_rel!r} not found."
             )
-        raw = target.read_bytes()
+        digest, byte_size = sha256_file(target)
         resolved.append(
-            {"path": safe_rel, "sha256": sha256_bytes(raw), "size": len(raw)}
+            {"path": safe_rel, "sha256": digest, "size": byte_size}
         )
     return resolved
 
@@ -178,6 +179,9 @@ async def launch_turn(
     unwatch = watch_fn(session_id, created_ev) if callable(watch_fn) else None
 
     task = asyncio.create_task(_runner())
+    ev_task: asyncio.Task[bool] | None = (
+        asyncio.create_task(created_ev.wait()) if callable(unwatch) else None
+    )
     try:
         deadline = time.monotonic() + 2.0
         while True:
@@ -188,18 +192,23 @@ async def launch_turn(
             rem = deadline - time.monotonic()
             if rem <= 0:
                 break
-            wait_slice = min(0.02, rem)
-            ev_task = asyncio.create_task(created_ev.wait())
-            _done, pending = await asyncio.wait(
-                {task, ev_task},
-                timeout=wait_slice,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if ev_task in pending:
-                ev_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await ev_task
+            if ev_task is not None:
+                await asyncio.wait(
+                    {task, ev_task},
+                    timeout=rem,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            else:
+                await asyncio.wait(
+                    {task},
+                    timeout=min(0.02, rem),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
     finally:
+        if ev_task is not None and not ev_task.done():
+            ev_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await ev_task
         if callable(unwatch):
             unwatch()
 

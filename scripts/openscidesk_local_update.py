@@ -94,7 +94,15 @@ class Updater:
         self.unit = config["unit"]
         self.url = config["health_url"]
         parsed = urlsplit(self.url)
-        if self.unit != "openscidesk.service" or parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "::1") or parsed.path != "/api/v1/osd/health" or parsed.query or parsed.fragment or parsed.username:
+        if (
+            self.unit != "openscidesk.service"
+            or parsed.scheme != "http"
+            or parsed.hostname not in ("127.0.0.1", "::1")
+            or parsed.path not in ("/osd/health", "/v2/health", "/api/v1/osd/health")
+            or parsed.query
+            or parsed.fragment
+            or parsed.username
+        ):
             raise Refusal("invalid_configuration")
         if git(self.source, "rev-parse", "--is-bare-repository") != "true":
             raise Refusal("source_not_bare")
@@ -113,12 +121,29 @@ class Updater:
     def service(self, action: str) -> None:
         subprocess.run(["systemctl", action, self.unit], check=True, timeout=90, capture_output=True)
 
+    def _health_headers(self) -> dict[str, str]:
+        server_json = self.data / "run" / "server.json"
+        if server_json.is_file():
+            try:
+                data = json.loads(server_json.read_text(encoding="utf-8"))
+                tok = str(data.get("bearer") or data.get("token") or "").strip()
+                if tok:
+                    return {"Authorization": f"Bearer {tok}"}
+            except (OSError, ValueError):
+                pass
+        legacy_token = self.data / "access-token"
+        if legacy_token.is_file():
+            tok = legacy_token.read_text(encoding="utf-8").strip()
+            if tok:
+                return {"X-OpenAI4S-Token": tok}
+        return {}
+
     def healthy(self, version: str) -> bool:
-        token = (self.data / "access-token").read_text().strip()
+        headers = self._health_headers()
         opener = build_opener(ProxyHandler({}), NoRedirects())
         for _ in range(40):
             try:
-                req = Request(self.url, headers={"X-OpenAI4S-Token": token})
+                req = Request(self.url, headers=headers)
                 with opener.open(req, timeout=1) as res:
                     if json.load(res).get("version") == version:
                         return True
@@ -128,14 +153,34 @@ class Updater:
         return False
 
     def idle(self) -> None:
-        db = self.data / "openai4s.db"
-        if not db.exists():
-            return
-        with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
-            tables = {r[0] for r in conn.execute("select name from sqlite_master where type='table'")}
-            for table in ("frames", "execution_log", "compute_jobs", "review_runs", "repair_runs", "auto_mode_runs"):
-                if table in tables and conn.execute(f"select count(*) from {table} where lower(status) in ({','.join('?' for _ in BUSY)})", BUSY).fetchone()[0]:
-                    raise Refusal("active_work")
+        checks = (
+            (
+                self.data / "openscidesk.db",
+                (("turn", "status"), ("run", "status"), ("auto_run", "state")),
+            ),
+            (
+                self.data / "openai4s.db",
+                (
+                    ("frames", "status"),
+                    ("execution_log", "status"),
+                    ("compute_jobs", "status"),
+                    ("review_runs", "status"),
+                    ("repair_runs", "status"),
+                    ("auto_mode_runs", "status"),
+                ),
+            ),
+        )
+        placeholders = ",".join("?" for _ in BUSY)
+        for db, expected_tables in checks:
+            if not db.exists():
+                continue
+            with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as conn:
+                tables = {r[0] for r in conn.execute("select name from sqlite_master where type='table'")}
+                for table, col in expected_tables:
+                    if table in tables and conn.execute(
+                        f"select count(*) from {table} where lower({col}) in ({placeholders})", BUSY
+                    ).fetchone()[0]:
+                        raise Refusal("active_work")
 
     def apply(self, request: dict) -> None:
         version, commit = request["version"], request["commit"]

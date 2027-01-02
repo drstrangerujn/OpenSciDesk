@@ -177,7 +177,7 @@ describe("research-focused Shell pruning", () => {
   it("reveals the Expert-only dashboard, archive and effort controls without restoring duplicate chrome", () => {
     setCustomizeExpertMode(true);
     const tree = paintAt("/");
-    expect(byId(tree, "dash-import-operon")).not.toBeNull();
+    expect(byId(tree, "dash-import-operon")).toBeNull();
     expect(byId(tree, "osd-archive-btn")).not.toBeNull();
     expect(countLazy(tree)).toBe(1);
     expect(countType(tree, EffortSelect)).toBe(1);

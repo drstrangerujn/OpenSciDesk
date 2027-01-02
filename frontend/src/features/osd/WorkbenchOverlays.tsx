@@ -45,7 +45,6 @@ export type DataHealthOverlayDetail = {
 export type OsdOverlayKind =
   | "archive"
   | "jobs"
-  | "import"
   | "usage"
   | "deliverable"
   | "data-health"

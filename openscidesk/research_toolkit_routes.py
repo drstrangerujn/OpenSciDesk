@@ -150,7 +150,7 @@ def _workspace_roots(handler: Any, cfg: Any, store: Any = None) -> list[Path]:
 
     def add(value: Any) -> None:
         text = _path_like_text(value)
-        if text is None or text.startswith("v063://") or "://" in text:
+        if text is None or "://" in text:
             return
         try:
             raw_roots.append(Path(text).expanduser())

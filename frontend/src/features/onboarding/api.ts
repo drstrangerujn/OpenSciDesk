@@ -1,3 +1,4 @@
+import { consumeBootSettings, fetchProvidersShared } from "../../api/session";
 import { v2 } from "../../api/v2Client";
 import type { ProviderKind } from "../../api/v2Types";
 import { isPlanConnected, osd, type V2ProvidersResponse } from "../osd/api";
@@ -51,9 +52,12 @@ function providersToOnboardingProfiles(prov: V2ProvidersResponse): Record<string
 }
 
 export async function fetchOnboarding(): Promise<OnboardingStatus> {
+  const hydratedSettings = consumeBootSettings();
   const [{ data: prov }, { data: settingsRes }] = await Promise.all([
-    v2<V2ProvidersResponse>("/v2/providers"),
-    v2<{ settings?: Record<string, unknown> }>("/v2/settings").catch(() => ({ data: { settings: {} } })),
+    fetchProvidersShared<V2ProvidersResponse>(),
+    hydratedSettings !== null
+      ? Promise.resolve({ data: { settings: hydratedSettings } })
+      : v2<{ settings?: Record<string, unknown> }>("/v2/settings").catch(() => ({ data: { settings: {} } })),
   ]);
   const settings: Record<string, unknown> = settingsRes?.settings ?? {};
   const profiles = providersToOnboardingProfiles(prov);
@@ -174,7 +178,7 @@ export async function saveModelProfile(
     await osd.credentials.put(credentialName, rawKey);
   }
 
-  const { settings } = await osd.settings.get().catch(() => ({ settings: {} as Record<string, unknown> }));
+  const { settings } = await osd.settings.get();
   const existingProviders =
     settings.providers && typeof settings.providers === "object" && !Array.isArray(settings.providers)
       ? (settings.providers as Record<string, unknown>)

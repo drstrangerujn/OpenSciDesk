@@ -96,23 +96,23 @@ class ProviderConfig:
 
 
 DEFAULT_PRICES: dict[str, Price] = {
-    "claude-sonnet-4-5": Price(3_000_000, 15_000_000, 300_000, 6_000_000),
-    "claude-sonnet-4-6": Price(3_000_000, 15_000_000, 300_000, 6_000_000),
-    "claude-sonnet-5": Price(2_000_000, 10_000_000, 200_000, 4_000_000),
-    "claude-sonnet-5-5": Price(2_000_000, 10_000_000, 100_000, 4_000_000),
-    "claude-sonnet-5-6": Price(2_000_000, 10_000_000, 100_000, 4_000_000),
-    "claude-opus-4-5": Price(5_000_000, 25_000_000, 500_000, 10_000_000),
-    "claude-opus-4-6": Price(5_000_000, 25_000_000, 500_000, 10_000_000),
-    "claude-opus-4-7": Price(5_000_000, 25_000_000, 500_000, 10_000_000),
-    "claude-opus-5": Price(5_000_000, 25_000_000, 500_000, 10_000_000),
-    "claude-opus-5-5": Price(4_000_000, 20_000_000, 200_000, 8_000_000),
-    "claude-opus-5-6": Price(4_000_000, 20_000_000, 200_000, 8_000_000),
-    "claude-haiku-4-5": Price(1_000_000, 5_000_000, 100_000, 2_000_000),
-    "claude-haiku-5": Price(1_000_000, 5_000_000, 100_000, 2_000_000),
-    "claude-haiku-5-5": Price(100_000, 500_000, 10_000, 200_000),
-    "claude-fable-5": Price(10_000_000, 50_000_000, 1_000_000, 20_000_000),
-    "claude-fable-5-1": Price(10_000_000, 50_000_000, 250_000, 20_000_000),
-    "claude-fable-5-2": Price(8_000_000, 40_000_000, 200_000, 16_000_000),
+    "claude-sonnet-4-5": Price(3_000_000, 15_000_000, 300_000, 3_750_000),
+    "claude-sonnet-4-6": Price(3_000_000, 15_000_000, 300_000, 3_750_000),
+    "claude-sonnet-5": Price(2_000_000, 10_000_000, 200_000, 2_500_000),
+    "claude-sonnet-5-5": Price(2_000_000, 10_000_000, 100_000, 2_500_000),
+    "claude-sonnet-5-6": Price(2_000_000, 10_000_000, 100_000, 2_500_000),
+    "claude-opus-4-5": Price(5_000_000, 25_000_000, 500_000, 6_250_000),
+    "claude-opus-4-6": Price(5_000_000, 25_000_000, 500_000, 6_250_000),
+    "claude-opus-4-7": Price(5_000_000, 25_000_000, 500_000, 6_250_000),
+    "claude-opus-5": Price(5_000_000, 25_000_000, 500_000, 6_250_000),
+    "claude-opus-5-5": Price(4_000_000, 20_000_000, 200_000, 5_000_000),
+    "claude-opus-5-6": Price(4_000_000, 20_000_000, 200_000, 5_000_000),
+    "claude-haiku-4-5": Price(1_000_000, 5_000_000, 100_000, 1_250_000),
+    "claude-haiku-5": Price(1_000_000, 5_000_000, 100_000, 1_250_000),
+    "claude-haiku-5-5": Price(100_000, 500_000, 10_000, 125_000),
+    "claude-fable-5": Price(10_000_000, 50_000_000, 1_000_000, 12_500_000),
+    "claude-fable-5-1": Price(10_000_000, 50_000_000, 250_000, 12_500_000),
+    "claude-fable-5-2": Price(8_000_000, 40_000_000, 200_000, 10_000_000),
     "gpt-5": Price(1_250_000, 10_000_000, 125_000),
     "gpt-5-mini": Price(250_000, 2_000_000, 25_000),
     "gpt-5-nano": Price(50_000, 400_000, 5_000),
@@ -304,6 +304,26 @@ class MultiProviderLlm:
                 return secret
         return cfg.api_key
 
+    async def _resolve_api_key_async(
+        self, cfg: ProviderConfig, *, model: str | None = None
+    ) -> str:
+        if cfg.kind == "chatgpt_plan":
+            if cfg.api_key:
+                return cfg.api_key
+            token = await asyncio.to_thread(_chatgpt_plan.plan_token, cfg.data_dir)
+            if model is not None:
+                if _chatgpt_plan.plan_catalog is _chatgpt_plan._DEFAULT_PLAN_CATALOG:
+                    egress = getattr(self._transport, "_egress", None)
+                    pairs, _ = await _chatgpt_plan.plan_catalog_full_async(
+                        token, egress=egress
+                    )
+                else:
+                    pairs = await asyncio.to_thread(_chatgpt_plan.plan_catalog, token)
+                if model not in dict(pairs):
+                    raise _chatgpt_plan.PlanAccessError("model_unavailable")
+            return token
+        return self._resolve_api_key(cfg, model=model)
+
     def _all_known_secrets(self, extra: str = "") -> list[str]:
         secrets: list[str] = []
         if extra:
@@ -387,7 +407,7 @@ class MultiProviderLlm:
         json_schema: Mapping[str, Any] | None = None,
     ) -> AsyncIterator[LlmEvent]:
         cfg, model_name = self._route(req.model)
-        api_key = self._resolve_api_key(cfg, model=model_name)
+        api_key = await self._resolve_api_key_async(cfg, model=model_name)
         built = build_provider_request(
             cfg.kind,
             req,
@@ -599,6 +619,8 @@ class MultiProviderLlm:
         for tool in req.tools:
             chars += len(json.dumps(tool, ensure_ascii=False, default=str))
         return max(1, (chars + 3) // 4)
+
+    count._is_default_char_count = True  # type: ignore[attr-defined]
 
     def price(self, model: str) -> Price | None:
         key = model.split("/", 1)[1] if "/" in model else model

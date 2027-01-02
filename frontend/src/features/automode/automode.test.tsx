@@ -142,7 +142,6 @@ describe("automode v2 API & copy", () => {
         body: init?.body ? JSON.parse(String(init.body)) : undefined,
         csrf: headers.get("X-OSD"),
       });
-      if (input.endsWith("/auto") && init?.method === "GET") return jsonResponse(run);
       return jsonResponse(run);
     });
 

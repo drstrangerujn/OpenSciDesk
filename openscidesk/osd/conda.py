@@ -20,7 +20,6 @@ def discover_conda_exe(data_dir: Path | str | None = None) -> tuple[str | None, 
     """Return ``(executable_path, flavor)`` where flavor is ``'micromamba'|'mamba'|'conda'``."""
     for env_var, default_flavor in (
         ("OPENSCIDESK_MAMBA_EXE", "micromamba"),
-        ("OPENAI4S_MAMBA_EXE", "micromamba"),
         ("MAMBA_EXE", "micromamba"),
         ("CONDA_EXE", "conda"),
     ):

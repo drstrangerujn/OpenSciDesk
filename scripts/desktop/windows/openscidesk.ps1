@@ -465,8 +465,6 @@ function Get-WslBootstrapArgs([string] $Distro, [string] $BootstrapLinux, [strin
     $wslArgs = @('-d', $Distro)
     if ($User) { $wslArgs += @('-u', $User) }
     $wslArgs += @('--exec', 'env')
-    $wslArgs += "OPENAI4S_HOST=$BindHost"
-    $wslArgs += "OPENAI4S_PORT=$AppPort"
     if ($WslDataDir) {
         $wslArgs += "OPENAI4S_DATA_DIR=$WslDataDir"
         $wslArgs += "OPENSCIDESK_DATA_DIR=$WslDataDir"

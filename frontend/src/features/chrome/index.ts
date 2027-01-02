@@ -59,15 +59,7 @@ export {
   parseArtifactQuery,
 } from "./palette";
 export { initColResizers, restoreColWidths } from "./resizer";
-export {
-  bootTeam,
-  ensureTeamDom,
-  fmtSize,
-  loadAdmin,
-  openAdmin,
-  openTeamFilesPanel,
-  probeTeamAuth,
-} from "./team";
+export { bootTeam } from "./team";
 export { uploadFiles } from "./upload";
 
 type ChromeWindow = Record<string, unknown>;

@@ -192,31 +192,15 @@ def _iter_target_modules() -> list[tuple[Path, str]]:
 
 
 # ---------------------------------------------------------------------------
-# 1. Zero openai4s imports (AST + fresh subprocess with sys.modules block)
+# 1. Runtime import isolation with sys.modules['openai4s'] = None (C3-A + C3-B)
 # ---------------------------------------------------------------------------
 
 
-def test_zero_openai4s_ast_imports_in_five_packages() -> None:
-    modules = _iter_target_modules()
-    assert len(modules) >= 35
-    violations: list[str] = []
-    for py_file, _mod in modules:
-        tree = ast.parse(py_file.read_text("utf-8"), filename=str(py_file))
-        rel = py_file.relative_to(REPO_ROOT).as_posix()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name == "openai4s" or alias.name.startswith("openai4s."):
-                        violations.append(f"{rel}:{node.lineno}: import {alias.name}")
-            elif isinstance(node, ast.ImportFrom):
-                mod = node.module or ""
-                if mod == "openai4s" or mod.startswith("openai4s."):
-                    violations.append(f"{rel}:{node.lineno}: from {mod} import ...")
-    assert violations == [], f"Forbidden openai4s imports: {violations}"
+def test_runtime_import_c3a_and_c3b_modules_with_openai4s_blocked() -> None:
+    from tests.test_osd_v1_c3b_osd_packages2 import OWNED_MODULES as C3B_MODULES
 
-
-def test_runtime_import_all_five_packages_with_openai4s_blocked() -> None:
-    mod_names = [mod for _path, mod in _iter_target_modules()]
+    c3a_mods = [mod for _path, mod in _iter_target_modules()]
+    mod_names = list(dict.fromkeys([*c3a_mods, *C3B_MODULES]))
     probe = (
         "import importlib, json, sys\n"
         "sys.modules['openai4s'] = None\n"
@@ -231,6 +215,7 @@ def test_runtime_import_all_five_packages_with_openai4s_blocked() -> None:
     env["PYTHONPATH"] = str(REPO_ROOT)
     proc = subprocess.run(
         [sys.executable, "-c", probe],
+        cwd=str(REPO_ROOT),
         env=env,
         capture_output=True,
         text=True,

@@ -14,7 +14,6 @@ M-02 Dashboard "needs attention" stream. Cards come from `GET /api/v1/attention`
 | [`cards.test.ts`](cards.test.ts) | Six-kind fixture → one card each; idle/completed → 0; mutation route names. |
 | [`copy.ts`](copy.ts) | M-02 overlay strings (does not rewrite generated i18n). |
 | [`index.ts`](index.ts) | Public re-exports. |
-| [`mutations.ts`](mutations.ts) | Maps approve/restore/retry hints onto existing POST routes. |
 | [`navigate.test.ts`](navigate.test.ts) | Closed-set target → local session path + exact dock; URL fields ignored. |
 | [`navigate.ts`](navigate.ts) | `navigationFromTarget` / `applyNavigation` / `localSessionPath`. |
 | [`parse.ts`](parse.ts) | Closed-set item parse and `cardsFromItems` mapping. |

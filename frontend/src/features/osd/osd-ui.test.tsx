@@ -71,7 +71,7 @@ describe("OpenSciDesk workbench", () => {
     expect(root.querySelector("#dash-activity")).toBeNull();
 
     await act(() => setCustomizeExpertMode(true));
-    expect(root.querySelector("#dash-import-operon")).not.toBeNull();
+    expect(root.querySelector("#dash-import-operon")).toBeNull();
     expect(root.querySelector("#osd-archive-btn")).not.toBeNull();
     await vi.waitFor(() => expect(root.querySelector("#dash-activity")).not.toBeNull());
     expect(root.querySelector(".lang-seg")).toBeNull();
@@ -121,7 +121,7 @@ describe("OpenSciDesk workbench", () => {
 
 function mockRoutes(routes: Record<string, unknown | ((init?: RequestInit) => unknown)>) {
   const fetch = vi.fn(async (input: string, init?: RequestInit) => {
-    const route = input.replace(/^\/(?:api\/v1(?:\/osd)?|osd|v2)/, "").split("?")[0]!;
+    const route = input.replace(/^\/(?:osd|v2)/, "").split("?")[0]!;
     const reply = routes[route];
     return Response.json(typeof reply === "function" ? reply(init) : reply ?? {});
   });
@@ -1507,17 +1507,9 @@ describe("connector settings", () => {
       node.textContent?.includes("单细胞与转录组"),
     )!;
     expect(singleCellCard.textContent).toContain("约 280 MB");
-    await act(() => button("一键安装", singleCellCard).click());
-    await vi.waitFor(() =>
-      expect(
-        requests.some(
-          (r) =>
-            r.url === "/osd/compute/kernel/install" &&
-            Array.isArray(r.body?.packages) &&
-            r.body.packages.some((item: unknown) => typeof item === "string" && item.startsWith("scanpy")),
-        ),
-      ).toBe(true),
-    );
+    expect(singleCellCard.textContent).toContain("scanpy[harmony]==1.11.5");
+    expect(localPacks.textContent).toContain("./scripts/setup.sh --with-kernel-envs");
+    expect(requests.some((r) => r.url === "/osd/compute/kernel/install")).toBe(false);
 
     await act(() => button("移除", sshPanel).click());
     await vi.waitFor(() =>
@@ -1525,7 +1517,7 @@ describe("connector settings", () => {
     );
   });
 
-  it("surfaces kernel restart warnings/errors and syncs custom identity_file SSH key status", async () => {
+  it("reads local host info from /osd/compute/local-host and syncs custom identity_file SSH key status", async () => {
     currentId.value = "sess-pkg-1";
     const requests: Array<{ url: string; method: string }> = [];
     vi.stubGlobal(
@@ -1546,19 +1538,13 @@ describe("connector settings", () => {
         if (input === "/osd/compute/ssh-hosts") {
           return Response.json({ hosts: [], runbooks: [] });
         }
-        if (input === "/osd/compute/kernel/install" && method === "POST") {
+        if (input === "/osd/compute/local-host") {
           return Response.json({
-            ok: true,
-            installed: ["rdkit", "biopython"],
-            restarted: false,
-            restart_error: "sandbox restart failed",
+            python_version: "3.13.18",
+            cpu: { cores: 8 },
+            memory: { total_gb: 16 },
+            gpu: { available: false },
           });
-        }
-        if (input === "/osd/compute/local/hostinfo") {
-          return Response.json({ python: "3.13.18", cpu_count: 8, ram_gb: 16 });
-        }
-        if (input === "/osd/compute/gpu") {
-          return Response.json({ available: false });
         }
         if (input.includes("/environments") || input.includes("/osd/doctor")) {
           return Response.json({
@@ -1584,18 +1570,14 @@ describe("connector settings", () => {
     });
 
     const localPacks = root.querySelector("#osd-local-packages")!;
-    await vi.waitFor(() => expect(localPacks.textContent).toContain("安装扩展包后会自动重启当前会话的 Python 内核"));
+    await vi.waitFor(() => expect(localPacks.textContent).toContain("Python 3.13.18"));
+    expect(localPacks.textContent).toContain("8 CPU");
+    expect(localPacks.textContent).toContain("16 GB RAM");
     const mlCard = [...localPacks.querySelectorAll(".osd-pack-card")].find((node) =>
       node.textContent?.includes("机器学习与交互图"),
     )!;
     await vi.waitFor(() => expect(mlCard.textContent).toContain("已安装"));
-
-    const chemCard = [...localPacks.querySelectorAll(".osd-pack-card")].find((node) =>
-      node.textContent?.includes("药物化学与序列分析"),
-    )!;
-    await act(() => button("一键安装", chemCard).click());
-    await vi.waitFor(() => expect(chemCard.textContent).toContain("未能自动重启"));
-    expect(chemCard.textContent).toContain("重试安装");
+    expect(requests.some((r) => r.url === "/osd/compute/kernel/install")).toBe(false);
 
     const sshPanel = root.querySelector("#osd-ssh-runbook")!;
     await act(() => button("+ 添加服务器", sshPanel).click());
@@ -1753,5 +1735,43 @@ describe("connector settings", () => {
         speed: "priority",
       }),
     );
+  });
+
+  it("exportScience routes through /v2/exports/preflight and /v2/exports instead of dead /docs/export-rocrate", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/v2/exports/preflight" && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({ preflight_sha256: "pf_abc123", hits: [], counts: {}, not_scanned: [], open_findings: [] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url === "/v2/exports" && init?.method === "POST") {
+        const payload = JSON.parse(String(init.body || "{}"));
+        expect(payload.preflight_sha256).toBe("pf_abc123");
+        expect(payload.spec.session_id).toBe("sess-exp-1");
+        return new Response(
+          JSON.stringify({ id: "exp_99", format: "zip", file_sha256: "sha_99", size: 1024 }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`unexpected request: ${init?.method ?? "GET"} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const { osd } = await import("./api");
+    const result = await osd.docs.exportScience({
+      session_id: "sess-exp-1",
+      include: {
+        notebook: true,
+        artifacts: true,
+        provenance: true,
+        frozen_plan: true,
+        review_receipt: true,
+        aside: false,
+      },
+    });
+    expect(result.download_url).toBe("/v2/exports/exp_99/file");
+    expect(result.sha256).toBe("sha_99");
+    expect(fetchMock.mock.calls.some(([u]) => String(u).includes("export-rocrate"))).toBe(false);
   });
 });

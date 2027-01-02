@@ -294,6 +294,87 @@ describe("F-20 command palette", () => {
     expect(src).not.toContain("window-exports");
     expect(src).not.toMatch(/typeof\s+\w+\s*===\s*["']function["']/);
   });
+
+  it("debounces rapid palette input events to a single /search call", async () => {
+    vi.useFakeTimers();
+    try {
+      const inputs: Array<{ value: string; listeners: Record<string, (e: unknown) => void> }> = [];
+      vi.stubGlobal("document", {
+        createElement: (tag: string) => {
+          const listeners: Record<string, (e: unknown) => void> = {};
+          const node = {
+            tagName: tag.toUpperCase(),
+            className: "",
+            textContent: "",
+            innerHTML: "",
+            replaceChildren: () => {},
+            value: "",
+            style: {},
+            listeners,
+            appendChild: vi.fn(),
+            setAttribute: vi.fn(),
+            remove: vi.fn(),
+            focus: vi.fn(),
+            querySelectorAll: () => [],
+            addEventListener: (type: string, fn: (e: unknown) => void) => {
+              listeners[type] = fn;
+            },
+          };
+          if (tag === "input") inputs.push(node);
+          return node;
+        },
+        body: { appendChild: vi.fn() },
+      });
+      vi.stubGlobal("window", { openConversation: vi.fn() });
+      skillsCatalog.value = [];
+      const fetchMock = vi.fn().mockResolvedValue({
+        ok: true,
+        text: async () => JSON.stringify({ items: [], sessions: [], artifacts: [] }),
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      const { closePalette, openPalette } = await import("./palette");
+      closePalette();
+      openPalette();
+      const inp = inputs[inputs.length - 1]!;
+      inp.value = "v";
+      inp.listeners.input!({});
+      inp.value = "vo";
+      inp.listeners.input!({});
+      inp.value = "volc";
+      inp.listeners.input!({});
+      expect(fetchMock).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(160);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(String(fetchMock.mock.calls[0]?.[0])).toContain("q=volc");
+      closePalette();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("renders clickable transcript hits when /v2/search returns only items", async () => {
+    const openConversation = vi.fn();
+    stubPaletteDom();
+    vi.stubGlobal("window", { openConversation });
+    skillsCatalog.value = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        text: async () =>
+          JSON.stringify({
+            items: [{ id: 1, session_id: "sess_tr_1", seq: 3, text: "Observed HR = 0.72\nacross cohorts." }],
+          }),
+      }),
+    );
+    const { PAL, palSearch } = await import("./palette");
+    PAL.listEl = paletteList() as unknown as HTMLElement;
+    await palSearch("observed");
+    const hit = PAL.items.find((it) => it.label.includes("Observed HR = 0.72"));
+    expect(hit).toBeDefined();
+    hit!.run();
+    expect(openConversation).toHaveBeenCalledWith("sess_tr_1", null);
+  });
 });
 
 function paletteList(): { innerHTML: string; replaceChildren: () => void; appendChild: ReturnType<typeof vi.fn>; querySelectorAll: () => never[] } {

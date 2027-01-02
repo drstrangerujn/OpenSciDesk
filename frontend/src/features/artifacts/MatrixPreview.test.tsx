@@ -12,14 +12,6 @@ vi.mock("../../islands/locator", () => ({
   revealArtifactLocator: () => undefined,
 }));
 
-type Node = { type?: unknown; props?: Record<string, unknown> & { children?: unknown } };
-const walk = (node: unknown, visit: (node: Node) => void): void => {
-  if (Array.isArray(node)) { node.forEach((child) => walk(child, visit)); return; }
-  if (!node || typeof node !== "object") return;
-  const current = node as Node;
-  visit(current);
-  walk(current.props?.children, visit);
-};
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (reason: unknown) => void;

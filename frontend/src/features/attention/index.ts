@@ -5,7 +5,6 @@ export {
   approvalToAttentionItem,
   decideApproval,
   decideApprovalAction,
-  fetchAttentionPage,
   listApprovals,
   refreshApprovals,
   refreshAttention,
@@ -18,12 +17,6 @@ export type {
   RevokeGrantResult,
 } from "./api";
 export { attentionT } from "./copy";
-export {
-  mutationKindForHint,
-  mutationRouteForHint,
-  existingMutationRoute,
-} from "./mutations";
-export type { AttentionMutationKind, AttentionMutationRoute } from "./mutations";
 export {
   applyNavigation,
   focusDock,

@@ -287,7 +287,6 @@ const dict: Record<string, string> = {
   "cust.telemetry.name": "匿名用量统计",
   "cust.telemetry.off": "已关闭 — 没有任何数据离开这台机器",
   "cust.telemetry.on": "已开启 — 仅发送匿名计数（版本、系统、成功/失败），绝不含提示词、文件名或数据",
-  "cust.telemetry.envlock": "已被环境变量 OPENAI4S_TELEMETRY 关闭",
   "cust.perm.decision.ask": "询问",
   "cust.perm.desc": "控制哪些工具需要你的批准。优先级：越具体越优先；同等具体时 本对话 > 本项目 > 全局。默认安全优先：读取放行，写入 / 命令 / 联网 / 装包 需批准，.env 读取被拒。",
   "cust.perm.noRules": "（无规则）",

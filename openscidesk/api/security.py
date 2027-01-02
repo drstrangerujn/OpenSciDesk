@@ -13,10 +13,14 @@ Enforces:
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import hmac
 import ipaddress
+import re
 import secrets
+import threading
+from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -579,12 +583,175 @@ def check_optional_if_match(
         )
 
 
+_IMMUTABLE_ASSET_RE = re.compile(r"^/assets/.+-[A-Za-z0-9_-]{8}\.[a-z0-9]+$")
+_IMMUTABLE_FONT_RE = re.compile(r"^/static/vendor/fonts/.+-[0-9a-f]{8}\.woff2$")
+_GZIP_STATIC_EXTS = (".js", ".css", ".svg", ".txt")
+_GZIP_MIN_BYTES = 1024
+_GZIP_MAX_CACHE_BYTES = 4 * 1024 * 1024
+_GZIP_MAX_ENTRY_BYTES = 1024 * 1024
+
+
+def _is_immutable_static_path(path: str) -> bool:
+    if path.endswith(("/README.md", "/README_zh.md")):
+        return False
+    return bool(_IMMUTABLE_ASSET_RE.match(path) or _IMMUTABLE_FONT_RE.match(path))
+
+
+def _is_gzip_eligible_path(path: str) -> bool:
+    return path.startswith(("/assets/", "/static/")) and path.lower().endswith(_GZIP_STATIC_EXTS)
+
+
+def _accepts_gzip(headers: list[tuple[bytes, bytes]]) -> bool:
+    for k, v in headers:
+        if k.lower() == b"accept-encoding":
+            for part in v.decode("latin-1").lower().split(","):
+                enc = part.split(";", 1)[0].strip()
+                if enc == "gzip":
+                    if ";q=0" in part.replace(" ", ""):
+                        q_part = part.split(";q=", 1)[1].split(";", 1)[0].strip()
+                        try:
+                            if float(q_part) <= 0.0:
+                                continue
+                        except ValueError:
+                            pass
+                    return True
+    return False
+
+
+class StaticGzipMiddleware:
+    """Pure-ASGI gzip compression strictly for static text assets >= 1 KiB.
+
+    Passes WebSockets, non-GET requests, API/JSON routes (anti-BREACH), SSE,
+    and compressed binary assets straight through untouched.
+    """
+
+    def __init__(
+        self,
+        app: Any,
+        *,
+        max_cache_bytes: int = _GZIP_MAX_CACHE_BYTES,
+        max_entry_bytes: int = _GZIP_MAX_ENTRY_BYTES,
+    ) -> None:
+        self.app = app
+        self._max_cache_bytes = max(0, int(max_cache_bytes))
+        self._max_entry_bytes = max(0, int(max_entry_bytes))
+        self._cache: OrderedDict[tuple[int, bytes], bytes] = OrderedDict()
+        self._cache_bytes = 0
+        self._lock = threading.Lock()
+
+    def _compress_cached(self, body: bytes) -> bytes:
+        key = (len(body), hashlib.blake2b(body, digest_size=16).digest())
+        if self._max_cache_bytes > 0 and self._max_entry_bytes > 0:
+            with self._lock:
+                hit = self._cache.get(key)
+                if hit is not None:
+                    self._cache.move_to_end(key)
+                    return hit
+        compressed = gzip.compress(body, compresslevel=6, mtime=0)
+        if (
+            len(compressed) < len(body)
+            and len(compressed) <= self._max_entry_bytes
+            and self._max_cache_bytes >= len(compressed)
+        ):
+            with self._lock:
+                prev = self._cache.get(key)
+                if prev is not None:
+                    self._cache_bytes -= len(prev)
+                self._cache[key] = compressed
+                self._cache.move_to_end(key)
+                self._cache_bytes += len(compressed)
+                while self._cache_bytes > self._max_cache_bytes and self._cache:
+                    _old_key, old_val = self._cache.popitem(last=False)
+                    self._cache_bytes -= len(old_val)
+        return compressed
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if (
+            scope.get("type") != "http"
+            or scope.get("method") != "GET"
+            or not _is_gzip_eligible_path(str(scope.get("path", "")))
+            or not _accepts_gzip(scope.get("headers") or [])
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        start_message: dict[str, Any] | None = None
+        chunks: list[bytes] = []
+        passthrough = False
+
+        async def _send_wrapper(message: dict[str, Any]) -> None:
+            nonlocal start_message, passthrough
+            if passthrough:
+                await send(message)
+                return
+            mtype = message.get("type")
+            if mtype == "http.response.start":
+                status = int(message.get("status", 0))
+                raw_headers: list[tuple[bytes, bytes]] = list(message.get("headers") or [])
+                hdr_map = {k.lower(): v.lower() for k, v in raw_headers}
+                ctype = hdr_map.get(b"content-type", b"")
+                if (
+                    status != 200
+                    or b"content-encoding" in hdr_map
+                    or ctype.startswith(b"text/event-stream")
+                ):
+                    passthrough = True
+                    await send(message)
+                    return
+                start_message = {"type": mtype, "status": status, "headers": raw_headers}
+                return
+            if mtype == "http.response.body":
+                chunks.append(bytes(message.get("body") or b""))
+                if message.get("more_body", False):
+                    return
+                assert start_message is not None
+                body = b"".join(chunks)
+                raw_headers = start_message["headers"]
+                if len(body) >= _GZIP_MIN_BYTES:
+                    compressed = self._compress_cached(body)
+                    if len(compressed) < len(body):
+                        body = compressed
+                        new_headers: list[tuple[bytes, bytes]] = []
+                        vary_vals: list[str] = []
+                        for k, v in raw_headers:
+                            kl = k.lower()
+                            if kl == b"content-length":
+                                continue
+                            if kl == b"vary":
+                                vary_vals.append(v.decode("latin-1"))
+                                continue
+                            new_headers.append((k, v))
+                        vary_tokens = [
+                            t.strip()
+                            for grp in vary_vals
+                            for t in grp.split(",")
+                            if t.strip()
+                        ]
+                        if not any(t.lower() == "accept-encoding" for t in vary_tokens):
+                            vary_tokens.append("Accept-Encoding")
+                        new_headers.append((b"content-encoding", b"gzip"))
+                        new_headers.append((b"content-length", str(len(body)).encode("ascii")))
+                        new_headers.append((b"vary", ", ".join(vary_tokens).encode("latin-1")))
+                        start_message["headers"] = new_headers
+                await send(start_message)
+                await send({"type": "http.response.body", "body": body, "more_body": False})
+                return
+            await send(message)
+
+        await self.app(scope, receive, _send_wrapper)
+
+
 def _apply_security_headers(response: Response, path: str) -> None:
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
     response.headers.setdefault("X-Frame-Options", "DENY")
     if not path.startswith("/v2/blobs/"):
-        response.headers.setdefault("Cache-Control", "no-store")
+        if response.status_code == 200 and _is_immutable_static_path(path):
+            response.headers.setdefault(
+                "Cache-Control", "public, max-age=31536000, immutable"
+            )
+        else:
+            response.headers.setdefault("Cache-Control", "no-store")
 
 
 class SecurityMiddleware(BaseHTTPMiddleware):

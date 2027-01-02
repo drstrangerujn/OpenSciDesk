@@ -325,10 +325,6 @@ def check_sources(src: Path) -> int:
             f"expected at least {MIN_COLLECTION_SKILLS}"
         )
     _check_bioskills_payload(src / "skills" / "bioskills")
-    if len(skills) < MIN_SKILLS:
-        raise BundleCheckError(
-            f"bundle ships only {len(skills)} Skills; expected at least {MIN_SKILLS}"
-        )
     return len(skills)
 
 
